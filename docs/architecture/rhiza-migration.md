@@ -9,13 +9,42 @@ Historical release and test records below remain historical and are not
 re-verified by this source reconciliation. Run-local `target/` evidence is not
 a public repository artifact or provider/deployment qualification.
 
-## Current upstream release assessment: v0.23.3
+## Current upstream release assessment: v0.27.6
 
-Velorix pins `rhizadb` v0.23.3. The crate matches its registry checksum
+Velorix pins `rhizadb` v0.27.6. The crate matches its registry checksum
+`82ac4e07b24bf640407b85286f11cf9a6a7f10ce0840266d56858f0ad27c1fc4`; the
+`v0.27.6` tag points to commit `07da163b72ab81c3d7e2199e3cdc930210a08155`.
+Published macOS ARM64, Linux ARM64, and Linux AMD64 archives match their
+release digests and checksum sidecars. Their SHA-256 values are respectively
+`af7a8641b8da1d0e7a56d012d7e7ba700e3a51472948f1f62cc7747b9563b20e`,
+`1a79e8c1be06f30045e4849cd181348ee8fa80ba45c330aa408bc432caf24c92`, and
+`0394bed6cbf822b87fb74ad198640331827dbcee1384048af888913f37270384`.
+Their Go object members identify as Mach-O ARM64, ELF AArch64, and ELF x86-64,
+respectively. The published crate bundles the native
+Go source and vendored dependencies; CI builds it with Go 1.27.4. Linux AMD64
+images fetch a version- and checksum-pinned archive using
+`scripts/fetch-rhiza-native.sh`. Artifact verification is not runtime or
+provider qualification. On macOS ARM64, the opt-in 0.21.2 Local KV fixture
+passed read, CAS, append, and restart against 0.27.6 using the verified native
+archives. It does not test SQL or object-store archive compatibility. Upstream
+managed Graph and HA learner/voter changes do not exercise Velorix Local GCS
+recovery and do not qualify Local GCS. The existing Local GCS
+maintenance-token recovery limitation remains unchanged.
+
+The optional HTTP service client in Rhiza 0.27.6 is not adopted: Velorix
+continues to call the embedded Rust SDK. Read failover advertised for that
+client therefore does not apply to Velorix. Indeterminate mutations retain
+the existing original-request status lookup; no automatic write resubmission
+is added.
+
+## Historical upstream release assessment: v0.23.3
+
+At that assessment, Velorix pinned `rhizadb` v0.23.3. The crate matched its
+registry checksum
 `7478cd8fd7e10dd35ffd8d457a2fac8dca9cfa45d0a97027663dc4c3de85bb8c`; the
-published macOS ARM64, Linux ARM64, and Linux AMD64 archives match their
-release digests and checksum sidecars. The native Go requirement remains
-1.27.3. On macOS ARM64, 54 Rhiza-enabled Meta library tests passed, including
+published macOS ARM64, Linux ARM64, and Linux AMD64 archives matched their
+release digests and checksum sidecars. The native Go requirement was 1.27.3. On
+macOS ARM64, 54 Rhiza-enabled Meta library tests passed, including
 CAS and Local restart. The opt-in fixture also passed KV read, CAS, append,
 and restart from a disposable v0.21.2 Local DataDir. This does not qualify SQL
 or object-store archive recovery. The existing Local GCS maintenance-token
