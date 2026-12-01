@@ -7,7 +7,7 @@ ci_workflow="$repo_root/.github/workflows/ci.yml"
 expected_version=1.27.4
 
 # CI builds the bundled native sources; images link the published C archive.
-grep -Fq 'rhizadb = { version = "=0.27.5"' "$rhiza_manifest" || {
+grep -Fq 'rhizadb = { version = "=0.27.6"' "$rhiza_manifest" || {
   echo "rhizadb pin changed; re-audit its native Go minimum before updating this contract" >&2
   exit 1
 }
@@ -37,10 +37,10 @@ done
 
 # Match the literal shell variable in the fetch script.
 # shellcheck disable=SC2016
-grep -Fq 'releases/download/v0.27.5/librhiza_ffi-0.27.5-$target.a' "$repo_root/scripts/fetch-rhiza-native.sh"
+grep -Fq 'releases/download/v0.27.6/librhiza_ffi-0.27.6-$target.a' "$repo_root/scripts/fetch-rhiza-native.sh"
 grep -Fq 'target=x86_64-unknown-linux-gnu' "$repo_root/scripts/fetch-rhiza-native.sh"
-grep -Fq '6c9ddf8f191fc4fc26df824fa142d37d8693fb311ac02e71f815c68e9b82660e' "$repo_root/scripts/fetch-rhiza-native.sh"
+grep -Fq '0394bed6cbf822b87fb74ad198640331827dbcee1384048af888913f37270384' "$repo_root/scripts/fetch-rhiza-native.sh"
 grep -Fq 'target=aarch64-unknown-linux-gnu' "$repo_root/scripts/fetch-rhiza-native.sh"
-grep -Fq '0b0151b5eab35ed59224212e3f6ba9a272306d86a49c5980ca2c0a1f237fbf33' "$repo_root/scripts/fetch-rhiza-native.sh"
+grep -Fq '1a79e8c1be06f30045e4849cd181348ee8fa80ba45c330aa408bc432caf24c92' "$repo_root/scripts/fetch-rhiza-native.sh"
 
-echo "Rhiza 0.27.5: CI Go 1.27.4 and pinned Linux AMD64/ARM64 native archives configured"
+echo "Rhiza 0.27.6: CI Go 1.27.4 and pinned Linux AMD64/ARM64 native archives configured"

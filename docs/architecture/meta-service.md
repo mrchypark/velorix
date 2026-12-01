@@ -38,8 +38,8 @@ objects do not configure or qualify the Rhiza archive. Foyer remains a
 non-authoritative local cache only.
 
 The product path is the embedded Rhiza KV backend, pinned locally to
-`rhizadb = "=0.27.5"` with Cargo.lock checksum
-`7e159c47055a5633b82a3072f421f3ad21fcd63b7381b4e25e06de67e426ee16`.
+`rhizadb = "=0.27.6"` with Cargo.lock checksum
+`82ac4e07b24bf640407b85286f11cf9a6a7f10ce0840266d56858f0ad27c1fc4`.
 The published crate and native archives have been checksum-verified.
 CI builds the bundled native sources with Go 1.27.4; images link
 the verified native archive. The 0.21.2 Local KV

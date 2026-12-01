@@ -9,23 +9,29 @@ Historical release and test records below remain historical and are not
 re-verified by this source reconciliation. Run-local `target/` evidence is not
 a public repository artifact or provider/deployment qualification.
 
-## Current upstream release assessment: v0.27.5
+## Current upstream release assessment: v0.27.6
 
-Velorix pins `rhizadb` v0.27.5. The crate matches its registry checksum
-`7e159c47055a5633b82a3072f421f3ad21fcd63b7381b4e25e06de67e426ee16`; the
-`v0.27.5` tag points to commit `97bd7314ed8aa22581d848d46ae96a5f12743575`.
+Velorix pins `rhizadb` v0.27.6. The crate matches its registry checksum
+`82ac4e07b24bf640407b85286f11cf9a6a7f10ce0840266d56858f0ad27c1fc4`; the
+`v0.27.6` tag points to commit `07da163b72ab81c3d7e2199e3cdc930210a08155`.
 Published macOS ARM64, Linux ARM64, and Linux AMD64 archives match their
-release digests and checksum sidecars. The published crate bundles the native
+release digests and checksum sidecars. Their SHA-256 values are respectively
+`af7a8641b8da1d0e7a56d012d7e7ba700e3a51472948f1f62cc7747b9563b20e`,
+`1a79e8c1be06f30045e4849cd181348ee8fa80ba45c330aa408bc432caf24c92`, and
+`0394bed6cbf822b87fb74ad198640331827dbcee1384048af888913f37270384`.
+Their Go object members identify as Mach-O ARM64, ELF AArch64, and ELF x86-64,
+respectively. The published crate bundles the native
 Go source and vendored dependencies; CI builds it with Go 1.27.4. Linux AMD64
 images fetch a version- and checksum-pinned archive using
 `scripts/fetch-rhiza-native.sh`. Artifact verification is not runtime or
-provider qualification. The opt-in 0.21.2 Local
-KV compatibility harness remains in place and must be run separately. Upstream
+provider qualification. On macOS ARM64, the opt-in 0.21.2 Local KV fixture
+passed read, CAS, append, and restart against 0.27.6 using the verified native
+archives. It does not test SQL or object-store archive compatibility. Upstream
 managed Graph and HA learner/voter changes do not exercise Velorix Local GCS
 recovery and do not qualify Local GCS. The existing Local GCS
 maintenance-token recovery limitation remains unchanged.
 
-The optional HTTP service client in Rhiza 0.27.5 is not adopted: Velorix
+The optional HTTP service client in Rhiza 0.27.6 is not adopted: Velorix
 continues to call the embedded Rust SDK. Read failover advertised for that
 client therefore does not apply to Velorix. Indeterminate mutations retain
 the existing original-request status lookup; no automatic write resubmission
