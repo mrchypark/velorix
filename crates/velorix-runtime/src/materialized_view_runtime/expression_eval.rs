@@ -272,6 +272,15 @@ fn evaluate_call(
             }
             _ => Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64)),
         },
+        BuiltinScalarFunctionV1::AddInt64 => match args {
+            [RuntimeScalarValue::Int64(left), RuntimeScalarValue::Int64(right)] => left
+                .checked_add(*right)
+                .map(RuntimeScalarValue::Int64)
+                .ok_or_else(|| {
+                    ExpressionEvaluationError::Failed("integer addition overflow".into())
+                }),
+            _ => Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64)),
+        },
         BuiltinScalarFunctionV1::IsNullScalar => Ok(RuntimeScalarValue::Boolean(matches!(
             args[0],
             RuntimeScalarValue::Null(_)
@@ -508,6 +517,9 @@ fn evaluate_call(
         }
         BuiltinScalarFunctionV1::Substring => {
             let (value, start, length) = match args {
+                [RuntimeScalarValue::Utf8(value), RuntimeScalarValue::Int64(start)] => {
+                    (value, start, None)
+                }
                 [RuntimeScalarValue::Utf8(value), RuntimeScalarValue::Int64(start), length] => {
                     let length = match length {
                         RuntimeScalarValue::Int64(length) => Some(*length),
@@ -1124,6 +1136,58 @@ pub fn evaluate_udf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn substring_with_omitted_length_runs_validated_program() {
+        let program = TypedExprProgramV1 {
+            encoding_version: 1,
+            root: TypedExprNodeV1 {
+                result_type: RuntimeScalarTypeV1::Utf8,
+                nullable: true,
+                kind: TypedExprKindV1::Call {
+                    function: BuiltinScalarFunctionV1::Substring,
+                    args: vec![
+                        TypedExprNodeV1 {
+                            result_type: RuntimeScalarTypeV1::Utf8,
+                            nullable: true,
+                            kind: TypedExprKindV1::Column {
+                                column_id: "text".into(),
+                            },
+                        },
+                        TypedExprNodeV1 {
+                            result_type: RuntimeScalarTypeV1::Int64,
+                            nullable: false,
+                            kind: TypedExprKindV1::Column {
+                                column_id: "start".into(),
+                            },
+                        },
+                    ],
+                },
+            },
+        };
+        for (text, start, expected) in [
+            (Some("a한🙂z"), 2, Some("한🙂z")),
+            (Some("abc"), 4, Some("")),
+            (None, 1, None),
+        ] {
+            let get = |name: &str| match name {
+                "text" => Some(
+                    text.map_or(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8), |s| {
+                        RuntimeScalarValue::Utf8(s.into())
+                    }),
+                ),
+                "start" => Some(RuntimeScalarValue::Int64(start)),
+                _ => None,
+            };
+            let actual = evaluate_typed_expr(&program, &get).unwrap();
+            assert_eq!(
+                actual,
+                expected.map_or(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8), |s| {
+                    RuntimeScalarValue::Utf8(s.into())
+                })
+            );
+        }
+    }
 
     #[test]
     fn json_numeric_string_missing_malformed_and_null() {

@@ -8,6 +8,7 @@ pub(crate) use crate::materialized_view_runtime::scalar_aggregate_filter::Scalar
 use arrow::{
     array::{Array, BooleanArray, Date32Array, Int64Array, StringArray, TimestampNanosecondArray},
     record_batch::RecordBatch,
+    row::{RowConverter, SortField},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number as JsonNumber, Value};
@@ -34,6 +35,7 @@ use velorix_core::{
         arrow_record_batches_to_key_value_delta_batch_skipping_null_values,
         validate_record_batch_matches_catalog, ArrowPhysicalTypeV1, KeyLatestByDeltaBatchInput,
         RelationColumnV1, RelationSemanticRoleV1, VelorixRelationCatalogV1,
+        VelorixRelationSourceV1,
     },
     standing_program::{
         DurableStateRoot, EpochCommit, EpochIdempotencyKey, EventTimeStateObject,
@@ -873,6 +875,7 @@ struct AnalyticRowNumberStateRow {
     key: Value,
     partition_value: Value,
     order_value: Value,
+    projected_values: Map<String, Value>,
     weight: i64,
 }
 
@@ -896,10 +899,12 @@ struct AnalyticRowNumberCheckpointPayload {
     logical_epoch: LogicalEpoch,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct TumblingWindowState {
     rows: BTreeMap<String, TumblingWindowStateRow>,
+    #[serde(default)]
+    published_rows: Option<BTreeMap<Vec<u8>, i64>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     session_events: BTreeMap<String, SessionWindowEvent>,
     /// Monotonic evidence counter of rows dropped by the configured
@@ -908,11 +913,23 @@ struct TumblingWindowState {
     late_rows_dropped: u64,
 }
 
+impl Default for TumblingWindowState {
+    fn default() -> Self {
+        Self {
+            rows: BTreeMap::new(),
+            published_rows: Some(BTreeMap::new()),
+            session_events: BTreeMap::new(),
+            late_rows_dropped: 0,
+        }
+    }
+}
+
 /// Epoch-local, first-touch undo data for event-time state. It records only
 /// keys changed by the epoch, so rollback cost is proportional to the delta.
 #[derive(Default)]
 struct TumblingEpochUndoLog {
     rows: BTreeMap<String, Option<TumblingWindowStateRow>>,
+    published_rows: BTreeMap<Vec<u8>, Option<i64>>,
     session_events: BTreeMap<String, Option<SessionWindowEvent>>,
     late_rows_dropped: Option<u64>,
 }
@@ -936,6 +953,18 @@ impl TumblingEpochUndoLog {
     }
 
     fn rollback(self, state: &mut TumblingWindowState) {
+        if let Some(rows) = &mut state.published_rows {
+            for (key, before) in self.published_rows {
+                match before {
+                    Some(count) => {
+                        rows.insert(key, count);
+                    }
+                    None => {
+                        rows.remove(&key);
+                    }
+                }
+            }
+        }
         for (key, before) in self.rows {
             match before {
                 Some(row) => {
@@ -1604,6 +1633,35 @@ fn published_input_empty_delta(
     input: &RelationInputBatch,
     catalog: &VelorixRelationCatalogV1,
 ) -> Result<Option<DeltaBatch>, StandingProgramRuntimeError> {
+    if let VelorixRelationSourceV1::PublishedViewOutput {
+        producer_view_id,
+        producer_view_generation,
+        output_stream_id,
+        output_schema_hash,
+    } = &catalog.relation_source
+    {
+        let valid_encoding = matches!(
+            &input.encoding,
+            RelationInputEncodingV1::PublishedRelationDeltaV1 {
+                output_schema_hash: actual,
+                ..
+            } if actual == output_schema_hash
+        );
+        if producer_view_id.is_empty()
+            || *producer_view_generation == 0
+            || *output_stream_id
+                != format!(
+                    "view/{producer_view_id}/generation/{producer_view_generation}/output/{}",
+                    catalog.relation_schema.relation_id
+                )
+            || input.stream_id != *output_stream_id
+            || !valid_encoding
+        {
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "published_input.origin_or_binding",
+            });
+        }
+    }
     let RelationInputEncodingV1::PublishedRelationDeltaV1 {
         delta_codec_identity,
         weight_field_name,
@@ -1653,6 +1711,39 @@ fn published_input_empty_delta(
         return Ok(Some(DeltaBatch::default()));
     }
     Ok(None)
+}
+
+fn validate_window_input_origin(
+    input: &RelationInputBatch,
+    catalog: &VelorixRelationCatalogV1,
+) -> Result<(), StandingProgramRuntimeError> {
+    match (&catalog.relation_source, &input.encoding) {
+        (VelorixRelationSourceV1::SourceRelation, RelationInputEncodingV1::SourceRelationV1) => {
+            Ok(())
+        }
+        (
+            VelorixRelationSourceV1::PublishedViewOutput {
+                output_stream_id,
+                output_schema_hash,
+                ..
+            },
+            RelationInputEncodingV1::PublishedRelationDeltaV1 {
+                output_schema_hash: actual,
+                ..
+            },
+        ) if output_stream_id == &input.stream_id
+            && output_schema_hash == actual
+            && input.event_time_watermark.as_ref().is_none_or(|watermark| {
+                watermark.stream_id == input.stream_id
+                    && watermark.partition_id == input.partition_id
+            }) =>
+        {
+            Ok(())
+        }
+        _ => Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+            field: "published_input.origin_or_binding",
+        }),
+    }
 }
 
 fn single_key_input_delta_batch(
@@ -1837,7 +1928,14 @@ fn aggregate_group_input_delta_batch(
             value_column_ids.extend(projection_expr_column_ids(&expression));
         }
     }
+    if let Some(predicate_expr) = &plan.predicate_expr {
+        value_column_ids.extend(row_predicate_expr_column_ids(predicate_expr));
+    }
+    if let Some(predicate) = &plan.predicate {
+        value_column_ids.insert(predicate.column_id.clone());
+    }
     value_column_ids.remove(&anchor);
+    value_column_ids.remove(&catalog.relation_schema.weight_column_id);
     // A bag's physical anchor is an ordinary nullable source column, not a PK.
     // Keep the existing adapter for keyed inputs, including its wider type support.
     if catalog.relation_schema.primary_key_column_ids.len() != 1 {
@@ -2520,7 +2618,7 @@ fn validate_join_plan_matches_catalogs(
             field: "generic_join_view_plan.input_instances",
         });
     }
-    aggregate_value_mode_for_column_id(left, &plan.sum_value_column_id)?;
+    join_aggregate_value_mode(left, plan)?;
     let (left_join_key_column_ids, right_join_key_column_ids) = join_key_column_ids(plan)?;
     let left_join_key_set = left_join_key_column_ids.iter().collect::<BTreeSet<_>>();
     let right_join_key_set = right_join_key_column_ids.iter().collect::<BTreeSet<_>>();
@@ -2539,9 +2637,11 @@ fn validate_join_plan_matches_catalogs(
     let non_primary_scalar = if left_join_key_column_ids.len() == 1 {
         let left_key = catalog_column(left, &left_join_key_column_ids[0])?;
         let right_key = catalog_column(right, &right_join_key_column_ids[0])?;
-        plan.join_kind == SupportedJoinKind::Inner
-            && !left_primary_key_set.contains(&left_key.column_id)
-            && !right_primary_key_set.contains(&right_key.column_id)
+        !covers_primary_keys
+            && matches!(
+                plan.join_kind,
+                SupportedJoinKind::Inner | SupportedJoinKind::Left
+            )
             && left_key.column_id != left.relation_schema.weight_column_id
             && right_key.column_id != right.relation_schema.weight_column_id
             && !left_key.nullable
@@ -2581,13 +2681,43 @@ fn validate_join_plan_matches_catalogs(
             && left_join_key_column_ids.contains(&group_key.column_id))
             || (plan.group_key_relation_id == right.relation_schema.relation_id
                 && right_join_key_column_ids.contains(&group_key.column_id));
-        if !valid_group_key {
+        let right_payload_group = plan.join_kind == SupportedJoinKind::Inner
+            && plan.group_key_relation_id == right.relation_schema.relation_id
+            && !group_key.nullable
+            && !catalog_column(left, &plan.sum_value_column_id)?.nullable
+            && supported_join_view_plan_right_value_column_ids(plan).contains(&group_key.column_id);
+        if !valid_group_key && !right_payload_group {
             return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
                 field: "generic_join_view_plan.group_key",
             });
         }
     }
     let aggregate_outputs = supported_join_view_plan_aggregate_outputs(plan);
+    if join_group_key_is_payload(plan) {
+        for output in &aggregate_outputs {
+            if output.function == LogicalPlanAggregateFunctionV1::Sum {
+                let catalog = if output.input_relation_side
+                    == Some(SupportedAggregateInputRelationSide::Right)
+                {
+                    right
+                } else {
+                    left
+                };
+                let column_id = output
+                    .input_column_id
+                    .as_deref()
+                    .ok_or_else(invalid_runtime_state)?;
+                if !matches!(
+                    catalog_column(catalog, column_id)?.physical_arrow_type,
+                    ArrowPhysicalTypeV1::Int64
+                        | ArrowPhysicalTypeV1::Float64
+                        | ArrowPhysicalTypeV1::Decimal128 { .. }
+                ) {
+                    return Err(invalid_runtime_state());
+                }
+            }
+        }
+    }
     if self_join
         && (!supported_join_view_plan_is_singleton(plan)
             || plan.join_kind != SupportedJoinKind::Inner
@@ -3175,18 +3305,10 @@ fn validate_supported_schemas(
         });
     }
     for (column, aggregate) in aggregate_columns.iter().zip(aggregate_outputs.iter()) {
-        // SUM/MIN/MAX/AVG over a live group with no qualifying inputs are
-        // SQL NULL; COUNT remains zero. Existing schemas may predate
-        // nullable aggregate metadata, so accept either nullability here.
+        let aggregate_may_be_null = aggregate_output_may_be_null(catalog, plan, aggregate)?;
         if column.name != aggregate.output_column_id
             || column.data_type != aggregate_output_sql_type(catalog, aggregate)?
-            || (supported_view_plan_is_singleton(plan)
-                && !matches!(
-                    aggregate.function,
-                    LogicalPlanAggregateFunctionV1::Count
-                        | LogicalPlanAggregateFunctionV1::CountDistinct
-                )
-                && !column.nullable)
+            || (aggregate_may_be_null && !column.nullable)
         {
             return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
                 field: "output_schema",
@@ -3194,6 +3316,71 @@ fn validate_supported_schemas(
         }
     }
     Ok(())
+}
+
+fn aggregate_output_may_be_null(
+    catalog: &VelorixRelationCatalogV1,
+    plan: &SupportedViewPlan,
+    aggregate: &SupportedAggregateOutput,
+) -> Result<bool, StandingProgramRuntimeError> {
+    if matches!(
+        aggregate.function,
+        LogicalPlanAggregateFunctionV1::Count | LogicalPlanAggregateFunctionV1::CountDistinct
+    ) {
+        return Ok(false);
+    }
+    if supported_view_plan_is_singleton(plan)
+        || plan
+            .aggregate_filter_exprs
+            .iter()
+            .any(|(output_id, _)| output_id == &aggregate.output_column_id)
+    {
+        return Ok(true);
+    }
+    if let Some(expr) = &aggregate.input_expression {
+        return aggregate_expression_may_be_null(catalog, expr);
+    }
+    aggregate
+        .input_column_id
+        .as_deref()
+        .map(|column_id| catalog_column_by_id(catalog, column_id).map(|column| column.nullable))
+        .unwrap_or(Ok(false))
+}
+
+fn aggregate_expression_may_be_null(
+    catalog: &VelorixRelationCatalogV1,
+    expr: &SupportedProjectionExpr,
+) -> Result<bool, StandingProgramRuntimeError> {
+    match expr {
+        SupportedProjectionExpr::Typed { program, .. } => Ok(program.root.nullable),
+        SupportedProjectionExpr::Column { column_id } => {
+            Ok(catalog_column_by_id(catalog, column_id)?.nullable)
+        }
+        SupportedProjectionExpr::LiteralInt64 { .. }
+        | SupportedProjectionExpr::CoalesceInt64 { .. } => Ok(false),
+        SupportedProjectionExpr::BinaryInt64 { left, right, .. } => {
+            Ok(aggregate_expression_may_be_null(catalog, left)?
+                || aggregate_expression_may_be_null(catalog, right)?)
+        }
+        SupportedProjectionExpr::AbsInt64 { expr } => {
+            aggregate_expression_may_be_null(catalog, expr)
+        }
+        SupportedProjectionExpr::GreatestInt64 { exprs }
+        | SupportedProjectionExpr::LeastInt64 { exprs } => {
+            for expr in exprs {
+                if aggregate_expression_may_be_null(catalog, expr)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        SupportedProjectionExpr::CaseInt64 {
+            then_expr,
+            else_expr,
+            ..
+        } => Ok(aggregate_expression_may_be_null(catalog, then_expr)?
+            || aggregate_expression_may_be_null(catalog, else_expr)?),
+    }
 }
 
 fn validate_filter_project_supported_schemas(
@@ -3585,24 +3772,34 @@ fn validate_analytic_row_number_supported_schemas(
             },
         )?;
     }
-    let [key, rank] = output.columns.as_slice() else {
-        return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-            field: "analytic_row_number_output_schema",
-        });
-    };
     let output_key = if plan.output_key_column_id.is_empty() {
         key_column.name.as_str()
     } else {
         plan.output_key_column_id.as_str()
     };
-    if key.name != output_key
-        || key.data_type != sql_type_from_catalog_column(key_column)?
-        || key.nullable
-        || rank.name != plan.output_row_number_column_id
-        || rank.data_type != SqlDataType::Int64
-        || rank.nullable
-        || output.primary_key != vec![key.name.clone()]
-    {
+    let valid_columns = output.columns.len() == plan.output_columns.len()
+        && output
+            .columns
+            .iter()
+            .zip(&plan.output_columns)
+            .all(|(column, name)| {
+                if column.name != *name {
+                    return false;
+                }
+                if name == &plan.output_row_number_column_id {
+                    return column.data_type == SqlDataType::Int64 && !column.nullable;
+                }
+                plan.projection
+                    .iter()
+                    .find(|item| item.output_column_id == *name)
+                    .and_then(|item| catalog_column_by_id(catalog, &item.input_column_id).ok())
+                    .is_some_and(|source| {
+                        sql_type_from_catalog_column(source).ok().as_ref()
+                            == Some(&column.data_type)
+                            && source.nullable == column.nullable
+                    })
+            });
+    if !valid_columns || output.primary_key != vec![output_key.to_string()] {
         return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
             field: "analytic_row_number_output_schema",
         });
@@ -3640,10 +3837,20 @@ fn validate_tumbling_supported_schemas(
             field: "input_schema",
         });
     }
-    let [key, window_start, window_end, aggregate_columns @ ..] = output.columns.as_slice() else {
+    let [key, window_start, remaining_columns @ ..] = output.columns.as_slice() else {
         return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
             field: "output_schema.columns",
         });
+    };
+    let (window_end, aggregate_columns) = if plan.window_end_output_column_id.is_empty() {
+        (None, remaining_columns)
+    } else {
+        let Some((window_end, aggregates)) = remaining_columns.split_first() else {
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "output_schema.columns",
+            });
+        };
+        (Some(window_end), aggregates)
     };
     let key_column = catalog_column_by_id(catalog, &plan.group_key_column_id)?;
     let event_time_column = catalog_column_by_id(catalog, &plan.event_time_column_id)?;
@@ -3793,21 +4000,22 @@ fn validate_tumbling_supported_schemas(
     } else {
         plan.output_key_column_id.clone()
     };
-    if output.primary_key
-        != vec![
-            key.name.clone(),
-            window_start.name.clone(),
-            window_end.name.clone(),
-        ]
+    let mut expected_primary_key = vec![key.name.clone(), window_start.name.clone()];
+    if let Some(window_end) = window_end {
+        expected_primary_key.push(window_end.name.clone());
+    }
+    if output.primary_key != expected_primary_key
         || key.name != expected_key_name
         || key.data_type != expected_key_type
         || key.nullable
         || window_start.name != plan.window_start_output_column_id
         || window_start.data_type != SqlDataType::Int64
         || window_start.nullable
-        || window_end.name != plan.window_end_output_column_id
-        || window_end.data_type != SqlDataType::Int64
-        || window_end.nullable
+        || window_end.is_some_and(|window_end| {
+            window_end.name != plan.window_end_output_column_id
+                || window_end.data_type != SqlDataType::Int64
+                || window_end.nullable
+        })
     {
         return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
             field: "output_schema",
@@ -3981,6 +4189,8 @@ fn validate_plan_matches_catalog(
                 let column = catalog_column(catalog, column_id)?;
                 if column.column_id != plan.group_key_column_id
                     && column.column_id != plan.sum_value_column_id
+                    && (plan.aggregate_output_identity.is_none()
+                        || column.column_id == catalog.relation_schema.weight_column_id)
                 {
                     return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
                         field: "generic_view_plan.predicate.column",
@@ -3993,6 +4203,8 @@ fn validate_plan_matches_catalog(
         let column = catalog_column(catalog, &predicate.column_id)?;
         if column.column_id != plan.group_key_column_id
             && column.column_id != plan.sum_value_column_id
+            && (plan.aggregate_output_identity.is_none()
+                || column.column_id == catalog.relation_schema.weight_column_id)
         {
             return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
                 field: "generic_view_plan.predicate.column",
@@ -4155,7 +4367,8 @@ fn single_key_plan_uses_runtime_aggregate_state(
 }
 
 fn join_plan_uses_runtime_aggregate_state(plan: &SupportedJoinViewPlan) -> bool {
-    supported_join_view_plan_is_singleton(plan)
+    join_group_key_is_payload(plan)
+        || supported_join_view_plan_is_singleton(plan)
         || plan.composite_equality.is_some()
         || matches!(
             plan.join_kind,
@@ -4175,6 +4388,18 @@ fn join_plan_uses_runtime_aggregate_state(plan: &SupportedJoinViewPlan) -> bool 
                             | LogicalPlanAggregateFunctionV1::Max
                     )
             })
+}
+
+fn join_group_key_is_payload(plan: &SupportedJoinViewPlan) -> bool {
+    !supported_join_view_plan_is_singleton(plan)
+        && plan.group_key_relation_id == plan.right_input_relation_id
+        && plan.group_key_column_id != plan.right_join_key_column_id
+        && !plan.composite_equality.as_ref().is_some_and(|composite| {
+            composite
+                .additional_pairs
+                .iter()
+                .any(|pair| pair.right_column_id == plan.group_key_column_id)
+        })
 }
 
 fn validate_having_predicates_for_outputs(
@@ -4256,7 +4481,7 @@ fn predicate_matches_record(
             .unwrap_or(record.key.as_json())
     } else if column.column_id == plan.sum_value_column_id
         || (plan.aggregate_output_identity.is_some()
-            && single_key_retains_predicate_column(plan, &column.column_id))
+            && column.column_id != catalog.relation_schema.weight_column_id)
     {
         input_record_column_value(record, &column.column_id)
     } else {
@@ -4355,6 +4580,7 @@ fn apply_filtered_single_key_aggregate_delta(
     catalog: &VelorixRelationCatalogV1,
 ) -> Result<(DeltaBatch, DeltaBatch), StandingProgramRuntimeError> {
     let aggregate_outputs = supported_view_plan_aggregate_outputs(plan);
+    let mut sum_deltas = BTreeMap::<(String, String), i128>::new();
     let mut rows = BTreeMap::new();
     for row in current.net_rows().map_err(|_| invalid_runtime_state())? {
         if row.weight != 1 {
@@ -4367,6 +4593,16 @@ fn apply_filtered_single_key_aggregate_delta(
     for record in input.records() {
         let mut updates = Vec::new();
         for aggregate in &aggregate_outputs {
+            // The singleton planner only admits strict column-plus-literal SUM
+            // expressions; a NULL source therefore contributes no value.
+            if supported_view_plan_is_singleton(plan)
+                && aggregate.function == LogicalPlanAggregateFunctionV1::Sum
+                && matches!(&aggregate.input_expression, Some(SupportedProjectionExpr::BinaryInt64 { op: SupportedProjectionBinaryOp::Add, left, right }) if matches!((left.as_ref(), right.as_ref()), (SupportedProjectionExpr::Column { .. }, SupportedProjectionExpr::LiteralInt64 { .. }) | (SupportedProjectionExpr::LiteralInt64 { .. }, SupportedProjectionExpr::Column { .. })))
+                && aggregate_input_record_value(aggregate, &plan.sum_value_column_id, record)
+                    .is_null()
+            {
+                continue;
+            }
             let include = match plan
                 .aggregate_filter_exprs
                 .get(aggregate.output_column_id.as_str())
@@ -4445,14 +4681,12 @@ fn apply_filtered_single_key_aggregate_delta(
                 }
                 LogicalPlanAggregateFunctionV1::Sum => FilteredAggregateUpdate::AddI64 {
                     aggregate: aggregate.clone(),
-                    delta: aggregate_input_i64_value(
+                    delta: i128::from(aggregate_input_i64_value(
                         aggregate,
                         plan.sum_value_column_id.as_str(),
                         record,
                         catalog,
-                    )?
-                    .checked_mul(record.weight)
-                    .ok_or_else(invalid_runtime_state)?,
+                    )?) * i128::from(record.weight),
                     qualifying_count_delta: Some(record.weight),
                 },
                 LogicalPlanAggregateFunctionV1::Avg => FilteredAggregateUpdate::Avg {
@@ -4466,7 +4700,7 @@ fn apply_filtered_single_key_aggregate_delta(
                 },
                 LogicalPlanAggregateFunctionV1::Count => FilteredAggregateUpdate::AddI64 {
                     aggregate: aggregate.clone(),
-                    delta: record.weight,
+                    delta: i128::from(record.weight),
                     qualifying_count_delta: None,
                 },
                 LogicalPlanAggregateFunctionV1::CountDistinct => {
@@ -4550,25 +4784,29 @@ fn apply_filtered_single_key_aggregate_delta(
                     delta,
                     qualifying_count_delta,
                 } => {
+                    if let Some(count_delta) = qualifying_count_delta {
+                        let state = row_value
+                            .get_mut(&aggregate.output_column_id)
+                            .and_then(Value::as_object_mut)
+                            .ok_or_else(invalid_runtime_state)?;
+                        let entry = sum_deltas
+                            .entry((key.clone(), aggregate.output_column_id.clone()))
+                            .or_default();
+                        *entry = entry.checked_add(delta).ok_or_else(invalid_runtime_state)?;
+                        update_hidden_count(state, "count", count_delta)?;
+                        continue;
+                    }
                     let current = row_value
                         .get(&aggregate.output_column_id)
                         .map(json_i64_value)
                         .transpose()?
                         .unwrap_or_default();
-                    let next = current
-                        .checked_add(delta)
-                        .ok_or_else(invalid_runtime_state)?;
+                    let next = i64::try_from(i128::from(current) + delta)
+                        .map_err(|_| invalid_runtime_state())?;
                     row_value.insert(
                         aggregate.output_column_id.clone(),
                         Value::Number(JsonNumber::from(next)),
                     );
-                    if let Some(count_delta) = qualifying_count_delta {
-                        update_hidden_count(
-                            &mut row_value,
-                            &single_key_sum_qualifying_count_key(&aggregate.output_column_id),
-                            count_delta,
-                        )?;
-                    }
                 }
                 FilteredAggregateUpdate::Avg { aggregate, amount } => {
                     if aggregate.function == LogicalPlanAggregateFunctionV1::Sum
@@ -4588,15 +4826,43 @@ fn apply_filtered_single_key_aggregate_delta(
                         record.weight,
                     )?;
                 }
+                FilteredAggregateUpdate::Decimal { .. } => return Err(invalid_runtime_state()),
             }
         }
         row.value = DeltaValue::from_json(Value::Object(row_value));
-        if !filtered_aggregate_record_is_live(row, &aggregate_outputs)? {
-            rows.remove(&key);
-        }
     }
 
+    for ((key, output), delta) in sum_deltas {
+        let row = rows.get_mut(&key).ok_or_else(invalid_runtime_state)?;
+        let mut value = row
+            .value
+            .as_json()
+            .as_object()
+            .cloned()
+            .ok_or_else(invalid_runtime_state)?;
+        let state = value
+            .get_mut(&output)
+            .and_then(Value::as_object_mut)
+            .ok_or_else(invalid_runtime_state)?;
+        let sum = state
+            .get("sum")
+            .and_then(Value::as_i64)
+            .ok_or_else(invalid_runtime_state)?;
+        let next = i64::try_from(
+            i128::from(sum)
+                .checked_add(delta)
+                .ok_or_else(invalid_runtime_state)?,
+        )
+        .map_err(|_| invalid_runtime_state())?;
+        state.insert("sum".into(), Value::Number(JsonNumber::from(next)));
+        row.value = DeltaValue::from_json(Value::Object(value));
+    }
     for key in before_rows.keys() {
+        if let Some(row) = rows.get(key) {
+            if !filtered_aggregate_record_is_live(row, &aggregate_outputs, false)? {
+                rows.remove(key);
+            }
+        }
         if let Some(row) = rows.get_mut(key) {
             let mut value = row
                 .value
@@ -4908,12 +5174,18 @@ fn synchronize_filtered_aggregate_groups(
 enum FilteredAggregateUpdate {
     AddI64 {
         aggregate: SupportedAggregateOutput,
-        delta: i64,
+        delta: i128,
         qualifying_count_delta: Option<i64>,
     },
     Avg {
         aggregate: SupportedAggregateOutput,
         amount: f64,
+    },
+    Decimal {
+        aggregate: SupportedAggregateOutput,
+        amount: Value,
+        precision: u8,
+        scale: u8,
     },
     Multiset {
         aggregate: SupportedAggregateOutput,
@@ -4928,6 +5200,9 @@ fn apply_filtered_join_aggregate_delta(
     catalogs: &[VelorixRelationCatalogV1],
 ) -> Result<(DeltaBatch, DeltaBatch), StandingProgramRuntimeError> {
     let aggregate_outputs = supported_join_view_plan_aggregate_outputs(plan);
+    let mut sum_deltas = BTreeMap::<(String, String), i128>::new();
+    type DecimalUpdates = BTreeMap<(String, String), (u8, u8, Vec<(Value, i64)>)>;
+    let mut decimal_updates = DecimalUpdates::new();
     let mut rows = BTreeMap::new();
     for row in current.net_rows().map_err(|_| invalid_runtime_state())? {
         if row.weight != 1 {
@@ -4938,7 +5213,8 @@ fn apply_filtered_join_aggregate_delta(
 
     let mut before_rows: BTreeMap<String, Option<DeltaRecord>> = BTreeMap::new();
     for record in input.records() {
-        let extended_left_state = left_join_uses_extended_aggregate_state(plan);
+        let extended_left_state =
+            left_join_uses_extended_aggregate_state(plan) || join_group_key_is_payload(plan);
         let mut updates = Vec::new();
         for aggregate in &aggregate_outputs {
             let include = match plan
@@ -4957,6 +5233,29 @@ fn apply_filtered_join_aggregate_delta(
                 continue;
             }
             let input_value = join_aggregate_input_value(aggregate, plan, catalogs, record)?;
+            let sum_type = if aggregate.function == LogicalPlanAggregateFunctionV1::Sum
+                && join_group_key_is_payload(plan)
+            {
+                let catalog = if aggregate.input_relation_side
+                    == Some(SupportedAggregateInputRelationSide::Right)
+                {
+                    join_right_catalog(plan, catalogs)?
+                } else {
+                    join_left_catalog(plan, catalogs)?
+                };
+                Some(
+                    &catalog_column(
+                        catalog,
+                        aggregate
+                            .input_column_id
+                            .as_deref()
+                            .ok_or_else(invalid_runtime_state)?,
+                    )?
+                    .physical_arrow_type,
+                )
+            } else {
+                None
+            };
             let update = match aggregate.function {
                 LogicalPlanAggregateFunctionV1::ArgMax { .. }
                 | LogicalPlanAggregateFunctionV1::ApproxQuantile { .. } => {
@@ -4970,11 +5269,31 @@ fn apply_filtered_join_aggregate_delta(
                     }
                 }
                 LogicalPlanAggregateFunctionV1::Sum if input_value.is_null() => continue,
+                LogicalPlanAggregateFunctionV1::Sum
+                    if matches!(sum_type, Some(ArrowPhysicalTypeV1::Decimal128 { .. })) =>
+                {
+                    let Some(ArrowPhysicalTypeV1::Decimal128 { precision, scale }) = sum_type
+                    else {
+                        unreachable!()
+                    };
+                    FilteredAggregateUpdate::Decimal {
+                        aggregate: aggregate.clone(),
+                        amount: input_value.clone(),
+                        precision: *precision,
+                        scale: *scale,
+                    }
+                }
+                LogicalPlanAggregateFunctionV1::Sum
+                    if matches!(sum_type, Some(ArrowPhysicalTypeV1::Float64)) =>
+                {
+                    FilteredAggregateUpdate::Avg {
+                        aggregate: aggregate.clone(),
+                        amount: aggregate_sum_as_f64(&input_value)?,
+                    }
+                }
                 LogicalPlanAggregateFunctionV1::Sum => FilteredAggregateUpdate::AddI64 {
                     aggregate: aggregate.clone(),
-                    delta: json_i64_value(&input_value)?
-                        .checked_mul(record.weight)
-                        .ok_or_else(invalid_runtime_state)?,
+                    delta: i128::from(json_i64_value(&input_value)?) * i128::from(record.weight),
                     qualifying_count_delta: extended_left_state.then_some(record.weight),
                 },
                 LogicalPlanAggregateFunctionV1::Count
@@ -4984,7 +5303,7 @@ fn apply_filtered_join_aggregate_delta(
                 }
                 LogicalPlanAggregateFunctionV1::Count => FilteredAggregateUpdate::AddI64 {
                     aggregate: aggregate.clone(),
-                    delta: record.weight,
+                    delta: i128::from(record.weight),
                     qualifying_count_delta: None,
                 },
                 LogicalPlanAggregateFunctionV1::CountDistinct if input_value.is_null() => {
@@ -5021,13 +5340,34 @@ fn apply_filtered_join_aggregate_delta(
 
         let aggregate_key = if supported_join_view_plan_is_singleton(plan) {
             DeltaKey::from_json(singleton_aggregate_key("join_state"))
+        } else if join_group_key_is_payload(plan) {
+            DeltaKey::from_json(
+                joined_right_predicate_value(plan, &plan.group_key_column_id, record)?.clone(),
+            )
         } else if plan.composite_equality.is_some() {
             let values = record
                 .key
                 .as_json()
                 .as_array()
                 .ok_or_else(invalid_runtime_state)?;
-            DeltaKey::from_json(values.first().cloned().ok_or_else(invalid_runtime_state)?)
+            let pairs =
+                supported_join_view_plan_key_pairs(plan).map_err(|_| invalid_runtime_state())?;
+            let position = pairs
+                .iter()
+                .position(|pair| {
+                    if plan.group_key_relation_id == plan.left_input_relation_id {
+                        pair.left_column_id == plan.group_key_column_id
+                    } else {
+                        pair.right_column_id == plan.group_key_column_id
+                    }
+                })
+                .ok_or_else(invalid_runtime_state)?;
+            DeltaKey::from_json(
+                values
+                    .get(position)
+                    .cloned()
+                    .ok_or_else(invalid_runtime_state)?,
+            )
         } else {
             record.key.clone()
         };
@@ -5067,14 +5407,27 @@ fn apply_filtered_join_aggregate_delta(
                     delta,
                     qualifying_count_delta,
                 } => {
+                    if aggregate.function == LogicalPlanAggregateFunctionV1::Sum {
+                        let entry = sum_deltas
+                            .entry((key.clone(), aggregate.output_column_id.clone()))
+                            .or_default();
+                        *entry = entry.checked_add(delta).ok_or_else(invalid_runtime_state)?;
+                        if let Some(count_delta) = qualifying_count_delta {
+                            update_hidden_count(
+                                &mut value,
+                                &sum_qualifying_count_key(&aggregate.output_column_id),
+                                count_delta,
+                            )?;
+                        }
+                        continue;
+                    }
                     let current = value
                         .get(&aggregate.output_column_id)
                         .map(json_i64_value)
                         .transpose()?
                         .unwrap_or_default();
-                    let next = current
-                        .checked_add(delta)
-                        .ok_or_else(invalid_runtime_state)?;
+                    let next = i64::try_from(i128::from(current) + delta)
+                        .map_err(|_| invalid_runtime_state())?;
                     value.insert(
                         aggregate.output_column_id.clone(),
                         Value::Number(JsonNumber::from(next)),
@@ -5088,6 +5441,16 @@ fn apply_filtered_join_aggregate_delta(
                     }
                 }
                 FilteredAggregateUpdate::Avg { aggregate, amount } => {
+                    if aggregate.function == LogicalPlanAggregateFunctionV1::Sum
+                        && !value
+                            .get(&aggregate.output_column_id)
+                            .is_some_and(Value::is_object)
+                    {
+                        value.insert(
+                            aggregate.output_column_id.clone(),
+                            zeroed_filtered_avg_value(),
+                        );
+                    }
                     update_filtered_avg_value(
                         &mut value,
                         &aggregate.output_column_id,
@@ -5095,11 +5458,66 @@ fn apply_filtered_join_aggregate_delta(
                         record.weight,
                     )?;
                 }
+                FilteredAggregateUpdate::Decimal {
+                    aggregate,
+                    amount,
+                    precision,
+                    scale,
+                } => {
+                    let entry = decimal_updates
+                        .entry((key.clone(), aggregate.output_column_id))
+                        .or_insert_with(|| (precision, scale, Vec::new()));
+                    if entry.0 != precision || entry.1 != scale {
+                        return Err(invalid_runtime_state());
+                    }
+                    entry.2.push((amount, record.weight));
+                }
             }
         }
         row.value = DeltaValue::from_json(Value::Object(value));
-        if !filtered_aggregate_record_is_live(row, &aggregate_outputs)? {
-            rows.remove(&key);
+    }
+
+    for ((key, output), delta) in sum_deltas {
+        let row = rows.get_mut(&key).ok_or_else(invalid_runtime_state)?;
+        let mut value = row
+            .value
+            .as_json()
+            .as_object()
+            .cloned()
+            .ok_or_else(invalid_runtime_state)?;
+        let current = value
+            .get(&output)
+            .map(json_i64_value)
+            .transpose()?
+            .unwrap_or_default();
+        let next = i64::try_from(
+            i128::from(current)
+                .checked_add(delta)
+                .ok_or_else(invalid_runtime_state)?,
+        )
+        .map_err(|_| invalid_runtime_state())?;
+        value.insert(output, Value::Number(JsonNumber::from(next)));
+        row.value = DeltaValue::from_json(Value::Object(value));
+    }
+    for ((key, output), (precision, scale, changes)) in decimal_updates {
+        let row = rows.get_mut(&key).ok_or_else(invalid_runtime_state)?;
+        let mut value = row
+            .value
+            .as_json()
+            .as_object()
+            .cloned()
+            .ok_or_else(invalid_runtime_state)?;
+        update_filtered_decimal_sum(&mut value, &output, &changes, precision, scale)?;
+        row.value = DeltaValue::from_json(Value::Object(value));
+    }
+    for key in before_rows.keys() {
+        let row = rows.get(key).ok_or_else(invalid_runtime_state)?;
+        if !filtered_aggregate_record_is_live(
+            row,
+            &aggregate_outputs,
+            left_join_uses_extended_aggregate_state(plan) || join_group_key_is_payload(plan),
+        )? {
+            rows.remove(key);
         }
     }
 
@@ -5167,11 +5585,7 @@ fn zeroed_filtered_aggregate_record(
             LogicalPlanAggregateFunctionV1::CountDistinct => Value::Array(Vec::new()),
             LogicalPlanAggregateFunctionV1::Avg => zeroed_filtered_avg_value(),
             LogicalPlanAggregateFunctionV1::Sum if track_sum_qualifying_count => {
-                value.insert(
-                    single_key_sum_qualifying_count_key(&aggregate.output_column_id),
-                    Value::Number(JsonNumber::from(0)),
-                );
-                Value::Number(JsonNumber::from(0))
+                serde_json::json!({"sum": 0, "count": 0})
             }
             LogicalPlanAggregateFunctionV1::Min
             | LogicalPlanAggregateFunctionV1::Max
@@ -5191,13 +5605,17 @@ fn zeroed_filtered_aggregate_record(
 fn filtered_aggregate_record_is_live(
     record: &DeltaRecord,
     aggregate_outputs: &[SupportedAggregateOutput],
+    has_group_row_count: bool,
 ) -> Result<bool, StandingProgramRuntimeError> {
     let value = record
         .value
         .as_json()
         .as_object()
         .ok_or_else(invalid_runtime_state)?;
-    if let Some(group_row_count) = value.get(left_join_group_row_count_key()) {
+    if let Some(group_row_count) = value
+        .get(left_join_group_row_count_key())
+        .filter(|_| has_group_row_count)
+    {
         let group_row_count = group_row_count.as_i64().ok_or_else(invalid_runtime_state)?;
         if group_row_count < 0 {
             return Err(invalid_runtime_state());
@@ -5402,6 +5820,71 @@ fn update_filtered_multiset_value(
     Ok(())
 }
 
+fn update_filtered_decimal_sum(
+    row: &mut Map<String, Value>,
+    output_column_id: &str,
+    changes: &[(Value, i64)],
+    precision: u8,
+    scale: u8,
+) -> Result<(), StandingProgramRuntimeError> {
+    use arrow::datatypes::{i256, Decimal128Type, DecimalType};
+    let (mut sum, mut count) = match row.get(output_column_id) {
+        None | Some(Value::Number(_))
+            if row
+                .get(output_column_id)
+                .is_none_or(|value| value.as_i64() == Some(0)) =>
+        {
+            (i256::ZERO, i256::ZERO)
+        }
+        Some(Value::Object(state)) => {
+            let amount = state
+                .get("sum")
+                .and_then(Value::as_str)
+                .and_then(|value| parse_decimal128(value, precision, scale))
+                .ok_or_else(invalid_runtime_state)?;
+            let count = state
+                .get("count")
+                .and_then(Value::as_i64)
+                .filter(|count| *count >= 0)
+                .ok_or_else(invalid_runtime_state)?;
+            if count == 0 && amount != 0 {
+                return Err(invalid_runtime_state());
+            }
+            (i256::from_i128(amount), i256::from_i128(i128::from(count)))
+        }
+        _ => return Err(invalid_runtime_state()),
+    };
+    for (amount, weight) in changes {
+        let amount = amount
+            .as_str()
+            .and_then(|value| parse_decimal128(value, precision, scale))
+            .ok_or_else(invalid_runtime_state)?;
+        let weight = i256::from_i128(i128::from(*weight));
+        sum = sum
+            .checked_add(
+                i256::from_i128(amount)
+                    .checked_mul(weight)
+                    .ok_or_else(invalid_runtime_state)?,
+            )
+            .ok_or_else(invalid_runtime_state)?;
+        count = count
+            .checked_add(weight)
+            .ok_or_else(invalid_runtime_state)?;
+    }
+    let sum = sum.to_i128().ok_or_else(invalid_runtime_state)?;
+    let count: i64 = count
+        .to_i128()
+        .and_then(|value| value.try_into().ok())
+        .filter(|value| *value >= 0)
+        .ok_or_else(invalid_runtime_state)?;
+    if sum.unsigned_abs().to_string().len() > usize::from(precision) || (count == 0 && sum != 0) {
+        return Err(invalid_runtime_state());
+    }
+    let next = serde_json::json!({"sum": Decimal128Type::format_decimal(sum, precision, scale as i8), "count": count});
+    row.insert(output_column_id.to_string(), next);
+    Ok(())
+}
+
 fn update_filtered_avg_value(
     row: &mut serde_json::Map<String, Value>,
     output_column_id: &str,
@@ -5485,7 +5968,10 @@ fn aggregate_input_i64_value(
         ));
     };
     let mut input = Map::new();
-    input.insert(value_column_id.to_string(), record.value.as_json().clone());
+    input.insert(
+        value_column_id.to_string(),
+        input_record_column_value(record, value_column_id).clone(),
+    );
     evaluate_projection_expr(expression, &input, catalog)
 }
 
@@ -5499,7 +5985,10 @@ fn aggregate_input_value(
         return Ok(aggregate_input_record_value(aggregate, value_column_id, record).clone());
     };
     let mut input = Map::new();
-    input.insert(value_column_id.to_string(), record.value.as_json().clone());
+    input.insert(
+        value_column_id.to_string(),
+        input_record_column_value(record, value_column_id).clone(),
+    );
     Ok(Value::Number(JsonNumber::from(evaluate_projection_expr(
         expression, &input, catalog,
     )?)))
@@ -5519,7 +6008,10 @@ fn aggregate_input_f64_value(
         ));
     };
     let mut input = Map::new();
-    input.insert(value_column_id.to_string(), record.value.as_json().clone());
+    input.insert(
+        value_column_id.to_string(),
+        input_record_column_value(record, value_column_id).clone(),
+    );
     Ok(evaluate_projection_expr(expression, &input, catalog)? as f64)
 }
 
@@ -6112,6 +6604,9 @@ fn analytic_row_number_input_column_ids(plan: &SupportedAnalyticRowNumberPlan) -
     let mut columns = Vec::new();
     push_analytic_row_number_input_column(&mut columns, plan, plan.partition_column_id.clone());
     push_analytic_row_number_input_column(&mut columns, plan, plan.order_column_id.clone());
+    for column in &plan.projection {
+        push_analytic_row_number_input_column(&mut columns, plan, column.input_column_id.clone());
+    }
     if let Some(predicate_expr) = &plan.predicate_expr {
         for column_id in row_predicate_expr_column_ids(predicate_expr) {
             push_analytic_row_number_input_column(&mut columns, plan, column_id);
@@ -7203,11 +7698,8 @@ impl TumblingWindowState {
         for row in self.rows.values().filter(|row| {
             window_row_is_closed(row, plan, watermark) && tumbling_row_is_live(row, plan)
         }) {
-            let key = Value::Array(vec![
-                row.group_key.clone(),
-                Value::Number(JsonNumber::from(row.window_start_ns)),
-                Value::Number(JsonNumber::from(row.window_end_ns)),
-            ]);
+            let key =
+                tumbling_output_key(&row.group_key, row.window_start_ns, row.window_end_ns, plan);
             let mut value = serde_json::Map::new();
             for aggregate in &plan.aggregate_outputs {
                 value.insert(
@@ -7373,6 +7865,7 @@ fn apply_tumbling_input(
     input: &RelationInputBatch,
     selected_windows: Option<&BTreeSet<String>>,
 ) -> Result<(), StandingProgramRuntimeError> {
+    validate_window_input_origin(input, catalog)?;
     if published_input_empty_delta(input, catalog)?.is_some() {
         return Ok(());
     }
@@ -7392,11 +7885,40 @@ fn apply_tumbling_input(
     let event_time_column = catalog_column_by_id(catalog, &plan.event_time_column_id)?;
     let weight_column = catalog_column_by_id(catalog, &catalog.relation_schema.weight_column_id)?;
 
+    if input.encoding.is_published_delta()
+        && plan.window_kind == SupportedEventTimeWindowKind::Session
+    {
+        return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+            field: "published_input.session_unsupported",
+        });
+    }
+
     for batch in &input.batches {
         let key_index = batch_column_index(batch, &key_column.name)?;
         let value_index = batch_column_index(batch, &value_column.name)?;
         let event_time_index = batch_column_index(batch, &event_time_column.name)?;
         let weight_index = batch_column_index(batch, &weight_column.name)?;
+        let published_rows = if input.encoding.is_published_delta() && selected_windows.is_none() {
+            let columns = batch
+                .columns()
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != weight_index)
+                .map(|(_, column)| column.clone())
+                .collect::<Vec<_>>();
+            let fields = columns
+                .iter()
+                .map(|column| SortField::new(column.data_type().clone()))
+                .collect();
+            let converter = RowConverter::new(fields).map_err(|_| invalid_runtime_state())?;
+            Some(
+                converter
+                    .convert_columns(&columns)
+                    .map_err(|_| invalid_runtime_state())?,
+            )
+        } else {
+            None
+        };
         for row_index in 0..batch.num_rows() {
             let event_time_ns = batch_event_time_ns(
                 batch,
@@ -7411,7 +7933,7 @@ fn apply_tumbling_input(
                 min_event_time_watermark(current_event_time_frontiers),
                 event_time_ns,
             )?;
-            if is_late {
+            if is_late && input.encoding.is_source() {
                 match plan.late_row_policy {
                     Some(LateRowPolicy::Reject) => {
                         return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
@@ -7448,6 +7970,30 @@ fn apply_tumbling_input(
             let weight = batch_int64_value(batch, weight_index, row_index)?;
             if weight == 0 {
                 continue;
+            }
+            if let Some(encoded) = &published_rows {
+                let key = encoded.row(row_index).as_ref().to_vec();
+                let rows = state.published_rows.as_mut().ok_or(
+                    StandingProgramRuntimeError::InvalidProgramIdentity {
+                        field: "published_input.row_membership_unavailable",
+                    },
+                )?;
+                let before = rows.get(&key).copied();
+                undo.published_rows.entry(key.clone()).or_insert(before);
+                let count = before
+                    .unwrap_or(0)
+                    .checked_add(weight)
+                    .ok_or_else(invalid_runtime_state)?;
+                if count < 0 {
+                    return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                        field: "published_input.row_membership_underflow",
+                    });
+                }
+                if count == 0 {
+                    rows.remove(&key);
+                } else {
+                    rows.insert(key, count);
+                }
             }
             if !tumbling_predicate_matches_row(
                 &plan.predicate_expr,
@@ -7617,6 +8163,66 @@ fn window_state_key(group_key: &Value, window_start_ns: i64, window_end_ns: i64)
         Value::Number(JsonNumber::from(window_start_ns)),
         Value::Number(JsonNumber::from(window_end_ns)),
     ]))
+}
+
+fn tumbling_output_key(
+    group_key: &Value,
+    window_start_ns: i64,
+    window_end_ns: i64,
+    plan: &SupportedTumblingWindowPlan,
+) -> Value {
+    let mut key = vec![
+        group_key.clone(),
+        Value::Number(JsonNumber::from(window_start_ns)),
+    ];
+    if !plan.window_end_output_column_id.is_empty() {
+        key.push(Value::Number(JsonNumber::from(window_end_ns)));
+    }
+    Value::Array(key)
+}
+
+fn tumbling_output_record_state_key(
+    record: &DeltaRecord,
+    plan: &SupportedTumblingWindowPlan,
+) -> Result<(String, i64), StandingProgramRuntimeError> {
+    let key = record
+        .key
+        .as_json()
+        .as_array()
+        .ok_or_else(invalid_checkpoint)?;
+    let Some((group_key, rest)) = key.split_first() else {
+        return Err(invalid_checkpoint());
+    };
+    let start = rest
+        .first()
+        .and_then(Value::as_i64)
+        .ok_or_else(invalid_checkpoint)?;
+    let end = if plan.window_end_output_column_id.is_empty() {
+        if plan.window_kind != SupportedEventTimeWindowKind::Tumbling || key.len() != 2 {
+            return Err(invalid_checkpoint());
+        }
+        start
+            .checked_add(plan.window_size_ns)
+            .ok_or_else(invalid_checkpoint)?
+    } else {
+        if key.len() != 3 {
+            return Err(invalid_checkpoint());
+        }
+        key[2].as_i64().ok_or_else(invalid_checkpoint)?
+    };
+    Ok((window_state_key(group_key, start, end), end))
+}
+
+fn tumbling_output_row_key(
+    row: &TumblingWindowStateRow,
+    plan: &SupportedTumblingWindowPlan,
+) -> String {
+    canonical_json(&tumbling_output_key(
+        &row.group_key,
+        row.window_start_ns,
+        row.window_end_ns,
+        plan,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8346,7 +8952,19 @@ impl AnalyticRowNumberState {
             affected_partitions
                 .entry(canonical_json(&partition_value))
                 .or_insert_with(|| partition_value.clone());
-            self.apply_record(record, partition_value, order_value)?;
+            let projected_values = plan
+                .projection
+                .iter()
+                .filter(|column| column.input_column_id != plan.key_column_id)
+                .map(|column| {
+                    input
+                        .get(&column.input_column_id)
+                        .cloned()
+                        .map(|value| (column.output_column_id.clone(), value))
+                        .ok_or_else(invalid_runtime_state)
+                })
+                .collect::<Result<Map<String, Value>, _>>()?;
+            self.apply_record(record, partition_value, order_value, projected_values)?;
         }
         Ok(())
     }
@@ -8356,6 +8974,7 @@ impl AnalyticRowNumberState {
         record: &DeltaRecord,
         partition_value: Value,
         order_value: Value,
+        projected_values: Map<String, Value>,
     ) -> Result<(), StandingProgramRuntimeError> {
         let key_canonical = canonical_json(record.key.as_json());
         let next_weight = self
@@ -8376,6 +8995,7 @@ impl AnalyticRowNumberState {
                     key: record.key.as_json().clone(),
                     partition_value,
                     order_value,
+                    projected_values,
                     weight: next_weight,
                 },
             );
@@ -8434,7 +9054,7 @@ impl AnalyticRowNumberState {
                 if plan.rank_limit.is_some_and(|limit| rank > limit as i64) {
                     return None;
                 }
-                let mut value = Map::new();
+                let mut value = row.projected_values.clone();
                 value.insert(
                     plan.output_row_number_column_id.clone(),
                     Value::Number(JsonNumber::from(rank)),
@@ -8852,6 +9472,28 @@ fn aggregate_value_mode_for_column_id(
         _ => Err(StandingProgramRuntimeError::InvalidProgramIdentity {
             field: "catalog.value_column",
         }),
+    }
+}
+
+fn join_aggregate_value_mode(
+    catalog: &VelorixRelationCatalogV1,
+    plan: &SupportedJoinViewPlan,
+) -> Result<AggregateValueMode, StandingProgramRuntimeError> {
+    let column = catalog_column(catalog, &plan.sum_value_column_id)?;
+    if column.column_id == catalog.relation_schema.weight_column_id {
+        return Err(invalid_runtime_state());
+    }
+    if join_plan_uses_runtime_aggregate_state(plan)
+        && supported_join_view_plan_aggregate_outputs(plan)
+            .iter()
+            .all(|output| {
+                output.function == LogicalPlanAggregateFunctionV1::Count
+                    && output.input_relation_side != Some(SupportedAggregateInputRelationSide::Left)
+            })
+    {
+        Ok(AggregateValueMode::Integer)
+    } else {
+        aggregate_value_mode_for_column_id(catalog, &plan.sum_value_column_id)
     }
 }
 

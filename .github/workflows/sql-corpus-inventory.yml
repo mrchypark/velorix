@@ -1,0 +1,97 @@
+name: SQL corpus inventory
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: '1'
+
+jobs:
+  official-inventory:
+    name: Official corpus inventory (not certification)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust 1.98.1
+        uses: dtolnay/rust-toolchain@1.98.1
+
+      - name: Cache cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download and verify pinned DataFusion source
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/datafusion-7d3835c71f30cbd3c3ae4041732267f1f453097a.tar.gz"
+          source_dir="$GITHUB_WORKSPACE/target/datafusion-slt-55.1.0/pinned"
+          mkdir -p "$GITHUB_WORKSPACE/target/datafusion-slt-55.1.0"
+          curl -fL --retry 3 \
+            https://codeload.github.com/apache/datafusion/tar.gz/7d3835c71f30cbd3c3ae4041732267f1f453097a \
+            -o "$archive"
+          echo '834617ffbc71fe94e6e8a19df377ec11afffc5f8457b31b6918ea554b34d2c3a  '"$archive" | sha256sum --check --status
+          rm -rf "$source_dir"
+          mkdir -p "$source_dir"
+          tar -xzf "$archive" -C "$source_dir" --strip-components=1
+
+      - name: Run the exact official corpus inventory
+        id: inventory
+        shell: bash
+        env:
+          VELORIX_SLT_REPORT: ${{ runner.temp }}/official-corpus-${{ github.run_id }}-${{ github.run_attempt }}.jsonl
+          CARGO_TARGET_DIR: target
+        run: |
+          set +e
+          cargo test --locked -p velorix-runtime --test datafusion_slt_inventory \
+            runner::inventory_runner::official_suite_inventory -- --ignored --exact --nocapture
+          cargo_status=$?
+          set -e
+
+          report="$VELORIX_SLT_REPORT"
+          report_status=0
+          if [[ ! -s "$report" ]]; then
+            echo "Missing or empty inventory report: $report" >&2
+            report_status=1
+          elif ! jq -s -e '
+            map(select(.kind == "summary")) as $summaries |
+            map(select(.kind == "file")) as $files |
+            map(select(.kind == "query")) as $queries |
+            (($summaries | length) == 1) and
+            (($files | length) == 504) and
+            (all($files[]; .parse == "ok")) and
+            (($files | map(.counts.queries // 0) | add) == 15173) and
+            (($queries | length) == 15173) and
+            ($summaries[0].counts.root_files == 504) and
+            ($summaries[0].counts.parse_success == 504) and
+            ($summaries[0].counts.parse_failed == 0) and
+            ($summaries[0].counts.queries == 15173) and
+            (all($queries[]; (.outcome as $outcome | ["passed", "isolated_pass", "admission_rejected", "adapter_blocked", "skipped_condition"] | index($outcome)) != null)) and
+            (($queries | map(.outcome) | group_by(.) | map({key: .[0], value: length}) | from_entries) as $outcomes |
+              all(["passed", "isolated_pass", "admission_rejected", "adapter_blocked", "skipped_condition"][];
+                ($outcomes[.] // 0) == ($summaries[0].counts[.] // 0))) and
+            (($summaries[0].counts.failed // 0) == 0) and
+            (($summaries[0].counts.not_run // 0) == 0)
+          ' "$report"; then
+            echo "Inventory report summary or outcomes failed validation: $report" >&2
+            report_status=1
+          fi
+
+          if (( cargo_status != 0 )); then
+            exit "$cargo_status"
+          fi
+          exit "$report_status"
+
+      - name: Retain raw inventory JSONL
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: sql-corpus-inventory-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/official-corpus-${{ github.run_id }}-${{ github.run_attempt }}.jsonl
+          if-no-files-found: warn

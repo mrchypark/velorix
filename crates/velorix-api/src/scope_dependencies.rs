@@ -1483,6 +1483,9 @@ mod tests {
             }],
             output_columns: vec![column("renamed", SqlDataType::Int64, false)],
             predicate: None,
+            global_group: false,
+            group_key_column_ids: Vec::new(),
+            input_column_ids: Vec::new(),
         };
         let scope = dependencies(
             typed_map_plan(&plan).unwrap().unwrap(),

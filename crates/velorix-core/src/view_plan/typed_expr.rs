@@ -222,6 +222,7 @@ pub enum BuiltinScalarFunctionV1 {
     CoalesceTimestampNanosecond,
     CoalesceBoolean,
     CoalesceDate32,
+    AddInt64,
 }
 
 impl TypedExprProgramV1 {
@@ -484,6 +485,7 @@ fn builtin_call_result_type(function: BuiltinScalarFunctionV1) -> RuntimeScalarT
         | BuiltinScalarFunctionV1::NullIfInt64
         | BuiltinScalarFunctionV1::CoalesceInt64
         | BuiltinScalarFunctionV1::SubtractInt64
+        | BuiltinScalarFunctionV1::AddInt64
         | BuiltinScalarFunctionV1::ScaleIntervalNanoseconds => Int64,
         BuiltinScalarFunctionV1::JsonValid
         | BuiltinScalarFunctionV1::TryCastBoolean
@@ -550,6 +552,7 @@ fn validate_call_argument_types(
                 &[Boolean, Int64, Float64, Utf8, TimestampNanosecond, Date32]
             }
             BuiltinScalarFunctionV1::SubtractInt64 => &[Int64, TimestampNanosecond],
+            BuiltinScalarFunctionV1::AddInt64 => &[Int64],
             BuiltinScalarFunctionV1::EpochSeconds
             | BuiltinScalarFunctionV1::GreatestTimestampNanosecond
             | BuiltinScalarFunctionV1::LeastTimestampNanosecond => &[TimestampNanosecond],
@@ -799,6 +802,7 @@ fn validate_call_arity(
         | BuiltinScalarFunctionV1::AndBoolean
         | BuiltinScalarFunctionV1::OrBoolean
         | BuiltinScalarFunctionV1::SubtractInt64
+        | BuiltinScalarFunctionV1::AddInt64
         | BuiltinScalarFunctionV1::FormatTime => 2..=2,
         BuiltinScalarFunctionV1::NullIfInt64 => 2..=2,
         BuiltinScalarFunctionV1::IsNullScalar

@@ -27,6 +27,294 @@ pub struct TwoInputJoinRuntime {
 #[cfg(test)]
 mod checkpoint_row_cost_tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn decimal_sum_reuses_checked_128_bit_state() {
+        let mut row = Map::new();
+        update_filtered_decimal_sum(
+            &mut row,
+            "total",
+            &[(json!("90000000000000000.25"), 1)],
+            20,
+            2,
+        )
+        .unwrap();
+        update_filtered_decimal_sum(&mut row, "total", &[(json!("1.50"), 1)], 20, 2).unwrap();
+        assert_eq!(row["total"]["sum"], json!("90000000000000001.75"));
+        let mut row: Map<String, Value> =
+            serde_json::from_slice(&serde_json::to_vec(&row).unwrap()).unwrap();
+        update_filtered_decimal_sum(&mut row, "total", &[(json!("1.50"), -1)], 20, 2).unwrap();
+        let before = row.clone();
+        assert!(update_filtered_decimal_sum(
+            &mut row,
+            "total",
+            &[(json!("999999999999999999.99"), 1)],
+            20,
+            2
+        )
+        .is_err());
+        assert_eq!(row, before);
+        update_filtered_decimal_sum(
+            &mut row,
+            "total",
+            &[(json!("90000000000000000.25"), -1)],
+            20,
+            2,
+        )
+        .unwrap();
+        assert_eq!(row["total"]["count"], json!(0));
+    }
+
+    #[test]
+    fn decimal_sum_allows_valid_final_value_after_128_bit_intermediate_overflow() {
+        let mut wide = Map::new();
+        update_filtered_decimal_sum(
+            &mut wide,
+            "total",
+            &[
+                (json!("99999999999999999999999999999999999999"), 1),
+                (json!("99999999999999999999999999999999999999"), 1),
+                (json!("99999999999999999999999999999999999999"), -1),
+            ],
+            38,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            wide["total"]["sum"],
+            json!("99999999999999999999999999999999999999")
+        );
+        let mut weighted = Map::new();
+        update_filtered_decimal_sum(
+            &mut weighted,
+            "total",
+            &[
+                (json!("99999999999999999999999999999999999999"), 2),
+                (json!("99999999999999999999999999999999999998"), -2),
+                (json!("0"), 1),
+            ],
+            38,
+            0,
+        )
+        .unwrap();
+        assert_eq!(weighted["total"]["sum"], json!("2"));
+        let mut existing = Map::new();
+        update_filtered_decimal_sum(
+            &mut existing,
+            "total",
+            &[(json!("-99999999999999999999999999999999999999"), 1)],
+            38,
+            0,
+        )
+        .unwrap();
+        update_filtered_decimal_sum(
+            &mut existing,
+            "total",
+            &[(json!("99999999999999999999999999999999999999"), 2)],
+            38,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            existing["total"]["sum"],
+            json!("99999999999999999999999999999999999999")
+        );
+    }
+
+    #[test]
+    fn decimal_payload_join_state_updates_and_restores_before_admission() {
+        use velorix_core::view_contract::{
+            catalog_from_published_relation_binding, published_relation_binding_v1, ColumnSchema,
+            SqlDataType,
+        };
+        let schema = RelationSchema {
+            relation_id: "orders".into(),
+            relation_name: "orders".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: format!("sha256:{}", "1".repeat(64)),
+            primary_key: vec!["id".into()],
+            columns: vec![
+                ColumnSchema {
+                    name: "id".into(),
+                    data_type: SqlDataType::Utf8,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "amount".into(),
+                    data_type: SqlDataType::Decimal {
+                        precision: 20,
+                        scale: 2,
+                    },
+                    nullable: false,
+                },
+            ],
+        };
+        let binding = published_relation_binding_v1(
+            "orders",
+            1,
+            &format!("sha256:{}", "2".repeat(64)),
+            &schema,
+        )
+        .unwrap();
+        let catalog = catalog_from_published_relation_binding(&binding).unwrap();
+        let plan: SupportedJoinViewPlan = serde_json::from_value(json!({
+            "left_input_relation_id":"orders", "right_input_relation_id":"customers", "join_kind":"inner",
+            "left_join_key_column_id":"id", "right_join_key_column_id":"id", "group_key_relation_id":"customers",
+            "group_key_column_id":"region", "sum_value_relation_id":"orders", "sum_value_column_id":"amount",
+            "right_value_column_id":"region", "aggregate_outputs":[{"function":"sum", "input_column_id":"amount", "input_relation_side":"left", "output_column_id":"total"}]
+        })).unwrap();
+        let left = |id, amount, weight| {
+            DeltaRecord::new(
+                DeltaKey::from_json(json!(id)),
+                DeltaValue::from_json(json!(amount)),
+                weight,
+            )
+        };
+        let mut join = new_join_operator();
+        let initial_left = DeltaBatch::from_records([left("a", "10.25", 1), left("b", "2.50", 1)]);
+        let initial_right = DeltaBatch::from_records([left("a", "gold", 1), left("b", "gold", 1)]);
+        let prepared = join
+            .prepare_epoch(
+                1,
+                &[
+                    (JoinInputSide::Left, &initial_left),
+                    (JoinInputSide::Right, &initial_right),
+                ],
+            )
+            .unwrap();
+        let joined =
+            prepared_join_output_for_plan(&join, &prepared, SupportedJoinKind::Inner).unwrap();
+        let (state, _) = apply_filtered_join_aggregate_delta(
+            &DeltaBatch::default(),
+            &joined,
+            &plan,
+            std::slice::from_ref(&catalog),
+        )
+        .unwrap();
+        assert_eq!(
+            state.records()[0].value.as_json()["total"]["sum"],
+            json!("12.75")
+        );
+        join.commit_prepared_epoch(prepared).unwrap();
+        let mut join = restore_join_operator(&join.left_state(), &join.right_state()).unwrap();
+        let state: DeltaBatch =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let update = DeltaBatch::from_records([left("a", "10.25", -1), left("a", "20.50", 1)]);
+        let prepared = join
+            .prepare_epoch(2, &[(JoinInputSide::Left, &update)])
+            .unwrap();
+        let joined =
+            prepared_join_output_for_plan(&join, &prepared, SupportedJoinKind::Inner).unwrap();
+        let (state, _) = apply_filtered_join_aggregate_delta(
+            &state,
+            &joined,
+            &plan,
+            std::slice::from_ref(&catalog),
+        )
+        .unwrap();
+        assert_eq!(
+            state.records()[0].value.as_json()["total"]["sum"],
+            json!("23.00")
+        );
+        join.commit_prepared_epoch(prepared).unwrap();
+        let retract = DeltaBatch::from_records([left("b", "2.50", -1)]);
+        let prepared = join
+            .prepare_epoch(3, &[(JoinInputSide::Left, &retract)])
+            .unwrap();
+        let joined =
+            prepared_join_output_for_plan(&join, &prepared, SupportedJoinKind::Inner).unwrap();
+        let (state, _) = apply_filtered_join_aggregate_delta(
+            &state,
+            &joined,
+            &plan,
+            std::slice::from_ref(&catalog),
+        )
+        .unwrap();
+        assert_eq!(
+            state.records()[0].value.as_json()["total"]["sum"],
+            json!("20.50")
+        );
+        let joined_row = |amount, weight| {
+            DeltaRecord::new(
+                DeltaKey::from_json(json!("a")),
+                DeltaValue::from_json(
+                    join_output_value(
+                        &DeltaValue::from_json(json!(amount)),
+                        &DeltaValue::from_json(json!("gold")),
+                    )
+                    .unwrap()
+                    .as_json()
+                    .clone(),
+                ),
+                weight,
+            )
+        };
+        let changes = DeltaBatch::from_records([
+            joined_row("999999999999999999.99", 1),
+            joined_row("20.50", -1),
+        ]);
+        let (state, _) = apply_filtered_join_aggregate_delta(
+            &state,
+            &changes,
+            &plan,
+            std::slice::from_ref(&catalog),
+        )
+        .unwrap();
+        assert_eq!(
+            state.records()[0].value.as_json()["total"]["sum"],
+            json!("999999999999999999.99")
+        );
+        let saved = state.clone();
+        let overflow = DeltaBatch::from_records([joined_row("0.01", 1)]);
+        assert!(apply_filtered_join_aggregate_delta(
+            &state,
+            &overflow,
+            &plan,
+            std::slice::from_ref(&catalog)
+        )
+        .is_err());
+        assert_eq!(state, saved);
+        let state: DeltaBatch =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let last = DeltaBatch::from_records([joined_row("999999999999999999.99", -1)]);
+        let (state, _) = apply_filtered_join_aggregate_delta(
+            &state,
+            &last,
+            &plan,
+            std::slice::from_ref(&catalog),
+        )
+        .unwrap();
+        assert!(state.records().is_empty());
+        let mut wide_catalog = catalog;
+        let amount = wide_catalog
+            .relation_schema
+            .columns
+            .iter_mut()
+            .find(|column| column.column_id == "amount")
+            .unwrap();
+        amount.physical_arrow_type = ArrowPhysicalTypeV1::Decimal128 {
+            precision: 38,
+            scale: 0,
+        };
+        let wide = "99999999999999999999999999999999999999";
+        let changes = DeltaBatch::from_records([
+            joined_row(wide, 1),
+            joined_row(wide, 1),
+            joined_row(wide, -1),
+        ]);
+        let (state, _) = apply_filtered_join_aggregate_delta(
+            &DeltaBatch::default(),
+            &changes,
+            &plan,
+            &[wide_catalog],
+        )
+        .unwrap();
+        assert_eq!(
+            state.records()[0].value.as_json()["total"]["sum"],
+            json!(wide)
+        );
+    }
 
     #[derive(Serialize)]
     struct RetainedRows {
@@ -48,6 +336,177 @@ mod checkpoint_row_cost_tests {
         checkpoint_rows_cost(checkpoint.left_state.records()).unwrap()
             + checkpoint_rows_cost(checkpoint.right_state.records()).unwrap()
             + checkpoint_rows_cost(checkpoint.output.records()).unwrap()
+    }
+
+    #[test]
+    fn payload_group_tracks_zero_sum_and_retractions_after_restore() {
+        use velorix_core::view_contract::{
+            catalog_from_published_relation_binding, published_relation_binding_v1, ColumnSchema,
+            SqlDataType,
+        };
+        let schema = RelationSchema {
+            relation_id: "orders".into(),
+            relation_name: "orders".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: format!("sha256:{}", "1".repeat(64)),
+            primary_key: vec!["customer_id".into()],
+            columns: vec![
+                ColumnSchema {
+                    name: "customer_id".into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "amount".into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                },
+            ],
+        };
+        let binding = published_relation_binding_v1(
+            "orders",
+            1,
+            &format!("sha256:{}", "2".repeat(64)),
+            &schema,
+        )
+        .unwrap();
+        let catalogs = [catalog_from_published_relation_binding(&binding).unwrap()];
+        let plan: SupportedJoinViewPlan = serde_json::from_value(serde_json::json!({
+            "left_input_relation_id": "orders", "right_input_relation_id": "customers",
+            "join_kind": "inner", "left_join_key_column_id": "customer_id",
+            "right_join_key_column_id": "customer_id", "group_key_relation_id": "customers",
+            "group_key_column_id": "region", "sum_value_relation_id": "orders",
+            "sum_value_column_id": "amount", "right_value_column_id": "region",
+            "aggregate_outputs": [{"function": "sum", "input_column_id": "amount",
+                "input_relation_side": "left", "output_column_id": "total"}]
+        }))
+        .unwrap();
+        let mut join = new_join_operator();
+        let left = DeltaBatch::from_records([
+            DeltaRecord::new(
+                DeltaKey::from_json(json!(1)),
+                DeltaValue::from_json(json!(10)),
+                1,
+            ),
+            DeltaRecord::new(
+                DeltaKey::from_json(json!(2)),
+                DeltaValue::from_json(json!(-10)),
+                1,
+            ),
+        ]);
+        let right = DeltaBatch::from_records([
+            DeltaRecord::new(
+                DeltaKey::from_json(json!(1)),
+                DeltaValue::from_json(json!("north")),
+                1,
+            ),
+            DeltaRecord::new(
+                DeltaKey::from_json(json!(2)),
+                DeltaValue::from_json(json!("north")),
+                1,
+            ),
+        ]);
+        let prepared = join
+            .prepare_epoch(
+                1,
+                &[(JoinInputSide::Left, &left), (JoinInputSide::Right, &right)],
+            )
+            .unwrap();
+        let joined =
+            prepared_join_output_for_plan(&join, &prepared, SupportedJoinKind::Inner).unwrap();
+        let (state, _) =
+            apply_filtered_join_aggregate_delta(&DeltaBatch::default(), &joined, &plan, &catalogs)
+                .unwrap();
+        assert_eq!(state.records().len(), 1);
+        assert_eq!(state.records()[0].key.as_json(), &json!("north"));
+        assert_eq!(state.records()[0].value.as_json()["total"], json!(0));
+        join.commit_prepared_epoch(prepared).unwrap();
+
+        let mut restored = restore_join_operator(&join.left_state(), &join.right_state()).unwrap();
+        let state: DeltaBatch =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let retract = DeltaBatch::from_records([DeltaRecord::new(
+            DeltaKey::from_json(json!(1)),
+            DeltaValue::from_json(json!(10)),
+            -1,
+        )]);
+        let prepared = restored
+            .prepare_epoch(2, &[(JoinInputSide::Left, &retract)])
+            .unwrap();
+        let joined =
+            prepared_join_output_for_plan(&restored, &prepared, SupportedJoinKind::Inner).unwrap();
+        let (state, _) =
+            apply_filtered_join_aggregate_delta(&state, &joined, &plan, &catalogs).unwrap();
+        assert_eq!(state.records()[0].value.as_json()["total"], json!(-10));
+        restored.commit_prepared_epoch(prepared).unwrap();
+        let retract = DeltaBatch::from_records([DeltaRecord::new(
+            DeltaKey::from_json(json!(2)),
+            DeltaValue::from_json(json!(-10)),
+            -1,
+        )]);
+        let prepared = restored
+            .prepare_epoch(3, &[(JoinInputSide::Left, &retract)])
+            .unwrap();
+        let joined =
+            prepared_join_output_for_plan(&restored, &prepared, SupportedJoinKind::Inner).unwrap();
+        let (state, _) =
+            apply_filtered_join_aggregate_delta(&state, &joined, &plan, &catalogs).unwrap();
+        assert!(state.records().is_empty());
+    }
+
+    #[test]
+    fn left_join_counts_right_values_through_match_retraction_and_restore() {
+        let plan: SupportedJoinViewPlan = serde_json::from_value(json!({
+            "left_input_relation_id": "customers", "right_input_relation_id": "orders",
+            "join_kind": "left", "left_join_key_column_id": "customer_id",
+            "right_join_key_column_id": "customer_id", "group_key_relation_id": "customers",
+            "group_key_column_id": "customer_id", "sum_value_relation_id": "customers",
+            "sum_value_column_id": "customer_id", "right_value_column_id": "order_id",
+            "aggregate_outputs": [{"function": "count", "input_column_id": "order_id",
+                "input_relation_side": "right", "output_column_id": "order_count"}]
+        }))
+        .unwrap();
+        let row = |value, weight| {
+            DeltaBatch::from_records([DeltaRecord::new(
+                DeltaKey::from_json(json!("c1")),
+                DeltaValue::from_json(value),
+                weight,
+            )])
+        };
+        let mut join = new_join_operator();
+        let left = row(json!("c1"), 1);
+        let prepared = join
+            .prepare_epoch(1, &[(JoinInputSide::Left, &left)])
+            .unwrap();
+        let joined =
+            prepared_join_output_for_plan(&join, &prepared, SupportedJoinKind::Left).unwrap();
+        let (mut state, _) =
+            apply_filtered_join_aggregate_delta(&DeltaBatch::default(), &joined, &plan, &[])
+                .unwrap();
+        assert_eq!(state.records()[0].value.as_json()["order_count"], json!(0));
+        join.commit_prepared_epoch(prepared).unwrap();
+
+        let right = row(json!("o1"), 2);
+        let prepared = join
+            .prepare_epoch(2, &[(JoinInputSide::Right, &right)])
+            .unwrap();
+        let joined =
+            prepared_join_output_for_plan(&join, &prepared, SupportedJoinKind::Left).unwrap();
+        (state, _) = apply_filtered_join_aggregate_delta(&state, &joined, &plan, &[]).unwrap();
+        assert_eq!(state.records()[0].value.as_json()["order_count"], json!(2));
+        join.commit_prepared_epoch(prepared).unwrap();
+
+        let restored = restore_join_operator(&join.left_state(), &join.right_state()).unwrap();
+        let state: DeltaBatch =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let right = row(json!("o1"), -2);
+        let prepared = restored
+            .prepare_epoch(3, &[(JoinInputSide::Right, &right)])
+            .unwrap();
+        let joined =
+            prepared_join_output_for_plan(&restored, &prepared, SupportedJoinKind::Left).unwrap();
+        let (state, _) = apply_filtered_join_aggregate_delta(&state, &joined, &plan, &[]).unwrap();
+        assert_eq!(state.records()[0].value.as_json()["order_count"], json!(0));
     }
 
     #[test]
@@ -310,8 +769,7 @@ impl TwoInputJoinRuntime {
         )?;
         validate_join_plan_matches_catalogs(&plan, &catalogs)?;
         let left_catalog = join_left_catalog(&plan, &catalogs)?;
-        let value_mode =
-            aggregate_value_mode_for_column_id(left_catalog, &plan.sum_value_column_id)?;
+        let value_mode = join_aggregate_value_mode(left_catalog, &plan)?;
         let track_extrema = join_plan_tracks_extrema(&plan);
         let execution_binding =
             bind_join_execution_v1(&logical_plan, execution_mode).map_err(|_| {
@@ -510,8 +968,7 @@ impl TwoInputJoinRuntime {
             return Err(invalid_checkpoint());
         }
         let left_catalog = join_left_catalog(&payload.plan, &payload.catalogs)?;
-        let value_mode =
-            aggregate_value_mode_for_column_id(left_catalog, &payload.plan.sum_value_column_id)?;
+        let value_mode = join_aggregate_value_mode(left_catalog, &payload.plan)?;
         let track_extrema = join_plan_tracks_extrema(&payload.plan);
         let engine = KeyedAggregateKernel::from_checkpoint_with_aggregate_value_mode_and_extrema(
             engine_checkpoint,
@@ -786,10 +1243,43 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
                 self.plan.top_k.as_ref(),
                 &aggregate_outputs,
             )?;
-            let output_delta = self
-                .published_output
-                .diff(&visible_output)
-                .map_err(|_| invalid_runtime_state())?;
+            let project = |batch: &DeltaBatch| -> Result<DeltaBatch, StandingProgramRuntimeError> {
+                batch
+                    .records()
+                    .iter()
+                    .map(|row| {
+                        let value = row
+                            .value
+                            .as_json()
+                            .as_object()
+                            .ok_or_else(invalid_runtime_state)?;
+                        let projected = aggregate_outputs
+                            .iter()
+                            .map(|aggregate| {
+                                Ok((
+                                    aggregate.output_column_id.clone(),
+                                    project_aggregate_value(value, aggregate)?,
+                                ))
+                            })
+                            .collect::<Result<Map<_, _>, StandingProgramRuntimeError>>()?;
+                        Ok(DeltaRecord::new(
+                            row.key.clone(),
+                            DeltaValue::from_json(Value::Object(projected)),
+                            row.weight,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, StandingProgramRuntimeError>>()
+                    .map(DeltaBatch::from_records)
+            };
+            let output_delta = if join_group_key_is_payload(&self.plan)
+                || (self.plan.join_kind == SupportedJoinKind::Left
+                    && self.plan.join_key_domain.is_some())
+            {
+                project(&self.published_output)?.diff(&project(&visible_output)?)
+            } else {
+                self.published_output.diff(&visible_output)
+            }
+            .map_err(|_| invalid_runtime_state())?;
             let prepared_engine = self
                 .engine
                 .prepare_epoch(logical_epoch, &DeltaBatch::default())

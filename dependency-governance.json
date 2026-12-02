@@ -65,6 +65,15 @@
   "exceptions": [
     {
       "kind": "duplicate",
+      "crate": "block-buffer",
+      "owner": "runtime",
+      "expires_on": "2027-01-08",
+      "reason": "block-buffer 0.10.4 comes from digest 0.10.7 via crc-fast 1.10.0 and via md-5 0.10.6 from the sqllogictest 0.29.1 runtime dev-dependency; block-buffer 0.12.1 comes from digest 0.11.3 via md-5 0.11.0 and sha2 0.11.0.",
+      "replacement_plan": "Re-check the version-qualified block-buffer and digest inverse trees after crc-fast and sqllogictest update their digest dependencies; remove this exception when only one block-buffer version remains.",
+      "promotion_rule": "deny_after_expiry_or_renew_with_owner_and_updated_plan"
+    },
+    {
+      "kind": "duplicate",
       "crate": "foldhash",
       "owner": "runtime",
       "expires_on": "2027-01-08",
@@ -77,8 +86,8 @@
       "crate": "getrandom",
       "owner": "runtime",
       "expires_on": "2027-01-08",
-      "reason": "Three lines coexist. Examples of the normal and build introducers: getrandom 0.2.17 via ring 0.17.14 and the proc-macro const-random-macro 0.1.16 (via const-random 0.1.18 and ahash 0.8.12); getrandom 0.3.4 via ahash 0.8.12 and rand_core 0.9.5; getrandom 0.4.3 via rand 0.10.3, tempfile 3.27.0, uuid 1.26.1, and the build dependency jobserver 0.1.35 (via cc 1.4.7).",
-      "replacement_plan": "Ring is not the only holder of the 0.2 line; const-random-macro reaches it through ahash. Re-check the version-qualified inverse getrandom trees after the ring/rustls, rand, and const-random release trains; delete the exception only when a single getrandom line remains.",
+      "reason": "Three lines coexist. getrandom 0.2.17 is used by ring 0.17.14, const-random-macro 0.1.16, and rand_core 0.6.4 through rand 0.8.8 from the sqllogictest 0.29.1 runtime dev-dependency; getrandom 0.3.4 via ahash 0.8.12 and rand_core 0.9.5; getrandom 0.4.3 via rand 0.10.3, tempfile 3.27.0, uuid 1.26.1, and build dependency jobserver 0.1.35.",
+      "replacement_plan": "Re-check the version-qualified inverse getrandom trees after ring/rustls, rand, const-random, and sqllogictest updates; delete the exception only when a single getrandom line remains.",
       "promotion_rule": "deny_after_expiry_or_renew_with_owner_and_updated_plan"
     },
     {
@@ -104,8 +113,8 @@
       "crate": "rand",
       "owner": "runtime",
       "expires_on": "2027-01-08",
-      "reason": "rand 0.9.5 comes from DataFusion 55.1.0 crates, fail-parallel 0.6.0, and ulid 1.2.1; rand 0.10.3 comes from object_store 0.14.2.",
-      "replacement_plan": "Both lines are pinned by release trains. Re-check the version-qualified inverse rand trees after the DataFusion and object_store upgrades and delete the exception when those families converge.",
+      "reason": "Metadata includes rand 0.8.8 from the sqllogictest 0.29.1 runtime dev-dependency, rand 0.9.5 from DataFusion 55.1.0 crates and proptest 1.11.0, and rand 0.10.3 from object_store 0.14.2 and foyer-storage 0.22.6. The supplied cargo-deny diagnostic reports only 0.9.5 and 0.10.3.",
+      "replacement_plan": "Re-check version-qualified inverse rand trees after sqllogictest, DataFusion, and object_store upgrades, including dev dependencies; delete the exception when all lines converge.",
       "promotion_rule": "deny_after_expiry_or_renew_with_owner_and_updated_plan"
     },
     {
@@ -113,7 +122,7 @@
       "crate": "rand_core",
       "owner": "runtime",
       "expires_on": "2027-01-08",
-      "reason": "rand_core 0.9.5 comes from rand 0.9.5, rand_chacha 0.9.0, and rand_xoshiro 0.7.0; rand_core 0.10.1 comes from chacha20 0.10.2, getrandom 0.4.3, and rand 0.10.3.",
+      "reason": "Metadata includes rand_core 0.6.4 via rand 0.8.8 and rand_chacha 0.3.1 from the sqllogictest 0.29.1 runtime dev-dependency; rand_core 0.9.5 via rand 0.9.5 and rand_chacha 0.9.0; and rand_core 0.10.1 via chacha20 0.10.2, getrandom 0.4.3, and rand 0.10.3. The supplied cargo-deny diagnostic reports only 0.9.5 and 0.10.1.",
       "replacement_plan": "Converges with the rand exception. Re-check the version-qualified inverse rand_core trees alongside the rand trees and delete this entry when a single rand_core line remains.",
       "promotion_rule": "deny_after_expiry_or_renew_with_owner_and_updated_plan"
     },
@@ -131,8 +140,8 @@
       "crate": "crypto-common",
       "owner": "metadata",
       "expires_on": "2027-01-08",
-      "reason": "crypto-common 0.1.7 is required by digest 0.10.7, which comes from crc-fast 1.10.0 via object_store 0.14.2; crypto-common 0.2.2 is required by digest 0.11.3, which comes from md-5 0.11.0 and sha2 0.11.0.",
-      "replacement_plan": "Retire together with the digest exception once object_store 0.14.x moves crc-fast to a digest 0.11 line. Verify with `cargo tree -i crypto-common` in the same pass as `cargo tree -i digest`.",
+      "reason": "crypto-common 0.1.7 is required by digest 0.10.7, which comes from crc-fast 1.10.0 via object_store 0.14.2 and md-5 0.10.6 via the sqllogictest 0.29.1 runtime dev-dependency; crypto-common 0.2.2 is required by digest 0.11.3, which comes from md-5 0.11.0 and sha2 0.11.0.",
+      "replacement_plan": "Retire together with the digest exception after both crc-fast and sqllogictest's md-5 dependency converge on the newer digest line. Verify version-qualified inverse crypto-common and digest trees together.",
       "promotion_rule": "deny_after_expiry_or_renew_with_owner_and_updated_plan"
     },
     {
@@ -140,8 +149,8 @@
       "crate": "digest",
       "owner": "metadata",
       "expires_on": "2027-01-08",
-      "reason": "digest 0.10.7 comes from crc-fast 1.10.0 (object_store 0.14.2); digest 0.11.3 comes from md-5 0.11.0 and sha2 0.11.0.",
-      "replacement_plan": "crc-fast is the single 0.10 consumer. Re-check `cargo tree -i digest` after each object_store upgrade and drop the exception once crc-fast selects 0.11.3.",
+      "reason": "digest 0.10.7 comes from crc-fast 1.10.0 (object_store 0.14.2) and md-5 0.10.6 (sqllogictest 0.29.1 runtime dev-dependency); digest 0.11.3 comes from md-5 0.11.0 and sha2 0.11.0.",
+      "replacement_plan": "Re-check the version-qualified digest inverse trees after object_store, crc-fast, and sqllogictest upgrades; drop the exception only once all consumers converge on one digest line.",
       "promotion_rule": "deny_after_expiry_or_renew_with_owner_and_updated_plan"
     },
     {
@@ -149,8 +158,8 @@
       "crate": "itertools",
       "owner": "runtime",
       "expires_on": "2027-01-08",
-      "reason": "itertools 0.14.0 is used by object_store 0.13.2, prost-derive 0.14.4, and the prost-build 0.14.4 build dependency; itertools 0.15.0 is used by DataFusion 55.1.0 crates and object_store 0.14.2.",
-      "replacement_plan": "Converges with the object_store exception: once DataFusion moves off object_store 0.13.2 the 0.14 line is limited to the prost build/derive family. Re-check the version-qualified inverse itertools trees after each DataFusion release train.",
+      "reason": "Metadata includes itertools 0.13.0 from the sqllogictest 0.29.1 runtime dev-dependency; 0.14.0 from object_store 0.13.2, prost-derive 0.14.4, and prost-build 0.14.4; and 0.15.0 from DataFusion 55.1.0 crates and object_store 0.14.2. The supplied cargo-deny diagnostic reports only 0.14.0 and 0.15.0.",
+      "replacement_plan": "Re-check the version-qualified inverse itertools trees after sqllogictest, DataFusion, and prost upgrades, including dev dependencies; remove the exception when all lines converge.",
       "promotion_rule": "deny_after_expiry_or_renew_with_owner_and_updated_plan"
     },
     {

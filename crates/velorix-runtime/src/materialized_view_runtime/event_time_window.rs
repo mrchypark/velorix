@@ -540,7 +540,11 @@ impl TumblingEventTimeAggregateRuntime {
             &self.output_schema,
             min_event_time_watermark(&self.input_event_time_frontiers),
         )?;
-        if output.records().first() != self.correction_output.get(key) {
+        if output.records().first()
+            != self
+                .correction_output
+                .get(&tumbling_output_row_key(row, &self.plan))
+        {
             return Err(event_time_state_error("event_time_state_output_mismatch"));
         }
         Ok(())
@@ -578,8 +582,8 @@ impl TumblingEventTimeAggregateRuntime {
         // A newly discovered partition may lower speculative readiness. Retract
         // output beyond that bound without rewinding any committed watermark.
         if self.deferred_demand.is_some() {
-            for key in self.correction_output.keys() {
-                let (_, end) = window_key_bounds(key)?;
+            for record in self.correction_output.values() {
+                let (key, end) = tumbling_output_record_state_key(record, &self.plan)?;
                 if watermark.is_none_or(|bound| end > bound) {
                     affected.insert(key.clone());
                 }
@@ -598,10 +602,18 @@ impl TumblingEventTimeAggregateRuntime {
             ..Default::default()
         };
         let next = selected.closed_delta(&self.plan, &self.output_schema, watermark)?;
+        let before_by_state_key = self
+            .correction_output
+            .values()
+            .map(|record| {
+                let (key, _) = tumbling_output_record_state_key(record, &self.plan)?;
+                Ok((key, record.clone()))
+            })
+            .collect::<Result<BTreeMap<_, _>, StandingProgramRuntimeError>>()?;
         let before = DeltaBatch::from_records(
             affected
                 .iter()
-                .filter_map(|key| self.correction_output.get(key).cloned()),
+                .filter_map(|key| before_by_state_key.get(key).cloned()),
         );
         before
             .diff(&next)
@@ -678,6 +690,7 @@ impl TumblingEventTimeAggregateRuntime {
                     .filter(|(key, _)| !self.cold_state_refs.contains_key(*key))
                     .map(|(key, row)| (key.clone(), row.clone()))
                     .collect(),
+                published_rows: self.state.published_rows.clone(),
                 session_events: self.state.session_events.clone(),
                 late_rows_dropped: self.state.late_rows_dropped,
             },
@@ -715,6 +728,11 @@ impl TumblingEventTimeAggregateRuntime {
                 .map_err(|_| invalid_checkpoint())?;
         if payload.schema_version != CHECKPOINT_PAYLOAD_SCHEMA_VERSION
             || payload.runtime_kind != TUMBLING_WINDOW_RUNTIME_KIND
+            || payload
+                .state
+                .published_rows
+                .as_ref()
+                .is_some_and(|rows| rows.values().any(|count| *count <= 0))
         {
             return Err(invalid_checkpoint());
         }
@@ -813,9 +831,7 @@ impl TumblingEventTimeAggregateRuntime {
             let mut output = BTreeMap::new();
             for record in payload.published_output.records() {
                 let key = canonical_json(record.key.as_json());
-                let Some(end) = record.key.as_json().get(2).and_then(Value::as_i64) else {
-                    return Err(invalid_checkpoint());
-                };
+                let (state_key, end) = tumbling_output_record_state_key(record, &payload.plan)?;
                 let Some(value) = record.value.as_json().as_object() else {
                     return Err(invalid_checkpoint());
                 };
@@ -828,8 +844,8 @@ impl TumblingEventTimeAggregateRuntime {
                         .any(|aggregate| !value.contains_key(&aggregate.output_column_id))
                     || output.insert(key.clone(), record).is_some()
                     || output_watermark.is_none_or(|watermark| end > watermark)
-                    || (!payload.state.rows.contains_key(&key)
-                        && !payload.cold_state_refs.contains_key(&key)
+                    || (!payload.state.rows.contains_key(&state_key)
+                        && !payload.cold_state_refs.contains_key(&state_key)
                         && !payload
                             .legacy_replay_before_ns
                             .is_some_and(|cutoff| end <= cutoff))
@@ -839,7 +855,8 @@ impl TumblingEventTimeAggregateRuntime {
             }
             for (key, row) in &payload.state.rows {
                 validate_correction_state_row(key, row, &payload.plan)?;
-                if expected.get(key) != output.get(key).copied() {
+                let output_key = tumbling_output_row_key(row, &payload.plan);
+                if expected.get(&output_key) != output.get(&output_key).copied() {
                     return Err(invalid_checkpoint());
                 }
             }
@@ -1369,6 +1386,7 @@ impl StandingProgramRuntime for TumblingEventTimeAggregateRuntime {
                 &self.input_schema,
                 "tumbling_event_time_input_relation",
             )?;
+            validate_window_input_origin(input, &self.catalog)?;
             published_input_empty_delta(input, &self.catalog)?;
             if self.input_is_committed(input)
                 && (self.demand_mode.is_none()
@@ -1476,6 +1494,8 @@ impl StandingProgramRuntime for TumblingEventTimeAggregateRuntime {
                 |pending| pending.input_event_time_frontiers.clone(),
             );
             for input in input_changes {
+                validate_window_input_origin(&input, &self.catalog)?;
+                published_input_empty_delta(&input, &self.catalog)?;
                 if self.demand_mode.is_some() {
                     let rows = input.batches.iter().try_fold(0u64, |total, batch| {
                         total

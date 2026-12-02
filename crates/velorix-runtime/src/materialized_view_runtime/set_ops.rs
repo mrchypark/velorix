@@ -2,6 +2,7 @@ use super::*;
 use velorix_core::delta::{encode_kv_ordered, TypedBinaryKey};
 
 type Bag = BTreeMap<TypedBinaryKey, DeltaRecord>;
+type GroupBag = BTreeMap<TypedBinaryKey, DeltaRecord>;
 
 pub(super) const RUNTIME_KIND: &str = "generic_set_ops_v1";
 
@@ -64,6 +65,9 @@ pub(super) struct SetOpsRuntime {
     logical_plan: VelorixLogicalViewPlanV1,
     epochs: EpochState,
     sources: Vec<Bag>,
+    // Group membership counts are derivable from the checkpointed source bags.
+    // Their keys remain hidden from the public (keyless) output schema.
+    group_counts: Vec<GroupBag>,
     output: Bag,
 }
 
@@ -199,6 +203,33 @@ impl SetOpsRuntime {
             }
         }
         let sources = vec![Bag::new(); input_schemas.len()];
+        let group_counts = vec![GroupBag::new(); input_schemas.len()];
+        let mut output = Bag::new();
+        if let VelorixLogicalViewExecutionV1::TypedMap { plan } = &logical_plan.execution {
+            if plan.global_group {
+                let get = |_column_id: &str| None;
+                let projected =
+                    typed_projection(&plan.projection, &plan.output_columns, None, &get)?
+                        .ok_or_else(invalid_runtime_state)?;
+                let record = DeltaRecord::new(
+                    DeltaKey::from_json(Value::Null),
+                    DeltaValue::from_json(Value::Object(projected)),
+                    1,
+                );
+                let mut emitted_bytes = 0;
+                let mut emitted_rows = 0;
+                limits.charge_expansion(
+                    &mut emitted_bytes,
+                    &mut emitted_rows,
+                    resource_limits::row_width(&record)?,
+                    1,
+                )?;
+                output.insert(
+                    encode_kv_ordered(record.key.as_json(), record.value.as_json()),
+                    record,
+                );
+            }
+        }
         Ok(Self {
             limits,
             identity,
@@ -208,7 +239,8 @@ impl SetOpsRuntime {
             logical_plan,
             epochs: EpochState::default(),
             sources,
-            output: Bag::new(),
+            group_counts,
+            output,
         })
     }
 
@@ -276,6 +308,147 @@ impl SetOpsRuntime {
     ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
         self.project_bag(index, input.records(), emitted_bytes, emitted_rows)
             .map(|rows| DeltaBatch::from_records(rows.into_values()))
+    }
+
+    fn group_projection_delta(
+        &self,
+        index: usize,
+        delta: &DeltaBatch,
+        emitted_bytes: &mut usize,
+        emitted_rows: &mut usize,
+    ) -> Result<(GroupBag, DeltaBatch), StandingProgramRuntimeError> {
+        let (plan, catalog) = match (&self.logical_plan.execution, self.catalogs.get(index)) {
+            (VelorixLogicalViewExecutionV1::TypedMap { plan }, Some(catalog))
+                if !plan.group_key_column_ids.is_empty() =>
+            {
+                (plan, catalog)
+            }
+            _ => return Err(invalid_runtime_state()),
+        };
+        let mut changes = GroupBag::new();
+        for row in delta.records() {
+            let input_values = row
+                .value
+                .as_json()
+                .as_object()
+                .ok_or_else(invalid_runtime_state)?;
+            let group_values = plan
+                .group_key_column_ids
+                .iter()
+                .map(|id| {
+                    input_values
+                        .get(id)
+                        .cloned()
+                        .map(|value| (id.clone(), value))
+                        .ok_or_else(invalid_runtime_state)
+                })
+                .collect::<Result<Map<_, _>, _>>()?;
+            let get = |id: &str| {
+                let column = catalog_column(catalog, id).ok()?;
+                let value = input_values.get(id)?.clone();
+                if let ArrowPhysicalTypeV1::Decimal128 { precision, scale } =
+                    column.physical_arrow_type
+                {
+                    return if value.is_null() {
+                        Some(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Decimal128 {
+                            precision,
+                            scale: i8::try_from(scale).ok()?,
+                        }))
+                    } else {
+                        Some(RuntimeScalarValue::Decimal128 {
+                            unscaled: parse_decimal128(value.as_str()?, precision, scale)?,
+                            scale: i8::try_from(scale).ok()?,
+                        })
+                    };
+                }
+                typed_json_value_to_scalar(value, Some(&column.physical_arrow_type))
+            };
+            let Some(projected) = typed_projection(
+                &plan.projection,
+                &plan.output_columns,
+                plan.predicate.as_ref(),
+                &get,
+            )?
+            else {
+                continue;
+            };
+            let group_key = DeltaKey::from_json(Value::Object(group_values));
+            let group_value = DeltaValue::from_json(Value::Object(projected));
+            let identity = encode_kv_ordered(group_key.as_json(), &Value::Null);
+            if let Some(existing) = changes.get_mut(&identity) {
+                if existing.key != group_key || existing.value != group_value {
+                    return Err(invalid_runtime_state());
+                }
+                existing.weight = existing
+                    .weight
+                    .checked_add(row.weight)
+                    .ok_or_else(invalid_runtime_state)?;
+            } else {
+                changes.insert(
+                    identity,
+                    DeltaRecord::new(group_key, group_value, row.weight),
+                );
+            }
+        }
+
+        let mut next_groups = self.group_counts[index].clone();
+        let mut output = Vec::new();
+        for (identity, change) in changes {
+            if change.weight == 0 {
+                continue;
+            }
+            let previous = next_groups.get(&identity).cloned();
+            let next_count = previous
+                .as_ref()
+                .map_or(0_i64, |record| record.weight)
+                .checked_add(change.weight)
+                .filter(|count| *count >= 0)
+                .ok_or_else(invalid_runtime_state)?;
+            match (previous, next_count) {
+                (None, 0) => return Err(invalid_runtime_state()),
+                (None, count) => {
+                    let group = DeltaRecord {
+                        weight: count,
+                        ..change.clone()
+                    };
+                    let projected = DeltaRecord {
+                        weight: 1,
+                        ..group.clone()
+                    };
+                    self.limits.charge_expansion(
+                        emitted_bytes,
+                        emitted_rows,
+                        resource_limits::row_width(&projected)?,
+                        1,
+                    )?;
+                    next_groups.insert(identity, group.clone());
+                    output.push(projected);
+                }
+                (Some(previous), 0) => {
+                    if previous.value != change.value || previous.key != change.key {
+                        return Err(invalid_runtime_state());
+                    }
+                    next_groups.remove(&identity);
+                    output.push(DeltaRecord {
+                        weight: -1,
+                        ..previous
+                    });
+                }
+                (Some(previous), count) => {
+                    if previous.value != change.value || previous.key != change.key {
+                        return Err(invalid_runtime_state());
+                    }
+                    next_groups.insert(
+                        identity,
+                        DeltaRecord {
+                            weight: count,
+                            ..previous
+                        },
+                    );
+                }
+            }
+        }
+        Ok((next_groups, DeltaBatch::from_records(output)))
     }
 
     fn project_bag(
@@ -469,6 +642,7 @@ impl SetOpsRuntime {
             deltas[index] = deltas[index].combine(&self.decode(index, input)?);
         }
         let mut updates = Vec::new();
+        let mut group_updates = Vec::new();
         let mut output_delta = DeltaBatch::default();
         let mut emitted_bytes = 0;
         let mut emitted_rows = 0;
@@ -476,12 +650,32 @@ impl SetOpsRuntime {
             let delta =
                 DeltaBatch::from_records(delta.net_rows().map_err(|_| invalid_runtime_state())?);
             updates.push(prepare_bag(&self.sources[index], &delta)?);
-            output_delta = output_delta.combine(&self.project(
-                index,
-                &delta,
-                &mut emitted_bytes,
-                &mut emitted_rows,
-            )?);
+            let (global_group, grouped) = match &self.logical_plan.execution {
+                VelorixLogicalViewExecutionV1::TypedMap { plan } => {
+                    (plan.global_group, !plan.group_key_column_ids.is_empty())
+                }
+                _ => (false, false),
+            };
+            if global_group {
+                // GROUP BY () owns one output group regardless of input
+                // cardinality. The singleton projection is initialized once.
+            } else if grouped {
+                let (groups, projected) = self.group_projection_delta(
+                    index,
+                    &delta,
+                    &mut emitted_bytes,
+                    &mut emitted_rows,
+                )?;
+                group_updates.push((index, groups));
+                output_delta = output_delta.combine(&projected);
+            } else {
+                output_delta = output_delta.combine(&self.project(
+                    index,
+                    &delta,
+                    &mut emitted_bytes,
+                    &mut emitted_rows,
+                )?);
+            }
         }
         let output_delta = DeltaBatch::from_records(
             output_delta
@@ -524,6 +718,9 @@ impl SetOpsRuntime {
         let mut candidate = self.clone();
         for (source, update) in candidate.sources.iter_mut().zip(updates) {
             commit_bag(source, update);
+        }
+        for (index, groups) in group_updates {
+            candidate.group_counts[index] = groups;
         }
         commit_bag(&mut candidate.output, output_updates);
         candidate.epochs = next;
@@ -736,36 +933,70 @@ impl SetOpsRuntime {
         if payload.sources.len() != runtime.sources.len() {
             return Err(invalid_checkpoint());
         }
+        let global_grouped_typed_map = matches!(
+            &runtime.logical_plan.execution,
+            VelorixLogicalViewExecutionV1::TypedMap { plan } if plan.global_group
+        );
+        let mut expected = if global_grouped_typed_map {
+            runtime.output.clone()
+        } else {
+            Bag::new()
+        };
         runtime.sources = payload
             .sources
             .iter()
             .map(restore_bag)
             .collect::<Result<_, _>>()?;
         runtime.output = restore_bag(&payload.output)?;
-        let mut expected: Bag = BTreeMap::new();
-        for (index, source) in payload.sources.iter().enumerate() {
-            // Restore may cover many committed epochs; bound each retained input separately.
-            for row in source.records() {
-                let projected =
-                    runtime.project_bag(index, std::slice::from_ref(row), &mut 0, &mut 0)?;
-                // Projection already encoded the exact canonical bag key.
-                // Move it and the row instead of re-encoding and cloning them.
-                for (key, row) in projected {
-                    let weight = expected
-                        .get(&key)
-                        .map_or(0, |row| row.weight)
-                        .checked_add(row.weight)
-                        .ok_or_else(invalid_checkpoint)?;
-                    if weight
-                        > runtime
-                            .output
+        let grouped_typed_map = matches!(
+            &runtime.logical_plan.execution,
+            VelorixLogicalViewExecutionV1::TypedMap { plan }
+                if !plan.global_group && !plan.group_key_column_ids.is_empty()
+        );
+        for index in 0..runtime.sources.len() {
+            if global_grouped_typed_map {
+                // The singleton result is independent of retained source rows.
+            } else if grouped_typed_map {
+                // Group counts are reconstructed from checkpointed source bags.
+                // The projected bag retains one output copy per distinct group.
+                for row in runtime.sources[index].values() {
+                    let source_delta = DeltaBatch::from_records([row.clone()]);
+                    let mut emitted_bytes = 0;
+                    let mut emitted_rows = 0;
+                    let (groups, projected) = runtime.group_projection_delta(
+                        index,
+                        &source_delta,
+                        &mut emitted_bytes,
+                        &mut emitted_rows,
+                    )?;
+                    runtime.group_counts[index] = groups;
+                    let updates = prepare_bag(&expected, &projected)?;
+                    commit_bag(&mut expected, updates);
+                }
+            } else {
+                // Restore may cover many committed epochs; bound each retained input separately.
+                for row in runtime.sources[index].values() {
+                    let projected =
+                        runtime.project_bag(index, std::slice::from_ref(row), &mut 0, &mut 0)?;
+                    // Projection already encoded the exact canonical bag key.
+                    // Move it and the row instead of re-encoding and cloning them.
+                    for (key, row) in projected {
+                        let weight = expected
                             .get(&key)
-                            .ok_or_else(invalid_checkpoint)?
-                            .weight
-                    {
-                        return Err(invalid_checkpoint());
+                            .map_or(0, |row| row.weight)
+                            .checked_add(row.weight)
+                            .ok_or_else(invalid_checkpoint)?;
+                        if weight
+                            > runtime
+                                .output
+                                .get(&key)
+                                .ok_or_else(invalid_checkpoint)?
+                                .weight
+                        {
+                            return Err(invalid_checkpoint());
+                        }
+                        expected.insert(key, DeltaRecord { weight, ..row });
                     }
-                    expected.insert(key, DeltaRecord { weight, ..row });
                 }
             }
         }

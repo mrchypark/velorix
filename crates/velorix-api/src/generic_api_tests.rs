@@ -51,7 +51,7 @@ async fn global_aggregates_publish_empty_and_append_results() {
                     name: "reading".into(),
                     logical_type: VelorixLogicalTypeV1::Float64,
                     physical_arrow_type: ArrowPhysicalTypeV1::Float64,
-                    nullable: false,
+                    nullable: true,
                     ordinal: 0,
                     semantic_role: RelationSemanticRoleV1::Value,
                 },
@@ -110,15 +110,45 @@ async fn global_aggregates_publish_empty_and_append_results() {
         .await;
         assert_eq!(before["rows"], after["rows"]);
     }
-    for (offset, expected_sum, expected_count) in [(None, Value::Null, 0), (Some(0), json!(2.5), 1)]
-    {
-        if let Some(offset) = offset {
+    post(&router, "/v1/views", json!({"view_id":"sample_summary","input_relation_id":"samples",
+        "input_relation_version":"v1","sql":"SELECT SUM(reading) AS total, COUNT(*) AS samples, MIN(reading) AS low, MAX(reading) AS high, AVG(reading) AS mean FROM samples",
+        "response_formats":["json"]}), StatusCode::CREATED).await;
+    post(
+        &router,
+        "/v1/views",
+        json!({"view_id":"sample_summary_consumer","input_relation_id":"sample_summary",
+        "input_relation_version":"v1","sql":"SELECT * FROM sample_summary WHERE samples >= 0",
+        "response_formats":["json"]}),
+        StatusCode::CREATED,
+    )
+    .await;
+    for (row, expected_sum, expected_count, expected_multi) in [
+        (
+            None,
+            Value::Null,
+            0,
+            json!({"total":null,"samples":0,"low":null,"high":null,"mean":null}),
+        ),
+        (
+            Some((0, json!(2.5))),
+            json!(2.5),
+            1,
+            json!({"total":2.5,"samples":1,"low":2.5,"high":2.5,"mean":2.5}),
+        ),
+        (
+            Some((1, Value::Null)),
+            json!(2.5),
+            2,
+            json!({"total":2.5,"samples":2,"low":2.5,"high":2.5,"mean":2.5}),
+        ),
+    ] {
+        if let Some((offset, reading)) = row {
             post(
                 &router,
                 "/v1/relations/samples/ingest",
                 json!({"relation_version":"v1",
                 "stream_id":"samples-stream","partition_id":0,"start_offset_inclusive":offset,
-                "rows":[{"reading":2.5}]}),
+                "rows":[{"reading":reading}]}),
                 StatusCode::CREATED,
             )
             .await;
@@ -139,6 +169,14 @@ async fn global_aggregates_publish_empty_and_append_results() {
         )
         .await;
         assert_eq!(count["rows"], json!([{"result":expected_count}]));
+        let summary = post(
+            &router,
+            "/v1/views/sample_summary/query",
+            json!({}),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(summary["rows"], json!([expected_multi]));
     }
 }
 

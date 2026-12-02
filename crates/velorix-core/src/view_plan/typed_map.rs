@@ -11,6 +11,21 @@ pub struct SupportedTypedMapPlanV1 {
     pub output_columns: Vec<ColumnSchema>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicate: Option<TypedExprProgramV1>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub global_group: bool,
+    /// Grouping identity uses relation column IDs and is retained in the
+    /// runtime delta key, outside the public output schema. Empty means no
+    /// keyed grouping; `global_group` distinguishes GROUP BY () from row-local.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_key_column_ids: Vec<String>,
+    /// Maps public input-schema column positions to relation column IDs used
+    /// in decoded runtime rows and typed expression bindings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_column_ids: Vec<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 pub fn validate_supported_typed_map_sql(
@@ -27,12 +42,8 @@ pub fn validate_supported_typed_map_sql(
         return unsupported("typed map requires a single SELECT");
     };
     validate_plain_select_clauses(select)?;
-    if select.distinct.is_some()
-        || !group_by_is_empty(&select.group_by)
-        || select.exclude.is_some()
-        || !select.optimizer_hints.is_empty()
-    {
-        return unsupported("typed map supports scalar SELECT and WHERE only");
+    if select.distinct.is_some() || select.exclude.is_some() || !select.optimizer_hints.is_empty() {
+        return unsupported("typed map supports scalar SELECT, WHERE and simple GROUP BY only");
     }
     let [from] = select.from.as_slice() else {
         return unsupported("typed map requires one registered relation");
@@ -54,6 +65,24 @@ pub fn validate_supported_typed_map_sql(
     }
     let input_schema =
         catalog_input_relation_schema(catalog).map_err(|error| map_error(error.to_string()))?;
+    let catalog_input_column_ids = catalog
+        .relation_schema
+        .columns
+        .iter()
+        .filter(|column| column.column_id != catalog.relation_schema.weight_column_id)
+        .map(|column| column.column_id.clone())
+        .collect::<Vec<_>>();
+    let input_column_ids = if input_schema
+        .columns
+        .iter()
+        .zip(&catalog_input_column_ids)
+        .any(|(column, column_id)| column.name != *column_id)
+    {
+        catalog_input_column_ids
+    } else {
+        Vec::new()
+    };
+    let global_group = is_global_group_by(&select.group_by)?;
     let mut plan = SupportedTypedMapPlanV1 {
         schema_version: 1,
         input_schema,
@@ -64,6 +93,13 @@ pub fn validate_supported_typed_map_sql(
             .as_ref()
             .map(|expr| scalar_program(expr, catalog, &table.alias))
             .transpose()?,
+        global_group,
+        group_key_column_ids: if global_group {
+            Vec::new()
+        } else {
+            typed_map_group_key_ids(&select.group_by, catalog, &table.alias)?
+        },
+        input_column_ids,
     };
     for item in &select.projection {
         match item {
@@ -97,6 +133,10 @@ pub fn validate_supported_typed_map_sql(
                     &table.alias,
                 )?;
             }
+            SelectItem::UnnamedExpr(expr) => {
+                let output_name = expr.to_string();
+                push_projection(&mut plan, expr, &output_name, catalog, &table.alias)?;
+            }
             _ => {
                 return unsupported(
                     "typed map requires plain * or explicitly named scalar projections",
@@ -104,8 +144,116 @@ pub fn validate_supported_typed_map_sql(
             }
         }
     }
+    validate_group_projection_columns(&plan)?;
     validate_supported_typed_map_plan(&plan)?;
     Ok(plan)
+}
+
+fn is_global_group_by(group_by: &GroupByExpr) -> Result<bool, ViewPlanError> {
+    match group_by {
+        GroupByExpr::Expressions(expressions, modifiers) => {
+            let has_empty_tuple = expressions
+                .iter()
+                .any(|expr| matches!(expr, Expr::Tuple(items) if items.is_empty()));
+            if !has_empty_tuple {
+                return Ok(false);
+            }
+            if expressions.len() == 1 && modifiers.is_empty() {
+                return Ok(true);
+            }
+            unsupported("GROUP BY () must be the only grouping expression")
+        }
+        GroupByExpr::All(_) => Ok(false),
+    }
+}
+
+fn typed_map_group_key_ids(
+    group_by: &GroupByExpr,
+    catalog: &VelorixRelationCatalogV1,
+    alias: &str,
+) -> Result<Vec<String>, ViewPlanError> {
+    let expressions = match group_by {
+        GroupByExpr::Expressions(expressions, modifiers) if modifiers.is_empty() => expressions,
+        GroupByExpr::Expressions(_, _) => {
+            return unsupported("grouped typed map does not support GROUP BY modifiers")
+        }
+        GroupByExpr::All(_) => {
+            return unsupported("grouped typed map requires explicit GROUP BY columns")
+        }
+    };
+    let mut ids = Vec::with_capacity(expressions.len());
+    for expr in expressions {
+        let node = typed_expr_node_from_expr_in_context(expr, catalog, Some(alias), false)?
+            .ok_or_else(|| map_error("GROUP BY requires registered columns"))?;
+        let TypedExprKindV1::Column { column_id } = node.kind else {
+            return unsupported("GROUP BY requires plain registered columns");
+        };
+        let column = catalog
+            .relation_schema
+            .columns
+            .iter()
+            .find(|column| column.column_id == column_id || column.name == column_id)
+            .ok_or_else(|| map_error("GROUP BY references an unregistered column"))?;
+        if column.column_id == catalog.relation_schema.weight_column_id {
+            return unsupported("GROUP BY must not reference the internal weight column");
+        }
+        if ids.iter().any(|id: &String| id == &column.column_id) {
+            return unsupported("duplicate GROUP BY columns are not supported");
+        }
+        ids.push(column.column_id.clone());
+    }
+    Ok(ids)
+}
+
+fn validate_group_projection_columns(plan: &SupportedTypedMapPlanV1) -> Result<(), ViewPlanError> {
+    if plan.global_group {
+        if !plan.group_key_column_ids.is_empty() {
+            return unsupported("global GROUP BY plan must not contain keyed grouping columns");
+        }
+        fn constant_only(node: &TypedExprNodeV1) -> bool {
+            match &node.kind {
+                TypedExprKindV1::Column { .. } => false,
+                TypedExprKindV1::Literal { .. } => true,
+                TypedExprKindV1::Call { args, .. } | TypedExprKindV1::UdfCall { args, .. } => {
+                    args.iter().all(constant_only)
+                }
+            }
+        }
+        if !plan
+            .projection
+            .iter()
+            .all(|program| constant_only(&program.root))
+        {
+            return unsupported("GROUP BY () projections must be input-independent constants");
+        }
+        return Ok(());
+    }
+    if plan.group_key_column_ids.is_empty() {
+        return Ok(());
+    }
+    let keys = plan
+        .group_key_column_ids
+        .iter()
+        .map(|id| id.as_str())
+        .collect::<BTreeSet<_>>();
+    fn visit(node: &TypedExprNodeV1, keys: &BTreeSet<&str>) -> Result<(), ViewPlanError> {
+        match &node.kind {
+            TypedExprKindV1::Column { column_id } if !keys.contains(column_id.as_str()) => {
+                unsupported("grouped scalar projections may reference GROUP BY columns only")
+            }
+            TypedExprKindV1::Column { .. } | TypedExprKindV1::Literal { .. } => Ok(()),
+            TypedExprKindV1::Call { args, .. } | TypedExprKindV1::UdfCall { args, .. } => {
+                for arg in args {
+                    visit(arg, keys)?;
+                }
+                Ok(())
+            }
+        }
+    }
+    for program in &plan.projection {
+        visit(&program.root, &keys)?;
+    }
+    Ok(())
 }
 
 fn push_projection(
@@ -130,26 +278,25 @@ fn scalar_program(
     catalog: &VelorixRelationCatalogV1,
     alias: &str,
 ) -> Result<TypedExprProgramV1, ViewPlanError> {
-    let mut root = typed_expr_node_from_expr_in_context(expr, catalog, Some(alias), false)?
+    let root = typed_expr_node_from_expr_in_context(expr, catalog, Some(alias), false)?
         .ok_or_else(|| map_error("typed map expression is outside the scalar contract"))?;
     fn check(
-        node: &mut TypedExprNodeV1,
+        node: &TypedExprNodeV1,
         catalog: &VelorixRelationCatalogV1,
     ) -> Result<(), ViewPlanError> {
-        match &mut node.kind {
+        match &node.kind {
             TypedExprKindV1::Column { column_id } => {
                 if column_id == &catalog.relation_schema.weight_column_id {
                     return unsupported(
                         "typed map expressions must not reference the weight column",
                     );
                 }
-                let column = catalog
+                catalog
                     .relation_schema
                     .columns
                     .iter()
                     .find(|column| column.column_id == *column_id)
                     .ok_or_else(|| map_error("typed map input column is not registered"))?;
-                *column_id = column.name.clone();
             }
             TypedExprKindV1::Call { args, .. } | TypedExprKindV1::UdfCall { args, .. } => {
                 for arg in args {
@@ -160,7 +307,7 @@ fn scalar_program(
         }
         Ok(())
     }
-    check(&mut root, catalog)?;
+    check(&root, catalog)?;
     let program = TypedExprProgramV1 {
         encoding_version: TYPED_EXPR_PROGRAM_SCHEMA_VERSION_V1,
         root,
@@ -203,12 +350,20 @@ pub fn validate_supported_typed_map_plan(
     if plan.schema_version != 1
         || plan.projection.is_empty()
         || plan.projection.len() != plan.output_columns.len()
+        || (!plan.input_column_ids.is_empty()
+            && plan.input_column_ids.len() != plan.input_schema.columns.len())
     {
         return unsupported("invalid typed map plan version or projection arity");
     }
+    if !plan.input_column_ids.is_empty() {
+        let unique = plan.input_column_ids.iter().collect::<BTreeSet<_>>();
+        if unique.len() != plan.input_column_ids.len() {
+            return unsupported("typed map input column IDs must be unique");
+        }
+    }
     let mut names = BTreeSet::new();
     for (program, column) in plan.projection.iter().zip(&plan.output_columns) {
-        validate_bound_program(program, &plan.input_schema)?;
+        validate_bound_program(program, &plan.input_schema, &plan.input_column_ids)?;
         if column.name.trim().is_empty()
             || !names.insert(column.name.to_ascii_lowercase())
             || column.data_type != scalar_sql_type(program.root.result_type)?
@@ -220,10 +375,37 @@ pub fn validate_supported_typed_map_plan(
         }
     }
     if let Some(predicate) = &plan.predicate {
-        validate_bound_program(predicate, &plan.input_schema)?;
+        validate_bound_program(predicate, &plan.input_schema, &plan.input_column_ids)?;
         if predicate.root.result_type != RuntimeScalarTypeV1::Boolean {
             return unsupported("typed map WHERE must produce Boolean; only TRUE passes");
         }
+    }
+    if plan.global_group || !plan.group_key_column_ids.is_empty() {
+        if plan.global_group && !plan.group_key_column_ids.is_empty() {
+            return unsupported("global GROUP BY plan must not contain keyed grouping columns");
+        }
+        let mut unique = BTreeSet::new();
+        for id in &plan.group_key_column_ids {
+            let column = plan
+                .input_schema
+                .columns
+                .iter()
+                .enumerate()
+                .find(|(index, column)| {
+                    if plan.input_column_ids.is_empty() {
+                        column.name == *id
+                    } else {
+                        plan.input_column_ids[*index] == *id
+                    }
+                })
+                .map(|(_, column)| column)
+                .ok_or_else(|| map_error("GROUP BY key is not in the input schema"))?;
+            if !unique.insert(id) {
+                return unsupported("invalid or duplicate GROUP BY key");
+            }
+            let _ = column;
+        }
+        validate_group_projection_columns(plan)?;
     }
     Ok(())
 }
@@ -231,17 +413,30 @@ pub fn validate_supported_typed_map_plan(
 fn validate_bound_program(
     program: &TypedExprProgramV1,
     schema: &RelationSchema,
+    input_column_ids: &[String],
 ) -> Result<(), ViewPlanError> {
     program
         .validate()
         .map_err(|error| map_error(error.to_string()))?;
-    fn check(node: &TypedExprNodeV1, schema: &RelationSchema) -> Result<(), ViewPlanError> {
+    fn check(
+        node: &TypedExprNodeV1,
+        schema: &RelationSchema,
+        input_column_ids: &[String],
+    ) -> Result<(), ViewPlanError> {
         match &node.kind {
             TypedExprKindV1::Column { column_id } => {
                 let column = schema
                     .columns
                     .iter()
-                    .find(|column| column.name == *column_id)
+                    .enumerate()
+                    .find(|(index, column)| {
+                        if input_column_ids.is_empty() {
+                            column.name == *column_id
+                        } else {
+                            input_column_ids[*index] == *column_id
+                        }
+                    })
+                    .map(|(_, column)| column)
                     .ok_or_else(|| {
                         map_error("typed map expression references an unbound input column")
                     })?;
@@ -255,14 +450,14 @@ fn validate_bound_program(
             }
             TypedExprKindV1::Call { args, .. } | TypedExprKindV1::UdfCall { args, .. } => {
                 for arg in args {
-                    check(arg, schema)?;
+                    check(arg, schema, input_column_ids)?;
                 }
             }
             TypedExprKindV1::Literal { .. } => {}
         }
         Ok(())
     }
-    check(&program.root, schema)
+    check(&program.root, schema, input_column_ids)
 }
 
 pub fn lower_supported_typed_map_sql_to_logical_plan(
@@ -276,11 +471,10 @@ pub fn lower_supported_typed_map_sql_to_logical_plan(
 
 fn logical_plan(
     sql: &str,
-    plan: SupportedTypedMapPlanV1,
+    mut plan: SupportedTypedMapPlanV1,
     output_schema: &RelationSchema,
 ) -> Result<VelorixLogicalViewPlanV1, ViewPlanError> {
-    validate_supported_typed_map_plan(&plan)?;
-    if output_schema.columns != plan.output_columns
+    if output_schema.columns.len() != plan.output_columns.len()
         || !output_schema.primary_key.is_empty()
         || output_schema.relation_id.trim().is_empty()
         || output_schema.relation_name.trim().is_empty()
@@ -291,6 +485,16 @@ fn logical_plan(
             "typed map output must match inferred columns with an empty primary key",
         );
     }
+    for (inferred, declared) in plan.output_columns.iter_mut().zip(&output_schema.columns) {
+        if inferred.data_type != declared.data_type || inferred.nullable != declared.nullable {
+            return unsupported("typed map output types differ from inferred projections");
+        }
+        // DataFusion supplies the public field name. SQL parser rendering can
+        // differ for qualified expressions, while the projection stays bound
+        // by position in the typed program.
+        inferred.name.clone_from(&declared.name);
+    }
+    validate_supported_typed_map_plan(&plan)?;
     let input_relation = logical_relation_from_schema(&plan.input_schema);
     let output_relation = logical_relation_from_schema(output_schema);
     Ok(VelorixLogicalViewPlanV1 {
@@ -468,7 +672,6 @@ mod tests {
             "SELECT round(metric) OVER () AS total FROM events",
             "SELECT round(DISTINCT metric) AS total FROM events",
             "SELECT metric FROM events WHERE metric",
-            "SELECT metric FROM events GROUP BY metric",
             "SELECT DISTINCT metric FROM events",
             "SELECT metric FROM events ORDER BY metric",
             "SELECT metric FROM events LIMIT 1",
@@ -488,6 +691,93 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn grouped_scalar_projection_binds_output_to_all_group_keys() {
+        let catalog = catalog();
+        let sql = "SELECT id + epoch_ns AS combined FROM events GROUP BY id, epoch_ns";
+        let plan = validate_supported_typed_map_sql(sql, &catalog).unwrap();
+        assert_eq!(plan.group_key_column_ids, ["id", "epoch_ns"]);
+        assert_eq!(plan.output_columns.len(), 1);
+        assert_eq!(plan.output_columns[0].name, "combined");
+        assert_eq!(plan.output_columns[0].data_type, SqlDataType::Int64);
+        assert!(plan.output_columns[0].nullable);
+        validate_supported_typed_map_plan(&plan).unwrap();
+
+        let not_grouped = "SELECT id + epoch_ns AS combined FROM events GROUP BY id";
+        assert!(validate_supported_typed_map_sql(not_grouped, &catalog).is_err());
+    }
+
+    #[test]
+    fn global_grouping_is_admitted_as_a_distinct_constant_group() {
+        let sql = "SELECT 1 FROM events GROUP BY ()";
+        let catalog = catalog();
+        let plan = validate_supported_typed_map_sql(sql, &catalog).unwrap();
+        assert!(plan.global_group);
+        assert!(plan.group_key_column_ids.is_empty());
+
+        let output = RelationSchema {
+            relation_id: "global_group_output".into(),
+            relation_name: "global_group_output".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: stable_bytes_hash(b"global-group-output"),
+            columns: vec![ColumnSchema {
+                name: "1".into(),
+                data_type: SqlDataType::Int64,
+                nullable: false,
+            }],
+            primary_key: Vec::new(),
+        };
+        let logical =
+            lower_supported_sql_to_logical_plan(sql, std::slice::from_ref(&catalog), &output)
+                .unwrap();
+        let VelorixLogicalViewExecutionV1::TypedMap { plan } = logical.execution else {
+            panic!("GROUP BY () should use the typed-map state path");
+        };
+        assert!(plan.global_group);
+        assert!(
+            validate_supported_typed_map_sql("SELECT id FROM events GROUP BY ()", &catalog)
+                .is_err()
+        );
+        assert!(
+            validate_supported_typed_map_sql("SELECT 1 FROM events GROUP BY (), id", &catalog)
+                .is_err()
+        );
+        assert!(lower_supported_sql_to_logical_plan(
+            "SELECT COUNT(*) AS total FROM events GROUP BY ()",
+            &[catalog],
+            &output,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn grouped_key_binding_uses_relation_ids_when_names_differ() {
+        let mut schema = catalog().relation_schema;
+        let ids = ["id_key", "event_clock", "measurement", "diff_weight"];
+        for (column, id) in schema.columns.iter_mut().zip(ids) {
+            column.column_id = id.into();
+        }
+        schema.primary_key_column_ids = vec!["id_key".into()];
+        schema.weight_column_id = "diff_weight".into();
+        schema.event_time_column_id = Some("event_clock".into());
+        let catalog = VelorixRelationCatalogV1::from_relation_schema(
+            schema,
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap();
+        let plan = validate_supported_typed_map_sql(
+            "SELECT id + epoch_ns AS combined FROM events GROUP BY id, epoch_ns",
+            &catalog,
+        )
+        .unwrap();
+        assert_eq!(plan.group_key_column_ids, ["id_key", "event_clock"]);
+        assert_eq!(
+            plan.input_column_ids,
+            ["id_key", "event_clock", "measurement"]
+        );
+        validate_supported_typed_map_plan(&plan).unwrap();
     }
 
     #[test]

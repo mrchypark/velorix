@@ -503,6 +503,7 @@ pub fn catalog_from_published_relation_binding(
             producer_view_id: binding.producer_view_id.clone(),
             producer_view_generation: binding.producer_view_generation,
             output_stream_id: binding.output_stream_id.clone(),
+            output_schema_hash: binding.output_schema_hash.clone(),
         },
     };
     catalog

@@ -28,6 +28,7 @@ name = "local_incremental"
 harness = false
 
 [dev-dependencies]
+sqllogictest = "=0.29.1"
 async-trait = { workspace = true }
 bytes = { workspace = true }
 datafusion = { workspace = true }

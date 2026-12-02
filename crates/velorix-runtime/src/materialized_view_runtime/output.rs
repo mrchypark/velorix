@@ -158,11 +158,22 @@ pub(super) fn materialized_tumbling_delta_to_record_batch(
     state: &DeltaBatch,
     aggregate_outputs: &[SupportedAggregateOutput],
 ) -> Result<RecordBatch, StandingProgramRuntimeError> {
-    let [key_column, window_start_column, window_end_column, aggregate_columns @ ..] =
+    let [key_column, window_start_column, remaining_columns @ ..] =
         output_schema.columns.as_slice()
     else {
         return Err(invalid_runtime_state());
     };
+    let (window_end_column, aggregate_columns) =
+        if remaining_columns.len() == aggregate_outputs.len() + 1 {
+            let (window_end_column, aggregate_columns) = remaining_columns
+                .split_first()
+                .ok_or_else(invalid_runtime_state)?;
+            (Some(window_end_column), aggregate_columns)
+        } else if remaining_columns.len() == aggregate_outputs.len() {
+            (None, remaining_columns)
+        } else {
+            return Err(invalid_runtime_state());
+        };
     if aggregate_columns.len() != aggregate_outputs.len() {
         return Err(invalid_runtime_state());
     }
@@ -182,9 +193,12 @@ pub(super) fn materialized_tumbling_delta_to_record_batch(
             .as_json()
             .as_array()
             .ok_or_else(invalid_runtime_state)?;
-        let [group_key, window_start, window_end] = key_values.as_slice() else {
+        let expected_key_len = if window_end_column.is_some() { 3 } else { 2 };
+        if key_values.len() != expected_key_len {
             return Err(invalid_runtime_state());
-        };
+        }
+        let group_key = &key_values[0];
+        let window_start = &key_values[1];
         let value = row
             .value
             .as_json()
@@ -192,14 +206,18 @@ pub(super) fn materialized_tumbling_delta_to_record_batch(
             .ok_or_else(invalid_runtime_state)?;
         group_keys.push(group_key.clone());
         window_starts.push(window_start.clone());
-        window_ends.push(window_end.clone());
+        if let Some(window_end) = key_values.get(2) {
+            window_ends.push(window_end.clone());
+        }
         for (index, aggregate) in aggregate_outputs.iter().enumerate() {
             aggregate_values[index].push(project_aggregate_value(value, aggregate)?);
         }
     }
 
     let mut fields = Vec::with_capacity(output_schema.columns.len());
-    for column in [key_column, window_start_column, window_end_column] {
+    let mut key_columns = vec![key_column, window_start_column];
+    key_columns.extend(window_end_column);
+    for column in key_columns {
         fields.push(Field::new(
             column.name.as_str(),
             arrow_data_type(&column.data_type)?,
@@ -219,10 +237,12 @@ pub(super) fn materialized_tumbling_delta_to_record_batch(
         &window_start_column.data_type,
         &window_starts,
     )?);
-    arrays.push(output_value_array(
-        &window_end_column.data_type,
-        &window_ends,
-    )?);
+    if let Some(window_end_column) = window_end_column {
+        arrays.push(output_value_array(
+            &window_end_column.data_type,
+            &window_ends,
+        )?);
+    }
     for (column, values) in aggregate_columns.iter().zip(aggregate_values.iter()) {
         arrays.push(output_column_value_array(column, values)?);
     }
@@ -295,42 +315,33 @@ pub(super) fn materialized_generic_rows_to_record_batch(
     output_schema: &RelationSchema,
     rows: &[DeltaRecord],
 ) -> Result<RecordBatch, StandingProgramRuntimeError> {
-    let [key_column, value_columns @ ..] = output_schema.columns.as_slice() else {
+    let [key_name] = output_schema.primary_key.as_slice() else {
         return Err(invalid_runtime_state());
     };
-    let mut keys = Vec::new();
-    let mut column_values = vec![Vec::new(); value_columns.len()];
+    let mut column_values = vec![Vec::new(); output_schema.columns.len()];
     for row in rows {
         if row.weight != 1 {
             return Err(StandingProgramRuntimeError::InvalidProgramIdentityDynamic {
                 field: Cow::Owned(format!("generic_page_weight:{}", row.weight)),
             });
         }
-        keys.push(row.key.as_json().clone());
-        if !value_columns.is_empty() {
-            let value = row
-                .value
-                .as_json()
-                .as_object()
-                .ok_or_else(invalid_runtime_state)?;
-            for (index, column) in value_columns.iter().enumerate() {
-                column_values[index].push(
-                    value
-                        .get(column.name.as_str())
-                        .cloned()
-                        .ok_or_else(invalid_runtime_state)?,
-                );
-            }
+        for (index, column) in output_schema.columns.iter().enumerate() {
+            let value = if column.name == *key_name {
+                row.key.as_json().clone()
+            } else {
+                row.value
+                    .as_json()
+                    .as_object()
+                    .and_then(|value| value.get(column.name.as_str()))
+                    .cloned()
+                    .ok_or_else(invalid_runtime_state)?
+            };
+            column_values[index].push(value);
         }
     }
 
     let mut fields = Vec::with_capacity(output_schema.columns.len());
-    fields.push(Field::new(
-        key_column.name.as_str(),
-        arrow_data_type(&key_column.data_type)?,
-        false,
-    ));
-    for column in value_columns {
+    for column in &output_schema.columns {
         fields.push(Field::new(
             column.name.as_str(),
             arrow_data_type(&column.data_type)?,
@@ -338,9 +349,12 @@ pub(super) fn materialized_generic_rows_to_record_batch(
         ));
     }
     let mut arrays = Vec::with_capacity(output_schema.columns.len());
-    arrays.push(key_array(&key_column.data_type, &keys)?);
-    for (column, values) in value_columns.iter().zip(column_values.iter()) {
-        arrays.push(output_column_value_array(column, values)?);
+    for (column, values) in output_schema.columns.iter().zip(column_values.iter()) {
+        arrays.push(if column.name == *key_name {
+            key_array(&column.data_type, values)?
+        } else {
+            output_column_value_array(column, values)?
+        });
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(|_| invalid_runtime_state())
 }
@@ -789,25 +803,36 @@ fn materialized_bag_canonical_rows_batch(
         let take = next.min(end).saturating_sub(position.max(offset));
         if take > 0 {
             for (index, column) in schema.columns.iter().enumerate() {
-                let value = row
-                    .key
-                    .as_json()
-                    .as_object()
-                    .and_then(|key| key.get(&column.name))
-                    .or_else(|| {
-                        if schema.primary_key == [column.name.clone()] {
-                            Some(row.key.as_json())
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| {
-                        row.value
+                let value = if schema.primary_key.is_empty() {
+                    match row.value.as_json().as_object() {
+                        Some(value) => value.get(&column.name),
+                        None => row
+                            .key
                             .as_json()
                             .as_object()
-                            .and_then(|value| value.get(&column.name))
-                    })
-                    .ok_or_else(invalid_runtime_state)?;
+                            .and_then(|key| key.get(&column.name)),
+                    }
+                } else if schema.primary_key == [column.name.clone()] {
+                    Some(
+                        row.key
+                            .as_json()
+                            .as_object()
+                            .and_then(|key| key.get(&column.name))
+                            .unwrap_or_else(|| row.key.as_json()),
+                    )
+                } else {
+                    row.key
+                        .as_json()
+                        .as_object()
+                        .and_then(|key| key.get(&column.name))
+                        .or_else(|| {
+                            row.value
+                                .as_json()
+                                .as_object()
+                                .and_then(|value| value.get(&column.name))
+                        })
+                }
+                .ok_or_else(invalid_runtime_state)?;
                 values[index].extend(std::iter::repeat_n(value.clone(), take));
             }
         }

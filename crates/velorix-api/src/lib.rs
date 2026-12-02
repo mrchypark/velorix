@@ -7127,18 +7127,35 @@ fn analytic_row_number_output_schema(
     } else {
         plan.output_key_column_id.clone()
     };
-    let columns = vec![
-        ColumnSchema {
-            name: output_key_name.clone(),
-            data_type: sql_type_from_catalog_column(key_column)?,
-            nullable: false,
-        },
-        ColumnSchema {
-            name: plan.output_row_number_column_id.clone(),
-            data_type: SqlDataType::Int64,
-            nullable: false,
-        },
-    ];
+    let columns = plan
+        .output_columns
+        .iter()
+        .map(|name| {
+            if name == &plan.output_row_number_column_id {
+                return Ok(ColumnSchema {
+                    name: name.clone(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                });
+            }
+            let projection = plan
+                .projection
+                .iter()
+                .find(|item| &item.output_column_id == name)
+                .ok_or_else(|| ApiError::bad_request("analytic projection is missing"))?;
+            let source = catalog
+                .relation_schema
+                .columns
+                .iter()
+                .find(|column| column.column_id == projection.input_column_id)
+                .ok_or_else(|| ApiError::bad_request("analytic projection source is missing"))?;
+            Ok(ColumnSchema {
+                name: name.clone(),
+                data_type: sql_type_from_catalog_column(source)?,
+                nullable: source.nullable,
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
     let primary_key = vec![output_key_name];
     let schema_fingerprint =
         materialized_output_schema_fingerprint(view_id, "v1", &columns, &primary_key)?;
@@ -7179,12 +7196,16 @@ fn tumbling_window_output_schema(
             data_type: SqlDataType::Int64,
             nullable: false,
         },
-        ColumnSchema {
+    ];
+    let mut primary_key = vec![output_key_name, plan.window_start_output_column_id.clone()];
+    if !plan.window_end_output_column_id.is_empty() {
+        columns.push(ColumnSchema {
             name: plan.window_end_output_column_id.clone(),
             data_type: SqlDataType::Int64,
             nullable: false,
-        },
-    ];
+        });
+        primary_key.push(plan.window_end_output_column_id.clone());
+    }
     for aggregate in &plan.aggregate_outputs {
         columns.push(ColumnSchema {
             name: aggregate.output_column_id.clone(),
@@ -7192,11 +7213,6 @@ fn tumbling_window_output_schema(
             nullable: false,
         });
     }
-    let primary_key = vec![
-        output_key_name,
-        plan.window_start_output_column_id.clone(),
-        plan.window_end_output_column_id.clone(),
-    ];
     let schema_fingerprint =
         materialized_output_schema_fingerprint(view_id, "v1", &columns, &primary_key)?;
     Ok(RelationSchema {

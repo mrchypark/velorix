@@ -14,7 +14,8 @@ use velorix_core::{
     },
     view_contract::{ColumnSchema, RelationSchema, SqlDataType},
     view_plan::{
-        logical_view_plan_hash, lower_join_chain_to_binary_dag,
+        infer_single_key_sum_count_output_schema, logical_view_plan_hash,
+        lower_join_chain_to_binary_dag, lower_published_single_key_sum_count_sql,
         lower_supported_filter_project_sql_to_logical_plan,
         lower_supported_join_view_sql_to_logical_plan,
         lower_supported_latest_by_key_sql_to_logical_plan,
@@ -31,17 +32,17 @@ use velorix_core::{
         validate_supported_view_sql, AggregateOutputPredicateExpr, BuiltinScalarFunctionV1,
         JoinPredicateExpr, LogicalPlanAggregateFunctionV1, LogicalPlanBinaryJoinStepV1,
         LogicalPlanColumnRef, LogicalPlanCompositeJoinEqualityV1, LogicalPlanJoinKeyPairV1,
-        LogicalPlanLatestByKeyFunctionV1, LogicalPlanStateKindV1, PredicateOp, RowPredicateExpr,
-        RuntimeScalarTypeV1, ScalarLiteralV1, SupportedAggregateInputRelationSide,
-        SupportedAggregateOutputIdentity, SupportedAnalyticWindowFunction,
-        SupportedCompositeJoinEqualityV1, SupportedEventTimeWindowKind, SupportedJoinKeyDomainV1,
-        SupportedJoinKeyPairV1, SupportedJoinKind, SupportedProjectionExpr,
-        SupportedSemiAntiJoinKindV1, TypedExprKindV1, TypedExprNodeV1, TypedExprProgramV1,
-        VelorixLogicalViewExecutionV1, VelorixLogicalViewPlanNodeV1, VelorixLogicalViewPlanV1,
-        ViewPlanError, COMPOSITE_PK_POSITIONAL_JSON_ARRAY_JOIN_KEY_CODEC_V1,
-        INCREMENTAL_BAG_SEMANTICS_VERSION_V1, INCREMENTAL_KEY_SEMANTICS_VERSION_V1,
-        LEFT_JOIN_INPUT_INSTANCE_ID_V1, LOGICAL_VIEW_PLAN_HASH_PREFIX,
-        LOGICAL_VIEW_PLAN_VERSION_V1, LOGICAL_VIEW_PLAN_VERSION_V2,
+        LogicalPlanLatestByKeyFunctionV1, LogicalPlanStateKindV1, PlannerRelationInput,
+        PredicateOp, RowPredicateExpr, RuntimeScalarTypeV1, ScalarLiteralV1,
+        SupportedAggregateInputRelationSide, SupportedAggregateOutputIdentity,
+        SupportedAnalyticWindowFunction, SupportedCompositeJoinEqualityV1,
+        SupportedEventTimeWindowKind, SupportedJoinKeyDomainV1, SupportedJoinKeyPairV1,
+        SupportedJoinKind, SupportedProjectionExpr, SupportedSemiAntiJoinKindV1, TypedExprKindV1,
+        TypedExprNodeV1, TypedExprProgramV1, VelorixLogicalViewExecutionV1,
+        VelorixLogicalViewPlanNodeV1, VelorixLogicalViewPlanV1, ViewPlanError,
+        COMPOSITE_PK_POSITIONAL_JSON_ARRAY_JOIN_KEY_CODEC_V1, INCREMENTAL_BAG_SEMANTICS_VERSION_V1,
+        INCREMENTAL_KEY_SEMANTICS_VERSION_V1, LEFT_JOIN_INPUT_INSTANCE_ID_V1,
+        LOGICAL_VIEW_PLAN_HASH_PREFIX, LOGICAL_VIEW_PLAN_VERSION_V1, LOGICAL_VIEW_PLAN_VERSION_V2,
         NON_PRIMARY_NON_NULL_SCALAR_JOIN_KEY_CODEC_V1, RIGHT_JOIN_INPUT_INSTANCE_ID_V1,
         SELF_JOIN_ATOMIC_FANOUT_PROTOCOL_V1, THREE_INPUT_LEGACY_SQL_ENCOUNTER_JOIN_ORDER_V1,
         THREE_INPUT_ROOT_FIXED_RIGHT_RELATION_ID_JOIN_ORDER_V1,
@@ -130,6 +131,88 @@ fn keyless_count_star_needs_no_numeric_payload_and_sum_has_singleton_identity() 
         VelorixLogicalViewPlanNodeV1::Aggregate { group_keys, .. } if group_keys.is_empty()
     )));
     validate_logical_view_plan(&logical).unwrap();
+}
+
+#[test]
+fn keyless_global_nullable_sum_addition_requires_alias_and_empty_output_key() {
+    let mut catalog = scores_catalog();
+    catalog.incremental_adapter.adapter_id = CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into();
+    catalog.relation_schema.primary_key_column_ids.clear();
+    catalog.relation_schema.columns[1].nullable = true;
+    refresh_catalog_fingerprint(&mut catalog);
+    let mut output = scores_projection_output_schema();
+    output.primary_key.clear();
+    output.columns = vec![ColumnSchema {
+        name: "total".into(),
+        data_type: SqlDataType::Int64,
+        nullable: true,
+    }];
+    let sql = "select sum(score + 1) as total from scores";
+    let plan = lower_supported_view_sql_to_logical_plan(sql, &catalog, &output).unwrap();
+    assert!(
+        matches!(&plan.execution, VelorixLogicalViewExecutionV1::SingleKeySumCount { plan } if plan.aggregate_output_identity == Some(SupportedAggregateOutputIdentity::Singleton) && plan.aggregate_outputs[0].input_expression.is_some())
+    );
+    let mut keyed_output = output.clone();
+    keyed_output.primary_key = vec!["total".into()];
+    assert!(lower_supported_view_sql_to_logical_plan(sql, &catalog, &keyed_output).is_err());
+    assert!(validate_supported_view_sql("select sum(score + 1) from scores", &catalog).is_err());
+    assert!(
+        validate_supported_view_sql("select sum(2 + 1) as total from scores", &catalog).is_err()
+    );
+}
+
+#[test]
+fn global_multi_aggregate_admission_and_schema() {
+    let mut catalog = scores_with_adjustment_catalog();
+    catalog.incremental_adapter.adapter_id = CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into();
+    catalog.relation_schema.columns[2].logical_type = VelorixLogicalTypeV1::Float64;
+    catalog.relation_schema.columns[2].physical_arrow_type = ArrowPhysicalTypeV1::Float64;
+    catalog.relation_schema.columns[1].nullable = true;
+    refresh_catalog_fingerprint(&mut catalog);
+    let sql = "select sum(score) as total, count(*) as samples, avg(user_id_adjustment) as mean from scores";
+    let plan = validate_supported_view_sql(sql, &catalog).unwrap();
+    let columns =
+        velorix_core::view_plan::supported_singleton_aggregate_output_columns(&plan, &catalog)
+            .unwrap();
+    assert_eq!(
+        columns
+            .iter()
+            .map(|c| (&c.data_type, c.nullable))
+            .collect::<Vec<_>>(),
+        vec![
+            (&SqlDataType::Int64, true),
+            (&SqlDataType::Int64, false),
+            (&SqlDataType::Float64, true)
+        ]
+    );
+    let mut output = scores_projection_output_schema();
+    output.primary_key.clear();
+    output.columns = columns;
+    lower_supported_view_sql_to_logical_plan(sql, &catalog, &output).unwrap();
+    let with_expression = validate_supported_view_sql(
+        "select sum(score) as total, sum(score + 1) as n from scores",
+        &catalog,
+    )
+    .unwrap();
+    assert_eq!(with_expression.aggregate_outputs.len(), 2);
+    assert!(with_expression.aggregate_outputs[0]
+        .input_expression
+        .is_none());
+    assert!(with_expression.aggregate_outputs[1]
+        .input_expression
+        .is_some());
+    for invalid in [
+        "select sum(score) as total, count(score) as n from scores",
+        "select sum(score) as total, sum(score - 1) as n from scores",
+        "select sum(score) as total, count(*) filter (where score > 0) as n from scores",
+        "select sum(score) as total, count(*) as n from scores having count(*) > 0",
+        "select sum(score) as total, min(user_id) as n from scores",
+    ] {
+        assert!(
+            validate_supported_view_sql(invalid, &catalog).is_err(),
+            "{invalid}"
+        );
+    }
 }
 
 #[test]
@@ -572,6 +655,143 @@ fn single_key_sum_count_sql_lowers_to_hashed_logical_view_plan() {
 }
 
 #[test]
+fn grouped_aggregate_output_alias_collision_is_case_insensitive() {
+    let catalog = scores_with_category_catalog();
+    let error = validate_supported_view_sql(
+        "select user_id as customer_id, sum(score) as CUSTOMER_ID from scores group by user_id",
+        &catalog,
+    )
+    .unwrap_err();
+
+    assert!(matches!(
+        error,
+        ViewPlanError::UnsupportedShape { reason } if reason.contains("must be unique")
+    ));
+}
+
+#[test]
+fn published_aggregate_aliases_cannot_shadow_group_key_case_insensitively() {
+    let input_relation = RelationSchema {
+        relation_id: "published_scores".to_string(),
+        relation_name: "published_scores".to_string(),
+        relation_version: "v1".to_string(),
+        schema_fingerprint: format!("sha256:{}", "1".repeat(64)),
+        columns: vec![
+            ColumnSchema {
+                name: "user_id".to_string(),
+                data_type: SqlDataType::Utf8,
+                nullable: false,
+            },
+            ColumnSchema {
+                name: "amount".to_string(),
+                data_type: SqlDataType::Int64,
+                nullable: false,
+            },
+        ],
+        primary_key: vec!["user_id".to_string()],
+    };
+    let input = PlannerRelationInput::from_published_binding(
+        input_relation,
+        "published-delta-v1".to_string(),
+        "epoch-v1".to_string(),
+    );
+    let valid_sql =
+        "select user_id as customer_key, sum(amount) as total from published_scores group by user_id";
+    let valid_output =
+        infer_single_key_sum_count_output_schema(valid_sql, &input, "scores_by_user").unwrap();
+    assert_eq!(valid_output.primary_key, vec!["customer_key"]);
+    assert_eq!(valid_output.columns[0].name, "customer_key");
+    lower_published_single_key_sum_count_sql(
+        valid_sql,
+        &input,
+        &valid_output,
+        "published-delta-v1",
+        "epoch-v1",
+    )
+    .unwrap();
+
+    let duplicate_aggregate_aliases = "select user_id, sum(amount) as total, count(*) as TOTAL from published_scores group by user_id";
+    assert!(infer_single_key_sum_count_output_schema(
+        duplicate_aggregate_aliases,
+        &input,
+        "scores_by_user",
+    )
+    .is_err());
+
+    let sql = "select user_id as customer_key, sum(amount) as CUSTOMER_KEY from published_scores group by user_id";
+    let inferred = infer_single_key_sum_count_output_schema(sql, &input, "scores_by_user");
+    assert!(inferred.is_err());
+
+    let output_schema = RelationSchema {
+        relation_id: "scores_by_user_output".to_string(),
+        relation_name: "scores_by_user_output".to_string(),
+        relation_version: "v1".to_string(),
+        schema_fingerprint: format!("sha256:{}", "2".repeat(64)),
+        columns: vec![
+            ColumnSchema {
+                name: "customer_key".to_string(),
+                data_type: SqlDataType::Utf8,
+                nullable: false,
+            },
+            ColumnSchema {
+                name: "CUSTOMER_KEY".to_string(),
+                data_type: SqlDataType::Int64,
+                nullable: true,
+            },
+        ],
+        primary_key: vec!["customer_key".to_string()],
+    };
+    let lowered = lower_published_single_key_sum_count_sql(
+        sql,
+        &input,
+        &output_schema,
+        "published-delta-v1",
+        "epoch-v1",
+    );
+    assert!(matches!(
+        lowered,
+        Err(ViewPlanError::UnsupportedShape { reason })
+            if reason.contains("output aliases must be unique")
+    ));
+
+    let qualified_sql = "select p.user_id as customer_key, sum(p.amount) as total from published_scores p group by p.user_id";
+    let qualified_output =
+        infer_single_key_sum_count_output_schema(qualified_sql, &input, "scores_by_user").unwrap();
+    lower_published_single_key_sum_count_sql(
+        qualified_sql,
+        &input,
+        &qualified_output,
+        "published-delta-v1",
+        "epoch-v1",
+    )
+    .unwrap();
+
+    for (sql, expected_reason) in [
+        ("select user_id as customer_key, sum(amount) as total from published_scores where amount > 0 group by user_id", "WHERE"),
+        ("select distinct user_id as customer_key, sum(amount) as total from published_scores group by user_id", "DISTINCT"),
+        ("select user_id as customer_key, sum(distinct amount) as total from published_scores group by user_id", "DISTINCT"),
+        ("select user_id as customer_key, sum(amount) filter (where amount > 0) as total from published_scores group by user_id", "FILTER"),
+        ("select user_id as customer_key, sum(amount) as total from wrong_source group by user_id", "FROM relation does not match"),
+        ("select wrong.user_id as customer_key, sum(amount) as total from published_scores p group by p.user_id", "first projection must reference"),
+        ("select p.user_id as customer_key, sum(amount) as total from published_scores p group by wrong.user_id", "group key must reference"),
+        ("select p.user_id as customer_key, sum(wrong.amount) as total from published_scores p group by p.user_id", "SUM argument must reference"),
+        ("select p.user_id as customer_key, count(wrong.amount) as total from published_scores p group by p.user_id", "COUNT argument must reference"),
+    ] {
+        let result = lower_published_single_key_sum_count_sql(
+            sql,
+            &input,
+            &qualified_output,
+            "published-delta-v1",
+            "epoch-v1",
+        );
+        assert!(
+            matches!(&result, Err(ViewPlanError::UnsupportedShape { reason }) if reason.contains(expected_reason)),
+            "unexpected result for {sql}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn aggregate_sql_admits_composite_columns_and_deterministic_scalar_group_keys() {
     let catalog = scores_with_category_catalog();
 
@@ -742,10 +962,29 @@ fn global_count_lowers_with_explicit_singleton_output_identity() {
         validate_logical_view_plan(&logical).unwrap();
     }
 
+    let multi = validate_supported_view_sql(
+        "select sum(score) as total, count(*) as count from scores",
+        &catalog,
+    )
+    .unwrap();
+    assert_eq!(
+        multi.aggregate_output_identity,
+        Some(SupportedAggregateOutputIdentity::Singleton)
+    );
+    assert_eq!(multi.aggregate_outputs.len(), 2);
+
+    let expression =
+        validate_supported_view_sql("select sum(score + 1) as total from scores", &catalog)
+            .unwrap();
+    assert_eq!(
+        expression.aggregate_output_identity,
+        Some(SupportedAggregateOutputIdentity::Singleton)
+    );
+    assert!(expression.aggregate_outputs[0].input_expression.is_some());
+
     for sql in [
         "select count(*) as count from scores group by grouping sets (())",
-        "select sum(score + 1) as total from scores",
-        "select sum(score) as total, count(*) as count from scores",
+        "select sum(score - 1) as total from scores",
         "select sum(score) filter (where score > 0) as total from scores",
     ] {
         let result = validate_supported_view_sql(sql, &catalog);
@@ -3221,12 +3460,13 @@ fn composite_primary_key_inner_join_lowers_every_key_component() {
     assert_eq!(plan_json["execution"], reordered_json["execution"]);
     assert_eq!(plan_json["nodes"], reordered_json["nodes"]);
 
-    let error = validate_supported_join_view_sql(
+    let partial = validate_supported_join_view_sql(
         "select a.account_tenant_id as tenant_id, sum(s.score) as sum, count(*) as count from scores s join accounts a on s.tenant_id = a.account_tenant_id group by a.account_tenant_id",
         &[scores.clone(), accounts.clone()],
     )
-    .unwrap_err();
-    assert!(error.to_string().contains("partial primary-key equality"));
+    .unwrap();
+    assert_eq!(partial.left_join_key_column_id, "tenant_id");
+    assert_eq!(partial.right_join_key_column_id, "account_tenant_id");
 
     let mut incompatible_accounts = accounts;
     let tenant = incompatible_accounts
@@ -3246,6 +3486,42 @@ fn composite_primary_key_inner_join_lowers_every_key_component() {
     let error =
         validate_supported_join_view_sql(sql, &[scores, incompatible_accounts]).unwrap_err();
     assert!(error.to_string().contains("identical physical Arrow types"));
+}
+
+#[test]
+fn join_payload_group_accepts_float_and_decimal_sum_at_admission() {
+    let accounts = generic_adapter_catalog(accounts_catalog());
+    let sql = "select a.tier as bucket, sum(s.score) as sum from scores s join accounts a on s.user_id = a.account_id group by a.tier";
+    let scores = generic_adapter_catalog(scores_catalog());
+    assert!(validate_supported_join_view_sql(sql, &[scores.clone(), accounts.clone()]).is_ok());
+    for (logical, physical) in [
+        (VelorixLogicalTypeV1::Float64, ArrowPhysicalTypeV1::Float64),
+        (
+            VelorixLogicalTypeV1::Decimal {
+                precision: 18,
+                scale: 2,
+            },
+            ArrowPhysicalTypeV1::Decimal128 {
+                precision: 18,
+                scale: 2,
+            },
+        ),
+    ] {
+        let mut input = scores.clone();
+        let column = input
+            .relation_schema
+            .columns
+            .iter_mut()
+            .find(|column| column.column_id == "score")
+            .unwrap();
+        column.logical_type = logical;
+        column.physical_arrow_type = physical;
+        let fingerprint = SchemaFingerprintV1::for_relation_schema(&input.relation_schema).unwrap();
+        input.schema_fingerprint = fingerprint.clone();
+        input.incremental_relation.schema_fingerprint = fingerprint;
+        let result = validate_supported_join_view_sql(sql, &[input, accounts.clone()]);
+        assert!(result.is_ok(), "{result:?}");
+    }
 }
 
 #[test]
@@ -7458,6 +7734,53 @@ fn tumbling_event_time_aggregate_sql_lowers_to_hashed_logical_view_plan() {
 }
 
 #[test]
+fn tumbling_event_time_aggregate_accepts_descriptor_and_bare_event_time_arguments() {
+    let catalog = purchases_event_time_catalog();
+    let output_schema = purchases_window_output_schema();
+    let bare_sql = "select user_id, window_start, window_end, sum(amount) as total_amount, count(*) as event_count from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end";
+    let descriptor_sql = "select user_id, window_start, window_end, sum(amount) as total_amount, count(*) as event_count from tumble(purchases, DESCRIPTOR(event_time), interval '60 seconds') group by user_id, window_start, window_end";
+    let bare =
+        lower_supported_tumbling_window_sql_to_logical_plan(bare_sql, &catalog, &output_schema)
+            .unwrap();
+    let descriptor = lower_supported_tumbling_window_sql_to_logical_plan(
+        descriptor_sql,
+        &catalog,
+        &output_schema,
+    )
+    .unwrap();
+    let VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { plan: bare } = bare.execution
+    else {
+        panic!("expected event-time aggregate plan");
+    };
+    let VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { plan: descriptor } =
+        descriptor.execution
+    else {
+        panic!("expected event-time aggregate plan");
+    };
+    assert_eq!(bare, descriptor);
+    assert_eq!(descriptor.event_time_column_id, "event_time");
+}
+
+#[test]
+fn tumbling_event_time_aggregate_accepts_window_start_without_window_end() {
+    let catalog = purchases_event_time_catalog();
+    let mut output_schema = purchases_window_output_schema();
+    output_schema.columns.remove(2);
+    output_schema.columns.remove(3);
+    output_schema.primary_key.pop();
+    output_schema.schema_fingerprint = format!("sha256:{}", "a".repeat(64));
+    let sql = "SELECT user_id, window_start, SUM(amount) AS total_amount FROM TUMBLE(purchases, DESCRIPTOR(event_time), INTERVAL '2' MINUTE) GROUP BY user_id, window_start";
+
+    let plan =
+        lower_supported_tumbling_window_sql_to_logical_plan(sql, &catalog, &output_schema).unwrap();
+    let VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { plan } = plan.execution else {
+        panic!("expected event-time aggregate plan");
+    };
+    assert!(plan.window_end_output_column_id.is_empty());
+    assert_eq!(plan.window_size_ns, 120_000_000_000);
+}
+
+#[test]
 fn tumbling_event_time_aggregate_sql_accepts_matching_aggregate_filter_predicates() {
     let catalog = purchases_event_time_catalog();
     let output_schema = purchases_window_output_schema();
@@ -7569,6 +7892,28 @@ fn tumbling_event_time_aggregate_sql_accepts_inner_source_alias_filters() {
             |predicate| predicate.column_id == "user_id" && predicate.op == PredicateOp::NotEq
         ));
         validate_logical_view_plan(&plan).unwrap();
+    }
+}
+
+#[test]
+fn tumbling_aggregate_aliases_cannot_shadow_group_or_window_outputs() {
+    let catalog = purchases_event_time_catalog();
+    let output_schema = purchases_window_output_schema();
+    for sql in [
+        "select user_id as bucket, window_start as BUCKET, window_end, sum(amount) as total_amount from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end",
+        "select user_id, window_start, window_end as boundary, sum(amount) as BOUNDARY from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end",
+        "select user_id, window_start as boundary, window_end, sum(amount) as BOUNDARY from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end",
+        "select user_id, window_start, window_end, sum(amount) as total, count(*) as TOTAL from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end",
+    ] {
+        assert!(
+            lower_supported_tumbling_window_sql_to_logical_plan(
+                sql,
+                &catalog,
+                &output_schema,
+            )
+            .is_err(),
+            "unexpectedly accepted alias collision: {sql}"
+        );
     }
 }
 

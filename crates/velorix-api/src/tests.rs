@@ -8678,7 +8678,7 @@ async fn rest_composite_and_global_aggregates_survive_restart_and_final_retracti
             "view_id":"order_fact_count",
             "input_relation_id":"positive_order_facts",
             "input_relation_version":"v1",
-            "sql":"select count(*) as count from positive_order_facts"
+            "sql":"select sum(amount) as total, count(*) as \"__velorix_single_key_sum_qualifying_count_v1:total\", min(amount) as minimum, max(amount) as maximum, avg(amount) as mean from positive_order_facts"
         }),
     )
     .await;
@@ -8716,7 +8716,10 @@ async fn rest_composite_and_global_aggregates_survive_restart_and_final_retracti
     )
     .await;
     assert_eq!(global.0, StatusCode::OK, "{global:?}");
-    assert_eq!(global.1["rows"], json!([{"count": 3}]));
+    assert_eq!(
+        global.1["rows"],
+        json!([{"total":27,"__velorix_single_key_sum_qualifying_count_v1:total":3,"minimum":5,"maximum":15,"mean":9.0}])
+    );
 
     let restarted_state = restart_test_api_state_with_store(
         restart_meta.clone(),
@@ -8786,7 +8789,10 @@ async fn rest_composite_and_global_aggregates_survive_restart_and_final_retracti
     )
     .await;
     assert_eq!(reset_global.0, StatusCode::OK, "{reset_global:?}");
-    assert_eq!(reset_global.1["rows"], json!([{"count": 0}]));
+    assert_eq!(
+        reset_global.1["rows"],
+        json!([{"total":null,"__velorix_single_key_sum_qualifying_count_v1:total":0,"minimum":null,"maximum":null,"mean":null}])
+    );
 }
 
 #[tokio::test]
@@ -9019,7 +9025,7 @@ async fn rest_row_number_view_materializes_relation_scoped_ingest_and_survives_r
             input_relation_version: "2026-05-24.v1".to_string(),
             input_relation_refs: Vec::new(),
             input_relations: Vec::new(),
-            sql: "select account_id, row_number() over (partition by tier order by limit desc, account_id asc) as tier_rank from accounts where limit > 0".to_string(),
+            sql: "select limit as points, row_number() over (partition by tier order by limit desc, account_id asc) as tier_rank, account_id from accounts where limit > 0".to_string(),
             source_kind: SqlSourceKind::StandingView,
             output_relation_ids: Vec::new(),
             sql_template: None,
@@ -9070,10 +9076,10 @@ async fn rest_row_number_view_materializes_relation_scoped_ingest_and_survives_r
     assert_eq!(
         query_response.1["rows"],
         json!([
-            {"account_id": "aaron", "tier_rank": 1},
-            {"account_id": "alice", "tier_rank": 2},
-            {"account_id": "bob", "tier_rank": 3},
-            {"account_id": "carol", "tier_rank": 1}
+            {"account_id": "aaron", "tier_rank": 1, "points": 100},
+            {"account_id": "alice", "tier_rank": 2, "points": 100},
+            {"account_id": "bob", "tier_rank": 3, "points": 50},
+            {"account_id": "carol", "tier_rank": 1, "points": 80}
         ])
     );
 
@@ -23800,6 +23806,129 @@ async fn scenario_list_views_empty_then_create() {
 }
 
 #[tokio::test]
+async fn public_three_stage_aggregate_filter_projection_survives_late_insert_and_restart() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_api_state_with_store(store.clone(), "api-generic-dag-owner", false).await;
+    let meta = Arc::clone(
+        state
+            .meta_store
+            .as_ref()
+            .expect("restart fixture requires Meta"),
+    );
+    let owner = state.owner_id.clone();
+    let router = app(state);
+
+    let mut schema = test_purchases_event_time_catalog().relation_schema;
+    schema.relation_id = "metric_events".into();
+    schema.relation_name = "metric_events".into();
+    schema.allowed_operations = vec![RelationOperationV1::Insert];
+    let catalog = VelorixRelationCatalogV1::from_relation_schema(
+        schema,
+        CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+    )
+    .unwrap();
+    let registered = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({
+            "catalog": public_catalog_fixture(&catalog)
+        }),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+
+    for (view, input, version, sql) in [
+        (
+            "metric_totals",
+            "metric_events",
+            "2026-05-24.v1",
+            "SELECT user_id, SUM(amount) AS total FROM metric_events GROUP BY user_id",
+        ),
+        (
+            "metric_filtered",
+            "metric_totals",
+            "v1",
+            "SELECT user_id, total FROM metric_totals WHERE total >= 5",
+        ),
+        (
+            "metric_final",
+            "metric_filtered",
+            "v1",
+            "SELECT user_id, total FROM metric_filtered",
+        ),
+    ] {
+        let created = call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": view, "input_relation_id": input, "input_relation_version": version,
+                "sql": sql, "response_formats": ["json"]
+            }),
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::CREATED, "{view}: {created:?}");
+    }
+
+    for (offset, amount, event_time, expected) in [(0, 10, 100, 10), (1, -3, 50, 7)] {
+        let ingested = call_json(&router, Method::POST, "/v1/relations/metric_events/ingest", json!({
+            "relation_version":"2026-05-24.v1", "stream_id":"metric-stream", "partition_id":0,
+            "start_offset_inclusive":offset,
+            "event_time_watermark":{"event_time_column_id":"event_time","max_observed_event_time_ns":100,"watermark_ns":100},
+            "rows":[{"user_id":"a","amount":amount,"event_time":event_time}]
+        })).await;
+        assert_eq!(ingested.0, StatusCode::CREATED, "{ingested:?}");
+        let result = call_json(
+            &router,
+            Method::POST,
+            "/v1/views/metric_final/query",
+            json!({}),
+        )
+        .await;
+        assert_eq!(result.0, StatusCode::OK, "{result:?}");
+        assert_eq!(result.1["rows"], json!([{"user_id":"a","total":expected}]));
+    }
+
+    let restarted =
+        restart_test_api_state_with_store(meta, owner, store, "api-generic-dag-restart", true)
+            .await;
+    assert_eq!(
+        restarted
+            .restore_standing_program_runtimes_from_active_views()
+            .await
+            .unwrap(),
+        3
+    );
+    let router = app(restarted);
+    let restored = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/metric_final/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(restored.0, StatusCode::OK, "{restored:?}");
+    assert_eq!(restored.1["rows"], json!([{"user_id":"a","total":7}]));
+    let ingested = call_json(&router, Method::POST, "/v1/relations/metric_events/ingest", json!({
+        "relation_version":"2026-05-24.v1", "stream_id":"metric-stream", "partition_id":0,
+        "start_offset_inclusive":2,
+        "event_time_watermark":{"event_time_column_id":"event_time","max_observed_event_time_ns":100,"watermark_ns":100},
+        "rows":[{"user_id":"a","amount":4,"event_time":30}]
+    })).await;
+    assert_eq!(ingested.0, StatusCode::CREATED, "{ingested:?}");
+    let result = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/metric_final/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(result.0, StatusCode::OK, "{result:?}");
+    assert_eq!(result.1["rows"], json!([{"user_id":"a","total":11}]));
+}
+
+#[tokio::test]
 async fn rest_three_level_filter_aggregate_topk_chain_exact() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let state = test_api_state_with_store(store.clone(), "api-test-chain-owner-a", false).await;
@@ -24693,6 +24822,90 @@ fn correction_configuration_defaults_and_binds_runtime_identity() {
 }
 
 #[tokio::test]
+async fn corpus_fixed_window_sql_materializes_without_projecting_window_end() {
+    let state =
+        test_api_state_with_store(Arc::new(InMemory::new()), "api-corpus-fixed-window", false)
+            .await;
+    let router = app(state);
+    let mut catalog = test_purchases_event_time_catalog();
+    catalog.relation_schema.relation_id = "orders".into();
+    catalog.relation_schema.relation_name = "orders".into();
+    catalog
+        .relation_schema
+        .columns
+        .iter_mut()
+        .for_each(|column| {
+            if column.column_id == "user_id" {
+                column.column_id = "customer_id".into();
+                column.name = "customer_id".into();
+            }
+        });
+    catalog.relation_schema.primary_key_column_ids = vec!["customer_id".into()];
+    catalog.datafusion_registration.name = "orders".into();
+    catalog.incremental_relation.relation_id = "orders".into();
+    let fingerprint = SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+    catalog.schema_fingerprint = fingerprint.clone();
+    catalog.incremental_relation.schema_fingerprint = fingerprint;
+
+    let registered = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog": public_catalog_fixture(&catalog)}),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+    let sql = "SELECT customer_id, window_start, SUM(amount) AS total FROM TUMBLE(orders, DESCRIPTOR(event_time), INTERVAL '2' MINUTE) GROUP BY customer_id, window_start";
+    let created = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({"view_id": "fixed_window_corpus", "input_relation_id": "orders", "input_relation_version": "2026-05-24.v1", "sql": sql}),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{created:?}");
+    let ingested = call_json(
+        &router,
+        Method::POST,
+        "/v1/ingest",
+        json!({
+            "relation_id": "orders",
+            "relation_version": "2026-05-24.v1",
+            "stream_id": "fixed-window-corpus",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "event_time_watermark": {
+                "event_time_column_id": "event_time",
+                "max_observed_event_time_ns": 240_000_000_000i64,
+                "watermark_ns": 240_000_000_000i64
+            },
+            "rows": [
+                {"customer_id": "c1", "amount": 50, "event_time": 0},
+                {"customer_id": "c1", "amount": 10, "event_time": 60_000_000_000i64},
+                {"customer_id": "c2", "amount": 100, "event_time": 120_000_000_000i64}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ingested.0, StatusCode::CREATED, "{ingested:?}");
+    let queried = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/fixed_window_corpus/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(queried.0, StatusCode::OK, "{queried:?}");
+    assert_eq!(
+        queried.1["rows"],
+        json!([
+            {"customer_id": "c1", "window_start": 0, "total": 60},
+            {"customer_id": "c2", "window_start": 120_000_000_000i64, "total": 100}
+        ])
+    );
+}
+
+#[tokio::test]
 async fn rest_correction_configuration_rejects_invalid_horizons_and_shapes() {
     let state =
         test_api_state_with_store(Arc::new(InMemory::new()), "api-correction-admission", false)
@@ -24774,6 +24987,16 @@ async fn rest_correction_configuration_rejects_invalid_horizons_and_shapes() {
 #[tokio::test]
 async fn rest_correction_configuration_survives_activation_and_checkpoint_restart() {
     correction_restart_regression(false).await;
+}
+
+#[tokio::test]
+async fn rest_window_end_omitted_correction_survives_restart_and_later_update() {
+    window_end_omitted_correction_restart_regression(false).await;
+}
+
+#[tokio::test]
+async fn authoritative_window_end_omitted_correction_survives_restart_and_later_update() {
+    window_end_omitted_correction_restart_regression(true).await;
 }
 
 #[tokio::test]
@@ -25362,6 +25585,189 @@ async fn rest_window_archival_drains_multiple_bounded_export_chunks() {
             .is_empty(),
         "published archives must be acknowledged"
     );
+}
+
+async fn window_end_omitted_correction_restart_regression(authoritative: bool) {
+    async fn state_for_mode(
+        store: Arc<dyn ObjectStore>,
+        owner: &str,
+        meta: Option<Arc<DurableCapabilityMetaStore>>,
+        previous: Option<&ApiState>,
+    ) -> ApiState {
+        match meta {
+            Some(meta) => {
+                meta.inner
+                    .set_partition_authority_clock_for_test(
+                        u64::from(*owner.as_bytes().last().unwrap()) * 100_000,
+                    )
+                    .await;
+                let mut state = test_authoritative_api_state_with_store(
+                    store,
+                    "stable-omitted-window-owner",
+                    meta,
+                )
+                .await;
+                state.owner_id = "omitted-window-runtime-owner".to_string();
+                state
+            }
+            None => {
+                let mut state = test_api_state_with_store(store, owner, previous.is_some()).await;
+                if let Some(previous) = previous {
+                    state.meta_store = previous.meta_store.clone();
+                    state.view_bootstrap_meta_store = previous.view_bootstrap_meta_store.clone();
+                    state.owner_id = previous.owner_id.clone();
+                }
+                state
+            }
+        }
+    }
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let meta = authoritative
+        .then(|| Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default())));
+    let state = state_for_mode(store.clone(), "api-omitted-window-a", meta.clone(), None).await;
+    let router = app(state.clone());
+    let relation = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog": public_catalog_fixture(&test_purchases_event_time_catalog())}),
+    )
+    .await;
+    assert_eq!(relation.0, StatusCode::CREATED, "{relation:?}");
+    let sql = "select user_id, window_start, sum(amount) as total, count(*) as count from tumble(purchases, DESCRIPTOR(event_time), interval '60 seconds') group by user_id, window_start";
+    let created = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({"view_id": "omitted_correctable", "input_relation_id": "purchases", "input_relation_version": "2026-05-24.v1", "sql": sql, "correction_horizon_ns": 120_000_000_000i64}),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{created:?}");
+    if authoritative {
+        seed_legacy_eager_checkpoint_for_compatibility(&state, "omitted_correctable").await;
+    }
+    let batch = |offset, rows| {
+        json!({
+            "relation_id": "purchases",
+            "relation_version": "2026-05-24.v1",
+            "stream_id": "omitted-correction-stream",
+            "partition_id": 0,
+            "start_offset_inclusive": offset,
+            "event_time_watermark": {
+                "event_time_column_id": "event_time",
+                "max_observed_event_time_ns": 60_000_000_000i64,
+                "watermark_ns": 60_000_000_000i64
+            },
+            "rows": rows
+        })
+    };
+    let initial = call_json(
+        &router,
+        Method::POST,
+        "/v1/ingest",
+        batch(
+            0,
+            json!([{"user_id":"alice","amount":10,"event_time":10_000_000_000i64}]),
+        ),
+    )
+    .await;
+    assert_eq!(initial.0, StatusCode::CREATED, "{initial:?}");
+    let late_correction = call_json(
+        &router,
+        Method::POST,
+        "/v1/ingest",
+        batch(
+            1,
+            json!([{"user_id":"alice","amount":7,"event_time":20_000_000_000i64}]),
+        ),
+    )
+    .await;
+    assert_eq!(
+        late_correction.0,
+        StatusCode::CREATED,
+        "{late_correction:?}"
+    );
+    let before_restart = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/omitted_correctable/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(before_restart.0, StatusCode::OK, "{before_restart:?}");
+    assert_eq!(
+        before_restart.1["rows"],
+        json!([{"user_id":"alice","window_start":0,"total":17,"count":2}])
+    );
+    assert!(
+        !before_restart.1["rows"][0]
+            .as_object()
+            .unwrap()
+            .contains_key("window_end"),
+        "window_end must remain absent from this view's public schema"
+    );
+
+    let restarted = state_for_mode(
+        store.clone(),
+        "api-omitted-window-b",
+        meta.clone(),
+        Some(&state),
+    )
+    .await;
+    assert_eq!(
+        restarted
+            .restore_standing_program_runtimes_from_active_views()
+            .await
+            .unwrap(),
+        1
+    );
+    let router = app(restarted.clone());
+    let after_restart = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/omitted_correctable/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(after_restart.0, StatusCode::OK, "{after_restart:?}");
+    assert_eq!(after_restart.1["rows"], before_restart.1["rows"]);
+
+    let update_after_restart = call_json(
+        &router,
+        Method::POST,
+        "/v1/ingest",
+        batch(
+            2,
+            json!([{
+                "operation":"update",
+                "before":{"user_id":"alice","amount":10,"event_time":10_000_000_000i64},
+                "after":{"user_id":"alice","amount":1,"event_time":10_000_000_000i64}
+            }]),
+        ),
+    )
+    .await;
+    assert_eq!(
+        update_after_restart.0,
+        StatusCode::CREATED,
+        "{update_after_restart:?}"
+    );
+    let corrected_after_restart = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/omitted_correctable/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(corrected_after_restart.0, StatusCode::OK);
+    assert_eq!(
+        corrected_after_restart.1["rows"],
+        json!([{"user_id":"alice","window_start":0,"total":8,"count":2}])
+    );
+    assert!(!corrected_after_restart.1["rows"][0]
+        .as_object()
+        .unwrap()
+        .contains_key("window_end"));
 }
 
 async fn correction_restart_regression(authoritative: bool) {

@@ -1,15 +1,57 @@
 # Supported materialized-view SQL
 
-**Status at baseline `c6222ab` (2026-10-30).** This is the canonical SQL
-admission contract for `POST /v1/views`; the capability matrix below is
-reconciled against the baseline source and named tests, with per-family test
-execution and deployment validation not performed in this documentation pass.
+**Current evidence snapshot: 2026-12-03.** This is the canonical SQL
+admission contract for `POST /v1/views`; the capability matrix below records
+bounded evidence and current qualification gaps, not general SQL compatibility.
 It is deliberately narrower than parser acceptance and than SQL accepted by a
 read-only query over an already materialized output. A view is admitted only
 when registered input catalogs resolve, output-schema derivation succeeds, a
 typed `VelorixLogicalViewPlanV1` is built, the native runtime accepts it, and
 public-policy checks pass. Unsupported SQL or view shapes fail closed with a
 clear 4xx admission error; there is no source-recomputation fallback.
+
+The local verification evidence is recorded in
+`target/sql-verification-20261202/STATUS.md` (local-only; ignored by Git):
+core planner tests passed 380; runtime library/integration tests passed 96/269;
+inventory passed 60 with 3 ignored; 9 SQL-combination tests passed with 194 of
+214 cases accepted and 20 left-aggregate cases unsupported; the 35 window/DAG
+cases ran in 13 passing tests, including the three-stage case as Supported;
+and API tests passed 470 with 1 ignored in the earlier run before the latest
+shared published-input fence change. The official report
+`target/sql-verification-20261202/official-corpus-gated.jsonl` (local-only;
+ignored by Git)
+records 1 pass, 3 isolated passes, 50 admission rejections, and 15,119 blocked
+occurrences; all 504 files parsed successfully. Isolated passes and blocked
+occurrences do not establish ordinary end-to-end support. These bounded
+results do not claim that all SQL is supported. Core 380, inventory 60/3,
+SQL-combination 9, window/DAG 13, and API 470/1 are from before the final
+shared fence validation; runtime 96/269 and clippy were rerun after it.
+
+Workspace `cargo fmt --check` and
+`cargo clippy --workspace --all-targets -- -D warnings` passed. The CI-style
+`cargo deny check -W unmaintained` passed. Dependency-governance manifest
+validation also passed using the existing `target/debug/velorix-cli` against
+the diagnostics from that cargo-deny run: 15 duplicate and 5 unmaintained
+warnings matched the configured exceptions; no new CLI build was performed.
+After the shared published-input fence change, runtime library 96 tests,
+runtime integration 269 tests, and workspace all-target clippy
+`-D warnings` passed. API 470 is from the earlier run; the latest API behavior
+with this fence still requires remote CI. Final `cargo fmt --check` passed;
+remote CI has not run. This is not a whole-CI-pass claim.
+
+EXPLAIN/vendor-plan assertions remain an unresolved scope question. They are
+not classified as outside product pending the user's decision.
+
+The reproducible corpus inventory, feature scope, evidence boundaries, and
+completion gates are maintained in
+[`sql-coverage-plan.md`](sql-coverage-plan.md).
+
+The pull-request/manual workflow `.github/workflows/sql-corpus-inventory.yml`
+reruns the bounded official inventory and retains its raw JSONL as the
+`sql-corpus-inventory-<run-id>-<attempt>` artifact, including on failure. The
+ignored local report paths above are evidence from the named local snapshot;
+the CI artifact is the reviewable report for each workflow run. Inventory
+counts do not certify general SQL support.
 
 The SQL matrix describes public admission in configured server mode. Configured
 startup defaults authoritative relation ingest on, which makes new views
@@ -103,7 +145,8 @@ and does not require this flag.
 | Semi / anti join | Default public | Direct correlated `EXISTS`/`NOT EXISTS` equality over two single, non-null scalar primary keys; not general subquery support. `correlated_exists_*` and `rest_exists_and_not_exists_views_survive_restart_and_match_transitions`. |
 | Three-way join | Default public | Exactly three inputs, left-deep inner joins, complete composite-PK equalities, root-PK projection/grouping, and one `COUNT(*)`. `rest_three_input_composite_pk_join_uses_binary_dag_and_survives_restart`. |
 | Cross join | Default public | Specifically validated two-input cross-join projection (`validate_supported_cross_join_sql`), not general join composition. `rest_join_families_materialize_retract_and_restart` checks all Cartesian pairs, API-state restore and post-restore retraction. |
-| Event-time windows | Default public | `TUMBLE`, `HOP`, and `SESSION` over the validated aggregate shape and declared event-time/watermark contract. `tumbling_event_time_aggregate_sql_accepts_subsecond_interval_units` and `rest_hopping_window_advanced_aggregate_view_survives_api_restart`. |
+| Event-time windows | Default public, bounded | `TUMBLE`, `HOP`, and `SESSION` over the validated aggregate shape and declared event-time/watermark contract. Latest runtime integration verifies TUMBLE/HOP full-row published corrections, output schema hash and membership fences, unchanged source `Reject`/`DropWithEvidence`, undo, same-version restart, and encoding fences. `tumbling_event_time_aggregate_sql_accepts_subsecond_interval_units` and `rest_hopping_window_advanced_aggregate_view_survives_api_restart`. |
+| Three-stage aggregate/filter/projection | Named path verified; general DAG remains planned | Window/DAG corpus classifies the original three-stage case as `Supported`, not `RunnerError`. `public_three_stage_aggregate_filter_projection_survives_late_insert_and_restart` passed in the API run before the latest shared fence change; latest-fence API verification awaits remote CI. Downstream published event-time/frontier semantics remain unimplemented; arbitrary multi-stage late correction is not established. |
 | Recursive CTE | Default public | The default API reaches the narrow positive `UNION DISTINCT` fixpoint grammar; arbitrary recursive SQL is rejected. Two-CTE definitions are admission-validated, but execution follows the first CTE because the outer query selects only it. Restore recomputes and validates that reachable closure. Runtime evidence: `recursive_cte_materializes_closure_exactly_across_retract_restart_and_fail_closed`; API admission-to-materialization-to-restart evidence: `rest_recursive_cte_outer_first_ignores_disjoint_second_cte_across_restore` (disjoint second-CTE input is excluded from output). |
 | Interval join | Default public | Two-input inner overlap with exact strict endpoint comparisons and bounded projection, with no grouping or `HAVING`. Runtime evidence: `interval_join_materializes_overlap_retraction_and_restart`; public API evidence: `rest_join_families_materialize_retract_and_restart`, including disjoint/touching intervals, API-state restore and post-restore retraction. |
 | Temporal/as-of join | Default public | The default API can reach the bounded two-input temporal/equality/projection validator/runtime. Runtime evidence: `temporal_join_materializes_asof_match_and_retracts`; API restart/retraction evidence: `rest_temporal_asof_join_materializes_retracts_and_restores`. |
@@ -114,7 +157,7 @@ and does not require this flag.
 
 <a id="event-time-windows-and-bounded-corrections"></a>
 
-## Event-time windows and unlimited lateness
+## Event-time windows and correction retention
 
 The following describes the verified core/runtime/API window contract; this is
 not a live deployment claim. See the example requests in
@@ -175,13 +218,23 @@ the runtime behavior is:
 | `W - H < end <= W` | Publish the aggregate and retain correction state; signed inserts/retractions can change the published row. |
 | `end <= W - H` | Move correction state out of hot retention only with durable cold state available; keep published output. Load only affected windows to accept valid late corrections. |
 
-Window-end age controls state placement, not correction eligibility. Valid
-late rows remain accepted beyond hot retention, including HOP rows affecting
-both hot and cold targets, with atomic updates across their affected windows.
-The accepted batch's watermark advances publication and hot-state retention.
-Queries read materialized snapshots whose historical rows can change at any
-age. This differs from `AdmitWithinAllowance`, which
-delays finalization rather than correcting already published fixed windows.
+Published correction inputs require `output_schema_hash` and exact full-row
+membership validation. Same-version checkpoint restart and re-correction are
+covered by `published_window_corrections_validate_full_rows_and_restore` and
+`published_hop_corrections_update_overlapping_windows_and_restore`. Recovery
+compatibility is not guaranteed for older published checkpoints that lack the
+required schema hash or full-row membership state. There is no automatic
+migration and the runtime does not guess a missing hash. This evidence covers
+same-version restart only.
+
+Window-end age controls state placement, not correction eligibility in the
+verified runtime. Valid late rows can be applied beyond hot retention when the
+affected state is available or successfully recovered, including HOP rows
+affecting both hot and cold targets with atomic updates. The accepted batch's
+watermark advances publication and hot-state retention. This runtime evidence
+does not establish public downstream published-event-time/frontier semantics.
+`AdmitWithinAllowance` instead delays finalization rather than correcting
+already published fixed windows.
 
 Every window input batch must carry explicit `event_time_watermark` metadata
 matching the relation's declared event-time column. Per-partition watermarks
@@ -258,9 +311,13 @@ Focused planner fixtures are
 `projected_event_time_window_alias_fails_closed`, and
 `correction_policy_requires_positive_hot_retention_and_fixed_windows_only` and
 `correction_policy_lowering_preserves_sql_identity_and_absent_policy`.
-Core planner verification passed 363 tests. Runtime verification passed 261
-integration tests and 55 library tests, with clippy `-D warnings` and formatting
-checks passing. Runtime evidence includes:
+Latest final-fence verification: runtime library 96 passed, runtime integration
+269 passed, and workspace all-target clippy `-D warnings` passed. Runtime
+integration includes TUMBLE/HOP full-row published corrections, unchanged
+source Reject/Drop behavior, transactional undo, restart, hash, and encoding
+fences. The API 470 total and core planner 380 total are from the earlier
+pre-fence run; latest fence API verification awaits remote CI. Runtime evidence
+also includes:
 
 - `late_correction_hop_hydrates_only_expired_fanout_atomically`: targeted cold hydration and atomic HOP fanout.
 - `cold_correction_exports_bounded_chunks_and_keeps_pending_rows_in_rollback_checkpoint`: bounded chunk export and rollback state.
@@ -272,9 +329,13 @@ Cold restore validates hash, object key, epoch, and program identity before
 using archived state. These checks establish affected-window recovery without
 a full-source recomputation fallback.
 
-API library verification passed 221/221 tests. Workspace formatting checks and
-clippy `--workspace --all-targets -- -D warnings` passed; storage library and
-storage test targets also passed. API fixtures
+API verification passed 470 tests with 1 ignored. The named public three-stage
+aggregate/filter/projection test covers old-time insertion and restart. It does
+not implement the public event-time/frontier contract for downstream published
+relations. This API total predates the latest common published-input fence;
+that fence's API behavior awaits remote CI. Workspace all-target clippy and
+the final `cargo fmt --check` passed after the final fence change.
+API fixtures
 `rest_default_window_far_late_extrema_and_avg_load_only_affected_state` and
 `authoritative_default_window_far_late_extrema_and_avg_load_only_affected_state`
 verify new-range HTTP 201, idempotent retry HTTP 200, and HTTP 200 query results
@@ -284,19 +345,22 @@ without restarting the API. `rest_far_late_legacy_checkpoint_reconstructs_affect
 and `authoritative_far_late_legacy_checkpoint_reconstructs_affected_window`
 verify affected-window reconstruction for legacy checkpoints through both
 legacy and authoritative ingress. Recovery uses affected window state without
-a full-source recomputation fallback.
-The historic committed-code contract date above remains unchanged;
-this contract establishes no new multi-API guarantee or benchmark result.
+a full-source recomputation fallback. A prior claim of a sparse public
+negative-first defect is withdrawn because no public reproducer was verified;
+the case remains unqualified rather than a confirmed defect. No multi-API
+guarantee or benchmark result is claimed.
 
 ## Explicit rejection boundary
 
-Everything outside the table is rejected during admission: arbitrary subqueries,
-general navigation frames, unbounded analytic windows, recursive forms outside
-the validated grammar, unsupported join compositions, four-or-more-input views,
-unsupported distinct aggregates, `UNION ALL`, `ROLLUP`/`CUBE`/`GROUPING SETS`,
-DDL/DML, multiple statements, and parser-only syntax. Query-time SQL is a
-separate read-only DataFusion surface over one published output table; it never
-expands materialization support.
+The table lists bounded admitted families; omission alone does not establish a
+product exclusion. Unsupported view shapes such as arbitrary subqueries,
+general navigation frames, recursive forms outside the validated grammar,
+unsupported join compositions, four-or-more-input views, unsupported distinct
+aggregates, `UNION ALL`, `ROLLUP`/`CUBE`/`GROUPING SETS`, DDL/DML, and multiple
+statements fail closed during admission. Query-time SQL is a separate
+read-only DataFusion surface over one published output table; it never expands
+materialization support. EXPLAIN/vendor-plan assertions remain unclassified
+pending the user's scope decision.
 
 The subsequent public API evidence is
 `rest_temporal_asof_join_materializes_retracts_and_restores`. It covers only the

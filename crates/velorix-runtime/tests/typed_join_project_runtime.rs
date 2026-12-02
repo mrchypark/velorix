@@ -566,6 +566,93 @@ fn composite_left_join_float_bags_unmatched_transitions_and_restore() {
 }
 
 #[test]
+fn partial_primary_and_non_primary_joins_retract_and_restore() {
+    for kind in ["INNER", "LEFT"] {
+        for equality in ["s.item = e.key_r", "s.bucket = e.bucket_r"] {
+            let mut catalogs = vec![catalog("samples", false), catalog("measurement", true)];
+            if equality == "s.item = e.key_r" {
+                for catalog in &mut catalogs {
+                    catalog
+                        .relation_schema
+                        .primary_key_column_ids
+                        .push(catalog.relation_schema.columns[1].column_id.clone());
+                    catalog.relation_schema.columns[1].semantic_role =
+                        RelationSemanticRoleV1::PrimaryKey;
+                    let fingerprint =
+                        SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+                    catalog.schema_fingerprint = fingerprint.clone();
+                    catalog.incremental_relation.schema_fingerprint = fingerprint;
+                }
+            }
+            let bucket = |value| {
+                if equality == "s.bucket = e.bucket_r" {
+                    100
+                } else {
+                    value
+                }
+            };
+            let sql = format!("SELECT s.item, s.bucket, s.metric AS mean_metric, s.aux AS mean_aux, e.metric AS measurement FROM samples s {kind} JOIN measurement e ON {equality}");
+            let (mut runtime, catalogs) = runtime_for_sql(sql, output_schema(), catalogs);
+            runtime
+                .apply_changes_delta_only(
+                    1,
+                    key(1),
+                    vec![input(
+                        &catalogs[0],
+                        false,
+                        0,
+                        &[
+                            ("same", bucket(100), Some(4.0), None, 2),
+                            ("same", bucket(200), Some(4.0), None, 1),
+                        ],
+                    )],
+                )
+                .unwrap();
+            assert_eq!(
+                page(runtime.as_ref(), None, None).0.len(),
+                if kind == "LEFT" { 3 } else { 0 }
+            );
+            runtime
+                .apply_changes_delta_only(
+                    2,
+                    key(2),
+                    vec![input(
+                        &catalogs[1],
+                        true,
+                        0,
+                        &[
+                            ("same", bucket(300), Some(4.0), None, 2),
+                            ("same", bucket(400), Some(4.0), None, 1),
+                        ],
+                    )],
+                )
+                .unwrap();
+            assert_eq!(page(runtime.as_ref(), None, None).0.len(), 9);
+            let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+            restored
+                .apply_changes_delta_only(
+                    3,
+                    key(3),
+                    vec![input(
+                        &catalogs[1],
+                        true,
+                        2,
+                        &[
+                            ("same", bucket(300), Some(4.0), None, -2),
+                            ("same", bucket(400), Some(4.0), None, -1),
+                        ],
+                    )],
+                )
+                .unwrap();
+            assert_eq!(
+                page(restored.as_ref(), None, None).0.len(),
+                if kind == "LEFT" { 3 } else { 0 }
+            );
+        }
+    }
+}
+
+#[test]
 fn composite_full_join_coalesces_right_only_item_bucket_and_pages_bag_copies() {
     let (mut runtime, catalogs) = runtime("FULL OUTER");
     runtime

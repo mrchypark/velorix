@@ -1020,6 +1020,10 @@ pub struct SupportedAnalyticRowNumberPlan {
     pub order_column_id: String,
     pub order_descending: bool,
     pub output_row_number_column_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projection: Vec<SupportedProjectionColumn>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_columns: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicate_expr: Option<RowPredicateExpr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1568,6 +1572,29 @@ pub fn lower_supported_sql_to_logical_plan(
     catalogs: &[VelorixRelationCatalogV1],
     output_schema: &RelationSchema,
 ) -> Result<VelorixLogicalViewPlanV1, ViewPlanError> {
+    let has_empty_group_tuple = parse_single_query(sql)
+        .ok()
+        .and_then(|query| {
+            let SetExpr::Select(select) = query.body.as_ref() else {
+                return None;
+            };
+            Some(matches!(
+                &select.group_by,
+                GroupByExpr::Expressions(expressions, _)
+                    if expressions
+                        .iter()
+                        .any(|expr| matches!(expr, Expr::Tuple(items) if items.is_empty()))
+            ))
+        })
+        .unwrap_or(false);
+    if has_empty_group_tuple {
+        let [catalog] = catalogs else {
+            return unsupported(
+                "GROUP BY () requires a single registered relation and constant scalar projections",
+            );
+        };
+        return lower_supported_typed_map_sql_to_logical_plan(sql, catalog, output_schema);
+    }
     if set_ops::is_union_all_sql(sql)? {
         return lower_supported_union_all_sql_to_logical_plan(sql, catalogs, output_schema);
     }
@@ -1853,12 +1880,17 @@ pub fn infer_single_key_sum_count_output_schema(
         sqlparser::ast::SetExpr::Select(select) => select.as_ref(),
         _ => return unsupported("published view SQL requires a plain SELECT"),
     };
+    let relation_alias = validate_published_select_source(select, input, None)?;
+    let group_output_name =
+        published_group_key_output_name(select, input, key_column_id, relation_alias.as_deref())?;
+    validate_published_select_clauses(select)?;
     let mut columns = vec![ColumnSchema {
-        name: key_column.name.clone(),
+        name: group_output_name.clone(),
         data_type: key_column.data_type.clone(),
         nullable: false,
     }];
-    let primary_key = vec![key_column.name.clone()];
+    let mut output_ids = BTreeSet::from([group_output_name.to_ascii_lowercase()]);
+    let primary_key = vec![group_output_name];
     for item in select.projection.iter().skip(1) {
         let (expr, alias) = match item {
             SelectItem::UnnamedExpr(expr) => (expr, None),
@@ -1872,12 +1904,19 @@ pub fn infer_single_key_sum_count_output_schema(
         let Expr::Function(function) = expr else {
             return unsupported("published view aggregate projections must be aggregate functions");
         };
+        let FunctionArguments::List(arguments) = &function.args else {
+            return unsupported("published view aggregate functions require an argument list");
+        };
+        validate_published_aggregate_modifiers(function, arguments)?;
         let function_name = single_object_name_identifier(&function.name).ok_or_else(|| {
             ViewPlanError::UnsupportedShape {
                 reason: "published view aggregate function name is not recognized".to_string(),
             }
         })?;
         let output_name = alias.unwrap_or(function_name.as_str()).to_string();
+        if !output_ids.insert(output_name.to_ascii_lowercase()) {
+            return unsupported("published view aggregate output aliases must be unique");
+        }
         let upper = function_name.to_ascii_uppercase();
         let data_type = match upper.as_str() {
             "SUM" => SqlDataType::Int64,
@@ -2411,7 +2450,7 @@ fn validate_filter_project_output_schema_shape(
     };
     if output_schema.primary_key != vec![key.name.clone()]
         || !identifier_eq(key.name.as_str(), expected_key_name)
-        || value_columns.len() != plan.value_columns.len()
+        || value_columns.len() != plan.value_columns.len() + plan.typed_value_columns.len()
     {
         return unsupported(
             "filter/project output schema primary key must match the projected output key",
@@ -2419,6 +2458,19 @@ fn validate_filter_project_output_schema_shape(
     }
     let mut output_names = BTreeSet::from([key.name.clone()]);
     for (output_column, projection) in value_columns.iter().zip(plan.value_columns.iter()) {
+        if !identifier_eq(
+            output_column.name.as_str(),
+            projection.output_column_id.as_str(),
+        ) || !output_names.insert(output_column.name.clone())
+        {
+            return unsupported("filter/project output schema columns must match projection");
+        }
+    }
+    for (output_column, projection) in value_columns
+        .iter()
+        .skip(plan.value_columns.len())
+        .zip(plan.typed_value_columns.iter())
+    {
         if !identifier_eq(
             output_column.name.as_str(),
             projection.output_column_id.as_str(),
@@ -2509,36 +2561,51 @@ pub fn validate_supported_view_sql(
         &group_keys,
     )?;
     if group_keys.is_empty() {
-        let [aggregate] = projection.aggregate_outputs.as_slice() else {
-            return unsupported(
-                "global aggregate supports exactly one COUNT(*), SUM, MIN, MAX or AVG",
-            );
-        };
-        let supported_global = (aggregate.function == LogicalPlanAggregateFunctionV1::Count
-            && aggregate.input_column_id.is_none())
-            || (matches!(
-                aggregate.function,
-                LogicalPlanAggregateFunctionV1::Sum
-                    | LogicalPlanAggregateFunctionV1::Min
-                    | LogicalPlanAggregateFunctionV1::Max
-                    | LogicalPlanAggregateFunctionV1::Avg
-            ) && aggregate.input_column_id.is_some());
-        if !supported_global
-            || aggregate.input_expression.is_some()
-            || select.distinct.is_some()
+        if select.distinct.is_some()
             || !projection.aggregate_filter_exprs.is_empty()
             || projection.aggregate_filter_expr.is_some()
             || select.having.is_some()
         {
-            return unsupported("global aggregate requires unfiltered COUNT(*) or one direct SUM/MIN/MAX/AVG column");
+            return unsupported("global aggregates do not support DISTINCT, FILTER or HAVING");
         }
-        if aggregate.function != LogicalPlanAggregateFunctionV1::Count
-            && !matches!(
-                projection.value_column.physical_arrow_type,
-                ArrowPhysicalTypeV1::Int64 | ArrowPhysicalTypeV1::Float64
-            )
-        {
-            return unsupported("global value aggregates require Int64 or Float64 input");
+        for (item, aggregate) in select.projection.iter().zip(&projection.aggregate_outputs) {
+            let supported_global = (aggregate.function == LogicalPlanAggregateFunctionV1::Count
+                && aggregate.input_column_id.is_none())
+                || (matches!(
+                    aggregate.function,
+                    LogicalPlanAggregateFunctionV1::Sum
+                        | LogicalPlanAggregateFunctionV1::Min
+                        | LogicalPlanAggregateFunctionV1::Max
+                        | LogicalPlanAggregateFunctionV1::Avg
+                ) && aggregate.input_column_id.is_some());
+            let supported_expression = match &aggregate.input_expression {
+                None => true,
+                Some(SupportedProjectionExpr::BinaryInt64 {
+                    op: SupportedProjectionBinaryOp::Add,
+                    left,
+                    right,
+                }) if aggregate.function == LogicalPlanAggregateFunctionV1::Sum
+                    && matches!(item, SelectItem::ExprWithAlias { .. }) =>
+                {
+                    let column_and_literal =
+                        |column: &SupportedProjectionExpr, literal: &SupportedProjectionExpr| matches!((column, literal), (SupportedProjectionExpr::Column { column_id }, SupportedProjectionExpr::LiteralInt64 { .. }) if aggregate.input_column_id.as_ref() == Some(column_id) && *column_id == projection.value_column.column_id);
+                    column_and_literal(left, right) || column_and_literal(right, left)
+                }
+                Some(_) => false,
+            };
+            if !supported_global || !supported_expression {
+                return unsupported(
+                    "global aggregates require COUNT(*), direct values, or an aliased Int64 SUM of a column plus a literal",
+                );
+            }
+            if let Some(column_id) = &aggregate.input_column_id {
+                if !matches!(
+                    catalog_column_by_id(catalog, column_id)?.physical_arrow_type,
+                    ArrowPhysicalTypeV1::Int64 | ArrowPhysicalTypeV1::Float64
+                ) {
+                    return unsupported("global value aggregates require Int64 or Float64 input");
+                }
+            }
         }
     }
     validate_aggregate_source_projection(
@@ -2564,6 +2631,9 @@ pub fn validate_supported_view_sql(
         key_column,
         projection.value_column,
         relation_alias,
+        group_keys.iter().any(|group_key| {
+            group_key.input_column_id.as_deref() != Some(key_column.column_id.as_str())
+        }),
     )?;
     let predicates = predicate_expr
         .as_ref()
@@ -2837,6 +2907,11 @@ pub fn validate_supported_tumbling_window_sql(
             );
         }
     };
+    if projection.window_end_output_column_id.is_empty()
+        && window.kind != SupportedEventTimeWindowKind::Tumbling
+    {
+        return unsupported("projecting window_start without window_end currently requires TUMBLE");
+    }
 
     Ok(SupportedTumblingWindowPlan {
         input_relation_id: catalog.relation_schema.relation_id.clone(),
@@ -3360,6 +3435,8 @@ pub fn validate_supported_analytic_row_number_sql(
         order_column_id: row_number.order_column.column_id.clone(),
         order_descending: row_number.order_descending,
         output_row_number_column_id: row_number.output_row_number_column_id,
+        projection: row_number.projection,
+        output_columns: row_number.output_columns,
         predicate_expr,
         rank_limit,
     })
@@ -4364,10 +4441,19 @@ fn augment_execution_output_aliases(
         (
             VelorixLogicalViewExecutionV1::AnalyticRowNumber { plan: supported },
             VelorixLogicalViewPlanNodeV1::RowNumber { .. },
-        ) => aliases.extend([
-            supported.output_key_column_id.clone(),
-            supported.output_row_number_column_id.clone(),
-        ]),
+        ) => {
+            aliases.extend([
+                supported.output_key_column_id.clone(),
+                supported.output_row_number_column_id.clone(),
+            ]);
+            aliases.extend(
+                supported
+                    .projection
+                    .iter()
+                    .map(|column| column.output_column_id.clone())
+                    .filter(|name| name != &supported.output_key_column_id),
+            );
+        }
         _ => {}
     }
     for alias in aliases.into_iter().filter(|alias| !alias.is_empty()) {
@@ -4774,7 +4860,7 @@ fn single_key_sum_count_logical_plan_from_input(
 fn validate_supported_view_sql_with_input(
     sql: &str,
     input: &PlannerRelationInput,
-    _registration_name: Option<&str>,
+    registration_name: Option<&str>,
 ) -> Result<SupportedViewPlan, ViewPlanError> {
     if input.weight_column_id.is_some() {
         return unsupported("published view input must not carry a physical weight column");
@@ -4794,12 +4880,10 @@ fn validate_supported_view_sql_with_input(
         sqlparser::ast::SetExpr::Select(select) => select.as_ref(),
         _ => return unsupported("published view SQL requires a plain SELECT"),
     };
-    if select.distinct.is_some() {
-        return unsupported("published view aggregate DISTINCT is not supported in this slice");
-    }
-    if select.having.is_some() {
-        return unsupported("published view aggregate HAVING is not supported in this slice");
-    }
+    let relation_alias = validate_published_select_source(select, input, registration_name)?;
+    validate_published_select_clauses(select)?;
+    let group_output_name =
+        published_group_key_output_name(select, input, key_column_id, relation_alias.as_deref())?;
     let (group_exprs, modifiers) = match &select.group_by {
         GroupByExpr::All(modifiers) => (Vec::new(), modifiers),
         GroupByExpr::Expressions(exprs, modifiers) => (exprs.clone(), modifiers),
@@ -4811,8 +4895,10 @@ fn validate_supported_view_sql_with_input(
         return unsupported("published view SQL requires exactly one group key");
     }
     let group_expr = &group_exprs[0];
-    if let Some(column) = expression_catalog_column_against_relation(group_expr, input) {
-        if column.name != key_column_id {
+    if let Some(column) =
+        expression_catalog_column_against_relation(group_expr, input, relation_alias.as_deref())
+    {
+        if !identifier_eq(&column.name, key_column_id) {
             return unsupported("published view group key must be the single primary key column");
         }
     } else {
@@ -4821,7 +4907,7 @@ fn validate_supported_view_sql_with_input(
 
     let mut aggregate_outputs = Vec::new();
     let mut sum_value_column_id: Option<String> = None;
-    let mut seen = BTreeSet::new();
+    let mut seen = BTreeSet::from([group_output_name.to_ascii_lowercase()]);
     for item in select.projection.iter().skip(1) {
         let (expr, alias) = match item {
             SelectItem::UnnamedExpr(expr) => (expr, None),
@@ -4838,6 +4924,7 @@ fn validate_supported_view_sql_with_input(
         let FunctionArguments::List(arguments) = &function.args else {
             return unsupported("published view aggregate functions require an argument list");
         };
+        validate_published_aggregate_modifiers(function, arguments)?;
         let function_name = single_object_name_identifier(&function.name).ok_or_else(|| {
             ViewPlanError::UnsupportedShape {
                 reason: "published view aggregate function name is not recognized".to_string(),
@@ -4845,7 +4932,7 @@ fn validate_supported_view_sql_with_input(
         })?;
         let upper = function_name.to_ascii_uppercase();
         let alias = alias.unwrap_or(function_name.as_str());
-        if !seen.insert(alias.to_string()) {
+        if !seen.insert(alias.to_ascii_lowercase()) {
             return unsupported("published view aggregate output aliases must be unique");
         }
         match upper.as_str() {
@@ -4857,8 +4944,11 @@ fn validate_supported_view_sql_with_input(
                 else {
                     return unsupported("SUM argument must be a scalar expression");
                 };
-                let Some(column) = expression_catalog_column_against_relation(arg_expr, input)
-                else {
+                let Some(column) = expression_catalog_column_against_relation(
+                    arg_expr,
+                    input,
+                    relation_alias.as_deref(),
+                ) else {
                     return unsupported("SUM argument must reference a registered column");
                 };
                 if column.name == key_column_id {
@@ -4898,9 +4988,11 @@ fn validate_supported_view_sql_with_input(
                             }
                         }
                     }
-                    if let Some(column) =
-                        expression_catalog_column_against_relation(arg_expr, input)
-                    {
+                    if let Some(column) = expression_catalog_column_against_relation(
+                        arg_expr,
+                        input,
+                        relation_alias.as_deref(),
+                    ) {
                         aggregate_outputs.push(SupportedAggregateOutput {
                             function: LogicalPlanAggregateFunctionV1::Count,
                             output_column_id: alias.to_string(),
@@ -4930,12 +5022,12 @@ fn validate_supported_view_sql_with_input(
         group_key_column_id: key_column_id.to_string(),
         aggregate_output_identity: Some(SupportedAggregateOutputIdentity::GroupKey {
             group_keys: vec![SupportedGroupKey {
-                output_column_id: key_column_id.to_string(),
+                output_column_id: group_output_name.clone(),
                 input_column_id: Some(key_column_id.to_string()),
                 expression: None,
             }],
         }),
-        output_key_column_id: key_column_id.to_string(),
+        output_key_column_id: group_output_name,
         sum_value_column_id: sum_value_column_id.unwrap_or_else(|| key_column_id.to_string()),
         aggregate_outputs,
         predicate: None,
@@ -4951,20 +5043,144 @@ fn validate_supported_view_sql_with_input(
 ///
 /// Returns the matching `ColumnSchema` when the expression is an unqualified or
 /// alias-qualified identifier resolving to a column of the published relation.
+fn validate_published_select_clauses(select: &Select) -> Result<(), ViewPlanError> {
+    validate_plain_select_clauses_allow_having(select)?;
+    if select.selection.is_some() {
+        return unsupported("published view aggregates do not support WHERE");
+    }
+    if select.distinct.is_some() {
+        return unsupported("published view aggregates do not support DISTINCT");
+    }
+    if select.having.is_some() {
+        return unsupported("published view aggregates do not support HAVING");
+    }
+    Ok(())
+}
+
+fn validate_published_select_source(
+    select: &Select,
+    input: &PlannerRelationInput,
+    registration_name: Option<&str>,
+) -> Result<Option<String>, ViewPlanError> {
+    let [from] = select.from.as_slice() else {
+        return unsupported("published view aggregate requires exactly one input relation");
+    };
+    if !from.joins.is_empty() {
+        return unsupported("published view aggregate does not support joins");
+    }
+    let TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        version,
+        with_ordinality,
+        partitions,
+        json_path,
+        sample,
+        index_hints,
+    } = &from.relation
+    else {
+        return unsupported("published view aggregate FROM must name the registered relation");
+    };
+    if args.is_some()
+        || !with_hints.is_empty()
+        || version.is_some()
+        || *with_ordinality
+        || !partitions.is_empty()
+        || json_path.is_some()
+        || sample.is_some()
+        || !index_hints.is_empty()
+    {
+        return unsupported("published view aggregate requires a plain registered table input");
+    }
+    let Some(table_name) = single_object_name_identifier(name) else {
+        return unsupported("published view relation name must be an unqualified identifier");
+    };
+    let matched = [
+        Some(input.relation.relation_id.as_str()),
+        Some(input.relation.relation_name.as_str()),
+        registration_name,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|candidate| identifier_eq(candidate, &table_name));
+    if !matched {
+        return unsupported("FROM relation does not match the published view input");
+    }
+    if let Some(alias) = alias {
+        if !alias.columns.is_empty() {
+            return unsupported("published view relation column aliases are unsupported");
+        }
+        Ok(Some(alias.name.value.clone()))
+    } else {
+        Ok(Some(table_name))
+    }
+}
+
+fn validate_published_aggregate_modifiers(
+    function: &sqlparser::ast::Function,
+    arguments: &sqlparser::ast::FunctionArgumentList,
+) -> Result<(), ViewPlanError> {
+    if function.filter.is_some() {
+        return unsupported("published view aggregate FILTER is unsupported");
+    }
+    if arguments.duplicate_treatment.is_some() {
+        return unsupported("published view aggregate DISTINCT is unsupported");
+    }
+    if function.over.is_some()
+        || !function.within_group.is_empty()
+        || !matches!(function.parameters, FunctionArguments::None)
+        || function.null_treatment.is_some()
+        || function.uses_odbc_syntax
+        || !arguments.clauses.is_empty()
+    {
+        return unsupported("published view aggregate modifiers are unsupported");
+    }
+    Ok(())
+}
+
 fn expression_catalog_column_against_relation<'a>(
     expr: &'a Expr,
     input: &'a PlannerRelationInput,
+    relation_alias: Option<&str>,
 ) -> Option<&'a ColumnSchema> {
     let column_name = match expr {
         Expr::Identifier(ident) => ident.value.as_str(),
-        Expr::CompoundIdentifier(idents) if idents.len() == 2 => idents[1].value.as_str(),
+        Expr::CompoundIdentifier(idents) if idents.len() == 2 => {
+            if !relation_alias.is_some_and(|alias| identifier_eq(&idents[0].value, alias)) {
+                return None;
+            }
+            idents[1].value.as_str()
+        }
         _ => return None,
     };
     input
         .relation
         .columns
         .iter()
-        .find(|column| column.name == column_name)
+        .find(|column| identifier_eq(&column.name, column_name))
+}
+
+fn published_group_key_output_name(
+    select: &Select,
+    input: &PlannerRelationInput,
+    group_key_column_id: &str,
+    relation_alias: Option<&str>,
+) -> Result<String, ViewPlanError> {
+    let Some(item) = select.projection.first() else {
+        return unsupported("published view projection must begin with its group key");
+    };
+    let expr = match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+        _ => return unsupported("published view projection must begin with its group key"),
+    };
+    if !expression_catalog_column_against_relation(expr, input, relation_alias)
+        .is_some_and(|column| identifier_eq(&column.name, group_key_column_id))
+    {
+        return unsupported("published view first projection must reference its group key");
+    }
+    select_item_alias_or_default(item, group_key_column_id)
 }
 
 fn three_input_inner_join_count_logical_plan(
@@ -6608,16 +6824,50 @@ pub fn validate_supported_join_view_sql(
     validate_plain_select_clauses_allow_having(select)?;
 
     let JoinSqlBindings {
-        left_catalog,
-        right_catalog,
+        mut left_catalog,
+        mut right_catalog,
         join_kind,
-        left_alias,
-        right_alias,
-        left_source_selection,
-        right_source_selection,
+        mut left_alias,
+        mut right_alias,
+        mut left_source_selection,
+        mut right_source_selection,
         on_residual_selection,
-        join_key_pairs,
+        mut join_key_pairs,
     } = validate_two_input_join(select, left_catalog, right_catalog, &cte_sources)?;
+    if join_kind == SupportedJoinKind::Inner {
+        if let Some(&(left_key, right_key)) = join_key_pairs.first() {
+            if validate_join_projection(
+                select,
+                join_kind,
+                &right_alias,
+                right_catalog,
+                right_key,
+                &left_alias,
+                left_catalog,
+                left_key,
+            )
+            .is_err()
+                && validate_join_projection(
+                    select,
+                    join_kind,
+                    &left_alias,
+                    left_catalog,
+                    left_key,
+                    &right_alias,
+                    right_catalog,
+                    right_key,
+                )
+                .is_ok()
+            {
+                std::mem::swap(&mut left_catalog, &mut right_catalog);
+                std::mem::swap(&mut left_alias, &mut right_alias);
+                std::mem::swap(&mut left_source_selection, &mut right_source_selection);
+                for (left, right) in &mut join_key_pairs {
+                    std::mem::swap(left, right);
+                }
+            }
+        }
+    }
     let join_key_domain = validate_join_key_pairs_for_incremental_state(
         left_catalog,
         right_catalog,
@@ -6666,6 +6916,47 @@ pub fn validate_supported_join_view_sql(
         left_catalog,
         left_key,
     )?;
+    if projection.group_key_relation_id == right_catalog.relation_schema.relation_id
+        && projection.group_key_column_id != right_key.column_id
+        && projection.sum_value_column.nullable
+    {
+        return unsupported("JOIN grouping by an input value requires a non-null aggregate input");
+    }
+    if projection.group_key_relation_id == right_catalog.relation_schema.relation_id
+        && !join_key_pairs
+            .iter()
+            .any(|(_, right)| right.column_id == projection.group_key_column_id)
+    {
+        for output in &projection.aggregate_outputs {
+            if output.function != LogicalPlanAggregateFunctionV1::Sum {
+                continue;
+            }
+            let catalog =
+                if output.input_relation_side == Some(SupportedAggregateInputRelationSide::Right) {
+                    right_catalog
+                } else {
+                    left_catalog
+                };
+            let column = catalog
+                .relation_schema
+                .columns
+                .iter()
+                .find(|column| Some(&column.column_id) == output.input_column_id.as_ref())
+                .ok_or_else(|| ViewPlanError::UnsupportedShape {
+                    reason: "JOIN SUM input column is missing".into(),
+                })?;
+            if !matches!(
+                column.physical_arrow_type,
+                ArrowPhysicalTypeV1::Int64
+                    | ArrowPhysicalTypeV1::Float64
+                    | ArrowPhysicalTypeV1::Decimal128 { .. }
+            ) {
+                return unsupported(
+                    "JOIN grouping by a non-key value supports only Int64, Float64 or Decimal128 SUM",
+                );
+            }
+        }
+    }
     let selection_context = JoinSelectionContext {
         select,
         left_alias: &left_alias,
@@ -6677,6 +6968,16 @@ pub fn validate_supported_join_view_sql(
     };
     let on_residual_predicate =
         validate_join_on_residual_selection(on_residual_selection.as_ref(), &selection_context)?;
+    let where_predicate = if join_kind == SupportedJoinKind::Inner
+        && select
+            .selection
+            .as_ref()
+            .is_some_and(is_true_boolean_literal)
+    {
+        None
+    } else {
+        validate_join_selection(&selection_context)?
+    };
     let predicate_expr = combine_join_predicate_exprs(
         combine_join_predicate_exprs(
             validate_join_cte_selection(&cte_sources, &selection_context)?,
@@ -6686,10 +6987,7 @@ pub fn validate_supported_join_view_sql(
                     right_source_selection.as_ref(),
                     &selection_context,
                 )?,
-                combine_join_predicate_exprs(
-                    on_residual_predicate.clone(),
-                    validate_join_selection(&selection_context)?,
-                ),
+                combine_join_predicate_exprs(on_residual_predicate.clone(), where_predicate),
             ),
         ),
         projection.shared_aggregate_filter_expr.clone(),
@@ -6708,6 +7006,12 @@ pub fn validate_supported_join_view_sql(
         .iter()
         .cloned()
         .collect::<BTreeSet<_>>();
+    if projection.group_key_relation_id == right_catalog.relation_schema.relation_id
+        && projection.group_key_column_id != right_key.column_id
+        && seen_right_values.insert(projection.group_key_column_id.clone())
+    {
+        right_value_column_ids.push(projection.group_key_column_id.clone());
+    }
     for aggregate in &projection.aggregate_outputs {
         if aggregate.input_relation_side == Some(SupportedAggregateInputRelationSide::Right) {
             let Some(column_id) = &aggregate.input_column_id else {
@@ -7582,7 +7886,7 @@ fn validate_event_time_window_from_relation_with_cte<'a>(
     if !matched_catalog_relation && !matched_identity_cte {
         return unsupported("tumble relation does not match the view input relation catalog");
     }
-    let event_time_name = table_function_identifier_arg(event_time_arg)?;
+    let event_time_name = table_function_event_time_arg(event_time_arg)?;
     let Some(event_time_column) = catalog
         .relation_schema
         .columns
@@ -7645,6 +7949,28 @@ fn table_function_identifier_arg(arg: &FunctionArg) -> Result<String, ViewPlanEr
         return unsupported("tumble relation and event-time arguments must be identifiers");
     };
     Ok(identifier.value.clone())
+}
+
+fn table_function_event_time_arg(arg: &FunctionArg) -> Result<String, ViewPlanError> {
+    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(function))) = arg {
+        if function_name_eq(&function.name, "descriptor")
+            && matches!(function.parameters, FunctionArguments::None)
+            && function.filter.is_none()
+            && function.over.is_none()
+            && function.within_group.is_empty()
+        {
+            let FunctionArguments::List(arguments) = &function.args else {
+                return unsupported("DESCRIPTOR requires exactly one event-time column");
+            };
+            if arguments.duplicate_treatment.is_none() && arguments.clauses.is_empty() {
+                if let [argument] = arguments.args.as_slice() {
+                    return table_function_identifier_arg(argument);
+                }
+            }
+            return unsupported("DESCRIPTOR requires exactly one event-time column");
+        }
+    }
+    table_function_identifier_arg(arg)
 }
 
 fn table_function_interval_ns_arg(arg: &FunctionArg) -> Result<i64, ViewPlanError> {
@@ -8295,6 +8621,23 @@ fn join_projection_key<'a>(
         Ok((left_catalog, left_key, false))
     } else if select_item_references_qualified_column(item, right_alias, right_key) {
         Ok((right_catalog, right_key, false))
+    } else if join_kind == SupportedJoinKind::Inner {
+        let expression = match item {
+            SelectItem::UnnamedExpr(expression)
+            | SelectItem::ExprWithAlias {
+                expr: expression, ..
+            } => expression,
+            _ => return unsupported("JOIN group key must be a column"),
+        };
+        let reference = qualified_column_ref(expression)?;
+        if !identifier_eq(&reference.qualifier, right_alias) {
+            return unsupported("JOIN group key must reference the retained right input");
+        }
+        let column = qualified_ref_catalog_column(&reference, right_catalog)?;
+        if column.nullable || column.column_id == right_catalog.relation_schema.weight_column_id {
+            return unsupported("JOIN group key must be non-null and not a weight column");
+        }
+        Ok((right_catalog, column, false))
     } else {
         unsupported("first projection must be one of the joined primary key columns")
     }
@@ -8461,7 +8804,15 @@ fn validate_join_projection<'a>(
             )
         }) =>
         {
-            count_only_runtime_value_column(left_catalog, &aggregate_outputs)?
+            if aggregate_outputs.iter().all(|output| {
+                output.function == LogicalPlanAggregateFunctionV1::Count
+                    && output.input_relation_side != Some(SupportedAggregateInputRelationSide::Left)
+            }) {
+                count_only_runtime_value_column(left_catalog, &aggregate_outputs)
+                    .unwrap_or(left_key)
+            } else {
+                count_only_runtime_value_column(left_catalog, &aggregate_outputs)?
+            }
         }
         None => return unsupported("JOIN aggregate projection requires one left value aggregate"),
     };
@@ -9510,6 +9861,7 @@ fn join_scalar_int64_predicate_expr_column_ids(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_selection_with_cte_source(
     select: &Select,
     cte_source: Option<&CteSource>,
@@ -9518,22 +9870,38 @@ fn validate_selection_with_cte_source(
     key_column: &RelationColumnV1,
     value_column: &RelationColumnV1,
     relation_alias: Option<&str>,
+    allow_unretained_source_columns: bool,
 ) -> Result<Option<RowPredicateExpr>, ViewPlanError> {
     let cte_predicate = match cte_source.and_then(|source| source.selection.as_ref()) {
-        Some(selection) => {
-            validate_row_predicate_expr(selection, catalog, key_column, value_column, None, true)
-                .map(Some)?
-        }
+        Some(selection) if is_true_boolean_literal(selection) => None,
+        Some(selection) => validate_row_predicate_expr(
+            selection,
+            catalog,
+            key_column,
+            value_column,
+            None,
+            true,
+            allow_unretained_source_columns,
+        )
+        .map(Some)?,
         None => None,
     };
     let derived_predicate = match derived_source_selection {
-        Some(selection) => {
-            validate_row_predicate_expr(selection, catalog, key_column, value_column, None, true)
-                .map(Some)?
-        }
+        Some(selection) if is_true_boolean_literal(selection) => None,
+        Some(selection) => validate_row_predicate_expr(
+            selection,
+            catalog,
+            key_column,
+            value_column,
+            None,
+            true,
+            allow_unretained_source_columns,
+        )
+        .map(Some)?,
         None => None,
     };
     let select_predicate = match &select.selection {
+        Some(selection) if is_true_boolean_literal(selection) => None,
         Some(selection) => validate_row_predicate_expr(
             selection,
             catalog,
@@ -9541,6 +9909,7 @@ fn validate_selection_with_cte_source(
             value_column,
             relation_alias,
             true,
+            allow_unretained_source_columns,
         )
         .map(Some)?,
         None => None,
@@ -9764,6 +10133,7 @@ fn validate_row_predicate_expr(
     value_column: &RelationColumnV1,
     relation_alias: Option<&str>,
     allow_scalar_int64_comparison: bool,
+    allow_unretained_source_columns: bool,
 ) -> Result<RowPredicateExpr, ViewPlanError> {
     if let Expr::Nested(inner) = selection {
         return validate_row_predicate_expr(
@@ -9773,6 +10143,7 @@ fn validate_row_predicate_expr(
             value_column,
             relation_alias,
             allow_scalar_int64_comparison,
+            allow_unretained_source_columns,
         );
     }
     if let Expr::UnaryOp {
@@ -9787,6 +10158,7 @@ fn validate_row_predicate_expr(
             value_column,
             relation_alias,
             allow_scalar_int64_comparison,
+            allow_unretained_source_columns,
         )?));
     }
     if let Expr::Between {
@@ -9799,7 +10171,9 @@ fn validate_row_predicate_expr(
         let Some(column) = expression_catalog_column(expr, catalog, relation_alias) else {
             return unsupported("WHERE column must reference a registered relation column");
         };
-        if !predicate_column_is_runtime_visible(column, key_column, value_column) {
+        if !allow_unretained_source_columns
+            && !predicate_column_is_runtime_visible(column, key_column, value_column)
+        {
             return unsupported(
                 "WHERE column must be the primary key or value column for this materialized runtime",
             );
@@ -9815,7 +10189,9 @@ fn validate_row_predicate_expr(
         let Some(column) = expression_catalog_column(expr, catalog, relation_alias) else {
             return unsupported("WHERE column must reference a registered relation column");
         };
-        if !predicate_column_is_runtime_visible(column, key_column, value_column) {
+        if !allow_unretained_source_columns
+            && !predicate_column_is_runtime_visible(column, key_column, value_column)
+        {
             return unsupported(
                 "WHERE column must be the primary key or value column for this materialized runtime",
             );
@@ -9841,7 +10217,9 @@ fn validate_row_predicate_expr(
         let Some(column) = expression_catalog_column(expr, catalog, relation_alias) else {
             return unsupported("WHERE column must reference a registered relation column");
         };
-        if !predicate_column_is_runtime_visible(column, key_column, value_column) {
+        if !allow_unretained_source_columns
+            && !predicate_column_is_runtime_visible(column, key_column, value_column)
+        {
             return unsupported(
                 "WHERE column must be the primary key or value column for this materialized runtime",
             );
@@ -9855,7 +10233,9 @@ fn validate_row_predicate_expr(
         let Some(column) = expression_catalog_column(expr, catalog, relation_alias) else {
             return unsupported("WHERE column must reference a registered relation column");
         };
-        if !predicate_column_is_runtime_visible(column, key_column, value_column) {
+        if !allow_unretained_source_columns
+            && !predicate_column_is_runtime_visible(column, key_column, value_column)
+        {
             return unsupported(
                 "WHERE column must be the primary key or value column for this materialized runtime",
             );
@@ -9866,7 +10246,9 @@ fn validate_row_predicate_expr(
         let Some(column) = expression_catalog_column(expr, catalog, relation_alias) else {
             return unsupported("WHERE column must reference a registered relation column");
         };
-        if !predicate_column_is_runtime_visible(column, key_column, value_column) {
+        if !allow_unretained_source_columns
+            && !predicate_column_is_runtime_visible(column, key_column, value_column)
+        {
             return unsupported(
                 "WHERE column must be the primary key or value column for this materialized runtime",
             );
@@ -9882,7 +10264,9 @@ fn validate_row_predicate_expr(
             "WHERE column must reference a registered relation column",
             "WHERE IS DISTINCT FROM must compare a catalog column to a literal",
         )?;
-        if !predicate_column_is_runtime_visible(column, key_column, value_column) {
+        if !allow_unretained_source_columns
+            && !predicate_column_is_runtime_visible(column, key_column, value_column)
+        {
             return unsupported(
                 "WHERE column must be the primary key or value column for this materialized runtime",
             );
@@ -9907,6 +10291,7 @@ fn validate_row_predicate_expr(
                 value_column,
                 relation_alias,
                 allow_scalar_int64_comparison,
+                allow_unretained_source_columns,
             )?),
             right: Box::new(validate_row_predicate_expr(
                 right,
@@ -9915,6 +10300,7 @@ fn validate_row_predicate_expr(
                 value_column,
                 relation_alias,
                 allow_scalar_int64_comparison,
+                allow_unretained_source_columns,
             )?),
         });
     }
@@ -9927,6 +10313,7 @@ fn validate_row_predicate_expr(
                 value_column,
                 relation_alias,
                 allow_scalar_int64_comparison,
+                allow_unretained_source_columns,
             )?),
             right: Box::new(validate_row_predicate_expr(
                 right,
@@ -9935,6 +10322,7 @@ fn validate_row_predicate_expr(
                 value_column,
                 relation_alias,
                 allow_scalar_int64_comparison,
+                allow_unretained_source_columns,
             )?),
         });
     }
@@ -9953,7 +10341,9 @@ fn validate_row_predicate_expr(
             return unsupported("WHERE comparison operator is not supported");
         };
         let literal = predicate_literal(literal_expr)?;
-        if !predicate_column_is_runtime_visible(column, key_column, value_column) {
+        if !allow_unretained_source_columns
+            && !predicate_column_is_runtime_visible(column, key_column, value_column)
+        {
             return unsupported(
                 "WHERE column must be the primary key or value column for this materialized runtime",
             );
@@ -9976,8 +10366,15 @@ fn validate_row_predicate_expr(
         catalog,
         relation_alias,
         None,
-        |column| predicate_column_is_runtime_visible(column, key_column, value_column),
+        |column| {
+            allow_unretained_source_columns
+                || predicate_column_is_runtime_visible(column, key_column, value_column)
+        },
     )
+}
+
+fn is_true_boolean_literal(expression: &Expr) -> bool {
+    matches!(expression, Expr::Value(value) if value.value == SqlValue::Boolean(true))
 }
 
 fn validate_filter_project_selection(
@@ -9991,6 +10388,12 @@ fn validate_filter_project_selection(
     let Some(selection) = &select.selection else {
         return Ok(None);
     };
+    if matches!(
+        selection,
+        Expr::Value(value) if value.value == SqlValue::Boolean(true)
+    ) {
+        return Ok(None);
+    }
     validate_filter_project_predicate_expr(
         selection,
         catalog,
@@ -11029,6 +11432,7 @@ fn having_output_column_id(
                 context.key_column,
                 context.value_column,
                 context.relation_alias,
+                false,
                 false,
             )
         })
@@ -12130,8 +12534,14 @@ fn validate_projection<'a>(
 
     for item in aggregates {
         let aggregate =
-            select_item_aggregate(item, catalog, relation_alias, true, source_projection)?;
-        if !output_ids.insert(aggregate.output.output_column_id.clone()) {
+            match select_item_aggregate(item, catalog, relation_alias, true, source_projection) {
+                Ok(aggregate) => aggregate,
+                Err(error) if group_keys.is_empty() && source_projection.is_none() => {
+                    nullable_global_sum_addition(item, catalog, relation_alias).ok_or(error)?
+                }
+                Err(error) => return Err(error),
+            };
+        if !output_ids.insert(aggregate.output.output_column_id.to_ascii_lowercase()) {
             return unsupported("aggregate output column ids must be unique");
         }
         if let Some(filter_expr) = aggregate.filter_expr {
@@ -12241,6 +12651,7 @@ fn validate_projection<'a>(
                 value_column,
                 relation_alias,
                 false,
+                false,
             )
         })
         .transpose()?;
@@ -12304,6 +12715,7 @@ fn validate_projection<'a>(
                         key_column,
                         value_column,
                         relation_alias,
+                        false,
                         false,
                     )?,
                 ))
@@ -12741,6 +13153,7 @@ fn order_by_single_aggregate_function_output_column_id(
                 key_column,
                 value_column,
                 relation_alias,
+                false,
                 false,
             )
         })
@@ -13385,8 +13798,10 @@ fn validate_tumbling_projection<'a>(
     event_time_column: &RelationColumnV1,
     relation_alias: Option<&str>,
 ) -> Result<ValidatedAggregateProjection<'a>, ViewPlanError> {
-    let [key, window_start, window_end, aggregates @ ..] = select.projection.as_slice() else {
-        return unsupported("expected projection: key, window_start, window_end, aggregate...");
+    let [key, window_start, projection_tail @ ..] = select.projection.as_slice() else {
+        return unsupported(
+            "expected projection: key, window_start, optional window_end, aggregate...",
+        );
     };
     if !select_item_references_column(key, key_column, relation_alias) {
         return unsupported("first tumbling projection must be the grouping column");
@@ -13397,23 +13812,44 @@ fn validate_tumbling_projection<'a>(
     else {
         return unsupported("tumbling projection must include window_start");
     };
-    let Some(window_end_output_column_id) =
-        select_item_identifier_alias_or_default(window_end, "window_end")
-    else {
-        return unsupported("tumbling projection must include window_end");
+    let (window_end_output_column_id, aggregates) = match projection_tail.split_first() {
+        Some((window_end, aggregates)) => {
+            match select_item_identifier_alias_or_default(window_end, "window_end") {
+                Some(output_column_id) => (output_column_id, aggregates),
+                None => (String::new(), projection_tail),
+            }
+        }
+        None => (String::new(), projection_tail),
     };
     if aggregates.is_empty() {
         return unsupported("expected at least one tumbling aggregate projection");
     }
 
-    let mut output_ids = BTreeSet::new();
+    let mut output_ids = [
+        output_key_column_id.to_ascii_lowercase(),
+        window_start_output_column_id.to_ascii_lowercase(),
+    ]
+    .into_iter()
+    .chain(
+        (!window_end_output_column_id.is_empty())
+            .then(|| window_end_output_column_id.to_ascii_lowercase()),
+    )
+    .collect::<BTreeSet<_>>();
+    let fixed_output_count = if window_end_output_column_id.is_empty() {
+        2
+    } else {
+        3
+    };
+    if output_ids.len() != fixed_output_count {
+        return unsupported("tumbling output column ids must be unique");
+    }
     let mut value_column: Option<&RelationColumnV1> = None;
     let mut aggregate_outputs = Vec::with_capacity(aggregates.len());
     let mut aggregate_filter_exprs = Vec::new();
 
     for item in aggregates {
         let aggregate = select_item_aggregate(item, catalog, relation_alias, true, None)?;
-        if !output_ids.insert(aggregate.output.output_column_id.clone()) {
+        if !output_ids.insert(aggregate.output.output_column_id.to_ascii_lowercase()) {
             return unsupported("aggregate output column ids must be unique");
         }
         if let Some(filter_expr) = aggregate.filter_expr {
@@ -13567,6 +14003,91 @@ struct ValidatedProjectionColumn {
     expression: Option<SupportedProjectionExpr>,
 }
 
+fn nullable_global_sum_addition<'a>(
+    item: &SelectItem,
+    catalog: &'a VelorixRelationCatalogV1,
+    relation_alias: Option<&str>,
+) -> Option<ParsedAggregateProjection<'a>> {
+    let SelectItem::ExprWithAlias {
+        expr: Expr::Function(function),
+        alias,
+    } = item
+    else {
+        return None;
+    };
+    if !function_name_eq(&function.name, "sum")
+        || function.filter.is_some()
+        || function.over.is_some()
+        || !function.within_group.is_empty()
+        || !matches!(function.parameters, FunctionArguments::None)
+        || function.null_treatment.is_some()
+        || function.uses_odbc_syntax
+    {
+        return None;
+    }
+    let FunctionArguments::List(arguments) = &function.args else {
+        return None;
+    };
+    if arguments.duplicate_treatment.is_some() || !arguments.clauses.is_empty() {
+        return None;
+    }
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Plus,
+        right,
+    }))] = arguments.args.as_slice()
+    else {
+        return None;
+    };
+    let bind = |column: &Expr, literal: &Expr| {
+        let column = expression_catalog_column(column, catalog, relation_alias)?;
+        if column.column_id == catalog.relation_schema.weight_column_id
+            || !matches!(column.physical_arrow_type, ArrowPhysicalTypeV1::Int64)
+        {
+            return None;
+        }
+        let Expr::Value(value) = literal else {
+            return None;
+        };
+        let literal = supported_projection_literal(&value.value, false).ok()?;
+        Some((column, literal))
+    };
+    let (column, left_expr, right_expr) = if let Some((column, literal)) = bind(left, right) {
+        (
+            column,
+            SupportedProjectionExpr::Column {
+                column_id: column.column_id.clone(),
+            },
+            literal,
+        )
+    } else {
+        let (column, literal) = bind(right, left)?;
+        (
+            column,
+            literal,
+            SupportedProjectionExpr::Column {
+                column_id: column.column_id.clone(),
+            },
+        )
+    };
+    Some(ParsedAggregateProjection {
+        output: SupportedAggregateOutput {
+            function: LogicalPlanAggregateFunctionV1::Sum,
+            input_column_id: Some(column.column_id.clone()),
+            input_relation_side: None,
+            input_expression: Some(SupportedProjectionExpr::BinaryInt64 {
+                op: SupportedProjectionBinaryOp::Add,
+                left: Box::new(left_expr),
+                right: Box::new(right_expr),
+            }),
+            output_column_id: alias.value.clone(),
+        },
+        input_column: Some(column),
+        count_input_column: None,
+        filter_expr: None,
+    })
+}
+
 struct ParsedAggregateProjection<'a> {
     output: SupportedAggregateOutput,
     input_column: Option<&'a RelationColumnV1>,
@@ -13662,6 +14183,8 @@ struct ValidatedRowNumberProjection<'a> {
     order_descending: bool,
     output_row_number_column_id: String,
     implicit_primary_key_tie_breaker: bool,
+    projection: Vec<SupportedProjectionColumn>,
+    output_columns: Vec<String>,
 }
 
 fn validate_row_number_projection<'a>(
@@ -13670,13 +14193,64 @@ fn validate_row_number_projection<'a>(
     key_column: &RelationColumnV1,
     relation_alias: Option<&str>,
 ) -> Result<ValidatedRowNumberProjection<'a>, ViewPlanError> {
-    let [key, row_number] = select.projection.as_slice() else {
-        return unsupported("expected projection: key, row_number() OVER (...)");
-    };
-    if !select_item_references_column(key, key_column, relation_alias) {
-        return unsupported("first ROW_NUMBER projection must be the primary key column");
+    let mut projection = Vec::new();
+    let mut output_columns = Vec::new();
+    let mut key_output = None;
+    let mut row_number = None;
+    for item in &select.projection {
+        if matches!(item, SelectItem::ExprWithAlias { expr: Expr::Function(function), .. } if analytic_window_function(&function.name).is_ok())
+        {
+            if row_number.replace(item).is_some() {
+                return unsupported("only one analytic ranking function is supported");
+            }
+            if let SelectItem::ExprWithAlias { alias, .. } = item {
+                output_columns.push(alias.value.clone());
+            }
+            continue;
+        }
+        let expr = match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+            _ => return unsupported("ROW_NUMBER projections must reference input columns"),
+        };
+        let Some(column) = expression_catalog_column(expr, catalog, relation_alias) else {
+            return unsupported("ROW_NUMBER projections must reference input columns");
+        };
+        if column.column_id == catalog.relation_schema.weight_column_id {
+            return unsupported("ROW_NUMBER cannot project the weight column");
+        }
+        if matches!(
+            column.physical_arrow_type,
+            ArrowPhysicalTypeV1::List { .. }
+                | ArrowPhysicalTypeV1::Struct { .. }
+                | ArrowPhysicalTypeV1::Map { .. }
+        ) {
+            return unsupported("ROW_NUMBER does not support nested projected columns");
+        }
+        let output = select_item_alias_or_default(item, column.name.as_str())?;
+        if column.column_id == key_column.column_id && key_output.replace(output.clone()).is_some()
+        {
+            return unsupported("ROW_NUMBER requires exactly one projected primary key");
+        }
+        output_columns.push(output.clone());
+        projection.push(SupportedProjectionColumn {
+            input_column_id: column.column_id.clone(),
+            output_column_id: output,
+            expression: None,
+        });
     }
-    let output_key_column_id = select_item_alias_or_default(key, key_column.name.as_str())?;
+    let Some(output_key_column_id) = key_output else {
+        return unsupported("ROW_NUMBER requires a projected primary key");
+    };
+    let Some(row_number) = row_number else {
+        return unsupported("ROW_NUMBER projection requires an aliased ranking function");
+    };
+    let mut names = BTreeSet::new();
+    if output_columns
+        .iter()
+        .any(|name| !names.insert(name.to_ascii_lowercase()))
+    {
+        return unsupported("ROW_NUMBER output columns must be unique");
+    }
     let SelectItem::ExprWithAlias { expr, alias } = row_number else {
         return unsupported("ROW_NUMBER projection requires an alias");
     };
@@ -13759,6 +14333,8 @@ fn validate_row_number_projection<'a>(
         order_descending: supported_order_ascending(order)? == Some(false),
         output_row_number_column_id: alias.value.clone(),
         implicit_primary_key_tie_breaker,
+        projection,
+        output_columns,
     })
 }
 
@@ -14963,6 +15539,19 @@ fn validate_tumbling_group_by(
         return unsupported("GROUP BY modifiers are not supported");
     }
     match expressions.as_slice() {
+        [group_key, window_start]
+            if (expression_is_first_select_projection_ordinal(group_key)
+                || expression_references_group_key(
+                    group_key,
+                    catalog,
+                    key_column,
+                    relation_alias,
+                    output_key_column_id,
+                ))
+                && expression_references_identifier(window_start, "window_start") =>
+        {
+            Ok(None)
+        }
         [group_key, window_start, window_end]
             if (expression_is_first_select_projection_ordinal(group_key)
                 || expression_references_group_key(
@@ -16189,15 +16778,11 @@ fn validate_join_key_pairs_for_incremental_state(
                 "JOIN equality columns must cover every primary key column of both inputs exactly once; non-primary joins currently require exactly one equality",
             );
         };
-        if join_kind != SupportedJoinKind::Inner {
-            return unsupported("non-primary equality is currently supported only for INNER JOIN");
-        }
-        if left_primary_keys.contains(left.column_id.as_str())
-            || right_primary_keys.contains(right.column_id.as_str())
-        {
-            return unsupported(
-                "partial primary-key equality is not supported; use one non-primary equality or both complete primary keys",
-            );
+        if !matches!(
+            join_kind,
+            SupportedJoinKind::Inner | SupportedJoinKind::Left
+        ) {
+            return unsupported("non-primary equality is supported only for INNER or LEFT JOIN");
         }
         if left.column_id == left_catalog.relation_schema.weight_column_id
             || right.column_id == right_catalog.relation_schema.weight_column_id
@@ -17234,12 +17819,18 @@ fn typed_expr_node_from_expr_in_context(
                     )?));
                 }
             }
-            let function = if *op == BinaryOperator::Minus
+            let function = if *op == BinaryOperator::Plus
+                && left_node.result_type == RuntimeScalarTypeV1::Int64
+                && right_node.result_type == RuntimeScalarTypeV1::Int64
+            {
+                BuiltinScalarFunctionV1::AddInt64
+            } else if *op == BinaryOperator::Minus
                 && left_node.result_type == right_node.result_type
                 && matches!(
                     left_node.result_type,
                     RuntimeScalarTypeV1::TimestampNanosecond | RuntimeScalarTypeV1::Int64
-                ) {
+                )
+            {
                 BuiltinScalarFunctionV1::SubtractInt64
             } else if left_node.result_type == RuntimeScalarTypeV1::TimestampNanosecond
                 && right_node.result_type == RuntimeScalarTypeV1::Int64
@@ -17721,7 +18312,9 @@ fn typed_call_result_type(
         | BuiltinScalarFunctionV1::OrBoolean
         | BuiltinScalarFunctionV1::IsNullScalar
         | BuiltinScalarFunctionV1::NotBoolean => Ok(RuntimeScalarTypeV1::Boolean),
-        BuiltinScalarFunctionV1::SubtractInt64 => Ok(RuntimeScalarTypeV1::Int64),
+        BuiltinScalarFunctionV1::SubtractInt64 | BuiltinScalarFunctionV1::AddInt64 => {
+            Ok(RuntimeScalarTypeV1::Int64)
+        }
         BuiltinScalarFunctionV1::FormatTime => Ok(RuntimeScalarTypeV1::Utf8),
         BuiltinScalarFunctionV1::TimeBucketNanoseconds => {
             Ok(RuntimeScalarTypeV1::TimestampNanosecond)
@@ -20355,6 +20948,8 @@ fn ordered_window_logical_plan(
             order_column_id: supported.order_column_id.clone(),
             order_descending: supported.order_descending,
             output_row_number_column_id: supported.outputs[0].output_column_id.clone(),
+            projection: Vec::new(),
+            output_columns: Vec::new(),
             predicate_expr: None,
             rank_limit: None,
         },
