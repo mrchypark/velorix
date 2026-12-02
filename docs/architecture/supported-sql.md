@@ -46,8 +46,9 @@ The reproducible corpus inventory, feature scope, evidence boundaries, and
 completion gates are maintained in
 [`sql-coverage-plan.md`](sql-coverage-plan.md).
 
-The pull-request/manual workflow `.github/workflows/sql-corpus-inventory.yml`
-reruns the bounded official inventory and retains its raw JSONL as the
+The CI workflow calls `.github/workflows/sql-corpus-inventory.yml` for pull
+requests, main pushes, and manual CI runs. The inventory workflow can also run
+manually; it retains its raw JSONL as the
 `sql-corpus-inventory-<run-id>-<attempt>` artifact, including on failure. The
 ignored local report paths above are evidence from the named local snapshot;
 the CI artifact is the reviewable report for each workflow run. Inventory
