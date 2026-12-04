@@ -1718,6 +1718,300 @@ mod runner {
             usable: bool,
         }
 
+        #[derive(Clone)]
+        struct ActiveView {
+            statement_index: usize,
+            definition: datafusion::sql::sqlparser::ast::CreateView,
+        }
+
+        fn simple_relation_name(
+            name: &datafusion::sql::sqlparser::ast::ObjectName,
+        ) -> Option<String> {
+            (name.0.len() == 1)
+                .then(|| {
+                    name.0[0]
+                        .as_ident()
+                        .filter(|ident| {
+                            ident.quote_style.is_none()
+                                && !ident.value.is_empty()
+                                && ident
+                                    .value
+                                    .bytes()
+                                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                        })
+                        .map(|ident| ident.value.to_ascii_lowercase())
+                })
+                .flatten()
+        }
+
+        fn view_setup_supported(view: &datafusion::sql::sqlparser::ast::CreateView) -> bool {
+            use datafusion::sql::sqlparser::ast::CreateTableOptions;
+            !view.or_alter
+                && !view.materialized
+                && !view.secure
+                && !view.temporary
+                && !view.if_not_exists
+                && !view.with_no_schema_binding
+                && !view.copy_grants
+                && view.to.is_none()
+                && view.params.is_none()
+                && view.cluster_by.is_empty()
+                && view.comment.is_none()
+                && matches!(view.options, CreateTableOptions::None)
+                && view
+                    .columns
+                    .iter()
+                    .all(|column| column.data_type.is_none() && column.options.is_none())
+                && simple_relation_name(&view.name).is_some()
+                && safe_query(&view.query.to_string())
+        }
+
+        fn active_view_definitions(history: &[EarlierStatement]) -> BTreeMap<String, ActiveView> {
+            use datafusion::sql::sqlparser::ast::{ObjectType, Statement};
+            let mut views = BTreeMap::new();
+            for (statement_index, item) in history.iter().enumerate() {
+                if !item.usable {
+                    continue;
+                }
+                let Ok(statement) = parse_one(&item.sql) else {
+                    continue;
+                };
+                let succeeded = matches!(item.expected, StatementExpect::Ok);
+                match statement {
+                    Statement::CreateView(view) => {
+                        if succeeded {
+                            if let Some(name) = simple_relation_name(&view.name) {
+                                views.insert(
+                                    name,
+                                    ActiveView {
+                                        statement_index,
+                                        definition: view,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Statement::Drop {
+                        object_type: ObjectType::View,
+                        names,
+                        ..
+                    } if succeeded => {
+                        for name in names {
+                            if let Some(name) = simple_relation_name(&name) {
+                                views.remove(&name);
+                            }
+                        }
+                    }
+                    Statement::CreateTable(table) if succeeded => {
+                        if let Some(name) = simple_relation_name(&table.name) {
+                            views.remove(&name);
+                        }
+                    }
+                    Statement::Query(_) if succeeded => {
+                        if let Ok(Some((name, _))) = select_into_source(&item.sql) {
+                            views.remove(&name.to_ascii_lowercase());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            views
+        }
+
+        struct ExpandActiveViews<'a> {
+            views: &'a BTreeMap<String, ActiveView>,
+            used: BTreeSet<String>,
+            active: Vec<String>,
+            cte_scope: Vec<BTreeSet<String>>,
+        }
+
+        fn apply_view_column_aliases(
+            query: &mut datafusion::sql::sqlparser::ast::Query,
+            columns: &[datafusion::sql::sqlparser::ast::ViewColumnDef],
+        ) -> Result<(), String> {
+            use datafusion::sql::sqlparser::ast::{SelectItem, SetExpr};
+            if columns.is_empty() {
+                return Ok(());
+            }
+            let SetExpr::Select(select) = query.body.as_mut() else {
+                return Err(format!(
+                    "required_view_columns_require_select_projection: {query}"
+                ));
+            };
+            if select.projection.len() != columns.len() {
+                return Err(format!("required_view_column_count_mismatch: {query}"));
+            }
+            for (item, column) in select.projection.iter_mut().zip(columns) {
+                match item {
+                    SelectItem::UnnamedExpr(expr) => {
+                        *item = SelectItem::ExprWithAlias {
+                            expr: std::mem::replace(
+                                expr,
+                                datafusion::sql::sqlparser::ast::Expr::Value(
+                                    datafusion::sql::sqlparser::ast::Value::Null.into(),
+                                ),
+                            ),
+                            alias: column.name.clone(),
+                        };
+                    }
+                    SelectItem::ExprWithAlias { alias, .. } => {
+                        *alias = column.name.clone();
+                    }
+                    SelectItem::ExprWithAliases { .. }
+                    | SelectItem::QualifiedWildcard(_, _)
+                    | SelectItem::Wildcard(_) => {
+                        return Err(format!(
+                            "required_view_columns_require_explicit_projection: {query}"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        impl datafusion::sql::sqlparser::ast::VisitorMut for ExpandActiveViews<'_> {
+            type Break = String;
+
+            fn pre_visit_query(
+                &mut self,
+                query: &mut datafusion::sql::sqlparser::ast::Query,
+            ) -> std::ops::ControlFlow<Self::Break> {
+                self.cte_scope.push(
+                    query
+                        .with
+                        .as_ref()
+                        .into_iter()
+                        .flat_map(|with| &with.cte_tables)
+                        .map(|cte| cte.alias.name.value.to_ascii_lowercase())
+                        .collect(),
+                );
+                std::ops::ControlFlow::Continue(())
+            }
+
+            fn post_visit_query(
+                &mut self,
+                _query: &mut datafusion::sql::sqlparser::ast::Query,
+            ) -> std::ops::ControlFlow<Self::Break> {
+                self.cte_scope.pop();
+                std::ops::ControlFlow::Continue(())
+            }
+
+            fn pre_visit_table_factor(
+                &mut self,
+                factor: &mut datafusion::sql::sqlparser::ast::TableFactor,
+            ) -> std::ops::ControlFlow<Self::Break> {
+                use datafusion::sql::sqlparser::ast::VisitMut as _;
+                use datafusion::sql::sqlparser::ast::{TableAlias, TableFactor};
+                let TableFactor::Table {
+                    name,
+                    alias,
+                    args: None,
+                    with_hints,
+                    version,
+                    with_ordinality,
+                    partitions,
+                    json_path,
+                    sample,
+                    index_hints,
+                } = factor
+                else {
+                    return std::ops::ControlFlow::Continue(());
+                };
+                let Some(key) = simple_relation_name(name) else {
+                    return std::ops::ControlFlow::Continue(());
+                };
+                let source_name = name.0[0]
+                    .as_ident()
+                    .cloned()
+                    .expect("simple relation name has an identifier");
+                if self
+                    .cte_scope
+                    .iter()
+                    .rev()
+                    .any(|scope| scope.contains(&key))
+                {
+                    return std::ops::ControlFlow::Continue(());
+                }
+                let Some(active) = self.views.get(&key).cloned() else {
+                    return std::ops::ControlFlow::Continue(());
+                };
+                if !with_hints.is_empty()
+                    || version.is_some()
+                    || *with_ordinality
+                    || !partitions.is_empty()
+                    || json_path.is_some()
+                    || sample.is_some()
+                    || !index_hints.is_empty()
+                {
+                    return std::ops::ControlFlow::Break(format!(
+                        "required_view_use_modifier_unsupported: {}",
+                        active.definition
+                    ));
+                }
+                if !view_setup_supported(&active.definition) {
+                    return std::ops::ControlFlow::Break(format!(
+                        "required_view_definition_unsupported: {}",
+                        active.definition
+                    ));
+                }
+                if self.active.iter().any(|name| name == &key) {
+                    return std::ops::ControlFlow::Break(format!(
+                        "required_view_dependency_cycle: {}",
+                        active.definition
+                    ));
+                }
+
+                self.used.insert(key.clone());
+                self.active.push(key.clone());
+                let mut query = (*active.definition.query).clone();
+                let outer_ctes = std::mem::take(&mut self.cte_scope);
+                let nested = query.visit(self);
+                self.cte_scope = outer_ctes;
+                self.active.pop();
+                if let std::ops::ControlFlow::Break(error) = nested {
+                    return std::ops::ControlFlow::Break(error);
+                }
+                if let Err(error) =
+                    apply_view_column_aliases(&mut query, &active.definition.columns)
+                {
+                    return std::ops::ControlFlow::Break(error);
+                }
+
+                let alias = alias.take().or_else(|| {
+                    Some(TableAlias {
+                        explicit: false,
+                        name: source_name,
+                        columns: Vec::new(),
+                        at: None,
+                    })
+                });
+                *factor = TableFactor::Derived {
+                    lateral: false,
+                    subquery: Box::new(query),
+                    alias,
+                    sample: None,
+                };
+                std::ops::ControlFlow::Continue(())
+            }
+        }
+
+        fn expand_active_views(
+            query: &mut datafusion::sql::sqlparser::ast::Query,
+            views: &BTreeMap<String, ActiveView>,
+        ) -> Result<BTreeSet<String>, String> {
+            use datafusion::sql::sqlparser::ast::VisitMut;
+            let mut expander = ExpandActiveViews {
+                views,
+                used: BTreeSet::new(),
+                active: Vec::new(),
+                cte_scope: Vec::new(),
+            };
+            match query.visit(&mut expander) {
+                std::ops::ControlFlow::Continue(()) => Ok(expander.used),
+                std::ops::ControlFlow::Break(error) => Err(error),
+            }
+        }
+
         #[derive(Clone, Debug)]
         struct PriorSetupTaint {
             /// Zero-based position in the prior-statement history slice.
@@ -1779,7 +2073,7 @@ mod runner {
         async fn relation_scope(
             history: &[EarlierStatement],
             query: &str,
-        ) -> Result<(Vec<String>, Vec<String>, Option<PriorSetupTaint>), String> {
+        ) -> Result<(Vec<String>, Vec<String>, Option<PriorSetupTaint>, String), String> {
             use datafusion::sql::parser::{DFParser, Statement as DFStatement};
             if !safe_query(query) {
                 let reason = readonly_statement_reason(query)
@@ -1787,8 +2081,16 @@ mod runner {
                     .unwrap_or_else(|| serde_json::json!({"kind":"non_query_statement"}));
                 return Err(format!("query_outside_safe_local_subset: {reason}"));
             }
-            let Statement::Query(parsed) = parse_one(query).map_err(|error| error.reason)? else {
+            let Statement::Query(mut parsed) = parse_one(query).map_err(|error| error.reason)?
+            else {
                 return Err("query_parse".into());
+            };
+            let views = active_view_definitions(history);
+            let used_views = expand_active_views(&mut parsed, &views)?;
+            let product_query = if used_views.is_empty() {
+                query.to_string()
+            } else {
+                parsed.to_string()
             };
             let required = slt_source_dependencies::source_dependencies(&parsed)?
                 .into_iter()
@@ -1957,6 +2259,47 @@ mod runner {
                                 );
                             }
                         }
+                        Statement::CreateView(view) => {
+                            let Some(name) = simple_relation_name(&view.name) else {
+                                retain_first_setup_taint(
+                                    &mut first_setup_taint,
+                                    statement_index,
+                                    item,
+                                    "unrelated_create_view",
+                                );
+                                continue;
+                            };
+                            let selected = used_views.contains(&name)
+                                && views.get(&name).is_some_and(|active| {
+                                    active.statement_index == statement_index
+                                });
+                            if selected {
+                                if item.expected != StatementExpect::Ok
+                                    || !view_setup_supported(&view)
+                                {
+                                    return Err(format!(
+                                        "required_view_definition_unsupported: {}",
+                                        item.sql
+                                    ));
+                                }
+                            } else {
+                                retain_first_setup_taint(
+                                    &mut first_setup_taint,
+                                    statement_index,
+                                    item,
+                                    "unrelated_create_view",
+                                );
+                            }
+                        }
+                        Statement::Drop {
+                            object_type: datafusion::sql::sqlparser::ast::ObjectType::View,
+                            ..
+                        } => retain_first_setup_taint(
+                            &mut first_setup_taint,
+                            statement_index,
+                            item,
+                            "view_drop_history",
+                        ),
                         Statement::CreateTable(table) => {
                             let name = table.name.to_string();
                             if !simple_relation(&table.name) {
@@ -2171,6 +2514,7 @@ mod runner {
                 table_setup.into_iter().map(|(_, sql)| sql).collect(),
                 oracle_setup.into_iter().map(|(_, sql)| sql).collect(),
                 first_setup_taint,
+                product_query,
             ))
         }
 
@@ -2255,12 +2599,158 @@ mod runner {
                     usable: true,
                 },
             ];
-            let (setup, oracle, taint) = relation_scope(&history, "SELECT * FROM users")
+            let (setup, oracle, taint, _) = relation_scope(&history, "SELECT * FROM users")
                 .await
                 .unwrap();
             assert_eq!(setup, ["CREATE TABLE users AS VALUES (1)"]);
             assert_eq!(oracle, setup);
             assert!(taint.is_none());
+        }
+
+        #[tokio::test]
+        async fn relation_scope_inlines_required_views_through_the_relation_path() {
+            let history = [
+                "CREATE TABLE source_rows (id BIGINT, label TEXT) AS VALUES (1, 'a'), (2, 'b')",
+                "INSERT INTO source_rows VALUES (3, 'c')",
+                "CREATE VIEW projected (renamed_id, renamed_label) AS SELECT id, label FROM source_rows",
+                "CREATE VIEW nested_view AS SELECT renamed_id FROM projected",
+            ]
+            .into_iter()
+            .map(|sql| EarlierStatement {
+                sql: sql.into(),
+                expected: StatementExpect::Ok,
+                usable: true,
+            })
+            .collect::<Vec<_>>();
+            let (setup, oracle, taint, product_query) = relation_scope(
+                &history,
+                "SELECT nested_view.renamed_id FROM nested_view ORDER BY nested_view.renamed_id",
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                setup,
+                history[..2]
+                    .iter()
+                    .map(|item| item.sql.clone())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(oracle, setup);
+            assert!(taint.is_none());
+            let Statement::Query(parsed) = parse_one(&product_query).unwrap() else {
+                panic!("expanded view query must remain a query");
+            };
+            assert_eq!(
+                slt_source_dependencies::source_dependencies(&parsed)
+                    .unwrap()
+                    .into_iter()
+                    .map(|name| name.to_ascii_lowercase())
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from(["source_rows".into()])
+            );
+        }
+
+        #[tokio::test]
+        async fn relation_scope_uses_the_last_replaced_view_without_affecting_unrelated_queries() {
+            let history = [
+                "CREATE TABLE source_rows (id BIGINT) AS VALUES (1), (2)",
+                "CREATE VIEW current_view AS SELECT id FROM source_rows WHERE id = 1",
+                "CREATE OR REPLACE VIEW current_view AS SELECT id FROM source_rows WHERE id = 2",
+                "CREATE VIEW unused_view AS SELECT id FROM source_rows",
+            ]
+            .into_iter()
+            .map(|sql| EarlierStatement {
+                sql: sql.into(),
+                expected: StatementExpect::Ok,
+                usable: true,
+            })
+            .collect::<Vec<_>>();
+            let (setup, _, taint, product_query) =
+                relation_scope(&history, "SELECT id FROM current_view")
+                    .await
+                    .unwrap();
+            assert_eq!(setup, [history[0].sql.clone()]);
+            assert_eq!(taint.unwrap().reason, "unrelated_create_view");
+            assert!(product_query.contains("id = 2"));
+            assert!(!product_query.contains("id = 1"));
+        }
+
+        #[tokio::test]
+        async fn relation_scope_treats_view_drop_history_as_isolating_setup() {
+            let history = [
+                "CREATE TABLE source_rows (id BIGINT) AS VALUES (1)",
+                "DROP VIEW IF EXISTS current_view",
+            ]
+            .into_iter()
+            .map(|sql| EarlierStatement {
+                sql: sql.into(),
+                expected: StatementExpect::Ok,
+                usable: true,
+            })
+            .collect::<Vec<_>>();
+            let (setup, _, taint, _) = relation_scope(&history, "SELECT id FROM source_rows")
+                .await
+                .unwrap();
+            assert_eq!(setup, [history[0].sql.clone()]);
+            assert_eq!(taint.unwrap().reason, "view_drop_history");
+            assert!(relation_scope(&history, "SELECT id FROM current_view")
+                .await
+                .unwrap_err()
+                .contains("required_setup_missing"));
+        }
+
+        #[tokio::test]
+        async fn relation_scope_keeps_view_names_shadowed_by_ctes_and_unsafe_views_fail_closed() {
+            let history = [
+                "CREATE TABLE source_rows (id BIGINT) AS VALUES (1)",
+                "CREATE VIEW current_view AS SELECT id FROM source_rows",
+            ]
+            .into_iter()
+            .map(|sql| EarlierStatement {
+                sql: sql.into(),
+                expected: StatementExpect::Ok,
+                usable: true,
+            })
+            .collect::<Vec<_>>();
+            let (setup, _, taint, product_query) = relation_scope(
+                &history,
+                "WITH current_view AS (SELECT 9 AS id) SELECT id FROM current_view",
+            )
+            .await
+            .unwrap();
+            assert!(setup.is_empty());
+            assert_eq!(taint.unwrap().reason, "unrelated_create");
+            assert!(product_query
+                .to_ascii_lowercase()
+                .contains("with current_view"));
+
+            let unsafe_history = [EarlierStatement {
+                sql: "CREATE VIEW current_view AS SELECT * FROM read_parquet('gs://private/data')"
+                    .into(),
+                expected: StatementExpect::Ok,
+                usable: true,
+            }];
+            let error = relation_scope(&unsafe_history, "SELECT * FROM current_view")
+                .await
+                .unwrap_err();
+            assert!(error.starts_with("required_view_definition_unsupported:"));
+        }
+
+        #[tokio::test]
+        async fn inventory_executes_a_required_view_as_an_inline_relation_query() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("view.slt"),
+                "statement ok\nCREATE TABLE source_rows (id BIGINT) AS VALUES (1), (2);\n\nstatement ok\nCREATE VIEW projected (renamed_id) AS SELECT id FROM source_rows;\n\nquery I rowsort\nSELECT renamed_id FROM projected;\n----\n1\n2\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            let output = fs::read_to_string(&report).unwrap();
+            assert_eq!(counts.get("passed"), Some(&1), "{output}");
+            assert_eq!(counts.get("adapter_blocked"), None, "{output}");
         }
 
         #[tokio::test]
@@ -3430,10 +3920,10 @@ mod runner {
 
         #[tokio::test]
         async fn source_free_scope_preserves_prior_setup_taint() {
-            let (tables, oracle, taint) = relation_scope(&[], "SELECT 1").await.unwrap();
+            let (tables, oracle, taint, _) = relation_scope(&[], "SELECT 1").await.unwrap();
             assert!(tables.is_empty() && oracle.is_empty() && taint.is_none());
             let derived = "SELECT * FROM (VALUES (1), (2)) AS v(n)";
-            let (tables, oracle, taint) = relation_scope(&[], derived).await.unwrap();
+            let (tables, oracle, taint, _) = relation_scope(&[], derived).await.unwrap();
             assert!(tables.is_empty() && oracle.is_empty() && taint.is_none());
             assert!(
                 relation_scope(&[], "SELECT * FROM (VALUES (1)) v(n) JOIN missing ON true")
@@ -3445,11 +3935,11 @@ mod runner {
                 expected: StatementExpect::Ok,
                 usable: true,
             }];
-            let (tables, _, taint) = relation_scope(&history, "SELECT 1").await.unwrap();
+            let (tables, _, taint, _) = relation_scope(&history, "SELECT 1").await.unwrap();
             assert!(tables.is_empty());
             assert_eq!(taint.unwrap().reason, "unrelated_create");
             let original = "SELECT quantile_cont(col0, 0.75 ORDER BY col0) FROM VALUES (1, 3), (2, 2), (3, 1) t(col0, col1)";
-            let (tables, _, taint) = relation_scope(&history, original).await.unwrap();
+            let (tables, _, taint, _) = relation_scope(&history, original).await.unwrap();
             assert!(tables.is_empty());
             let taint = taint.unwrap();
             assert_eq!(taint.statement_index, 0);
@@ -3481,7 +3971,7 @@ mod runner {
                     usable: true,
                 })
                 .collect::<Vec<_>>();
-            let (_, _, taint) = relation_scope(&history, "SELECT * FROM users")
+            let (_, _, taint, _) = relation_scope(&history, "SELECT * FROM users")
                 .await
                 .unwrap();
             let taint = taint.unwrap();
@@ -3505,7 +3995,7 @@ mod runner {
                 usable: true,
             })
             .collect::<Vec<_>>();
-            let (setup, oracle, first_taint) = relation_scope(
+            let (setup, oracle, first_taint, _) = relation_scope(
                 &history,
                 "SELECT l.id, l.label, r.tag FROM left_rows AS l INNER JOIN right_rows r ON l.id = r.id",
             )
@@ -3534,7 +4024,7 @@ mod runner {
                 usable: true,
             })
             .collect::<Vec<_>>();
-            let (setup, oracle, first_taint) = relation_scope(
+            let (setup, oracle, first_taint, _) = relation_scope(
                 &history,
                 "SELECT lo FROM input_a UNION ALL SELECT lo FROM input_b",
             )
@@ -3954,7 +4444,7 @@ mod runner {
                     usable: true,
                 })
                 .collect::<Vec<_>>();
-            let (setup, oracle, taint) = relation_scope(&history, "SELECT host FROM cpu")
+            let (setup, oracle, taint, _) = relation_scope(&history, "SELECT host FROM cpu")
                 .await
                 .unwrap();
             assert_eq!(setup, [sqls[4]]);
@@ -3962,7 +4452,7 @@ mod runner {
             let taint = taint.unwrap();
             assert_eq!(taint.statement_index, 1);
             assert_eq!(taint.reason, "pruned_required_generation");
-            let (setup, oracle, taint) = relation_scope(&history[..3], "SELECT host FROM cpu")
+            let (setup, oracle, taint, _) = relation_scope(&history[..3], "SELECT host FROM cpu")
                 .await
                 .unwrap();
             assert_eq!(setup, [sqls[2]]);
@@ -3987,7 +4477,7 @@ mod runner {
                 expected: StatementExpect::Ok,
                 usable: true,
             }];
-            let (_, _, taint) = relation_scope(&history, "SELECT 1").await.unwrap();
+            let (_, _, taint, _) = relation_scope(&history, "SELECT 1").await.unwrap();
             assert_eq!(taint.unwrap().reason, "unrelated_select_into");
         }
 
@@ -3999,7 +4489,7 @@ mod runner {
                 expected: StatementExpect::Ok,
                 usable: true,
             }];
-            let (tables, oracle, taint) =
+            let (tables, oracle, taint, _) =
                 relation_scope(&history, "SELECT n FROM t").await.unwrap();
             assert_eq!(tables, [setup]);
             assert_eq!(oracle, [setup]);
@@ -4156,7 +4646,7 @@ mod runner {
                     usable: true,
                 })
                 .collect::<Vec<_>>();
-            let (setup, _, first_taint) =
+            let (setup, _, first_taint, _) =
                 relation_scope(&history, "SELECT * FROM foo").await.unwrap();
             assert_eq!(first_taint.unwrap().reason, "unrelated_create");
             let mut blocks = setup
@@ -4213,7 +4703,8 @@ mod runner {
                     true,
                 ),
             ] {
-                let (setup, oracle, actual_taint) = relation_scope(&history, query).await.unwrap();
+                let (setup, oracle, actual_taint, _) =
+                    relation_scope(&history, query).await.unwrap();
                 assert_eq!(setup.len(), count);
                 assert_eq!(actual_taint.is_some(), isolated);
                 let mut blocks = setup
@@ -4974,7 +5465,7 @@ mod runner {
                 expected: StatementExpect::Ok,
                 usable: true,
             }];
-            let (native_setup, oracle_setup, taint) =
+            let (native_setup, oracle_setup, taint, _) =
                 relation_scope(&history, &original_query).await.unwrap();
             assert_eq!(native_setup, std::slice::from_ref(&original_setup));
             assert_eq!(oracle_setup, std::slice::from_ref(&original_setup));
@@ -5362,9 +5853,10 @@ mod runner {
                             let mut first_setup_taint = None;
                             let mut scope_error = None;
                             let mut scoped_selected = false;
+                            let mut scoped_query = sql.to_string();
                             if base_selected {
                                 match relation_scope(&history, sql).await {
-                                    Ok((table_setup, scoped_oracle, taint)) => {
+                                    Ok((table_setup, scoped_oracle, taint, product_query)) => {
                                         active_setup = table_setup
                                             .into_iter()
                                             .map(|sql| (sql, true))
@@ -5372,6 +5864,7 @@ mod runner {
                                         active_oracle_setup = scoped_oracle;
                                         isolated |= taint.is_some();
                                         first_setup_taint = taint;
+                                        scoped_query = product_query;
                                         scoped_selected = true;
                                     }
                                     Err(error) => scope_error = Some(error),
@@ -5443,7 +5936,7 @@ mod runner {
                                                         "nosort"
                                                     }
                                                 ),
-                                                sql: sql.clone(),
+                                                sql: scoped_query.clone(),
                                                 expected: Vec::new(),
                                                 raw_expected: Vec::new(),
                                             });
@@ -5578,7 +6071,7 @@ mod runner {
                                         .collect::<Vec<_>>();
                                     blocks.push(SlTBlock::Query {
                                         header: "query II rowsort".into(),
-                                        sql: sql.clone(),
+                                        sql: scoped_query.clone(),
                                         expected: Vec::new(),
                                     });
                                     match adapt_blocks_with_native_ctas(&blocks).await {
@@ -5652,8 +6145,11 @@ mod runner {
                             }
                             let prior_setup_taint_record = first_setup_taint.as_ref().map(|taint| json!({"statement_index":taint.statement_index, "sql":taint.sql, "reason":taint.reason}));
                             let mut query_record = json!({"kind":"query", "root":root_file, "index":index, "source":loc.file(), "line":loc.line(), "location":loc.to_string(), "include_stack":include_stack, "duplicate_source_occurrence":duplicate, "sql":sql, "conditions":format!("{conditions:?}"), "condition_label":"Datafusion", "condition_evaluation":if skipped {"skipped"} else {"eligible"}, "connection":format!("{connection:?}"), "expected":format!("{expected:?}"), "retry":format!("{retry:?}"), "selection_path":if selected && strict_selected {"strict_prefix_dependency_filtered"} else if selected {"isolated_relation_scope"} else {"not_selected"}, "dialect":if selected {"generic_product_parser; generic_settings_replayed_in_oracle_for_executed_results"} else {"not_replayed"}, "generic_settings_before_query":generic_settings, "prior_statements":prior_statements.len(), "fixture_manifest":if active_setup.iter().any(|(setup, _)| is_external_setup(setup)) {Some("datafusion-local-files.tsv")} else {None}, "prior_query_unverified":prior_query_unverified, "prior_setup_unverified":first_setup_taint.is_some(), "prior_setup_taint":prior_setup_taint_record, "outcome":outcome, "detail":detail});
-                            query_record["source_preparation_scope"] =
-                                json!("registered_relations_from_query_dependencies");
+                            query_record["source_preparation_scope"] = if scoped_query == *sql {
+                                json!("registered_relations_from_query_dependencies")
+                            } else {
+                                json!("query_dependencies_with_test_fixture_view_inlining")
+                            };
                             query_record["native_attempted"] = json!(attempts.native.get());
                             query_record["native_admission_attempted"] =
                                 json!(attempts.admission.get());
@@ -6158,7 +6654,7 @@ mod runner {
                     usable: true,
                 },
             ];
-            let (product_setup, oracle_setup, taint) =
+            let (product_setup, oracle_setup, taint, _) =
                 relation_scope(&history, "SELECT 1").await.unwrap();
             assert!(product_setup.is_empty());
             assert!(oracle_setup.is_empty());

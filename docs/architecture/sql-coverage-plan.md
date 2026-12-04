@@ -8,7 +8,7 @@ describes the current supported shapes.
 
 ## Current verification and limits
 
-### Latest bounded evidence — source252
+### Historical source252 baseline
 
 - Source252 completed the pinned 504-file / 15,173-query corpus with zero parse
   or unexplained execution failures: **22 passed, 347 isolated passes, 4,926
@@ -69,37 +69,63 @@ describes the current supported shapes.
   35 supported SQL forms.
 - All twelve completion requirements remain open. The dated evidence below,
   including the source146/148 and source133 sections, is historical; their
-  then-current limitations are not statements about source252.
+  then-current limitations are not statements about source253 or the current
+  working tree.
 
-### Working-tree integration after source252
+### source253 exact-head CI
 
-The current working tree completed the pinned 55.1.0 corpus with 504 files /
-15,173 queries and no parse or execution failures: **22 passed, 353 isolated
-passes, 5,310 admission rejections, 9,470 adapter blocks, 9 oracle error-policy
+Source253 completed the pinned 55.1.0 corpus on exact HEAD
+`e85b723edbe5cbf1c0831aac6108d9ea0843bb42`. [CI run
+47406343886](https://github.com/mrchypark/velorix/actions/runs/47406343886)
+passed all nine jobs, including the pinned corpus gate and benchmark smoke gate.
+The 504-file / 15,173-query artifact records **22 passed, 353 isolated passes,
+5,310 admission rejections, 9,470 adapter blocks, 9 oracle error-policy
 differences, 1 oracle numeric-policy difference and 8 oracle order-policy
-differences**. The local report SHA-256 is
-`47183bc29ac8b84e22b891766c6e1758266e51359b3e3bc92229d450288f8457`.
-Compared with source252, adapter blocks decrease by 390, isolated passes increase
-by 6 and admission rejections increase by 384; the 22 faithful passes are
-unchanged.
+differences**. Artifact `sql-corpus-inventory-47406343886-1` has GitHub digest
+`sha256:d4e350c93254c5eec7cc33805f9511312e4fc6643669a0cc73a05964af324624`;
+the extracted report SHA-256 is
+`5dc623f1b774be5cdba6d97d4c3bb2f077fb3c816db54cd4b45a9c7f4f7102fb`.
 
-This integration distinguishes unsafe queries from unsupported product SQL,
-lets pure AST expressions reach native admission while retaining function and
-table-factor safety checks, replays an expected-error `DROP TABLE` only after
-the oracle reproduces its contract, and treats a successful `statement count 0`
-session setting as the same replayable contract as `statement ok`. The test
-adapter also carries Decimal128 CTAS fixture values with exact scale and NULLs.
-Decimal query outputs in the `R` result channel remain explicitly blocked, and
-Decimal projection is not admitted by the product typed-map path. The result is
-test-fixture and diagnostic coverage, not Decimal SQL support.
+Source253 distinguishes unsafe queries from unsupported product SQL, lets pure
+AST expressions reach native admission while retaining function and table-factor
+safety checks, replays an expected-error `DROP TABLE` only after the oracle
+reproduces its contract, and treats a successful `statement count 0` session
+setting as the same replayable contract as `statement ok`. The test adapter
+also carries Decimal128 CTAS fixture values with exact scale and NULLs. Decimal
+query outputs in the `R` result channel remain explicitly blocked, and Decimal
+projection is not admitted by the product typed-map path. That is test-fixture
+and diagnostic coverage, not Decimal SQL support.
+
+### Working-tree view-fixture expansion after source253
+
+The current working tree expands a required `CREATE VIEW` or `CREATE OR REPLACE
+VIEW` into the query AST before the existing relation/query admission path.
+Definitions remain test-fixture preparation only: they are not replayed as
+Velorix product views. Only single-part definitions without materialization,
+temporary/session state, options, external storage, volatile functions or
+unsafe table factors are accepted; cycles, unsupported column aliases and
+unresolved definitions fail closed. CTE names shadow stored views, and the last
+successful definition after replacement or drop is selected.
+
+The same 504 files / 15,173 queries completed locally with no parse or execution
+failures: **22 passed, 361 isolated passes, 5,933 admission rejections, 8,839
+adapter blocks, 9 oracle error-policy differences, 1 oracle numeric-policy
+difference and 8 oracle order-policy differences**. The local report SHA-256 is
+`b43d68e5aa36e34e0aafffa3c0f8013fc0adb32bbe5dc0449afcfb5118a835d7`.
+Compared with source253, adapter blocks decrease by 631, admission rejections
+increase by 623 and isolated passes increase by 8; the 22 faithful passes are
+unchanged. Of 102 queries that used inlined view definitions, 80 remain
+adapter-blocked and 22 reach product admission rejection; none is claimed as a
+pass or as product view support.
 
 The remaining largest adapter causes are 4,116 `query_outside_safe_local_subset`
-records, 2,023 setup failures and 2,014 other adapter failures. Within setup,
-1,092 records are blocked by prior session SQL, including 975 `CREATE VIEW` and
-97 `CREATE OR REPLACE VIEW` prerequisites; 379 remain blocked by CREATE fixture
-support and 374 by prior-statement parsing. These counts record the first reason
-only. This working-tree result has not passed exact-head CI, actual storage,
-public API lifecycle, restart, late-data or performance qualification.
+records, 1,098 setup failures and 3,625 other adapter failures. Within setup,
+442 remain blocked by CREATE fixture support, 438 by prior-statement parsing and
+63 by missing relation setup; the 1,072 view prerequisites counted in the
+previous working tree no longer remain as that first-blocking reason. These
+counts record the first reason only. This working-tree result has not passed
+exact-head CI, actual storage, public API lifecycle, restart, late-data or
+performance qualification.
 
 ### Current query-level support registry
 
