@@ -12853,9 +12853,9 @@ async fn rest_filter_project_order_by_limit_view_materializes_top_k_outputs() {
             "partition_id": 0,
             "start_offset_inclusive": 0,
             "rows": [
+                {"user_id": "carol", "score": 12},
                 {"user_id": "alice", "score": 10},
                 {"user_id": "bob", "score": 8},
-                {"user_id": "carol", "score": 6}
             ]
         }),
     )
@@ -12874,10 +12874,53 @@ async fn rest_filter_project_order_by_limit_view_materializes_top_k_outputs() {
     assert_eq!(
         query.1["rows"],
         json!([
-            {"user_id": "alice", "score": 10},
-            {"user_id": "bob", "score": 8}
+            {"user_id": "carol", "score": 12},
+            {"user_id": "alice", "score": 10}
         ])
     );
+
+    let filtered_sql = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/positive_scores_top_k/query",
+        json!({"sql": "select * from positive_scores_top_k where score >= 10"}),
+    )
+    .await;
+    assert_eq!(filtered_sql.0, StatusCode::OK, "{filtered_sql:?}");
+    assert_eq!(
+        filtered_sql.1["rows"],
+        json!([
+            {"user_id": "carol", "score": 12},
+            {"user_id": "alice", "score": 10}
+        ])
+    );
+
+    let first_page = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/positive_scores_top_k/query",
+        json!({"max_rows": 1}),
+    )
+    .await;
+    assert_eq!(first_page.0, StatusCode::OK, "{first_page:?}");
+    assert_eq!(
+        first_page.1["rows"],
+        json!([{"user_id": "carol", "score": 12}])
+    );
+    let page_token = first_page.1["next_page_token"].as_str().unwrap();
+    let second_page = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/positive_scores_top_k/query",
+        json!({"max_rows": 1, "page_token": page_token}),
+    )
+    .await;
+    assert_eq!(second_page.0, StatusCode::OK, "{second_page:?}");
+    assert_eq!(
+        second_page.1["rows"],
+        json!([{"user_id": "alice", "score": 10}])
+    );
+    assert!(second_page.1["next_page_token"].is_null());
 
     let delete_top_row = call_json(
         &router,
@@ -12889,8 +12932,8 @@ async fn rest_filter_project_order_by_limit_view_materializes_top_k_outputs() {
             "partition_id": 0,
             "start_offset_inclusive": 3,
             "rows": [{"operation":"update",
-                "before":{"user_id":"alice","score":10},
-                "after":{"user_id":"alice","score":0}
+                "before":{"user_id":"carol","score":12},
+                "after":{"user_id":"carol","score":0}
             }]
         }),
     )
@@ -12909,8 +12952,172 @@ async fn rest_filter_project_order_by_limit_view_materializes_top_k_outputs() {
     assert_eq!(
         query.1["rows"],
         json!([
-            {"user_id": "bob", "score": 8},
-            {"user_id": "carol", "score": 6}
+            {"user_id": "alice", "score": 10},
+            {"user_id": "bob", "score": 8}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn rest_order_by_limit_view_sorts_top_k_across_materialized_page_boundaries() {
+    let state = test_api_state_with_store(
+        Arc::new(InMemory::new()),
+        "api-test-top-k-page-boundary-owner",
+        false,
+    )
+    .await;
+    let router = app(state);
+
+    let relation = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog": public_catalog_fixture(&test_scores_catalog())}),
+    )
+    .await;
+    assert_eq!(relation.0, StatusCode::CREATED, "{relation:?}");
+
+    let view = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id": "paged_top_k",
+            "input_relation_id": "scores",
+            "input_relation_version": "2026-05-24.v1",
+            "sql": "select user_id, score from scores order by score desc limit 513"
+        }),
+    )
+    .await;
+    assert_eq!(view.0, StatusCode::CREATED, "{view:?}");
+
+    let rows = (0..512)
+        .map(|index| json!({"user_id": format!("user-{index:04}"), "score": index + 1}))
+        .chain(std::iter::once(
+            json!({"user_id": "zz-last", "score": 1_000}),
+        ))
+        .collect::<Vec<_>>();
+    let ingest = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/scores/ingest",
+        json!({
+            "relation_version": "2026-05-24.v1",
+            "stream_id": "paged-top-k-stream",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "rows": rows
+        }),
+    )
+    .await;
+    assert_eq!(ingest.0, StatusCode::CREATED, "{ingest:?}");
+
+    let first_page = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/paged_top_k/query",
+        json!({"max_rows": 2}),
+    )
+    .await;
+    assert_eq!(first_page.0, StatusCode::OK, "{first_page:?}");
+    assert_eq!(
+        first_page.1["rows"],
+        json!([
+            {"user_id": "zz-last", "score": 1_000},
+            {"user_id": "user-0511", "score": 512}
+        ])
+    );
+    assert!(first_page.1["next_page_token"].is_string());
+}
+
+#[tokio::test]
+async fn rest_order_by_limit_view_uses_sql_null_placement_for_both_directions() {
+    let state = test_api_state_with_store(
+        Arc::new(InMemory::new()),
+        "api-test-top-k-null-order-owner",
+        false,
+    )
+    .await;
+    let router = app(state);
+
+    let relation = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog": public_catalog_fixture(&test_scores_catalog_with_nullable_score())}),
+    )
+    .await;
+    assert_eq!(relation.0, StatusCode::CREATED, "{relation:?}");
+
+    for (view_id, direction) in [
+        ("nullable_top_k_desc", "desc"),
+        ("nullable_top_k_asc", "asc"),
+    ] {
+        let view = call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": view_id,
+                "input_relation_id": "scores",
+                "input_relation_version": "2026-05-24.v1",
+                "sql": format!("select user_id, score from scores order by score {direction} limit 3")
+            }),
+        )
+        .await;
+        assert_eq!(view.0, StatusCode::CREATED, "{view_id}: {view:?}");
+    }
+
+    let ingest = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/scores/ingest",
+        json!({
+            "relation_version": "2026-05-24.v1",
+            "stream_id": "nullable-top-k-order-stream",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "rows": [
+                {"user_id": "alice", "score": 10},
+                {"user_id": "bob", "score": null},
+                {"user_id": "carol", "score": 8}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ingest.0, StatusCode::CREATED, "{ingest:?}");
+
+    let descending = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/nullable_top_k_desc/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(descending.0, StatusCode::OK, "{descending:?}");
+    assert_eq!(
+        descending.1["rows"],
+        json!([
+            {"user_id": "bob", "score": null},
+            {"user_id": "alice", "score": 10},
+            {"user_id": "carol", "score": 8}
+        ])
+    );
+
+    let ascending = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/nullable_top_k_asc/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(ascending.0, StatusCode::OK, "{ascending:?}");
+    assert_eq!(
+        ascending.1["rows"],
+        json!([
+            {"user_id": "carol", "score": 8},
+            {"user_id": "alice", "score": 10},
+            {"user_id": "bob", "score": null}
         ])
     );
 }
@@ -25414,8 +25621,8 @@ async fn rest_three_level_filter_aggregate_topk_chain_exact() {
     assert_eq!(
         top_query.1["rows"],
         json!([
-            {"user_id": "alice", "total": 7},
-            {"user_id": "carol", "total": 8}
+            {"user_id": "carol", "total": 8},
+            {"user_id": "alice", "total": 7}
         ])
     );
     let top_sql_query = call_json(
@@ -25526,8 +25733,8 @@ async fn rest_three_level_filter_aggregate_topk_chain_exact() {
     assert_eq!(
         top_query.1["rows"],
         json!([
-            {"user_id": "alice", "total": 6},
-            {"user_id": "carol", "total": 8}
+            {"user_id": "carol", "total": 8},
+            {"user_id": "alice", "total": 6}
         ])
     );
 
@@ -25561,8 +25768,8 @@ async fn rest_three_level_filter_aggregate_topk_chain_exact() {
     assert_eq!(
         top_query.1["rows"],
         json!([
-            {"user_id": "carol", "total": 8},
-            {"user_id": "eve", "total": 12}
+            {"user_id": "eve", "total": 12},
+            {"user_id": "carol", "total": 8}
         ])
     );
 }

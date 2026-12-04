@@ -1,5 +1,6 @@
 //! Materialized output pages. These are output-read proofs, not restore proofs.
 use super::*;
+use arrow::compute::{SortColumn, SortOptions};
 use velorix_core::delta::encode_kv_ordered;
 use velorix_core::query::{PageComparison, PagePredicate, PageScalar};
 
@@ -1921,6 +1922,97 @@ struct PageToken {
     offset: usize,
 }
 
+struct TopKReadOrder {
+    order_column_id: String,
+    descending: bool,
+    tie_breaker_column_ids: Vec<String>,
+}
+
+fn top_k_read_order(
+    active: &ActiveMaterializedView,
+    output_id: &str,
+    schema: &RelationSchema,
+) -> Result<Option<TopKReadOrder>, ApiError> {
+    let Some(plan) = active
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.logical_plan.as_ref())
+    else {
+        return Ok(None);
+    };
+    let mut top_k = plan.nodes.iter().filter_map(|node| match node {
+        velorix_core::view_plan::VelorixLogicalViewPlanNodeV1::TopK {
+            order_by,
+            descending,
+            ..
+        } if order_by.relation_id == output_id => Some((order_by.column_id.clone(), *descending)),
+        _ => None,
+    });
+    let Some((order_column_id, descending)) = top_k.next() else {
+        return Ok(None);
+    };
+    if top_k.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(Some(TopKReadOrder {
+        order_column_id,
+        descending,
+        tie_breaker_column_ids: schema.primary_key.clone(),
+    }))
+}
+
+fn top_k_sort_column_index(
+    schema: &arrow::datatypes::Schema,
+    name: &str,
+) -> Result<usize, ApiError> {
+    let mut matches = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| field.name() == name)
+        .map(|(index, _)| index);
+    let index = matches.next().ok_or_else(invalid)?;
+    if matches.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(index)
+}
+
+fn sort_top_k_batches(
+    batches: &[RecordBatch],
+    read_order: &TopKReadOrder,
+) -> Result<RecordBatch, ApiError> {
+    let schema = batches.first().ok_or_else(invalid)?.schema();
+    let batch = arrow::compute::concat_batches(&schema, batches).map_err(ApiError::bad_request)?;
+    let mut sort_columns = Vec::with_capacity(1 + read_order.tie_breaker_column_ids.len());
+    for (column_id, descending) in
+        std::iter::once((read_order.order_column_id.as_str(), read_order.descending)).chain(
+            read_order
+                .tie_breaker_column_ids
+                .iter()
+                .filter(|column_id| column_id.as_str() != read_order.order_column_id)
+                .map(|column_id| (column_id.as_str(), false)),
+        )
+    {
+        let index = top_k_sort_column_index(batch.schema().as_ref(), column_id)?;
+        sort_columns.push(SortColumn {
+            values: batch.column(index).clone(),
+            options: Some(SortOptions {
+                descending,
+                nulls_first: descending,
+            }),
+        });
+    }
+    let indices =
+        arrow::compute::lexsort_to_indices(&sort_columns, None).map_err(ApiError::bad_request)?;
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| arrow::compute::take(column, &indices, None).map_err(ApiError::bad_request))
+        .collect::<Result<Vec<_>, _>>()?;
+    RecordBatch::try_new(batch.schema(), columns).map_err(ApiError::bad_request)
+}
+
 pub(super) async fn query_with_policy(
     state: &ApiState,
     active: &ActiveMaterializedView,
@@ -1938,7 +2030,8 @@ pub(super) async fn query_with_policy(
         .iter()
         .find(|schema| schema.relation_id == output_id)
         .ok_or_else(invalid)?;
-    let query = query_bound_selected_policy(
+    let read_order = top_k_read_order(active, output_id, schema)?;
+    let query = query_bound_selected_policy_with_order(
         state,
         &active.spec.view_id,
         identity,
@@ -1947,6 +2040,7 @@ pub(super) async fn query_with_policy(
         schema,
         request,
         None,
+        read_order.as_ref(),
         policy,
     );
     match policy.execution_timeout_ms {
@@ -1975,7 +2069,8 @@ pub(super) async fn query_filtered(
         .iter()
         .find(|s| s.relation_id == output_id)
         .ok_or_else(invalid)?;
-    let query = query_bound_selected(
+    let read_order = top_k_read_order(active, output_id, schema)?;
+    let query = query_bound_selected_policy_with_order(
         state,
         &active.spec.view_id,
         identity,
@@ -1984,6 +2079,8 @@ pub(super) async fn query_filtered(
         schema,
         request,
         Some((predicate, policy)),
+        read_order.as_ref(),
+        policy,
     );
     match policy.execution_timeout_ms {
         Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), query)
@@ -2011,6 +2108,7 @@ async fn query_bound(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn query_bound_selected(
     state: &ApiState,
@@ -2062,6 +2160,7 @@ pub(super) async fn query_filtered_record(
         .find(|schema| schema.relation_id == output_id)
         .ok_or_else(invalid)?;
     let pointer = standing_runtime_checkpoint_pointer_from_record(record);
+    let read_order = top_k_read_order(active, output_id, schema)?;
     let query = query_bound_selected_policy_at_pointer(
         state,
         &active.spec.view_id,
@@ -2078,6 +2177,7 @@ pub(super) async fn query_filtered_record(
         policy,
         Some(pointer),
         row_range.map(|(offset, _)| offset),
+        read_order.as_ref(),
     );
     match policy.execution_timeout_ms {
         Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), query)
@@ -2089,6 +2189,7 @@ pub(super) async fn query_filtered_record(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn query_bound_selected_policy(
     state: &ApiState,
@@ -2101,8 +2202,28 @@ async fn query_bound_selected_policy(
     filter: Option<(&PagePredicate, QueryPolicy)>,
     policy: QueryPolicy,
 ) -> Result<Option<MaterializedViewPage>, ApiError> {
+    query_bound_selected_policy_with_order(
+        state, view_id, identity, output_id, family, schema, request, filter, None, policy,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn query_bound_selected_policy_with_order(
+    state: &ApiState,
+    view_id: &str,
+    identity: &StandingProgramIdentity,
+    output_id: &str,
+    family: &str,
+    schema: &RelationSchema,
+    request: SnapshotPageRequest,
+    filter: Option<(&PagePredicate, QueryPolicy)>,
+    read_order: Option<&TopKReadOrder>,
+    policy: QueryPolicy,
+) -> Result<Option<MaterializedViewPage>, ApiError> {
     query_bound_selected_policy_at_pointer(
         state, view_id, identity, output_id, family, schema, request, filter, policy, None, None,
+        read_order,
     )
     .await
 }
@@ -2120,6 +2241,7 @@ async fn query_bound_selected_policy_at_pointer(
     policy: QueryPolicy,
     captured_pointer: Option<StandingRuntimeCheckpointPointer>,
     selected_row_offset: Option<usize>,
+    read_order: Option<&TopKReadOrder>,
 ) -> Result<Option<MaterializedViewPage>, ApiError> {
     let pinned = captured_pointer.is_some();
     let mut discovery_requests = 0;
@@ -2390,7 +2512,7 @@ async fn query_bound_selected_policy_at_pointer(
     {
         return Err(invalid());
     }
-    let offset = match (selected_row_offset, request.page_token) {
+    let output_offset = match (selected_row_offset, request.page_token) {
         (Some(offset), None) => offset,
         (Some(_), Some(_)) => return Err(invalid()),
         (None, None) => 0,
@@ -2409,7 +2531,7 @@ async fn query_bound_selected_policy_at_pointer(
             token.offset
         }
     };
-    if offset > selected_count {
+    if output_offset > selected_count {
         return Err(invalid());
     }
     let canonical_batch = if is_bag_codec(&manifest.output_encoding) {
@@ -2417,13 +2539,18 @@ async fn query_bound_selected_policy_at_pointer(
     } else {
         velorix_runtime::materialized_view_runtime::materialized_canonical_output_batch
     };
-    let end = offset
+    let output_end = output_offset
         .saturating_add(if filter.is_some() {
             selected_count
         } else {
             request.max_rows.unwrap_or(selected_count)
         })
         .min(selected_count);
+    let (offset, end) = if read_order.is_some() {
+        (0, selected_count)
+    } else {
+        (output_offset, output_end)
+    };
     let mut batches = Vec::new();
     let mut start = 0usize;
     let mut scan_bytes = metadata_bytes;
@@ -2580,6 +2707,29 @@ async fn query_bound_selected_policy_at_pointer(
         batches
             .push(canonical_batch(schema, &DeltaBatch::default()).map_err(ApiError::bad_request)?);
     }
+    if let Some(read_order) = read_order {
+        let sorted = sort_top_k_batches(&batches, read_order)?;
+        retained_bytes = retained_bytes
+            .checked_add(sorted.get_array_memory_size() as u64)
+            .ok_or_else(invalid)?;
+        if policy
+            .memory_limit_bytes
+            .is_some_and(|max| retained_bytes > max)
+        {
+            return Err(ApiError::bad_request(
+                "native top-k ordering exceeds query memory budget",
+            ));
+        }
+        if filter.is_none() || selected_row_offset.is_some() {
+            let take = request
+                .max_rows
+                .unwrap_or(selected_count)
+                .min(selected_count - output_offset);
+            batches = vec![sorted.slice(output_offset, take)];
+        } else {
+            batches = vec![sorted];
+        }
+    }
     // The descriptor and selected pages describe one exact head, never a mixture.
     if !pinned {
         if let Some(meta) = &state.meta_store {
@@ -2611,7 +2761,7 @@ async fn query_bound_selected_policy_at_pointer(
             }
         }
     }
-    let next_page_token = if end < selected_count {
+    let next_page_token = if output_end < selected_count {
         Some(
             serde_json::to_string(&PageToken {
                 codec: manifest.output_encoding.clone(),
@@ -2621,7 +2771,7 @@ async fn query_bound_selected_policy_at_pointer(
                 schema: schema.schema_fingerprint.clone(),
                 root: manifest.output_content_hash,
                 epoch: pointer.logical_epoch,
-                offset: end,
+                offset: output_end,
             })
             .map_err(ApiError::internal)?,
         )
