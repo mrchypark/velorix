@@ -36,8 +36,18 @@ describes the current supported shapes.
   5 ignored**, and workspace all-target Clippy `-D warnings` passed. The deep typed-expression
   probe also passed at depths **128, 512 and 1024 on a 2 MiB worker stack**
   after scalar evaluation moved to a heap task stack. Core library **144 / 1
-  benchmark ignored** remains an earlier bounded result. New CI for source247
-  remains pending until the branch run completes.
+  benchmark ignored** remains an earlier bounded result. The exact source247
+  branch [CI run 47376370820](https://github.com/mrchypark/velorix/actions/runs/47376370820)
+  passed all nine jobs. Its corpus artifact
+  `sql-corpus-inventory-47376370820-1` has SHA-256
+  `d66412d0d8c0473eb732b8f00c00015ed6ec55840e9e4ded15148d1d3a9f13a7`;
+  the 14,465 query keys shared with the local report have zero outcome or
+  detail differences. The PR-smoke benchmark gate also passed. Its benchmark
+  records Actions merge commit
+  `f6fcb6de2c57615e1f4018bf3c7f4ce32187dc62`, whose parents are the base and
+  PR-head commits, while the run metadata identifies PR head
+  `154d2d66f0bc9715e90f06fe4ce368da33ffe077`. This remains a PR smoke, not
+  performance or release certification.
 - Recursive SLT parsing exceeds the default test-thread stack. The corpus CI
   step now sets `RUST_MIN_STACK=16777216`; this changes only the diagnostic test
   process and does not add a product execution path or claim general SQL
@@ -396,7 +406,7 @@ The following items preserve the twelve requirements of the active goal.
 9. [ ] **Public admission:** route required capabilities through the common public admission/runtime path and verify default/configured policies. Source130/133 add bounded published Constant consumer and new-scope evidence; broader DAG, negative-scope and downstream published event-time/frontier admission remain open.
 10. [ ] **API lifecycle:** verify admission through materialized output, recovery and late data for all in-scope families. Source120 Constant five-case and full API495/2ignored results cover InMemory stores and same-process fresh ApiState; they do not close the full lifecycle matrix or establish OS/actual-storage restart.
 11. [ ] **Storage / performance:** verify checkpoint publication failures, actual applicable storage adapters, recovery and correction retries; measure initial computation, reused reads, CPU, memory and S3 logical calls for the completed SQL scope.
-12. [ ] **Docs / CI:** reconcile the final source with required gates. Source247 local core-planner409, inventory195/9ignored, SLT-adapter98/2ignored, runtime218, materialized286, API525/5ignored and workspace Clippy passed; the full pinned corpus also passed. The corpus CI step sizes the test stack explicitly, permits only the pinned exact-percentile policy-difference row, and still fails on every unexplained execution failure. Source247 branch CI, providers and performance remain unqualified. All twelve requirements remain open.
+12. [ ] **Docs / CI:** reconcile the final source with required gates. Source247 local core-planner409, inventory195/9ignored, SLT-adapter98/2ignored, runtime218, materialized286, API525/5ignored and workspace Clippy passed; the full pinned corpus also passed. Exact-head CI run 47376370820 passed all nine jobs, including the pinned corpus and PR smoke gate. The corpus CI step sizes the test stack explicitly, permits only the pinned exact-percentile policy-difference row, and still fails on every unexplained execution failure. Providers, actual-storage and performance qualification remain open. All twelve requirements remain open.
 
 Do not declare the active goal complete by narrowing it to currently bounded
 families. Unsupported in-scope SQL remains Planned/Unclassified until its gap
