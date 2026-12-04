@@ -1915,6 +1915,20 @@ mod runner {
                             "preceding_readonly_query",
                         )
                     }
+                    DFStatement::Explain(explain) if !explain.options.analyze => {
+                        retain_first_setup_taint(
+                            &mut first_setup_taint,
+                            statement_index,
+                            item,
+                            "preceding_non_analyzed_explain",
+                        )
+                    }
+                    DFStatement::CopyTo(_) => retain_first_setup_taint(
+                        &mut first_setup_taint,
+                        statement_index,
+                        item,
+                        "unrelated_copy_to",
+                    ),
                     DFStatement::CreateExternalTable(table) => {
                         let name = table.name.to_string();
                         if table.name.0.len() != 1 || !simple_relation(&table.name) {
@@ -1939,6 +1953,27 @@ mod runner {
                         }
                     }
                     DFStatement::Statement(statement) => match *statement {
+                        Statement::ExplainTable { .. }
+                        | Statement::ShowFunctions { .. }
+                        | Statement::ShowVariable { .. }
+                        | Statement::ShowStatus { .. }
+                        | Statement::ShowVariables { .. }
+                        | Statement::ShowCreate { .. }
+                        | Statement::ShowColumns { .. }
+                        | Statement::ShowCatalogs { .. }
+                        | Statement::ShowDatabases { .. }
+                        | Statement::ShowProcessList { .. }
+                        | Statement::ShowSchemas { .. }
+                        | Statement::ShowObjects(_)
+                        | Statement::ShowTables { .. }
+                        | Statement::ShowViews { .. }
+                        | Statement::ShowCollation { .. }
+                        | Statement::ShowCharset(_) => retain_first_setup_taint(
+                            &mut first_setup_taint,
+                            statement_index,
+                            item,
+                            "read_only_metadata_statement",
+                        ),
                         Statement::Set(_) | Statement::Reset(_) => {
                             let (replay, tainted) = replay_session_setting(&oracle, item).await?;
                             if replay {
@@ -5277,7 +5312,7 @@ mod runner {
                             }
                             let base_selected = !halted
                                 && !skipped
-                                && !tainted
+                                && (!tainted || occurrences.is_none())
                                 && safe_query(sql)
                                 && *connection == Connection::Default
                                 && retry.is_none();
@@ -5285,7 +5320,8 @@ mod runner {
                                 base_selected && prior_statements.iter().all(|(_, clean)| *clean);
                             let mut active_setup = prior_statements.clone();
                             let mut active_oracle_setup = oracle_setup.clone();
-                            let mut isolated = prior_query_unverified || required_session.is_some();
+                            let mut isolated =
+                                prior_query_unverified || required_session.is_some() || tainted;
                             let mut first_setup_taint = None;
                             let mut scope_error = None;
                             let mut scoped_selected = false;
@@ -5634,6 +5670,16 @@ mod runner {
                                     if !matches!(expected, QueryExpect::Error(_))
                                         || attempts.execution.get()
                                     {
+                                        if matches!(expected, QueryExpect::Results { .. })
+                                            && *connection == Connection::Default
+                                            && retry.is_none()
+                                        {
+                                            history.push(EarlierStatement {
+                                                sql: sql.clone(),
+                                                expected: StatementExpect::Ok,
+                                                usable: true,
+                                            });
+                                        }
                                         tainted = true;
                                         first_session_taint.get_or_insert_with(|| json!({"record_index":index, "location":{"source":loc.file(), "line":loc.line()}, "kind":"unsafe_query", "reason":reason}));
                                     }
@@ -5995,6 +6041,105 @@ mod runner {
             let output = fs::read_to_string(report).unwrap();
             assert!(output.contains("query_outside_safe_local_subset"));
         }
+
+        #[tokio::test]
+        async fn isolated_scope_ignores_unrelated_copy_and_metadata_statements() {
+            let history = vec![
+                EarlierStatement {
+                    sql: "COPY (SELECT 1) TO 'test_files/scratch/ignored.parquet';".into(),
+                    expected: StatementExpect::Ok,
+                    usable: true,
+                },
+                EarlierStatement {
+                    sql: "DESCRIBE missing_table".into(),
+                    expected: StatementExpect::Ok,
+                    usable: true,
+                },
+            ];
+            let (product_setup, oracle_setup, taint) =
+                relation_scope(&history, "SELECT 1").await.unwrap();
+            assert!(product_setup.is_empty());
+            assert!(oracle_setup.is_empty());
+            assert_eq!(taint.unwrap().reason, "unrelated_copy_to");
+        }
+
+        #[tokio::test]
+        async fn isolated_scope_keeps_required_unsupported_mutations_fail_closed() {
+            let history = vec![
+                EarlierStatement {
+                    sql: "CREATE TABLE users (id BIGINT) AS VALUES (1);".into(),
+                    expected: StatementExpect::Ok,
+                    usable: true,
+                },
+                EarlierStatement {
+                    sql: "UPDATE users SET id = 2;".into(),
+                    expected: StatementExpect::Ok,
+                    usable: true,
+                },
+            ];
+            let error = relation_scope(&history, "SELECT * FROM users")
+                .await
+                .unwrap_err();
+            assert_eq!(error, "prior_session_or_mutation_unsupported");
+        }
+
+        #[tokio::test]
+        async fn inventory_resumes_independent_query_after_unrelated_copy_taint() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            let copy_target = dir.path().join("ignored.parquet");
+            fs::write(
+                root.join("copy.slt"),
+                format!(
+                    "statement ok\nCREATE TABLE users (id BIGINT) AS VALUES (1), (2);\n\nquery I\nCOPY (SELECT * FROM users) TO '{}';\n----\n2\n\nquery I rowsort\nSELECT id FROM users;\n----\n1\n2\n",
+                    copy_target.display()
+                ),
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            assert_eq!(counts.get("adapter_blocked"), Some(&1));
+            assert_eq!(counts.get("isolated_pass"), Some(&1));
+            let output = fs::read_to_string(report).unwrap();
+            let queries = output
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|record| record["kind"] == "query")
+                .collect::<Vec<_>>();
+            assert_eq!(queries.len(), 2);
+            assert_eq!(queries[0]["outcome"], "adapter_blocked");
+            assert_eq!(queries[1]["outcome"], "isolated_pass");
+            assert_eq!(queries[1]["prior_query_unverified"], true);
+        }
+
+        #[tokio::test]
+        async fn inventory_keeps_required_query_block_mutation_fail_closed() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("update.slt"),
+                "statement ok\nCREATE TABLE users (id BIGINT) AS VALUES (1), (2);\n\nquery I\nUPDATE users SET id = 2 WHERE id = 1;\n----\n1\n\nquery I rowsort\nSELECT id FROM users;\n----\n2\n2\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            assert_eq!(counts.get("failed"), None);
+            let output = fs::read_to_string(report).unwrap();
+            let queries = output
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|record| record["kind"] == "query")
+                .collect::<Vec<_>>();
+            assert_eq!(queries.len(), 2);
+            assert_eq!(queries[1]["detail"], "unreplayed_session_state");
+            assert_eq!(
+                queries[1]["first_session_taint"]["reason"]["kind"],
+                "update"
+            );
+        }
+
         #[tokio::test]
         async fn cte_source_preparation_reaches_native_admission_and_reports_outcome() {
             let oracle = SessionContext::new();
