@@ -98,8 +98,22 @@ jobs:
             ($summaries[0].counts.parse_success == 504) and
             ($summaries[0].counts.parse_failed == 0) and
             ($summaries[0].counts.queries == 15173) and
+            (($summaries[0].counts.oracle_error_policy_difference // 0) == 9) and
             (($summaries[0].counts.oracle_numeric_policy_difference // 0) == 1) and
             (($summaries[0].counts.oracle_order_policy_difference // 0) == 8) and
+            (($queries | map(select(.outcome == "oracle_error_policy_difference")) |
+              map({root, line, kind: (.detail | fromjson | .kind)}) |
+              sort_by(.root, .line)) == [
+                {root: "datetime/arith_interval_double.slt", line: 9, kind: "oracle_rejects_interval_scalar_arithmetic"},
+                {root: "datetime/arith_interval_double.slt", line: 13, kind: "oracle_rejects_interval_scalar_arithmetic"},
+                {root: "datetime/arith_interval_double.slt", line: 17, kind: "oracle_rejects_interval_scalar_arithmetic"},
+                {root: "datetime/arith_interval_double.slt", line: 21, kind: "oracle_rejects_interval_scalar_arithmetic"},
+                {root: "datetime/arith_interval_double.slt", line: 25, kind: "oracle_rejects_interval_scalar_arithmetic"},
+                {root: "datetime/arith_interval_double.slt", line: 36, kind: "oracle_rejects_interval_scalar_arithmetic"},
+                {root: "options.slt", line: 255, kind: "oracle_rejects_wider_decimal_literal"},
+                {root: "options.slt", line: 258, kind: "oracle_rejects_wider_decimal_literal"},
+                {root: "options.slt", line: 272, kind: "oracle_rejects_wider_decimal_literal"}
+              ]) and
             (($queries | map(select(
               .outcome == "oracle_numeric_policy_difference" and
               .root == "aggregate.slt" and
@@ -114,9 +128,9 @@ jobs:
                .line == 168 or .line == 176 or .line == 183 or .line == 190) and
               (.detail | startswith("POLICY_DIFFERENCE:"))
             )) | length) == 8) and
-            (all($queries[]; (.outcome as $outcome | ["passed", "isolated_pass", "admission_rejected", "adapter_blocked", "skipped_condition", "oracle_numeric_policy_difference", "oracle_order_policy_difference"] | index($outcome)) != null)) and
+            (all($queries[]; (.outcome as $outcome | ["passed", "isolated_pass", "admission_rejected", "adapter_blocked", "skipped_condition", "oracle_error_policy_difference", "oracle_numeric_policy_difference", "oracle_order_policy_difference"] | index($outcome)) != null)) and
             (($queries | map(.outcome) | group_by(.) | map({key: .[0], value: length}) | from_entries) as $outcomes |
-              all(["passed", "isolated_pass", "admission_rejected", "adapter_blocked", "skipped_condition", "oracle_numeric_policy_difference", "oracle_order_policy_difference"][];
+              all(["passed", "isolated_pass", "admission_rejected", "adapter_blocked", "skipped_condition", "oracle_error_policy_difference", "oracle_numeric_policy_difference", "oracle_order_policy_difference"][];
                 ($outcomes[.] // 0) == ($summaries[0].counts[.] // 0))) and
             (($summaries[0].counts.failed // 0) == 0) and
             (($summaries[0].counts.not_run // 0) == 0)
