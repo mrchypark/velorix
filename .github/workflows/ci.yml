@@ -98,6 +98,8 @@ jobs:
         uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
         with:
           version: "2.5.0"
+          cache-key-prefix: kache-${{ github.job }}
+          manifest-key: ${{ github.job }}
           cache-executables: "true"
           pr-comment: "false"
           job-summary: "true"
@@ -126,6 +128,8 @@ jobs:
         uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
         with:
           version: "2.5.0"
+          cache-key-prefix: kache-${{ github.job }}
+          manifest-key: ${{ github.job }}
           cache-executables: "true"
           pr-comment: "false"
           job-summary: "true"
@@ -152,6 +156,8 @@ jobs:
         uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
         with:
           version: "2.5.0"
+          cache-key-prefix: kache-${{ github.job }}
+          manifest-key: ${{ github.job }}
           cache-executables: "true"
           pr-comment: "false"
           job-summary: "true"
@@ -202,6 +208,8 @@ jobs:
         uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
         with:
           version: "2.5.0"
+          cache-key-prefix: kache-${{ github.job }}
+          manifest-key: ${{ github.job }}
           cache-executables: "true"
           pr-comment: "false"
           job-summary: "true"
@@ -290,6 +298,8 @@ jobs:
         uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
         with:
           version: "2.5.0"
+          cache-key-prefix: kache-${{ github.job }}
+          manifest-key: ${{ github.job }}
           cache-executables: "true"
           pr-comment: "false"
           job-summary: "true"
