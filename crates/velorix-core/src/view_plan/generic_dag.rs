@@ -634,26 +634,27 @@ impl Planner<'_> {
         }
         let mut row = Vec::with_capacity(select.projection.len());
         let mut columns = Vec::with_capacity(select.projection.len());
+        let mut fields = Vec::with_capacity(select.projection.len());
         for item in &select.projection {
             let (expr, name) = projection(item)?;
             if is_untyped_null(expr) {
                 return unsupported("source-free SELECT NULL requires an explicit supported type");
             }
             let program = compile_source_free_scalar(expr, &mut self.budget)?;
+            let data_type = set_ops::scalar_sql_type(&program.root.result_type)?;
+            let nullable = program.root.nullable;
             columns.push(ColumnSchema {
-                name: name.value,
-                data_type: set_ops::scalar_sql_type(&program.root.result_type)?,
-                nullable: program.root.nullable,
+                name: name.value.clone(),
+                data_type: data_type.clone(),
+                nullable,
             });
+            fields.push((name, data_type, nullable));
             row.push(program);
         }
         constant::validate_column_names(&columns)?;
         self.push(
             GenericDagNodeKindV1::Values { rows: vec![row] },
-            columns
-                .into_iter()
-                .map(|column| (Ident::new(&column.name), column.data_type, column.nullable))
-                .collect(),
+            fields,
             None,
         )
     }

@@ -14680,6 +14680,16 @@ fn generic_dag_source_free_aggregate_uses_one_implicit_row() {
     };
     assert!(generic_dag_is_source_free(plan));
     validate_generic_dag_binding(plan, derived_sql, &[], &derived_output).unwrap();
+
+    let quoted_sql = "SELECT v.\"X\" FROM (SELECT 1 AS \"X\") AS v";
+    let mut quoted_output = scores_output_schema();
+    quoted_output.primary_key.clear();
+    quoted_output.columns = infer_generic_dag_output_columns(quoted_sql, &[]).unwrap();
+    let quoted = lower_native_dag_to_logical_plan(quoted_sql, &[], &quoted_output).unwrap();
+    validate_logical_view_plan(&quoted).unwrap();
+    assert!(
+        infer_generic_dag_output_columns("SELECT v.x FROM (SELECT 1 AS \"X\") AS v", &[]).is_err()
+    );
 }
 
 #[test]
