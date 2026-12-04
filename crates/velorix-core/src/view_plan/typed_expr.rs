@@ -251,6 +251,10 @@ pub enum BuiltinScalarFunctionV1 {
     CoalesceDate32,
     CoalesceScalar,
     AddInt64,
+    GreatestInt32,
+    LeastInt32,
+    GreatestInt64,
+    LeastInt64,
 }
 
 impl TypedExprProgramV1 {
@@ -306,6 +310,10 @@ pub fn validate_typed_expr_node(node: &TypedExprNodeV1) -> Result<(), TypedExprE
                     | BuiltinScalarFunctionV1::NullIfFloat64
                     | BuiltinScalarFunctionV1::NullIfInt64
                     | BuiltinScalarFunctionV1::NullIfUtf8 => Some(true),
+                    BuiltinScalarFunctionV1::GreatestInt32
+                    | BuiltinScalarFunctionV1::LeastInt32
+                    | BuiltinScalarFunctionV1::GreatestInt64
+                    | BuiltinScalarFunctionV1::LeastInt64 => Some(true),
                     BuiltinScalarFunctionV1::CoalesceFloat64
                     | BuiltinScalarFunctionV1::CoalesceUtf8
                     | BuiltinScalarFunctionV1::CoalesceTimestampNanosecond
@@ -497,7 +505,9 @@ fn builtin_call_result_type(
         | BuiltinScalarFunctionV1::SubtractInt32
         | BuiltinScalarFunctionV1::MultiplyInt32
         | BuiltinScalarFunctionV1::DivideInt32
-        | BuiltinScalarFunctionV1::ModuloInt32 => Int32,
+        | BuiltinScalarFunctionV1::ModuloInt32
+        | BuiltinScalarFunctionV1::GreatestInt32
+        | BuiltinScalarFunctionV1::LeastInt32 => Int32,
         BuiltinScalarFunctionV1::Int32ToInt64 => Int64,
         BuiltinScalarFunctionV1::ExtractYear
         | BuiltinScalarFunctionV1::ExtractMonth
@@ -542,7 +552,9 @@ fn builtin_call_result_type(
         | BuiltinScalarFunctionV1::DivideInt64
         | BuiltinScalarFunctionV1::ModuloInt64
         | BuiltinScalarFunctionV1::AddInt64
-        | BuiltinScalarFunctionV1::ScaleIntervalNanoseconds => Int64,
+        | BuiltinScalarFunctionV1::ScaleIntervalNanoseconds
+        | BuiltinScalarFunctionV1::GreatestInt64
+        | BuiltinScalarFunctionV1::LeastInt64 => Int64,
         BuiltinScalarFunctionV1::JsonValid
         | BuiltinScalarFunctionV1::TryCastBoolean
         | BuiltinScalarFunctionV1::CaseBoolean
@@ -572,6 +584,8 @@ pub(super) fn allowed_call_argument_types(
         | BuiltinScalarFunctionV1::MultiplyInt32
         | BuiltinScalarFunctionV1::DivideInt32
         | BuiltinScalarFunctionV1::ModuloInt32 => &[Int32],
+        BuiltinScalarFunctionV1::GreatestInt32 | BuiltinScalarFunctionV1::LeastInt32 => &[Int32],
+        BuiltinScalarFunctionV1::GreatestInt64 | BuiltinScalarFunctionV1::LeastInt64 => &[Int64],
         BuiltinScalarFunctionV1::Int64ToUtf8 => &[Int32, Int64],
         BuiltinScalarFunctionV1::CaseBoolean => &[Boolean],
         BuiltinScalarFunctionV1::TryCastBoolean => &[Utf8, Boolean, Int64, Float64],
@@ -915,6 +929,10 @@ fn validate_call_arity(
         | BuiltinScalarFunctionV1::ModuloInt32
         | BuiltinScalarFunctionV1::AddInt64
         | BuiltinScalarFunctionV1::FormatTime => 2..=2,
+        BuiltinScalarFunctionV1::GreatestInt32
+        | BuiltinScalarFunctionV1::LeastInt32
+        | BuiltinScalarFunctionV1::GreatestInt64
+        | BuiltinScalarFunctionV1::LeastInt64 => 2..=8,
         BuiltinScalarFunctionV1::NullIfInt64 | BuiltinScalarFunctionV1::NullIfUtf8 => 2..=2,
         BuiltinScalarFunctionV1::IsNullScalar
         | BuiltinScalarFunctionV1::Int32ToInt64

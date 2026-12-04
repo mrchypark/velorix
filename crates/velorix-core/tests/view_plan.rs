@@ -13351,7 +13351,7 @@ fn typed_json_and_float_admission_roundtrips_and_rejects_invalid_paths() {
         RuntimeScalarTypeV1::Float64
     );
     assert!(plan.typed_value_columns[1].program.root.nullable);
-    assert!(!plan.typed_value_columns[2].program.root.nullable);
+    assert!(plan.typed_value_columns[2].program.root.nullable);
     assert!(!plan.typed_value_columns[3].program.root.nullable);
     let restored: SupportedFilterProjectPlan =
         serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
@@ -13545,6 +13545,86 @@ fn multi_argument_scalar_signatures_fail_closed_during_public_admission() {
         .is_err(),
         "nullable SUBSTRING start was admitted"
     );
+}
+
+#[test]
+fn greatest_least_preserve_integral_types_promote_mixed_inputs_and_remain_nullable() {
+    use velorix_core::view_plan::{
+        validate_supported_filter_project_sql, BuiltinScalarFunctionV1, RuntimeScalarTypeV1,
+        ScalarLiteralV1, TypedExprKindV1,
+    };
+
+    let mut catalog = scores_catalog();
+    catalog.relation_schema.columns[1].logical_type = VelorixLogicalTypeV1::Int32;
+    catalog.relation_schema.columns[1].physical_arrow_type = ArrowPhysicalTypeV1::Int32;
+    refresh_catalog_fingerprint(&mut catalog);
+
+    for (name, int32_function, int64_function) in [
+        (
+            "greatest",
+            BuiltinScalarFunctionV1::GreatestInt32,
+            BuiltinScalarFunctionV1::GreatestInt64,
+        ),
+        (
+            "least",
+            BuiltinScalarFunctionV1::LeastInt32,
+            BuiltinScalarFunctionV1::LeastInt64,
+        ),
+    ] {
+        let plan = validate_supported_filter_project_sql(
+            &format!("select user_id, {name}(score, score) as value from scores"),
+            &catalog,
+        )
+        .unwrap();
+        let root = &plan.typed_value_columns[0].program.root;
+        assert_eq!(root.result_type, RuntimeScalarTypeV1::Int32);
+        assert!(root.nullable);
+        assert!(matches!(
+            root.kind,
+            TypedExprKindV1::Call { function, .. } if function == int32_function
+        ));
+
+        let plan = validate_supported_filter_project_sql(
+            &format!("select user_id, {name}(score, 1) as value from scores"),
+            &catalog,
+        )
+        .unwrap();
+        let root = &plan.typed_value_columns[0].program.root;
+        assert_eq!(root.result_type, RuntimeScalarTypeV1::Int64);
+        assert!(root.nullable);
+        assert!(matches!(
+            root.kind,
+            TypedExprKindV1::Call { function, .. } if function == int64_function
+        ));
+
+        let plan = validate_supported_filter_project_sql(
+            &format!("select user_id, {name}(score, NULL) as value from scores"),
+            &catalog,
+        )
+        .unwrap();
+        let root = &plan.typed_value_columns[0].program.root;
+        assert_eq!(root.result_type, RuntimeScalarTypeV1::Int32);
+        assert!(root.nullable);
+        assert!(matches!(
+            &root.kind,
+            TypedExprKindV1::Call { args, .. }
+                if matches!(
+                    args[1].kind,
+                    TypedExprKindV1::Literal {
+                        value: ScalarLiteralV1::Null { data_type: RuntimeScalarTypeV1::Int32 }
+                    }
+                )
+        ));
+
+        let plan = validate_supported_filter_project_sql(
+            &format!("select user_id, {name}(score * 1.0, 1) as value from scores"),
+            &catalog,
+        )
+        .unwrap();
+        let root = &plan.typed_value_columns[0].program.root;
+        assert_eq!(root.result_type, RuntimeScalarTypeV1::Float64);
+        assert!(root.nullable);
+    }
 }
 
 #[test]
@@ -14683,6 +14763,36 @@ fn generic_dag_values_negative_int64_literals_bind_exactly() {
         &[]
     )
     .is_err());
+}
+
+#[test]
+fn source_free_negative_float_literals_fold_sign_without_runtime_arithmetic() {
+    use velorix_core::view_plan::{
+        validate_supported_constant_sql, RuntimeScalarTypeV1, ScalarLiteralV1, TypedExprKindV1,
+    };
+
+    for (sql, expected) in [
+        ("SELECT -1.79e309 AS value", f64::NEG_INFINITY),
+        ("SELECT -2.22e-309 AS value", -2.22e-309_f64),
+        ("SELECT -1e-400 AS value", -0.0_f64),
+    ] {
+        let plan = validate_supported_constant_sql(sql).unwrap();
+        let program = &plan.rows[0][0];
+        assert_eq!(program.root.result_type, RuntimeScalarTypeV1::Float64);
+        let literal = match &program.root.kind {
+            TypedExprKindV1::Literal { value } => value,
+            other => panic!("negative float literal was not folded: {other:?}"),
+        };
+        let ScalarLiteralV1::Float64 { canonical_bits } = literal else {
+            panic!("negative float literal did not remain Float64: {sql}");
+        };
+        assert_eq!(
+            f64::from_bits(*canonical_bits).to_bits(),
+            expected.to_bits(),
+            "{sql}"
+        );
+        program.validate().unwrap();
+    }
 }
 
 #[test]

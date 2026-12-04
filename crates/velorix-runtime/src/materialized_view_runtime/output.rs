@@ -21,7 +21,11 @@ use velorix_core::{
 
 use velorix_core::delta::DeltaRecord;
 
-use super::{canonical_json, invalid_runtime_state, project_aggregate_value};
+use super::{
+    canonical_json, invalid_runtime_state, project_aggregate_value,
+    FLOAT32_NEGATIVE_INFINITY_SENTINEL, FLOAT32_POSITIVE_INFINITY_SENTINEL,
+    FLOAT64_NEGATIVE_INFINITY_SENTINEL, FLOAT64_POSITIVE_INFINITY_SENTINEL,
+};
 use velorix_core::delta::encode_kv_ordered;
 
 pub(super) fn materialized_delta_to_record_batch(
@@ -521,10 +525,7 @@ fn output_column_value_array(
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())),
         SqlDataType::UInt64 => primitive_array!(UInt64Array, Value::as_u64),
-        SqlDataType::Float32 => primitive_array!(Float32Array, |v: &Value| v
-            .as_f64()
-            .map(|n| n as f32)
-            .filter(|n| n.is_finite())),
+        SqlDataType::Float32 => primitive_array!(Float32Array, output_float32_value),
         SqlDataType::Time => primitive_array!(Time64NanosecondArray, Value::as_i64),
         SqlDataType::Json => Ok(Arc::new(StringArray::from(
             values
@@ -602,7 +603,9 @@ fn output_column_value_array(
                     if value.is_null() {
                         Ok(None)
                     } else {
-                        value.as_f64().map(Some).ok_or_else(invalid_runtime_state)
+                        output_float64_value(value)
+                            .map(Some)
+                            .ok_or_else(invalid_runtime_state)
                     }
                 })
                 .collect::<Result<Vec<_>, _>>()?,
@@ -661,6 +664,24 @@ fn output_column_value_array(
         _ => Err(StandingProgramRuntimeError::InvalidProgramIdentity {
             field: "output_schema.sum",
         }),
+    }
+}
+
+fn output_float32_value(value: &Value) -> Option<f32> {
+    match value.as_str() {
+        Some(FLOAT32_POSITIVE_INFINITY_SENTINEL) => return Some(f32::INFINITY),
+        Some(FLOAT32_NEGATIVE_INFINITY_SENTINEL) => return Some(f32::NEG_INFINITY),
+        _ => {}
+    }
+    let converted = value.as_f64()? as f32;
+    converted.is_finite().then_some(converted)
+}
+
+fn output_float64_value(value: &Value) -> Option<f64> {
+    match value.as_str() {
+        Some(FLOAT64_POSITIVE_INFINITY_SENTINEL) => Some(f64::INFINITY),
+        Some(FLOAT64_NEGATIVE_INFINITY_SENTINEL) => Some(f64::NEG_INFINITY),
+        _ => value.as_f64(),
     }
 }
 
@@ -1030,6 +1051,91 @@ mod bag_page_tests {
             assert!(array.is_null(0));
             assert!(!array.is_null(1));
         }
+    }
+
+    #[test]
+    fn float_infinity_sentinels_materialize_only_for_their_matching_float_type() {
+        for (data_type, sentinel, negative) in [
+            (
+                SqlDataType::Float32,
+                FLOAT32_POSITIVE_INFINITY_SENTINEL,
+                false,
+            ),
+            (
+                SqlDataType::Float32,
+                FLOAT32_NEGATIVE_INFINITY_SENTINEL,
+                true,
+            ),
+            (
+                SqlDataType::Float64,
+                FLOAT64_POSITIVE_INFINITY_SENTINEL,
+                false,
+            ),
+            (
+                SqlDataType::Float64,
+                FLOAT64_NEGATIVE_INFINITY_SENTINEL,
+                true,
+            ),
+        ] {
+            let column = ColumnSchema {
+                name: "value".into(),
+                data_type: data_type.clone(),
+                nullable: false,
+            };
+            let array =
+                output_column_value_array(&column, &[Value::String(sentinel.to_string())]).unwrap();
+            let (is_infinite, is_sign_negative) = match data_type {
+                SqlDataType::Float32 => {
+                    let values = array.as_any().downcast_ref::<Float32Array>().unwrap();
+                    (
+                        values.value(0).is_infinite(),
+                        values.value(0).is_sign_negative(),
+                    )
+                }
+                SqlDataType::Float64 => {
+                    let values = array.as_any().downcast_ref::<Float64Array>().unwrap();
+                    (
+                        values.value(0).is_infinite(),
+                        values.value(0).is_sign_negative(),
+                    )
+                }
+                _ => unreachable!(),
+            };
+            assert!(is_infinite);
+            assert_eq!(is_sign_negative, negative);
+        }
+
+        let float32_column = ColumnSchema {
+            name: "value".into(),
+            data_type: SqlDataType::Float32,
+            nullable: false,
+        };
+        assert!(output_column_value_array(
+            &float32_column,
+            &[Value::String(FLOAT64_POSITIVE_INFINITY_SENTINEL.into())]
+        )
+        .is_err());
+        let float64_column = ColumnSchema {
+            name: "value".into(),
+            data_type: SqlDataType::Float64,
+            nullable: false,
+        };
+        assert!(output_column_value_array(
+            &float64_column,
+            &[Value::String(FLOAT32_POSITIVE_INFINITY_SENTINEL.into())]
+        )
+        .is_err());
+        assert!(output_column_value_array(&float32_column, &[serde_json::json!(1e100)]).is_err());
+        let underflow =
+            output_column_value_array(&float32_column, &[serde_json::json!(1e-100)]).unwrap();
+        assert_eq!(
+            underflow
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .unwrap()
+                .value(0),
+            0.0
+        );
     }
 
     #[test]

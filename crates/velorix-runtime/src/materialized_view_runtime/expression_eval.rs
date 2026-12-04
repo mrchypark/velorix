@@ -496,7 +496,7 @@ fn evaluate_call_inner(
             let value = match &args[0] {
                 RuntimeScalarValue::Boolean(value) => Some(*value),
                 RuntimeScalarValue::Int64(value) => Some(*value != 0),
-                RuntimeScalarValue::Float64(value) if value.is_finite() => Some(*value != 0.0),
+                RuntimeScalarValue::Float64(value) if !value.is_nan() => Some(*value != 0.0),
                 RuntimeScalarValue::Utf8(value) => match value.to_ascii_lowercase().as_str() {
                     "true" | "t" | "1" | "yes" | "y" => Some(true),
                     "false" | "f" | "0" | "no" | "n" => Some(false),
@@ -647,12 +647,9 @@ fn evaluate_call_inner(
                 [RuntimeScalarValue::UInt64(left), RuntimeScalarValue::UInt64(right)] => {
                     left.cmp(right)
                 }
-                [RuntimeScalarValue::Float32(left), RuntimeScalarValue::Float32(right)]
-                    if left.is_finite() && right.is_finite() =>
-                {
-                    left.partial_cmp(right)
-                        .ok_or(ExpressionEvaluationError::NonFiniteFloat)?
-                }
+                [RuntimeScalarValue::Float32(left), RuntimeScalarValue::Float32(right)] => left
+                    .partial_cmp(right)
+                    .ok_or(ExpressionEvaluationError::NonFiniteFloat)?,
                 [RuntimeScalarValue::Int64(left), RuntimeScalarValue::Int64(right)]
                 | [RuntimeScalarValue::TimestampNanosecond(left), RuntimeScalarValue::TimestampNanosecond(right)] => {
                     left.cmp(right)
@@ -709,6 +706,52 @@ fn evaluate_call_inner(
                 .unwrap_or(RuntimeScalarValue::Null(
                     RuntimeScalarTypeV1::TimestampNanosecond,
                 )))
+        }
+        BuiltinScalarFunctionV1::GreatestInt32 | BuiltinScalarFunctionV1::LeastInt32 => {
+            let mut result: Option<i32> = None;
+            for value in args {
+                let RuntimeScalarValue::Int32(value) = value else {
+                    if matches!(value, RuntimeScalarValue::Null(_)) {
+                        continue;
+                    }
+                    return Err(ExpressionEvaluationError::Failed(format!(
+                        "{function:?} requires Int32 arguments"
+                    )));
+                };
+                result = Some(match result {
+                    Some(current) if function == BuiltinScalarFunctionV1::GreatestInt32 => {
+                        current.max(*value)
+                    }
+                    Some(current) => current.min(*value),
+                    None => *value,
+                });
+            }
+            Ok(result
+                .map(RuntimeScalarValue::Int32)
+                .unwrap_or(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int32)))
+        }
+        BuiltinScalarFunctionV1::GreatestInt64 | BuiltinScalarFunctionV1::LeastInt64 => {
+            let mut result: Option<i64> = None;
+            for value in args {
+                let RuntimeScalarValue::Int64(value) = value else {
+                    if matches!(value, RuntimeScalarValue::Null(_)) {
+                        continue;
+                    }
+                    return Err(ExpressionEvaluationError::Failed(format!(
+                        "{function:?} requires Int64 arguments"
+                    )));
+                };
+                result = Some(match result {
+                    Some(current) if function == BuiltinScalarFunctionV1::GreatestInt64 => {
+                        current.max(*value)
+                    }
+                    Some(current) => current.min(*value),
+                    None => *value,
+                });
+            }
+            Ok(result
+                .map(RuntimeScalarValue::Int64)
+                .unwrap_or(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64)))
         }
         BuiltinScalarFunctionV1::TimeBucketNanoseconds => {
             if args
@@ -821,9 +864,7 @@ fn evaluate_call_inner(
             for arg in args {
                 match arg {
                     RuntimeScalarValue::Utf8(value) => out.push_str(value),
-                    RuntimeScalarValue::Null(_) => {
-                        return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8));
-                    }
+                    RuntimeScalarValue::Null(_) => {}
                     other => {
                         return Err(ExpressionEvaluationError::Failed(format!(
                             "CONCAT requires utf8 arguments, got {:?}",
@@ -986,7 +1027,7 @@ fn evaluate_call_inner(
                     )));
                 }
             };
-            if !value.is_finite() {
+            if value.is_nan() {
                 return Err(ExpressionEvaluationError::NonFiniteFloat);
             }
             let digits = match args.get(1) {
@@ -1005,6 +1046,9 @@ fn evaluate_call_inner(
                 return Err(ExpressionEvaluationError::Failed(
                     "ROUND digits must be between -308 and 308".into(),
                 ));
+            }
+            if value.is_infinite() {
+                return Ok(RuntimeScalarValue::Float64(value));
             }
             let factor = 10_f64.powi(digits as i32);
             let result = round_half_away(value * factor) / factor;
@@ -1051,7 +1095,9 @@ fn evaluate_call_inner(
                 }
                 _ => unreachable!(),
             };
-            if !result.is_finite() {
+            if result.is_nan()
+                || (function == BuiltinScalarFunctionV1::DivideFloat64 && !result.is_finite())
+            {
                 return Err(ExpressionEvaluationError::NonFiniteFloat);
             }
             Ok(RuntimeScalarValue::Float64(result))
@@ -1062,7 +1108,7 @@ fn evaluate_call_inner(
                 match arg {
                     RuntimeScalarValue::Float64(_) | RuntimeScalarValue::Int64(_) => {
                         let value = float_operand(arg, function)?;
-                        if !value.is_finite() {
+                        if value.is_nan() {
                             return Err(ExpressionEvaluationError::NonFiniteFloat);
                         }
                         best = Some(match best {
@@ -1159,7 +1205,7 @@ fn unary_float(
             )));
         }
     };
-    if !value.is_finite() {
+    if value.is_nan() {
         return Err(ExpressionEvaluationError::NonFiniteFloat);
     }
     let result = match function {
@@ -1168,7 +1214,7 @@ fn unary_float(
         BuiltinScalarFunctionV1::FloorFloat64 => value.floor(),
         _ => unreachable!("unary_float called for {function:?}"),
     };
-    if !result.is_finite() {
+    if result.is_nan() {
         return Err(ExpressionEvaluationError::NonFiniteFloat);
     }
     Ok(RuntimeScalarValue::Float64(result))
@@ -1506,6 +1552,66 @@ mod tests {
     }
 
     #[test]
+    fn concat_ignores_null_arguments_and_returns_empty_for_all_nulls() {
+        let evaluate = |values: &[Option<&str>]| {
+            let args = values
+                .iter()
+                .map(|value| TypedExprNodeV1 {
+                    result_type: RuntimeScalarTypeV1::Utf8,
+                    nullable: value.is_none(),
+                    kind: TypedExprKindV1::Literal {
+                        value: value.map_or(
+                            ScalarLiteralV1::Null {
+                                data_type: RuntimeScalarTypeV1::Utf8,
+                            },
+                            |value| ScalarLiteralV1::Utf8 {
+                                value: (*value).into(),
+                            },
+                        ),
+                    },
+                })
+                .collect();
+            let program = TypedExprProgramV1 {
+                encoding_version: TYPED_EXPR_PROGRAM_SCHEMA_VERSION_V1,
+                root: TypedExprNodeV1 {
+                    result_type: RuntimeScalarTypeV1::Utf8,
+                    nullable: true,
+                    kind: TypedExprKindV1::Call {
+                        function: BuiltinScalarFunctionV1::Concat,
+                        args,
+                    },
+                },
+            };
+            evaluate_typed_expr(&program, &|_| None).unwrap()
+        };
+
+        for (values, expected) in [
+            (
+                &[Some("left"), None, Some("right")][..],
+                RuntimeScalarValue::Utf8("leftright".into()),
+            ),
+            (
+                &[None, Some("value")][..],
+                RuntimeScalarValue::Utf8("value".into()),
+            ),
+            (
+                &[Some("value"), None][..],
+                RuntimeScalarValue::Utf8("value".into()),
+            ),
+            (
+                &[None, None, None][..],
+                RuntimeScalarValue::Utf8(String::new()),
+            ),
+            (
+                &[Some(""), Some("a"), Some(""), Some("b"), Some("")][..],
+                RuntimeScalarValue::Utf8("ab".into()),
+            ),
+        ] {
+            assert_eq!(evaluate(values), expected);
+        }
+    }
+
+    #[test]
     fn string_budget_rejects_json_before_accessing_arguments() {
         let node = TypedExprNodeV1 {
             result_type: RuntimeScalarTypeV1::Boolean,
@@ -1738,14 +1844,17 @@ mod tests {
             };
             assert!(arithmetic.validate().is_err());
         }
-        assert!(evaluate_call(
-            BuiltinScalarFunctionV1::LessScalar,
-            &[
-                RuntimeScalarValue::Float32(f32::INFINITY),
-                RuntimeScalarValue::Float32(1.0)
-            ]
-        )
-        .is_err());
+        assert_eq!(
+            evaluate_call(
+                BuiltinScalarFunctionV1::LessScalar,
+                &[
+                    RuntimeScalarValue::Float32(f32::INFINITY),
+                    RuntimeScalarValue::Float32(1.0)
+                ]
+            )
+            .unwrap(),
+            RuntimeScalarValue::Boolean(false)
+        );
     }
 
     #[test]
@@ -1896,6 +2005,52 @@ mod tests {
             TimestampNanosecond(-60_000_000_000)
         );
     }
+
+    #[test]
+    fn greatest_least_evaluate_integral_values_and_ignore_nulls() {
+        use RuntimeScalarValue::{Int32, Int64};
+
+        let int32_args = [
+            Int32(-4),
+            RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int32),
+            Int32(9),
+        ];
+        assert_eq!(
+            evaluate_call(BuiltinScalarFunctionV1::GreatestInt32, &int32_args).unwrap(),
+            Int32(9)
+        );
+        assert_eq!(
+            evaluate_call(BuiltinScalarFunctionV1::LeastInt32, &int32_args).unwrap(),
+            Int32(-4)
+        );
+        assert_eq!(
+            evaluate_call(
+                BuiltinScalarFunctionV1::GreatestInt32,
+                &[
+                    RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int32),
+                    RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int32),
+                ]
+            )
+            .unwrap(),
+            RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int32)
+        );
+
+        let int64_args = [Int64(i64::MIN), Int64(0), Int64(i64::MAX)];
+        assert_eq!(
+            evaluate_call(BuiltinScalarFunctionV1::GreatestInt64, &int64_args).unwrap(),
+            Int64(i64::MAX)
+        );
+        assert_eq!(
+            evaluate_call(BuiltinScalarFunctionV1::LeastInt64, &int64_args).unwrap(),
+            Int64(i64::MIN)
+        );
+        assert!(evaluate_call(
+            BuiltinScalarFunctionV1::GreatestInt32,
+            &[Int64(1), Int32(2)]
+        )
+        .is_err());
+    }
+
     use velorix_core::view_plan::{
         BuiltinScalarFunctionV1, RuntimeScalarTypeV1, ScalarLiteralV1, TypedExprKindV1,
         TypedExprNodeV1, TypedExprProgramV1, TYPED_EXPR_PROGRAM_SCHEMA_VERSION_V1,
@@ -1936,6 +2091,145 @@ mod tests {
         assert_eq!(
             evaluate_typed_expr(&program, &|_| None).unwrap(),
             RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8)
+        );
+    }
+
+    #[test]
+    fn float_infinity_is_consistent_across_scalar_operations() {
+        use RuntimeScalarValue::{Float32, Float64};
+        let inf = f64::INFINITY;
+        let neg_inf = f64::NEG_INFINITY;
+
+        assert_eq!(
+            evaluate_call(
+                BuiltinScalarFunctionV1::AddFloat64,
+                &[Float64(neg_inf), Float64(1.0)]
+            )
+            .unwrap(),
+            Float64(neg_inf)
+        );
+        assert_eq!(
+            evaluate_call(
+                BuiltinScalarFunctionV1::SubtractFloat64,
+                &[Float64(inf), Float64(1.0)]
+            )
+            .unwrap(),
+            Float64(inf)
+        );
+        assert_eq!(
+            evaluate_call(
+                BuiltinScalarFunctionV1::MultiplyFloat64,
+                &[Float64(neg_inf), Float64(2.0)]
+            )
+            .unwrap(),
+            Float64(neg_inf)
+        );
+        assert_eq!(
+            evaluate_call(
+                BuiltinScalarFunctionV1::ModuloFloat64,
+                &[Float64(1.0), Float64(inf)]
+            )
+            .unwrap(),
+            Float64(1.0)
+        );
+        assert_eq!(
+            evaluate_call(
+                BuiltinScalarFunctionV1::GreatestFloat64,
+                &[Float64(neg_inf), Float64(0.0)]
+            )
+            .unwrap(),
+            Float64(0.0)
+        );
+        assert_eq!(
+            evaluate_call(
+                BuiltinScalarFunctionV1::LessScalar,
+                &[Float64(neg_inf), Float64(1.0)]
+            )
+            .unwrap(),
+            RuntimeScalarValue::Boolean(true)
+        );
+        assert_eq!(
+            evaluate_call(
+                BuiltinScalarFunctionV1::LessScalar,
+                &[Float32(f32::NEG_INFINITY), Float32(1.0)]
+            )
+            .unwrap(),
+            RuntimeScalarValue::Boolean(true)
+        );
+
+        for (function, input, expected) in [
+            (BuiltinScalarFunctionV1::AbsFloat64, neg_inf, inf),
+            (BuiltinScalarFunctionV1::CeilFloat64, neg_inf, neg_inf),
+            (BuiltinScalarFunctionV1::FloorFloat64, inf, inf),
+            (BuiltinScalarFunctionV1::RoundFloat64, neg_inf, neg_inf),
+        ] {
+            assert_eq!(
+                evaluate_call(function, &[Float64(input)]).unwrap(),
+                Float64(expected)
+            );
+        }
+        assert_eq!(
+            evaluate_call(BuiltinScalarFunctionV1::TryCastBoolean, &[Float64(neg_inf)]).unwrap(),
+            RuntimeScalarValue::Boolean(true)
+        );
+        assert_eq!(
+            evaluate_call(
+                BuiltinScalarFunctionV1::TryCastBoolean,
+                &[Float64(f64::NAN)]
+            )
+            .unwrap(),
+            RuntimeScalarValue::Null(RuntimeScalarTypeV1::Boolean)
+        );
+        assert_eq!(
+            evaluate_call(BuiltinScalarFunctionV1::TryCastFloat64, &[Float64(inf)]).unwrap(),
+            RuntimeScalarValue::Null(RuntimeScalarTypeV1::Float64)
+        );
+
+        for (function, args) in [
+            (
+                BuiltinScalarFunctionV1::AddFloat64,
+                [Float64(inf), Float64(neg_inf)],
+            ),
+            (
+                BuiltinScalarFunctionV1::MultiplyFloat64,
+                [Float64(0.0), Float64(inf)],
+            ),
+            (
+                BuiltinScalarFunctionV1::ModuloFloat64,
+                [Float64(inf), Float64(1.0)],
+            ),
+        ] {
+            assert_eq!(
+                evaluate_call(function, &args),
+                Err(ExpressionEvaluationError::NonFiniteFloat)
+            );
+        }
+        for function in [
+            BuiltinScalarFunctionV1::DivideFloat64,
+            BuiltinScalarFunctionV1::ModuloFloat64,
+        ] {
+            assert!(evaluate_call(function, &[Float64(1.0), Float64(0.0)]).is_err());
+        }
+        assert_eq!(
+            evaluate_call(
+                BuiltinScalarFunctionV1::LessScalar,
+                &[Float32(f32::NAN), Float32(1.0)]
+            ),
+            Err(ExpressionEvaluationError::NonFiniteFloat)
+        );
+        assert_eq!(
+            evaluate_call(
+                BuiltinScalarFunctionV1::LessScalar,
+                &[Float64(f64::NAN), Float64(1.0)]
+            ),
+            Err(ExpressionEvaluationError::NonFiniteFloat)
+        );
+        assert_eq!(
+            evaluate_call(
+                BuiltinScalarFunctionV1::GreatestFloat64,
+                &[Float64(f64::NAN), Float64(0.0)]
+            ),
+            Err(ExpressionEvaluationError::NonFiniteFloat)
         );
     }
 }

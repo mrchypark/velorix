@@ -7296,6 +7296,15 @@ fn collect_typed_node_column_ids(node: &TypedExprNodeV1, columns: &mut Vec<Strin
     }
 }
 
+pub(super) const FLOAT32_POSITIVE_INFINITY_SENTINEL: &str =
+    "__velorix_runtime_float32_positive_infinity_v1__";
+pub(super) const FLOAT32_NEGATIVE_INFINITY_SENTINEL: &str =
+    "__velorix_runtime_float32_negative_infinity_v1__";
+pub(super) const FLOAT64_POSITIVE_INFINITY_SENTINEL: &str =
+    "__velorix_runtime_float64_positive_infinity_v1__";
+pub(super) const FLOAT64_NEGATIVE_INFINITY_SENTINEL: &str =
+    "__velorix_runtime_float64_negative_infinity_v1__";
+
 fn typed_json_value_to_scalar(
     value: Value,
     physical_type: Option<&ArrowPhysicalTypeV1>,
@@ -7352,12 +7361,34 @@ fn typed_json_value_to_scalar(
             .and_then(|v| u32::try_from(v).ok())
             .map(RuntimeScalarValue::UInt32),
         Some(ArrowPhysicalTypeV1::UInt64) => value.as_u64().map(RuntimeScalarValue::UInt64),
-        Some(ArrowPhysicalTypeV1::Float32) => value
-            .as_f64()
-            .filter(|v| v.is_finite() && v.abs() <= f64::from(f32::MAX))
-            .map(|v| v as f32)
-            .map(RuntimeScalarValue::Float32),
-        Some(ArrowPhysicalTypeV1::Float64) => value.as_f64().map(RuntimeScalarValue::Float64),
+        Some(ArrowPhysicalTypeV1::Float32) => {
+            match value.as_str() {
+                Some(FLOAT32_POSITIVE_INFINITY_SENTINEL) => {
+                    return Some(RuntimeScalarValue::Float32(f32::INFINITY));
+                }
+                Some(FLOAT32_NEGATIVE_INFINITY_SENTINEL) => {
+                    return Some(RuntimeScalarValue::Float32(f32::NEG_INFINITY));
+                }
+                _ => {}
+            }
+            value
+                .as_f64()
+                .filter(|v| v.is_finite() && v.abs() <= f64::from(f32::MAX))
+                .map(|v| v as f32)
+                .map(RuntimeScalarValue::Float32)
+        }
+        Some(ArrowPhysicalTypeV1::Float64) => {
+            match value.as_str() {
+                Some(FLOAT64_POSITIVE_INFINITY_SENTINEL) => {
+                    return Some(RuntimeScalarValue::Float64(f64::INFINITY));
+                }
+                Some(FLOAT64_NEGATIVE_INFINITY_SENTINEL) => {
+                    return Some(RuntimeScalarValue::Float64(f64::NEG_INFINITY));
+                }
+                _ => {}
+            }
+            value.as_f64().map(RuntimeScalarValue::Float64)
+        }
         Some(ArrowPhysicalTypeV1::Decimal128 { .. }) => value
             .as_str()
             .and_then(|text| text.parse::<i128>().ok())
@@ -7391,17 +7422,37 @@ fn typed_scalar_value_to_json(
         RuntimeScalarValue::UInt32(value) => Value::Number(JsonNumber::from(value)),
         RuntimeScalarValue::UInt64(value) => Value::Number(JsonNumber::from(value)),
         RuntimeScalarValue::Float32(value) => {
-            if !value.is_finite() {
+            if value.is_infinite() {
+                Value::String(
+                    if value.is_sign_positive() {
+                        FLOAT32_POSITIVE_INFINITY_SENTINEL
+                    } else {
+                        FLOAT32_NEGATIVE_INFINITY_SENTINEL
+                    }
+                    .into(),
+                )
+            } else if value.is_finite() {
+                serde_json::to_value(f64::from(value)).map_err(|_| invalid_runtime_state())?
+            } else {
                 return Err(invalid_runtime_state());
             }
-            serde_json::to_value(f64::from(value)).map_err(|_| invalid_runtime_state())?
         }
         RuntimeScalarValue::Int64(value) => Value::Number(JsonNumber::from(value)),
         RuntimeScalarValue::Float64(value) => {
-            if !value.is_finite() {
+            if value.is_infinite() {
+                Value::String(
+                    if value.is_sign_positive() {
+                        FLOAT64_POSITIVE_INFINITY_SENTINEL
+                    } else {
+                        FLOAT64_NEGATIVE_INFINITY_SENTINEL
+                    }
+                    .into(),
+                )
+            } else if value.is_finite() {
+                serde_json::to_value(value).map_err(|_| invalid_runtime_state())?
+            } else {
                 return Err(invalid_runtime_state());
             }
-            serde_json::to_value(value).map_err(|_| invalid_runtime_state())?
         }
         RuntimeScalarValue::Decimal128 { unscaled, .. } => Value::String(unscaled.to_string()),
         RuntimeScalarValue::Utf8(value) => Value::String(value),
@@ -7477,7 +7528,105 @@ mod typed_numeric_projection_tests {
             Some(&ArrowPhysicalTypeV1::Float32)
         )
         .is_none());
-        assert!(typed_scalar_value_to_json(RuntimeScalarValue::Float32(f32::INFINITY)).is_err());
+    }
+
+    #[test]
+    fn float_identity_sentinels_preserve_type_sign_and_underflow() {
+        let cases = [
+            (
+                ArrowPhysicalTypeV1::Float32,
+                RuntimeScalarValue::Float32(f32::INFINITY),
+                FLOAT32_POSITIVE_INFINITY_SENTINEL,
+            ),
+            (
+                ArrowPhysicalTypeV1::Float32,
+                RuntimeScalarValue::Float32(f32::NEG_INFINITY),
+                FLOAT32_NEGATIVE_INFINITY_SENTINEL,
+            ),
+            (
+                ArrowPhysicalTypeV1::Float64,
+                RuntimeScalarValue::Float64(f64::INFINITY),
+                FLOAT64_POSITIVE_INFINITY_SENTINEL,
+            ),
+            (
+                ArrowPhysicalTypeV1::Float64,
+                RuntimeScalarValue::Float64(f64::NEG_INFINITY),
+                FLOAT64_NEGATIVE_INFINITY_SENTINEL,
+            ),
+        ];
+        for (physical, scalar, sentinel) in cases {
+            let json = typed_scalar_value_to_json(scalar.clone()).unwrap();
+            assert_eq!(json, Value::String(sentinel.into()));
+            assert_eq!(
+                typed_json_value_to_scalar(json, Some(&physical)),
+                Some(scalar)
+            );
+        }
+        assert_ne!(
+            FLOAT32_POSITIVE_INFINITY_SENTINEL,
+            FLOAT64_POSITIVE_INFINITY_SENTINEL
+        );
+        assert!(typed_json_value_to_scalar(
+            Value::String(FLOAT32_POSITIVE_INFINITY_SENTINEL.into()),
+            Some(&ArrowPhysicalTypeV1::Float64)
+        )
+        .is_none());
+        assert!(typed_json_value_to_scalar(
+            Value::String(FLOAT64_POSITIVE_INFINITY_SENTINEL.into()),
+            Some(&ArrowPhysicalTypeV1::Float32)
+        )
+        .is_none());
+        assert_eq!(
+            typed_json_value_to_scalar(
+                serde_json::json!(1e-100),
+                Some(&ArrowPhysicalTypeV1::Float32)
+            ),
+            Some(RuntimeScalarValue::Float32(0.0))
+        );
+        for (physical, scalar) in [
+            (
+                ArrowPhysicalTypeV1::Float32,
+                RuntimeScalarValue::Float32(-0.0),
+            ),
+            (
+                ArrowPhysicalTypeV1::Float64,
+                RuntimeScalarValue::Float64(-0.0),
+            ),
+        ] {
+            let encoded = typed_scalar_value_to_json(scalar.clone()).unwrap();
+            let decoded = typed_json_value_to_scalar(encoded, Some(&physical)).unwrap();
+            match (scalar, decoded) {
+                (RuntimeScalarValue::Float32(expected), RuntimeScalarValue::Float32(actual)) => {
+                    assert_eq!(expected.to_bits(), actual.to_bits());
+                }
+                (RuntimeScalarValue::Float64(expected), RuntimeScalarValue::Float64(actual)) => {
+                    assert_eq!(expected.to_bits(), actual.to_bits());
+                }
+                values => panic!("float identity type changed: {values:?}"),
+            }
+        }
+        assert!(typed_scalar_value_to_json(RuntimeScalarValue::Float32(f32::NAN)).is_err());
+        assert!(typed_scalar_value_to_json(RuntimeScalarValue::Float64(f64::NAN)).is_err());
+    }
+
+    #[test]
+    fn source_free_overflow_float_constants_round_trip_through_typed_identity() {
+        for (sql, expected) in [
+            ("SELECT -1.79e309 AS value", f64::NEG_INFINITY),
+            ("SELECT 1.79e309 AS value", f64::INFINITY),
+            ("SELECT -1e-400 AS value", -0.0_f64),
+        ] {
+            let plan = velorix_core::view_plan::validate_supported_constant_sql(sql).unwrap();
+            let program = &plan.rows[0][0];
+            let scalar = evaluate_typed_expr(program, &|_| None).unwrap();
+            assert_eq!(scalar, RuntimeScalarValue::Float64(expected), "{sql}");
+            let identity_value = typed_scalar_value_to_json(scalar.clone()).unwrap();
+            assert_eq!(
+                typed_json_value_to_scalar(identity_value, Some(&ArrowPhysicalTypeV1::Float64)),
+                Some(scalar),
+                "{sql}"
+            );
+        }
     }
 }
 

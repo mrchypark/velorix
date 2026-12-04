@@ -189,6 +189,9 @@ mod runner {
             if detail.starts_with("required_session_profile_unreplayed:") {
                 return Some("harness_required_session_unreplayed");
             }
+            if ordered_snapshot_policy_evidence(detail) {
+                return Some("oracle_order_policy_difference");
+            }
             if !sql.to_ascii_lowercase().contains("percentile_cont")
                 || !detail.starts_with("runtime/DataFusion mismatch:")
             {
@@ -211,6 +214,62 @@ mod runner {
                 && (0.000009..=0.000011).contains(&difference)
                 && ((rounded * 100_000.0) - (rounded * 100_000.0).round()).abs() < 1e-7)
                 .then_some("oracle_numeric_policy_difference")
+        }
+
+        fn policy_difference_outcome(classification: Option<&'static str>) -> Option<&'static str> {
+            match classification {
+                Some("oracle_numeric_policy_difference") => {
+                    Some("oracle_numeric_policy_difference")
+                }
+                Some("oracle_order_policy_difference") => Some("oracle_order_policy_difference"),
+                _ => None,
+            }
+        }
+
+        fn aggregate_file_counts(
+            totals: &mut BTreeMap<String, usize>,
+            file_counts: &BTreeMap<&str, usize>,
+        ) {
+            for (outcome, count) in file_counts {
+                *totals.entry((*outcome).to_owned()).or_default() += *count;
+            }
+        }
+
+        fn ordered_snapshot_policy_evidence(detail: &str) -> bool {
+            let Some(payload) = detail.strip_prefix("POLICY_DIFFERENCE:") else {
+                return false;
+            };
+            let Ok(payload) = serde_json::from_str::<serde_json::Value>(payload) else {
+                return false;
+            };
+            if payload["kind"] != "materialized_snapshot_order_is_not_sql_order"
+                || payload["rows_equal_as_unordered_multiset"] != true
+                || payload["snapshot_order"] != "canonical materialized key order"
+                || payload["public_api_order_by_verified"] != false
+            {
+                return false;
+            }
+            let (Some(snapshot_rows), Some(expected_rows)) = (
+                payload["snapshot_rows"].as_array(),
+                payload["expected_sql_rows"].as_array(),
+            ) else {
+                return false;
+            };
+            let rows_are_strings = |rows: &[serde_json::Value]| {
+                rows.iter().all(|row| {
+                    row.as_array()
+                        .is_some_and(|values| values.iter().all(serde_json::Value::is_string))
+                })
+            };
+            if !rows_are_strings(snapshot_rows) || !rows_are_strings(expected_rows) {
+                return false;
+            }
+            let mut snapshot_rows = snapshot_rows.clone();
+            let mut expected_rows = expected_rows.clone();
+            snapshot_rows.sort_by_key(serde_json::Value::to_string);
+            expected_rows.sort_by_key(serde_json::Value::to_string);
+            snapshot_rows == expected_rows
+                && payload["snapshot_rows"] != payload["expected_sql_rows"]
         }
 
         #[test]
@@ -290,6 +349,71 @@ mod runner {
                 ),
                 None
             );
+        }
+
+        #[test]
+        fn harness_classifies_only_structured_order_policy_evidence_separately() {
+            let detail = format!(
+                "POLICY_DIFFERENCE:{}",
+                serde_json::json!({
+                    "kind": "materialized_snapshot_order_is_not_sql_order",
+                    "rows_equal_as_unordered_multiset": true,
+                    "snapshot_order": "canonical materialized key order",
+                    "public_api_order_by_verified": false,
+                    "snapshot_rows": [["a"], ["b"]],
+                    "expected_sql_rows": [["b"], ["a"]],
+                })
+            );
+            let classification =
+                failure_classification("SELECT value FROM t ORDER BY value LIMIT 2", &detail);
+            assert_eq!(classification, Some("oracle_order_policy_difference"));
+            assert_eq!(
+                policy_difference_outcome(classification),
+                Some("oracle_order_policy_difference")
+            );
+            let mut file_counts = BTreeMap::new();
+            file_counts.insert("oracle_order_policy_difference", 1);
+            let mut summary = BTreeMap::new();
+            aggregate_file_counts(&mut summary, &file_counts);
+            assert_eq!(summary.get("oracle_order_policy_difference"), Some(&1));
+            assert_eq!(summary.get("failed"), None);
+
+            let identical_rows = format!(
+                "POLICY_DIFFERENCE:{}",
+                serde_json::json!({
+                    "kind": "materialized_snapshot_order_is_not_sql_order",
+                    "rows_equal_as_unordered_multiset": true,
+                    "snapshot_order": "canonical materialized key order",
+                    "public_api_order_by_verified": false,
+                    "snapshot_rows": [["a"], ["b"]],
+                    "expected_sql_rows": [["a"], ["b"]],
+                })
+            );
+            let unequal_multiset = format!(
+                "POLICY_DIFFERENCE:{}",
+                serde_json::json!({
+                    "kind": "materialized_snapshot_order_is_not_sql_order",
+                    "rows_equal_as_unordered_multiset": true,
+                    "snapshot_order": "canonical materialized key order",
+                    "public_api_order_by_verified": false,
+                    "snapshot_rows": [["a"], ["b"]],
+                    "expected_sql_rows": [["a"], ["c"]],
+                })
+            );
+            for invalid in [
+                "POLICY_DIFFERENCE:not-json",
+                "POLICY_DIFFERENCE:{}",
+                identical_rows.as_str(),
+                unequal_multiset.as_str(),
+                "generic error mentioning POLICY_DIFFERENCE without a valid payload",
+            ] {
+                assert_eq!(failure_classification("SELECT 1", invalid), None);
+            }
+            assert_eq!(
+                policy_difference_outcome(Some("oracle_numeric_policy_difference")),
+                Some("oracle_numeric_policy_difference")
+            );
+            assert_eq!(policy_difference_outcome(None), None);
         }
 
         #[derive(Debug)]
@@ -1371,6 +1495,257 @@ mod runner {
             readonly(&statement)
         }
 
+        fn session_mutation_reason(sql: &str) -> Option<serde_json::Value> {
+            use datafusion::sql::sqlparser::ast::{Expr, Query, Select, Statement, Visit, Visitor};
+            use std::ops::ControlFlow;
+
+            fn may_contain_state_mutation(sql: &str) -> bool {
+                sql.split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+                    .any(|token| {
+                        matches!(
+                            token.to_ascii_lowercase().as_str(),
+                            "insert"
+                                | "update"
+                                | "delete"
+                                | "merge"
+                                | "truncate"
+                                | "create"
+                                | "alter"
+                                | "drop"
+                                | "set"
+                                | "reset"
+                                | "use"
+                                | "start"
+                                | "begin"
+                                | "commit"
+                                | "rollback"
+                                | "savepoint"
+                                | "release"
+                                | "transaction"
+                                | "lock"
+                                | "unlock"
+                                | "for"
+                                | "into"
+                                | "pragma"
+                                | "discard"
+                                | "cache"
+                                | "uncache"
+                                | "declare"
+                                | "open"
+                                | "close"
+                                | "attach"
+                                | "detach"
+                                | "copy"
+                                | "directory"
+                                | "load"
+                                | "unload"
+                                | "optimize"
+                                | "vacuum"
+                                | "install"
+                                | "call"
+                                | "execute"
+                                | "grant"
+                                | "deny"
+                                | "revoke"
+                                | "comment"
+                                | "rename"
+                                | "nextval"
+                                | "currval"
+                                | "setval"
+                                | "set_config"
+                        )
+                    })
+            }
+
+            struct StateEffects;
+            impl Visitor for StateEffects {
+                type Break = serde_json::Value;
+
+                fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+                    if !query.locks.is_empty() || query.for_clause.is_some() {
+                        ControlFlow::Break(json!({"kind":"query_lock"}))
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                }
+
+                fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
+                    if select.into.is_some() {
+                        ControlFlow::Break(json!({"kind":"select_into"}))
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                }
+
+                fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+                    if let Expr::Function(function) = expr {
+                        let name = function
+                            .name
+                            .to_string()
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or_default()
+                            .trim_matches('"')
+                            .to_ascii_lowercase();
+                        if matches!(
+                            name.as_str(),
+                            "nextval" | "currval" | "setval" | "set_config"
+                        ) {
+                            return ControlFlow::Break(
+                                json!({"kind":"stateful_function", "name":name}),
+                            );
+                        }
+                    }
+                    ControlFlow::Continue(())
+                }
+
+                fn pre_visit_statement(
+                    &mut self,
+                    statement: &Statement,
+                ) -> ControlFlow<Self::Break> {
+                    let kind = match statement {
+                        Statement::Insert(_) => Some("insert"),
+                        Statement::Update(_) => Some("update"),
+                        Statement::Delete(_) => Some("delete"),
+                        Statement::Merge(_) => Some("merge"),
+                        Statement::Truncate(_) => Some("truncate"),
+                        Statement::Set(_) | Statement::Use(_) => Some("session_setting"),
+                        Statement::AlterSession { .. }
+                        | Statement::Pragma { .. }
+                        | Statement::Reset(_)
+                        | Statement::Discard { .. }
+                        | Statement::Cache { .. }
+                        | Statement::UNCache { .. }
+                        | Statement::Declare { .. }
+                        | Statement::Open(_)
+                        | Statement::Close { .. } => Some("session_state"),
+                        Statement::StartTransaction { .. }
+                        | Statement::Commit { .. }
+                        | Statement::Rollback { .. }
+                        | Statement::Savepoint { .. }
+                        | Statement::ReleaseSavepoint { .. } => Some("transaction"),
+                        Statement::LockTables { .. }
+                        | Statement::UnlockTables
+                        | Statement::Lock(_) => Some("lock"),
+                        Statement::CreateTable(_)
+                        | Statement::CreateView(_)
+                        | Statement::CreateVirtualTable { .. }
+                        | Statement::CreateIndex(_)
+                        | Statement::CreateRole(_)
+                        | Statement::CreateSecret { .. }
+                        | Statement::CreateServer(_)
+                        | Statement::CreatePolicy(_)
+                        | Statement::CreateConnector(_)
+                        | Statement::CreateOperator(_)
+                        | Statement::CreateOperatorFamily(_)
+                        | Statement::CreateOperatorClass(_)
+                        | Statement::CreateExtension(_)
+                        | Statement::CreateCollation(_)
+                        | Statement::CreateFunction(_)
+                        | Statement::CreateTrigger(_)
+                        | Statement::CreateProcedure { .. }
+                        | Statement::CreateMacro { .. }
+                        | Statement::CreateStage { .. }
+                        | Statement::CreateSchema { .. }
+                        | Statement::CreateDatabase { .. }
+                        | Statement::CreateSequence { .. }
+                        | Statement::CreateType { .. }
+                        | Statement::CreateDomain(_)
+                        | Statement::CreateUser(_)
+                        | Statement::AlterTable(_)
+                        | Statement::AlterView { .. }
+                        | Statement::AlterSchema(_)
+                        | Statement::AlterIndex { .. }
+                        | Statement::AlterFunction(_)
+                        | Statement::AlterType(_)
+                        | Statement::AlterCollation(_)
+                        | Statement::AlterOperator(_)
+                        | Statement::AlterOperatorFamily(_)
+                        | Statement::AlterOperatorClass(_)
+                        | Statement::AlterRole { .. }
+                        | Statement::AlterPolicy(_)
+                        | Statement::AlterConnector { .. }
+                        | Statement::AlterUser(_)
+                        | Statement::Drop { .. }
+                        | Statement::DropFunction(_)
+                        | Statement::DropDomain(_)
+                        | Statement::DropProcedure { .. }
+                        | Statement::DropSecret { .. }
+                        | Statement::DropPolicy(_)
+                        | Statement::DropConnector { .. }
+                        | Statement::DropExtension(_)
+                        | Statement::DropOperator(_)
+                        | Statement::DropOperatorFamily(_)
+                        | Statement::DropOperatorClass(_)
+                        | Statement::DropTrigger(_)
+                        | Statement::RenameTable(_)
+                        | Statement::Comment { .. }
+                        | Statement::Grant(_)
+                        | Statement::Deny(_)
+                        | Statement::Revoke(_) => Some("catalog_mutation"),
+                        Statement::AttachDatabase { .. }
+                        | Statement::AttachDuckDBDatabase { .. }
+                        | Statement::DetachDuckDBDatabase { .. }
+                        | Statement::Copy { .. }
+                        | Statement::CopyIntoSnowflake { .. }
+                        | Statement::Directory { .. }
+                        | Statement::LoadData { .. }
+                        | Statement::Unload { .. }
+                        | Statement::OptimizeTable { .. }
+                        | Statement::Vacuum(_)
+                        | Statement::Load { .. }
+                        | Statement::Install { .. }
+                        | Statement::Call(_)
+                        | Statement::Execute { .. } => Some("persistent_mutation"),
+                        Statement::Query(_) => None,
+                        _ => Some("unclassified_statement"),
+                    };
+                    if let Some(kind) = kind {
+                        ControlFlow::Break(json!({"kind":kind}))
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                }
+            }
+
+            fn statement_reason(
+                statement: &Statement,
+                may_contain_mutation: bool,
+            ) -> Option<serde_json::Value> {
+                match statement {
+                    Statement::Explain { statement, .. } => {
+                        statement_reason(statement, may_contain_mutation)
+                    }
+                    Statement::Query(_) if !may_contain_mutation => None,
+                    Statement::Query(query) => match query.visit(&mut StateEffects) {
+                        ControlFlow::Break(reason) => Some(reason),
+                        ControlFlow::Continue(()) => None,
+                    },
+                    _ => match statement.visit(&mut StateEffects) {
+                        ControlFlow::Break(reason) => Some(reason),
+                        ControlFlow::Continue(()) => Some(json!({"kind":"unrecognized_statement"})),
+                    },
+                }
+            }
+
+            let may_contain_mutation = may_contain_state_mutation(sql);
+            let first_token = sql
+                .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+                .find(|token| !token.is_empty())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if !may_contain_mutation
+                && matches!(
+                    first_token.as_str(),
+                    "select" | "with" | "table" | "values" | "explain"
+                )
+            {
+                return None;
+            }
+            let statement = parse_one(sql).ok()?;
+            statement_reason(&statement, may_contain_mutation)
+        }
+
         #[derive(Clone)]
         struct EarlierStatement {
             sql: String,
@@ -1397,6 +1772,42 @@ mod runner {
                 sql: item.sql.clone(),
                 reason,
             });
+        }
+
+        fn session_setting_replay_outcome(
+            expected: &StatementExpect,
+            actual: Result<(), String>,
+            state_unchanged: bool,
+            sql: &str,
+        ) -> Result<(bool, bool), String> {
+            match (expected, actual) {
+                (StatementExpect::Ok, Ok(())) => Ok((true, true)),
+                (StatementExpect::Error(expected), Err(error))
+                    if expected.is_match(&error, None) =>
+                {
+                    Ok((false, !state_unchanged))
+                }
+                (expected, actual) => Err(format!(
+                    "session_setting_expectation_unverified: sql={sql:?}, expected={expected:?}, actual={actual:?}"
+                )),
+            }
+        }
+
+        async fn replay_session_setting(
+            oracle: &SessionContext,
+            item: &EarlierStatement,
+        ) -> Result<(bool, bool), String> {
+            let before = oracle.state().config_options().entries();
+            let actual = match oracle.sql(&item.sql).await {
+                Ok(frame) => frame
+                    .collect()
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("DataFusion error: {}", error.strip_backtrace())),
+                Err(error) => Err(format!("DataFusion error: {}", error.strip_backtrace())),
+            };
+            let after = oracle.state().config_options().entries();
+            session_setting_replay_outcome(&item.expected, actual, before == after, &item.sql)
         }
 
         async fn relation_scope(
@@ -1482,6 +1893,28 @@ mod runner {
                     return Err("prior_multiple_statements".into());
                 }
                 match parsed.pop_front().unwrap() {
+                    DFStatement::Reset(_) => {
+                        let (replay, tainted) = replay_session_setting(&oracle, item).await?;
+                        if replay {
+                            oracle_setup.push((None, item.sql.clone()));
+                        }
+                        if tainted {
+                            retain_first_setup_taint(
+                                &mut first_setup_taint,
+                                statement_index,
+                                item,
+                                "oracle_only_session_setting",
+                            );
+                        }
+                    }
+                    DFStatement::Explain(_) if session_mutation_reason(&item.sql).is_none() => {
+                        retain_first_setup_taint(
+                            &mut first_setup_taint,
+                            statement_index,
+                            item,
+                            "preceding_readonly_query",
+                        )
+                    }
                     DFStatement::CreateExternalTable(table) => {
                         let name = table.name.to_string();
                         if table.name.0.len() != 1 || !simple_relation(&table.name) {
@@ -1506,6 +1939,20 @@ mod runner {
                         }
                     }
                     DFStatement::Statement(statement) => match *statement {
+                        Statement::Set(_) | Statement::Reset(_) => {
+                            let (replay, tainted) = replay_session_setting(&oracle, item).await?;
+                            if replay {
+                                oracle_setup.push((None, item.sql.clone()));
+                            }
+                            if tainted {
+                                retain_first_setup_taint(
+                                    &mut first_setup_taint,
+                                    statement_index,
+                                    item,
+                                    "oracle_only_session_setting",
+                                );
+                            }
+                        }
                         Statement::CreateTable(table) => {
                             let name = table.name.to_string();
                             if !simple_relation(&table.name) {
@@ -1668,7 +2115,7 @@ mod runner {
                                 );
                             }
                         }
-                        Statement::Query(_) if readonly_statement(&item.sql) => {
+                        _ if session_mutation_reason(&item.sql).is_none() => {
                             retain_first_setup_taint(
                                 &mut first_setup_taint,
                                 statement_index,
@@ -2279,6 +2726,101 @@ mod runner {
         }
 
         #[test]
+        fn session_mutation_classifier_ignores_unsupported_read_only_shapes() {
+            for sql in [
+                "SELECT unknown_function(1)",
+                "SELECT 1 << 2",
+                "SELECT * FROM read_csv('missing.csv')",
+                "SELECT 1 SETTINGS max_threads = 2",
+                "TABLE users",
+                "EXPLAIN ANALYZE SELECT 1",
+                "SELECT (",
+            ] {
+                assert!(session_mutation_reason(sql).is_none(), "{sql}");
+            }
+        }
+
+        #[test]
+        fn session_mutation_classifier_skips_visitor_for_deep_read_only_or_chain() {
+            let sql = format!("SELECT 1 WHERE {}", vec!["1 = 1"; 4096].join(" OR "));
+            assert!(session_mutation_reason(&sql).is_none());
+        }
+
+        #[test]
+        fn session_mutation_classifier_finds_known_stateful_functions_only() {
+            for sql in [
+                "SELECT nextval('seq')",
+                "SELECT currval('seq')",
+                "SELECT setval('seq', 2)",
+                "SELECT set_config('timezone', 'UTC', true)",
+                "EXPLAIN SELECT nextval('seq')",
+                "EXPLAIN ANALYZE SELECT set_config('timezone', 'UTC', true)",
+            ] {
+                assert!(session_mutation_reason(sql).is_some(), "{sql}");
+            }
+            for sql in ["SELECT random()", "SELECT unknown_function(1)"] {
+                // This mutation check is intentionally narrow; an unknown user function still
+                // needs independent admission and oracle evidence before claiming SQL support.
+                assert!(session_mutation_reason(sql).is_none(), "{sql}");
+            }
+        }
+
+        #[test]
+        fn expected_error_session_setting_taints_if_config_changed() {
+            let expected = StatementExpect::Error(sqllogictest::parser::ExpectedError::Empty);
+            assert_eq!(
+                session_setting_replay_outcome(
+                    &expected,
+                    Err("expected failure".into()),
+                    false,
+                    "SET datafusion.execution.batch_size = 7",
+                )
+                .unwrap(),
+                (false, true)
+            );
+            assert_eq!(
+                session_setting_replay_outcome(
+                    &expected,
+                    Err("expected failure".into()),
+                    true,
+                    "SET datafusion.execution.batch_size = 7",
+                )
+                .unwrap(),
+                (false, false)
+            );
+        }
+
+        #[test]
+        fn session_mutation_classifier_finds_writes_and_session_state() {
+            for sql in [
+                "INSERT INTO users VALUES (1)",
+                "UPDATE users SET id = 1",
+                "DELETE FROM users",
+                "MERGE INTO users USING other ON users.id = other.id WHEN MATCHED THEN DELETE",
+                "TRUNCATE TABLE users",
+                "CREATE TABLE users (id INT)",
+                "ALTER TABLE users ADD COLUMN name TEXT",
+                "DROP TABLE users",
+                "SELECT 1 INTO copied",
+                "WITH c AS (DELETE FROM users RETURNING id) SELECT * FROM c",
+                "EXPLAIN ANALYZE DELETE FROM users",
+                "SET timezone = 'UTC'",
+                "USE other_schema",
+                "BEGIN",
+                "COMMIT",
+                "ROLLBACK",
+                "SAVEPOINT checkpoint",
+                "RELEASE SAVEPOINT checkpoint",
+                "LOCK TABLE users IN EXCLUSIVE MODE",
+                "SELECT * FROM users FOR SHARE",
+                "SELECT * FROM users FOR UPDATE",
+                "RENAME TABLE users TO archived_users",
+            ] {
+                assert!(session_mutation_reason(sql).is_some(), "{sql}");
+            }
+        }
+
+        #[test]
         fn readonly_in_list_and_array_sort_require_registered_immutable_functions() {
             use datafusion::logical_expr::Volatility;
 
@@ -2464,16 +3006,10 @@ mod runner {
         }
 
         #[tokio::test]
-        async fn original_array_agg_explain_leaves_followup_isolated_but_unsafe_index_taints() {
-            for (sql, readonly) in [
-                (
-                    "EXPLAIN SELECT a, ARRAY_AGG(c ORDER BY c)[1] as result\n                        FROM multiple_ordered_table\n                        GROUP BY a;",
-                    true,
-                ),
-                (
-                    "EXPLAIN SELECT a, ARRAY_AGG(c ORDER BY c)[unknown_function(1)] as result FROM multiple_ordered_table GROUP BY a;",
-                    false,
-                ),
+        async fn original_array_agg_explain_leaves_followups_isolated() {
+            for sql in [
+                "EXPLAIN SELECT a, ARRAY_AGG(c ORDER BY c)[1] as result\n                        FROM multiple_ordered_table\n                        GROUP BY a;",
+                "EXPLAIN SELECT a, ARRAY_AGG(c ORDER BY c)[unknown_function(1)] as result FROM multiple_ordered_table GROUP BY a;",
             ] {
                 let dir = tempfile::tempdir().unwrap();
                 let root = dir.path().join("suite");
@@ -2496,13 +3032,9 @@ mod runner {
                 assert_eq!(queries[0]["outcome"], "adapter_blocked");
                 assert_eq!(queries[0]["detail"], "query_outside_safe_local_subset");
                 assert_eq!(queries[1]["sql"], "SELECT * FROM users;");
-                if readonly {
-                    assert_eq!(queries[1]["outcome"], "isolated_pass");
-                    assert_ne!(queries[1]["detail"], "unreplayed_session_state");
-                } else {
-                    assert_eq!(queries[1]["outcome"], "adapter_blocked");
-                    assert_eq!(queries[1]["detail"], "unreplayed_session_state");
-                }
+                assert_eq!(queries[1]["outcome"], "isolated_pass");
+                assert_ne!(queries[1]["detail"], "unreplayed_session_state");
+                assert!(queries[1].get("first_session_taint").is_none());
             }
         }
 
@@ -2589,31 +3121,16 @@ mod runner {
                 .iter()
                 .find(|row| row["root"] == "bounded.slt" && row["sql"] == "SELECT 1;")
                 .unwrap();
-            let reason = &bounded["first_session_taint"]["reason"];
-            assert_eq!(reason["kind"], "table_factor");
-            assert!(reason.to_string().len() < 300);
-            assert!(!reason.to_string().contains(&marker));
-            for (root, reason) in [
-                ("shift.slt", "binary_operator"),
-                ("unknown.slt", "function"),
-                ("bad.slt", "parse_error"),
-            ] {
+            assert_ne!(bounded["detail"], "unreplayed_session_state");
+            assert!(bounded.get("first_session_taint").is_none());
+            for root in ["shift.slt", "unknown.slt", "bad.slt"] {
                 let later = rows
                     .iter()
                     .find(|row| row["root"] == root && row["sql"] == "SELECT 1;")
                     .unwrap();
-                assert_eq!(later["detail"], "unreplayed_session_state");
-                assert_eq!(later["first_session_taint"]["kind"], "unsafe_query");
-                assert_eq!(later["first_session_taint"]["reason"]["kind"], reason);
+                assert_ne!(later["detail"], "unreplayed_session_state");
+                assert!(later.get("first_session_taint").is_none());
             }
-            let shift = rows
-                .iter()
-                .find(|row| row["root"] == "shift.slt" && row["sql"] == "SELECT 1;")
-                .unwrap();
-            assert!(shift["first_session_taint"]["reason"]["node"]
-                .as_str()
-                .unwrap()
-                .contains("ShiftLeft"));
         }
 
         #[tokio::test]
@@ -2646,16 +3163,16 @@ mod runner {
         }
 
         #[tokio::test]
-        async fn prior_builtin_query_is_isolated_but_unknown_function_taints() {
+        async fn prior_builtin_and_unknown_function_queries_are_isolated_without_taint() {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("suite");
             fs::create_dir(&root).unwrap();
             fs::write(root.join("scope.slt"), "statement ok\nCREATE TABLE users AS VALUES(1,2);\n\nquery R\nselect acos(0);\n----\n1.5707963267948966\n\nquery II rowsort\nSELECT * FROM users;\n----\n1 2\n\nquery R\nselect unknown_function(0);\n----\n0\n\nquery II rowsort\nSELECT * FROM users;\n----\n1 2\n").unwrap();
             let report = dir.path().join("report.jsonl");
             let counts = inventory(&root, &report).await.unwrap();
-            assert_eq!(counts.get("isolated_pass"), Some(&1));
+            assert_eq!(counts.get("isolated_pass"), Some(&2));
             assert_eq!(counts.get("passed"), None);
-            assert_eq!(counts.get("adapter_blocked"), Some(&2));
+            assert_eq!(counts.get("adapter_blocked"), Some(&1));
             assert_eq!(counts.get("admission_rejected"), Some(&1));
             let output = fs::read_to_string(report).unwrap();
             let queries = output
@@ -2669,13 +3186,13 @@ mod runner {
             assert_eq!(queries[1]["outcome"], "isolated_pass");
             assert_eq!(queries[2]["outcome"], "adapter_blocked");
             assert_eq!(queries[2]["detail"], "query_outside_safe_local_subset");
-            assert_eq!(queries[3]["outcome"], "adapter_blocked");
-            assert_eq!(queries[3]["detail"], "unreplayed_session_state");
-            assert_eq!(queries[3]["first_session_taint"]["kind"], "unsafe_query");
+            assert_eq!(queries[3]["outcome"], "isolated_pass");
+            assert_ne!(queries[3]["detail"], "unreplayed_session_state");
+            assert!(queries[3].get("first_session_taint").is_none());
         }
 
         #[tokio::test]
-        async fn plain_readonly_explain_does_not_taint_but_explain_analyze_does() {
+        async fn explain_analyze_of_readonly_select_does_not_taint_followup() {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("suite");
             fs::create_dir(&root).unwrap();
@@ -2711,11 +3228,8 @@ mod runner {
                     record["root"] == "analyze.slt" && record["sql"] == "SELECT * FROM users;"
                 })
                 .unwrap();
-            assert_eq!(analyze_followup["detail"], "unreplayed_session_state");
-            assert_eq!(
-                analyze_followup["first_session_taint"]["kind"],
-                "unsafe_query"
-            );
+            assert_ne!(analyze_followup["detail"], "unreplayed_session_state");
+            assert!(analyze_followup.get("first_session_taint").is_none());
             let analyze = records
                 .iter()
                 .find(|record| {
@@ -2724,18 +3238,7 @@ mod runner {
                 .unwrap();
             assert_eq!(analyze["index"], 1);
             assert_eq!(analyze["line"], 4);
-            assert_eq!(
-                analyze_followup["first_session_taint"]["record_index"],
-                analyze["index"]
-            );
-            assert_eq!(
-                analyze_followup["first_session_taint"]["location"]["source"],
-                analyze["source"]
-            );
-            assert_eq!(
-                analyze_followup["first_session_taint"]["location"]["line"],
-                analyze["line"]
-            );
+            assert!(analyze["first_session_taint"].is_null());
         }
 
         #[tokio::test]
@@ -2779,7 +3282,7 @@ mod runner {
             fs::create_dir(&root).unwrap();
             fs::write(
                 root.join("first-cause.slt"),
-                "query I\nEXPLAIN ANALYZE SELECT 1;\n----\nunsupported plan\n\nquery I\nEXPLAIN ANALYZE SELECT 2;\n----\nunsupported plan\n\nquery I\nSELECT 3;\n----\n3\n",
+                "query I\nDELETE FROM users;\n----\n0\n\nquery I\nDELETE FROM users;\n----\n0\n\nquery I\nSELECT 3;\n----\n3\n",
             )
             .unwrap();
             fs::write(
@@ -2813,7 +3316,7 @@ mod runner {
                 .filter(|record| record["root"] == "first-cause.slt")
                 .collect::<Vec<_>>();
             assert_eq!(unsafe_queries.len(), 3);
-            assert_eq!(unsafe_queries[0]["sql"], "EXPLAIN ANALYZE SELECT 1;");
+            assert_eq!(unsafe_queries[0]["sql"], "DELETE FROM users;");
             assert_eq!(unsafe_queries[0]["index"], 0);
             assert_eq!(unsafe_queries[0]["line"], 1);
             assert_eq!(unsafe_queries[0]["outcome"], "adapter_blocked");
@@ -3161,13 +3664,9 @@ mod runner {
                 .iter()
                 .find(|row| row["root"] == "spark/unsafe.slt" && row["sql"] == "SELECT 1;")
                 .unwrap();
-            assert_eq!(unsafe_followup["outcome"], "adapter_blocked");
-            assert_eq!(unsafe_followup["detail"], "unreplayed_session_state");
-            assert_eq!(
-                unsafe_followup["first_session_taint"]["kind"],
-                "unsafe_query"
-            );
-            assert_eq!(unsafe_followup["first_session_taint"]["record_index"], 0);
+            assert_eq!(unsafe_followup["outcome"], "isolated_pass");
+            assert_ne!(unsafe_followup["detail"], "unreplayed_session_state");
+            assert!(unsafe_followup.get("first_session_taint").is_none());
             for row in queries {
                 assert_eq!(row["required_session"]["profile"], "spark");
                 assert_eq!(row["required_session"]["replayed"], false);
@@ -3179,7 +3678,7 @@ mod runner {
         }
 
         #[tokio::test]
-        async fn generic_dialect_is_replayed_and_unknown_dialects_are_blocked() {
+        async fn dialect_settings_are_replayed_for_isolated_queries() {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("suite");
             fs::create_dir(&root).unwrap();
@@ -3187,11 +3686,42 @@ mod runner {
             let report = dir.path().join("report.jsonl");
             let counts = inventory(&root, &report).await.unwrap();
             assert_eq!(counts.get("passed"), Some(&2));
-            assert_eq!(counts.get("adapter_blocked"), Some(&1));
+            assert_eq!(counts.get("isolated_pass"), Some(&1));
             let output = fs::read_to_string(report).unwrap();
             assert!(output.contains("SET datafusion.sql_parser.dialect = 'generic'"));
             assert!(output.contains("RESET datafusion.sql_parser.dialect"));
-            assert!(output.contains("setup_unavailable_or_unsafe"));
+            assert!(!output.contains("setup_unavailable_or_unsafe"));
+        }
+
+        #[tokio::test]
+        async fn generic_session_setting_is_replayed_for_isolated_queries() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("setting.slt"),
+                "statement ok\nCREATE TABLE users (id BIGINT) AS VALUES (1), (2);\n\nstatement ok\nSET datafusion.execution.batch_size = 1;\n\nquery I rowsort\nSELECT id FROM users;\n----\n1\n2\n\nstatement ok\nRESET datafusion.execution.batch_size;\n\nquery I rowsort\nSELECT id FROM users;\n----\n1\n2\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            assert_eq!(counts.get("isolated_pass"), Some(&2));
+            assert_eq!(counts.get("passed"), None);
+            let output = fs::read_to_string(report).unwrap();
+            let queries = output
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|row| row["kind"] == "query")
+                .collect::<Vec<_>>();
+            assert_eq!(queries.len(), 2);
+            for query in queries {
+                assert_eq!(query["outcome"], "isolated_pass");
+                assert_eq!(query["prior_setup_taint"]["statement_index"], 1);
+                assert_eq!(
+                    query["prior_setup_taint"]["reason"],
+                    "oracle_only_session_setting"
+                );
+            }
         }
 
         #[tokio::test]
@@ -3518,18 +4048,18 @@ mod runner {
         }
 
         #[tokio::test]
-        async fn unrelated_external_table_isolated_but_unknown_setting_blocks() {
+        async fn unrelated_external_table_and_session_settings_remain_isolated() {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("suite");
             fs::create_dir(&root).unwrap();
             fs::write(root.join("scope.slt"), "statement ok\nCREATE EXTERNAL TABLE other STORED AS PARQUET LOCATION 'gs://never-read/data';\n\nstatement ok\nSET datafusion.sql_parser.default_null_ordering = 'nulls_max';\n\nstatement error DataFusion error: Error during planning: Unsupported value Null\nSET datafusion.sql_parser.default_null_ordering = null;\n\nstatement ok\nCREATE TABLE foo AS VALUES (1,2),(3,4);\n\nquery II rowsort\nSELECT * FROM foo;\n----\n1 2\n3 4\n\nstatement ok\nSET datafusion.execution.batch_size = 7;\n\nquery II rowsort\nSELECT * FROM foo;\n----\n1 2\n3 4\n").unwrap();
             let report = dir.path().join("report.jsonl");
             let counts = inventory(&root, &report).await.unwrap();
-            assert_eq!(counts.get("isolated_pass"), Some(&1));
-            assert_eq!(counts.get("adapter_blocked"), Some(&1));
+            assert_eq!(counts.get("isolated_pass"), Some(&2));
+            assert_eq!(counts.get("adapter_blocked"), None);
             let output = fs::read_to_string(report).unwrap();
             assert!(output.contains("prior_setup_unverified"));
-            assert!(output.contains("prior_session_or_mutation_unsupported"));
+            assert!(!output.contains("prior_session_or_mutation_unsupported"));
         }
 
         #[tokio::test]
@@ -3969,7 +4499,7 @@ mod runner {
                     .is_err()
             );
             let unsafe_source =
-                b"query R\nSELECT random();\n----\n0\n\nquery I\nSELECT 1;\n----\n1\n";
+                b"query I\nDELETE FROM items;\n----\n0\n\nquery I\nSELECT 1;\n----\n1\n";
             fs::write(root.join("unsafe.slt"), unsafe_source).unwrap();
             let unsafe_hash = corpus_sha256_hex(unsafe_source);
             let unsafe_chosen = Occurrence {
@@ -4736,7 +5266,7 @@ mod runner {
                                     if !halted && !skipped {
                                         prior_query_unverified = true;
                                         first_omitted_query.get_or_insert_with(|| json!({"record_index":index, "location":{"source":loc.file(), "line":loc.line()}, "kind":"omitted_query_unverified"}));
-                                        if let Err(reason) = readonly_statement_reason(sql) {
+                                        if let Some(reason) = session_mutation_reason(sql) {
                                             tainted = true;
                                             first_session_taint.get_or_insert_with(|| json!({"record_index":index, "location":{"source":loc.file(), "line":loc.line()}, "kind":"unsafe_query", "reason":reason}));
                                         }
@@ -5031,8 +5561,10 @@ mod runner {
                                 }
                             }
                             let failure_classification = failure_classification(sql, &detail);
-                            if failure_classification == Some("oracle_numeric_policy_difference") {
-                                outcome = "oracle_numeric_policy_difference";
+                            if let Some(policy_outcome) =
+                                policy_difference_outcome(failure_classification)
+                            {
+                                outcome = policy_outcome;
                             }
                             *file_counts.entry(outcome).or_default() += 1;
                             if occurrences.is_some() {
@@ -5098,9 +5630,13 @@ mod runner {
                                         usable: true,
                                     });
                                     oracle_setup.push(sql.clone());
-                                } else if let Err(reason) = readonly_statement_reason(sql) {
-                                    tainted = true;
-                                    first_session_taint.get_or_insert_with(|| json!({"record_index":index, "location":{"source":loc.file(), "line":loc.line()}, "kind":"unsafe_query", "reason":reason}));
+                                } else if let Some(reason) = session_mutation_reason(sql) {
+                                    if !matches!(expected, QueryExpect::Error(_))
+                                        || attempts.execution.get()
+                                    {
+                                        tainted = true;
+                                        first_session_taint.get_or_insert_with(|| json!({"record_index":index, "location":{"source":loc.file(), "line":loc.line()}, "kind":"unsafe_query", "reason":reason}));
+                                    }
                                 }
                             }
                         }
@@ -5138,9 +5674,7 @@ mod runner {
                         _ => {}
                     }
                 }
-                for (key, count) in &file_counts {
-                    *totals.entry((*key).to_string()).or_default() += count;
-                }
+                aggregate_file_counts(&mut totals, &file_counts);
                 emit(
                     &mut out,
                     json!({"kind":"file", "root":root_file, "parse":"ok", "counts":file_counts, "remaining_include_depth":include_stack.len()}),

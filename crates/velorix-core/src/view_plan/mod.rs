@@ -18188,6 +18188,19 @@ fn typed_expr_node_unchecked(
                 ..
             }) = expr.as_ref()
             {
+                if text.contains('.') || text.contains('e') || text.contains('E') {
+                    if let Ok(magnitude) = text.parse::<f64>() {
+                        return Ok(Some(TypedExprNodeV1 {
+                            result_type: RuntimeScalarTypeV1::Float64,
+                            nullable: false,
+                            kind: TypedExprKindV1::Literal {
+                                value: ScalarLiteralV1::Float64 {
+                                    canonical_bits: (-magnitude).to_bits(),
+                                },
+                            },
+                        }));
+                    }
+                }
                 if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
                     let magnitude =
                         text.parse::<u64>()
@@ -18467,7 +18480,60 @@ fn typed_expr_node_unchecked(
                     }
                 }
             }
-            let function = typed_function_with_field(name.as_str(), function, &arg_nodes)?;
+            let mut function = typed_function_with_field(name.as_str(), function, &arg_nodes)?;
+            if matches!(
+                function,
+                BuiltinScalarFunctionV1::GreatestFloat64 | BuiltinScalarFunctionV1::LeastFloat64
+            ) {
+                let concrete_types = arg_nodes
+                    .iter()
+                    .zip(&bare_null_args)
+                    .filter_map(|(arg, bare_null)| (!*bare_null).then_some(arg.result_type))
+                    .collect::<Vec<_>>();
+                if concrete_types.iter().all(|ty| {
+                    matches!(
+                        ty,
+                        RuntimeScalarTypeV1::Int32
+                            | RuntimeScalarTypeV1::Int64
+                            | RuntimeScalarTypeV1::Float64
+                    )
+                }) {
+                    let result_type = if concrete_types.contains(&RuntimeScalarTypeV1::Float64) {
+                        RuntimeScalarTypeV1::Float64
+                    } else if concrete_types.contains(&RuntimeScalarTypeV1::Int64) {
+                        RuntimeScalarTypeV1::Int64
+                    } else if concrete_types.contains(&RuntimeScalarTypeV1::Int32) {
+                        RuntimeScalarTypeV1::Int32
+                    } else {
+                        RuntimeScalarTypeV1::Float64
+                    };
+                    function = match (name.to_ascii_lowercase().as_str(), result_type) {
+                        ("greatest", RuntimeScalarTypeV1::Int32) => {
+                            BuiltinScalarFunctionV1::GreatestInt32
+                        }
+                        ("least", RuntimeScalarTypeV1::Int32) => {
+                            BuiltinScalarFunctionV1::LeastInt32
+                        }
+                        ("greatest", RuntimeScalarTypeV1::Int64) => {
+                            BuiltinScalarFunctionV1::GreatestInt64
+                        }
+                        ("least", RuntimeScalarTypeV1::Int64) => {
+                            BuiltinScalarFunctionV1::LeastInt64
+                        }
+                        _ => function,
+                    };
+                    for (arg, bare_null) in arg_nodes.iter_mut().zip(&bare_null_args) {
+                        if *bare_null {
+                            arg.result_type = result_type;
+                            arg.kind = TypedExprKindV1::Literal {
+                                value: ScalarLiteralV1::Null {
+                                    data_type: result_type,
+                                },
+                            };
+                        }
+                    }
+                }
+            }
             if function == BuiltinScalarFunctionV1::NullIfFloat64
                 && arg_nodes
                     .iter()
@@ -18581,11 +18647,17 @@ fn typed_expr_node_unchecked(
                     BuiltinScalarFunctionV1::JsonExtractString
                     | BuiltinScalarFunctionV1::TryCastFloat64
                     | BuiltinScalarFunctionV1::NullIfFloat64 => true,
-                    BuiltinScalarFunctionV1::CoalesceFloat64
-                    | BuiltinScalarFunctionV1::GreatestFloat64
-                    | BuiltinScalarFunctionV1::LeastFloat64 => {
+                    BuiltinScalarFunctionV1::CoalesceFloat64 => {
                         arg_nodes.iter().all(|node| node.nullable)
                     }
+                    BuiltinScalarFunctionV1::GreatestFloat64
+                    | BuiltinScalarFunctionV1::LeastFloat64
+                    | BuiltinScalarFunctionV1::GreatestInt32
+                    | BuiltinScalarFunctionV1::LeastInt32
+                    | BuiltinScalarFunctionV1::GreatestInt64
+                    | BuiltinScalarFunctionV1::LeastInt64
+                    | BuiltinScalarFunctionV1::GreatestTimestampNanosecond
+                    | BuiltinScalarFunctionV1::LeastTimestampNanosecond => true,
                     _ => arg_nodes.iter().any(|node| node.nullable),
                 },
                 kind: TypedExprKindV1::Call {
@@ -19313,7 +19385,9 @@ fn typed_call_result_type(
         | BuiltinScalarFunctionV1::AddInt64
         | BuiltinScalarFunctionV1::MultiplyInt64
         | BuiltinScalarFunctionV1::DivideInt64
-        | BuiltinScalarFunctionV1::ModuloInt64 => Ok(RuntimeScalarTypeV1::Int64),
+        | BuiltinScalarFunctionV1::ModuloInt64
+        | BuiltinScalarFunctionV1::GreatestInt64
+        | BuiltinScalarFunctionV1::LeastInt64 => Ok(RuntimeScalarTypeV1::Int64),
         BuiltinScalarFunctionV1::FormatTime => Ok(RuntimeScalarTypeV1::Utf8),
         BuiltinScalarFunctionV1::TimeBucketNanoseconds => {
             Ok(RuntimeScalarTypeV1::TimestampNanosecond)
@@ -19340,7 +19414,9 @@ fn typed_call_result_type(
         | BuiltinScalarFunctionV1::SubtractInt32
         | BuiltinScalarFunctionV1::MultiplyInt32
         | BuiltinScalarFunctionV1::DivideInt32
-        | BuiltinScalarFunctionV1::ModuloInt32 => Ok(RuntimeScalarTypeV1::Int32),
+        | BuiltinScalarFunctionV1::ModuloInt32
+        | BuiltinScalarFunctionV1::GreatestInt32
+        | BuiltinScalarFunctionV1::LeastInt32 => Ok(RuntimeScalarTypeV1::Int32),
         BuiltinScalarFunctionV1::Length => {
             if !args
                 .first()

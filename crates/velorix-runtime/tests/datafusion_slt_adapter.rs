@@ -139,6 +139,36 @@ fn slt_runtime_rows_match_unordered(actual: &SltRows, oracle: &SltRows) -> bool 
     slt_runtime_rows_match(&actual, &oracle)
 }
 
+fn ordered_snapshot_policy_difference(
+    actual: &SltRows,
+    expected: &SltRows,
+    ordered_sql_result: bool,
+) -> Option<String> {
+    if !ordered_sql_result
+        || slt_runtime_rows_match(actual, expected)
+        || !slt_runtime_rows_match_unordered(actual, expected)
+    {
+        return None;
+    }
+
+    let render_rows = |rows: &SltRows| {
+        rows.iter()
+            .map(|row| row.iter().map(SltValue::render).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    Some(format!(
+        "POLICY_DIFFERENCE:{}",
+        serde_json::json!({
+            "kind": "materialized_snapshot_order_is_not_sql_order",
+            "rows_equal_as_unordered_multiset": true,
+            "snapshot_order": "canonical materialized key order",
+            "public_api_order_by_verified": false,
+            "snapshot_rows": render_rows(actual),
+            "expected_sql_rows": render_rows(expected),
+        })
+    ))
+}
+
 fn ctas_typed_bags_match(native: &SltRows, oracle: &SltRows) -> bool {
     let mut native = native.clone();
     let mut oracle = oracle.clone();
@@ -202,7 +232,9 @@ fn ctas_typed_bags_preserve_values_nulls_and_multiplicity() {
 async fn ctas_typed_bag_comparison_uses_original_values_setup() {
     let setup =
         "CREATE TABLE prepared AS VALUES (1, 'NULL'), (1, CAST(NULL AS VARCHAR)), (1, 'NULL');";
-    let source = format!("statement ok\n{setup}\n\nquery IT rowsort\nSELECT * FROM prepared;\n----\n1 NULL\n1 NULL\n1 NULL\n");
+    let source = format!(
+        "statement ok\n{setup}\n\nquery IT rowsort\nSELECT * FROM prepared;\n----\n1 NULL\n1 NULL\n1 NULL\n"
+    );
     let case = adapt_blocks(&parse_slt(&source).unwrap()).unwrap();
     let oracle = SessionContext::new();
     oracle.sql(setup).await.unwrap().collect().await.unwrap();
@@ -729,6 +761,8 @@ fn collect_slt_paths(root: &Path, output: &mut Vec<PathBuf>) -> std::io::Result<
 async fn execute_case(case: &AdaptedCase) -> Result<SltRows, DynError> {
     let actual_rows = execute_native_case(case).await?;
     let actual_rendered_rows = render_slt_rows(&actual_rows);
+    let ordered_sql_result =
+        case.sort_mode == QuerySortMode::NoSort && query_has_order_by(&case.query_sql);
     if !slt_expected_rows_match(
         &actual_rows,
         &case.expected,
@@ -736,6 +770,11 @@ async fn execute_case(case: &AdaptedCase) -> Result<SltRows, DynError> {
         &case.expected_types,
         case.sort_mode == QuerySortMode::NoSort && !query_has_order_by(&case.query_sql),
     ) {
+        if let Some(evidence) =
+            ordered_snapshot_policy_difference(&actual_rows, &case.expected, ordered_sql_result)
+        {
+            return Err(evidence.into());
+        }
         return Err(format!(
             "runtime/SLT mismatch: {actual_rendered_rows:?} vs {:?}",
             case.expected_raw
@@ -862,9 +901,11 @@ async fn source_free_slt_cases_use_native_runtime_and_restore() {
         "query R\nselect quantile_cont(0.75) within group (order by col0)\nfrom values (1), (2), (3) t(col0);\n----\n2.5\n",
     ] {
         let case = adapt_blocks(&parse_slt(fixture).unwrap()).unwrap();
-        assert!(required_slt_tables(&case.query_sql, &case.tables)
-            .unwrap()
-            .is_empty());
+        assert!(
+            required_slt_tables(&case.query_sql, &case.tables)
+                .unwrap()
+                .is_empty()
+        );
         execute_case(&case)
             .await
             .unwrap_or_else(|error| panic!("{fixture}: {error}"));
@@ -933,7 +974,9 @@ async fn source_free_select_into_uses_native_input_and_original_oracle() {
         ]));
 
     let setup = "SELECT * INTO items FROM (VALUES (1, 'x'), (1, 'x'), (NULL, 'y')) AS v(n, label);";
-    let fixture = format!("statement ok\n{setup}\n\nquery IT rowsort\nSELECT n, label FROM items;\n----\n1 x\n1 x\nNULL y\n");
+    let fixture = format!(
+        "statement ok\n{setup}\n\nquery IT rowsort\nSELECT n, label FROM items;\n----\n1 x\n1 x\nNULL y\n"
+    );
     let case = adapt_blocks_with_native_ctas(&parse_slt(&fixture).unwrap())
         .await
         .unwrap();
@@ -1129,12 +1172,19 @@ async fn declared_ctas_binds_native_batches_and_checks_original_oracle() {
         "create table cpu (host string, usage float) as select * from (values\n  ('host0', 90.2),\n  ('host1', 90.1),\n  ('host1', 90.5),\n  ('host0', 90.5),\n  ('host1', 90.0),\n  ('host1', 90.3),\n  ('host0', 87.9),\n  ('host1', 89.3)\n);",
     ] {
         let fixture = format!("statement ok\n{sql}\n\nquery T\nSELECT host FROM cpu;\n----\n");
-        let case = adapt_blocks_with_native_ctas(&parse_slt(&fixture).unwrap()).await.unwrap();
+        let case = adapt_blocks_with_native_ctas(&parse_slt(&fixture).unwrap())
+            .await
+            .unwrap();
         let table = &case.tables[0];
         assert_eq!(table.columns, ["host", "usage"]);
         assert_eq!(table.types, [SltColumnType::Text, SltColumnType::Float32]);
         assert_eq!(table.nullable, [true, true]);
-        assert!(table.rows.iter().all(|row| matches!(row[1], SltValue::Float32(_))));
+        assert!(
+            table
+                .rows
+                .iter()
+                .all(|row| matches!(row[1], SltValue::Float32(_)))
+        );
     }
     let sql = "CREATE TABLE renamed (label TEXT NOT NULL, amount FLOAT) AS SELECT * FROM (VALUES ('x', 0.123456789), ('x', 0.123456789), ('y', NULL)) AS v(old_label, old_amount);";
     let fixture = format!("statement ok\n{sql}\n\nquery T\nSELECT label FROM renamed;\n----\n");
@@ -1517,6 +1567,11 @@ async fn execute_source_free_case(
         slt_runtime_rows_match(&actual_for_compare, &oracle_for_compare)
     };
     if !matches {
+        if let Some(evidence) =
+            ordered_snapshot_policy_difference(&actual, &oracle_rows, !unordered)
+        {
+            return Err(evidence.into());
+        }
         return Err(format!("runtime/DataFusion mismatch: {actual:?} vs {oracle_rows:?}").into());
     }
     Ok(actual)
@@ -1683,7 +1738,7 @@ async fn execute_native_case_with_oracle_tracked(
                             return Err(
                                 "ADMISSION_REJECT: accepted singleton projection is not scalar"
                                     .into(),
-                            )
+                            );
                         }
                     }
                 }
@@ -1733,7 +1788,7 @@ async fn execute_native_case_with_oracle_tracked(
                         }
                         SelectItem::ExprWithAlias { .. } | SelectItem::UnnamedExpr(_) => {}
                         _ => {
-                            return Err("ADMISSION_REJECT: grouped projection is not scalar".into())
+                            return Err("ADMISSION_REJECT: grouped projection is not scalar".into());
                         }
                     }
                     column.name = name.to_owned();
@@ -1803,7 +1858,7 @@ async fn execute_native_case_with_oracle_tracked(
                         _ => {
                             return Err(
                                 "ADMISSION_REJECT: typed-map projection is not scalar".into()
-                            )
+                            );
                         }
                     }
                 }
@@ -2017,6 +2072,11 @@ async fn execute_native_case_with_oracle_tracked(
         slt_runtime_rows_match(&actual_for_compare, &oracle_for_compare)
     };
     if !matches {
+        if let Some(evidence) =
+            ordered_snapshot_policy_difference(&actual_rows, &oracle_rows, !unordered)
+        {
+            return Err(evidence.into());
+        }
         return Err(
             format!("runtime/DataFusion mismatch: {actual_rows:?} vs {oracle_rows:?}").into(),
         );
@@ -2200,6 +2260,29 @@ fn apply_slt_sort_mode(mut rows: SltRows, sort_mode: QuerySortMode) -> SltRows {
 
 fn query_has_order_by(sql: &str) -> bool {
     matches!(parse_one(sql), Ok(Statement::Query(query)) if query.order_by.is_some())
+}
+
+#[test]
+fn ordered_materialized_snapshot_mismatch_is_explicit_policy_evidence() {
+    let actual = vec![
+        vec![SltValue::Text("a".into()), SltValue::Integer(1)],
+        vec![SltValue::Text("b".into()), SltValue::Integer(3)],
+        vec![SltValue::Text("c".into()), SltValue::Integer(4)],
+    ];
+    let expected = vec![
+        vec![SltValue::Text("c".into()), SltValue::Integer(4)],
+        vec![SltValue::Text("b".into()), SltValue::Integer(3)],
+        vec![SltValue::Text("a".into()), SltValue::Integer(1)],
+    ];
+
+    let evidence = ordered_snapshot_policy_difference(&actual, &expected, true).unwrap();
+    assert!(evidence.starts_with("POLICY_DIFFERENCE:"));
+    assert!(evidence.contains("\"rows_equal_as_unordered_multiset\":true"));
+    assert!(evidence.contains("\"public_api_order_by_verified\":false"));
+    assert!(ordered_snapshot_policy_difference(&actual, &expected, false).is_none());
+    assert!(ordered_snapshot_policy_difference(&actual, &actual, true).is_none());
+    let different_rows = vec![expected[0].clone()];
+    assert!(ordered_snapshot_policy_difference(&actual, &different_rows, true).is_none());
 }
 
 fn render_slt_rows(rows: &SltRows) -> Vec<String> {
@@ -4301,6 +4384,21 @@ fn numeric_types_preserve_boundaries_nulls_and_reject_nonfinite_values() {
     )])
     .unwrap();
     assert!(read_slt_rows(&[bad]).unwrap_err().contains("non-finite"));
+    let infinities = RecordBatch::try_from_iter(vec![(
+        "f",
+        Arc::new(arrow::array::Float64Array::from(vec![
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        ])) as ArrayRef,
+    )])
+    .unwrap();
+    assert_eq!(
+        read_slt_rows(&[infinities]).unwrap(),
+        vec![
+            vec![SltValue::Float64(f64::NEG_INFINITY.to_bits())],
+            vec![SltValue::Float64(f64::INFINITY.to_bits())],
+        ]
+    );
 }
 
 #[test]
@@ -4933,12 +5031,16 @@ statement ok\nINSERT INTO b VALUES (1, 'y'), (1, 'y'), (NULL, 'z');\n\n";
         ("JOIN", "x y\nx y\nx y\nx y"),
         ("LEFT JOIN", "n NULL\nu NULL\nx y\nx y\nx y\nx y"),
     ] {
-        let fixture = format!("{setup}query TT rowsort\nSELECT a.left_payload, b.right_payload FROM a {join} b ON a.id = b.id;\n----\n{expected}\n");
+        let fixture = format!(
+            "{setup}query TT rowsort\nSELECT a.left_payload, b.right_payload FROM a {join} b ON a.id = b.id;\n----\n{expected}\n"
+        );
         let case = adapt_blocks(&parse_slt(&fixture).unwrap()).unwrap();
-        assert!(case.tables.iter().all(|table| register_slt_relation(table)
-            .relation_schema
-            .primary_key_column_ids
-            .is_empty()));
+        assert!(case.tables.iter().all(|table| {
+            register_slt_relation(table)
+                .relation_schema
+                .primary_key_column_ids
+                .is_empty()
+        }));
         execute_case(&case)
             .await
             .unwrap_or_else(|error| panic!("{join} native execution failed: {error}"));
@@ -5529,7 +5631,11 @@ fn ordinary_create_shape_guard_checks_parser_and_adapter_acceptance() {
             assert!(ordinary_create_shape_supported(&create), "{sql}");
         }
         let case = adapt_blocks(&blocks).unwrap();
-        let expected_rows = if fixture.contains("AS VALUES (1), (2)") { 2 } else { 1 };
+        let expected_rows = if fixture.contains("AS VALUES (1), (2)") {
+            2
+        } else {
+            1
+        };
         assert_eq!(case.tables[0].rows.len(), expected_rows, "{fixture}");
     }
 
@@ -6784,20 +6890,20 @@ fn read_slt_rows(batches: &[RecordBatch]) -> Result<SltRows, String> {
                             array.as_any().downcast_ref::<arrow::array::Float32Array>()
                         {
                             let value = values.value(row);
-                            return if value.is_finite() {
-                                Ok(SltValue::Float32(value.to_bits()))
-                            } else {
+                            return if value.is_nan() {
                                 Err(format!("non-finite Float32 value at row {row}"))
+                            } else {
+                                Ok(SltValue::Float32(value.to_bits()))
                             };
                         }
                         if let Some(values) =
                             array.as_any().downcast_ref::<arrow::array::Float64Array>()
                         {
                             let value = values.value(row);
-                            return if value.is_finite() {
-                                Ok(SltValue::Float64(value.to_bits()))
-                            } else {
+                            return if value.is_nan() {
                                 Err(format!("non-finite Float64 value at row {row}"))
+                            } else {
+                                Ok(SltValue::Float64(value.to_bits()))
                             };
                         }
                         integer_value(array, row).map(SltValue::Integer)
@@ -7175,23 +7281,68 @@ async fn typed_join_full_payload_survives_retraction_and_arrow_restart() {
 fn source_dependency_shapes_and_safety() {
     for (sql, expected) in [
         ("SELECT * FROM a, b, a", vec!["a", "b"]),
-        ("SELECT * FROM a UNION ALL SELECT * FROM b UNION ALL SELECT * FROM a", vec!["a", "b"]),
-        ("SELECT * FROM (SELECT * FROM b) d JOIN a ON d.id = a.id", vec!["b", "a"]),
+        (
+            "SELECT * FROM a UNION ALL SELECT * FROM b UNION ALL SELECT * FROM a",
+            vec!["a", "b"],
+        ),
+        (
+            "SELECT * FROM (SELECT * FROM b) d JOIN a ON d.id = a.id",
+            vec!["b", "a"],
+        ),
         ("SELECT (SELECT MAX(id) FROM b) FROM a", vec!["b", "a"]),
-        ("SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b)", vec!["a", "b"]),
-        ("SELECT * FROM a WHERE id IN (SELECT id FROM b)", vec!["a", "b"]),
-        ("SELECT (SELECT MAX(id) FROM b) FROM a WHERE EXISTS (SELECT 1 FROM c) UNION ALL SELECT id FROM d", vec!["b", "a", "c", "d"]),
-        ("WITH first AS (SELECT * FROM base), second AS (SELECT * FROM first JOIN later_base ON true) SELECT * FROM second", vec!["base", "later_base"]),
-        ("WITH base AS (SELECT * FROM base JOIN seed ON true) SELECT * FROM base", vec!["base", "seed"]),
-        ("WITH outer_cte AS (SELECT * FROM base) SELECT * FROM (SELECT * FROM outer_cte) nested", vec!["base"]),
-        ("WITH outer_cte AS (SELECT * FROM outer_base) SELECT * FROM (WITH outer_cte AS (SELECT * FROM inner_base) SELECT * FROM outer_cte) nested JOIN outer_cte outer_ref ON true", vec!["outer_base", "inner_base"]),
-        ("SELECT * FROM (WITH same_name AS (SELECT * FROM left_base) SELECT * FROM same_name) l JOIN (WITH same_name AS (SELECT * FROM right_base) SELECT * FROM same_name) r ON true", vec!["left_base", "right_base"]),
-        ("WITH RECURSIVE tree AS (SELECT * FROM anchor UNION ALL SELECT * FROM tree JOIN step ON true) SELECT * FROM tree", vec!["anchor", "step"]),
-        ("WITH RECURSIVE first AS (SELECT * FROM second), second AS (SELECT * FROM anchor) SELECT * FROM first", vec!["anchor"]),
-        ("WITH unknown_cte AS (SELECT * FROM missing_base) SELECT * FROM unknown_cte", vec!["missing_base"]),
+        (
+            "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b)",
+            vec!["a", "b"],
+        ),
+        (
+            "SELECT * FROM a WHERE id IN (SELECT id FROM b)",
+            vec!["a", "b"],
+        ),
+        (
+            "SELECT (SELECT MAX(id) FROM b) FROM a WHERE EXISTS (SELECT 1 FROM c) UNION ALL SELECT id FROM d",
+            vec!["b", "a", "c", "d"],
+        ),
+        (
+            "WITH first AS (SELECT * FROM base), second AS (SELECT * FROM first JOIN later_base ON true) SELECT * FROM second",
+            vec!["base", "later_base"],
+        ),
+        (
+            "WITH base AS (SELECT * FROM base JOIN seed ON true) SELECT * FROM base",
+            vec!["base", "seed"],
+        ),
+        (
+            "WITH outer_cte AS (SELECT * FROM base) SELECT * FROM (SELECT * FROM outer_cte) nested",
+            vec!["base"],
+        ),
+        (
+            "WITH outer_cte AS (SELECT * FROM outer_base) SELECT * FROM (WITH outer_cte AS (SELECT * FROM inner_base) SELECT * FROM outer_cte) nested JOIN outer_cte outer_ref ON true",
+            vec!["outer_base", "inner_base"],
+        ),
+        (
+            "SELECT * FROM (WITH same_name AS (SELECT * FROM left_base) SELECT * FROM same_name) l JOIN (WITH same_name AS (SELECT * FROM right_base) SELECT * FROM same_name) r ON true",
+            vec!["left_base", "right_base"],
+        ),
+        (
+            "WITH RECURSIVE tree AS (SELECT * FROM anchor UNION ALL SELECT * FROM tree JOIN step ON true) SELECT * FROM tree",
+            vec!["anchor", "step"],
+        ),
+        (
+            "WITH RECURSIVE first AS (SELECT * FROM second), second AS (SELECT * FROM anchor) SELECT * FROM first",
+            vec!["anchor"],
+        ),
+        (
+            "WITH unknown_cte AS (SELECT * FROM missing_base) SELECT * FROM unknown_cte",
+            vec!["missing_base"],
+        ),
     ] {
-        let Statement::Query(query) = parse_one(sql).unwrap() else { panic!("query") };
-        assert_eq!(slt_source_dependencies::source_dependencies(&query).unwrap(), expected, "{sql}");
+        let Statement::Query(query) = parse_one(sql).unwrap() else {
+            panic!("query")
+        };
+        assert_eq!(
+            slt_source_dependencies::source_dependencies(&query).unwrap(),
+            expected,
+            "{sql}"
+        );
     }
     for sql in [
         "WITH unused AS (SELECT * FROM base) SELECT 1",

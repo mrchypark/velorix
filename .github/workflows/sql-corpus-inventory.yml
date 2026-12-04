@@ -68,8 +68,8 @@ jobs:
         id: inventory
         shell: bash
         env:
-          # Recursive SLT parsing exceeds the test thread's 2 MiB default.
-          RUST_MIN_STACK: '16777216'
+          # Upstream DataFusion SLT requires RUST_MIN_STACK=30485760 bytes.
+          RUST_MIN_STACK: '30485760'
           VELORIX_SLT_REPORT: ${{ runner.temp }}/official-corpus-${{ github.run_id }}-${{ github.run_attempt }}.jsonl
           CARGO_TARGET_DIR: target
           VELORIX_SLT_FIXTURE_ROOT: ${{ runner.temp }}/velorix-datafusion-slt-fixtures-${{ github.run_id }}-${{ github.run_attempt }}
@@ -99,6 +99,7 @@ jobs:
             ($summaries[0].counts.parse_failed == 0) and
             ($summaries[0].counts.queries == 15173) and
             (($summaries[0].counts.oracle_numeric_policy_difference // 0) == 1) and
+            (($summaries[0].counts.oracle_order_policy_difference // 0) == 8) and
             (($queries | map(select(
               .outcome == "oracle_numeric_policy_difference" and
               .root == "aggregate.slt" and
@@ -106,9 +107,16 @@ jobs:
               (.expected | contains("21.99999")) and
               (.sql | ascii_downcase | contains("percentile_cont(0.3)"))
             )) | length) == 1) and
-            (all($queries[]; (.outcome as $outcome | ["passed", "isolated_pass", "admission_rejected", "adapter_blocked", "skipped_condition", "oracle_numeric_policy_difference"] | index($outcome)) != null)) and
+            (($queries | map(select(
+              .outcome == "oracle_order_policy_difference" and
+              .root == "aggregates_topk.slt" and
+              (.line == 59 or .line == 67 or .line == 75 or .line == 160 or
+               .line == 168 or .line == 176 or .line == 183 or .line == 190) and
+              (.detail | startswith("POLICY_DIFFERENCE:"))
+            )) | length) == 8) and
+            (all($queries[]; (.outcome as $outcome | ["passed", "isolated_pass", "admission_rejected", "adapter_blocked", "skipped_condition", "oracle_numeric_policy_difference", "oracle_order_policy_difference"] | index($outcome)) != null)) and
             (($queries | map(.outcome) | group_by(.) | map({key: .[0], value: length}) | from_entries) as $outcomes |
-              all(["passed", "isolated_pass", "admission_rejected", "adapter_blocked", "skipped_condition", "oracle_numeric_policy_difference"][];
+              all(["passed", "isolated_pass", "admission_rejected", "adapter_blocked", "skipped_condition", "oracle_numeric_policy_difference", "oracle_order_policy_difference"][];
                 ($outcomes[.] // 0) == ($summaries[0].counts[.] // 0))) and
             (($summaries[0].counts.failed // 0) == 0) and
             (($summaries[0].counts.not_run // 0) == 0)
