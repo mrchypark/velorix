@@ -23,24 +23,20 @@ stage=$(mktemp -d "$root/.fixture-fetch.XXXXXX")
 trap 'rm -rf "$stage"' 0
 trap 'exit 1' HUP INT TERM
 
-seen_csv=0
-seen_parquet=0
+seen_paths=$stage/manifest-paths
+: > "$seen_paths"
 while IFS="$(printf '\t')" read -r path size expected || [ -n "$path" ]; do
     case "$path" in ''|'#'*) continue ;; esac
+    grep -Fxq "$path" "$seen_paths" && { echo "duplicate fixture manifest path: $path" >&2; exit 1; }
+    printf '%s\n' "$path" >> "$seen_paths"
     case "$path" in
-        testing/data/csv/aggregate_test_100.csv)
-            [ "$seen_csv" -eq 0 ] || { echo "duplicate fixture manifest path: $path" >&2; exit 1; }
-            seen_csv=1
-            url=https://raw.githubusercontent.com/apache/arrow-testing/7df2b70baf4f081ebf8e0c6bd22745cf3cbfd824/data/csv/aggregate_test_100.csv ;;
-        parquet-testing/data/alltypes_plain.parquet)
-            [ "$seen_parquet" -eq 0 ] || { echo "duplicate fixture manifest path: $path" >&2; exit 1; }
-            seen_parquet=1
-            url=https://raw.githubusercontent.com/apache/parquet-testing/107b36603e051aee26bd93e04b871034f6c756c0/data/alltypes_plain.parquet ;;
+        testing/*)
+            url=https://raw.githubusercontent.com/apache/arrow-testing/7df2b70baf4f081ebf8e0c6bd22745cf3cbfd824/${path#testing/} ;;
+        parquet-testing/*)
+            url=https://raw.githubusercontent.com/apache/parquet-testing/107b36603e051aee26bd93e04b871034f6c756c0/${path#parquet-testing/} ;;
+        datafusion/*)
+            url=https://raw.githubusercontent.com/apache/datafusion/7d3835c71f30cbd3c3ae4041732267f1f453097a/$path ;;
         *) echo "unexpected fixture manifest path: $path" >&2; exit 1 ;;
-    esac
-    case "$size:$expected" in
-        14673:7c11dc51ba127c6b2b368dcb2fe22aceefb9e412ce8735c39586d969de4a3c38|1851:12a618d20a59ee0967fef45e7ec1ff6d451e724838edc1bbeac780ca15e8fcc4) ;;
-        *) echo "unexpected fixture manifest digest or size: $path" >&2; exit 1 ;;
     esac
     staged=$stage/$(basename "$path")
     curl --fail --location --silent --show-error --connect-timeout 15 --max-time 120 --max-filesize "$size" "$url" -o "$staged"
@@ -53,9 +49,6 @@ while IFS="$(printf '\t')" read -r path size expected || [ -n "$path" ]; do
     fi
     [ "$actual_hash" = "$expected" ] || { echo "fixture SHA-256 mismatch: $path" >&2; exit 1; }
 done < "$manifest"
-[ "$seen_csv" -eq 1 ] && [ "$seen_parquet" -eq 1 ] || {
-    echo "fixture manifest must contain each pinned CSV and Parquet path exactly once" >&2; exit 1;
-}
 
 while IFS="$(printf '\t')" read -r path size expected || [ -n "$path" ]; do
     case "$path" in ''|'#'*) continue ;; esac

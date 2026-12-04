@@ -183,6 +183,15 @@ fn fixture_policy_binds_pinned_workspace_locations() {
     )
     .unwrap();
     assert_eq!(parquet.size, 1851);
+    let aggregate = binding(
+        "../core/tests/data/aggregate_simple.csv",
+        workspace,
+        MANIFEST,
+    )
+    .unwrap();
+    assert_eq!(aggregate.size, 434);
+    let window = binding("../core/tests/data/window_2.csv", workspace, MANIFEST).unwrap();
+    assert_eq!(window.size, 1101);
     for location in [
         "../../../escape",
         "/tmp/file",

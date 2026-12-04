@@ -4350,6 +4350,76 @@ async fn pinned_csv_preserves_types_and_matches_native_projection() {
         .expect("typed pinned CSV projection must match native runtime and oracle");
 }
 
+#[tokio::test]
+#[ignore = "requires pinned fixtures; exercised by the SQL corpus CI job"]
+async fn pinned_core_csv_preserves_types_and_matches_native_projection() {
+    let bindings =
+        datafusion_fixture_policy::FileBindings::from_environment().unwrap_or_else(|| {
+            datafusion_fixture_policy::FileBindings {
+                root: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/datafusion-slt-55.1.0/fixtures"),
+                workspace: "datafusion/sqllogictest".into(),
+                manifest: datafusion_fixture_policy::MANIFEST.into(),
+            }
+        });
+    let create = "CREATE EXTERNAL TABLE aggregate_simple (c1 FLOAT NOT NULL, c2 DOUBLE NOT NULL, c3 BOOLEAN NOT NULL) STORED AS CSV LOCATION '../core/tests/data/aggregate_simple.csv' OPTIONS ('format.has_header' 'true');";
+    let table = load_external_table(create, &bindings)
+        .expect("pinned aggregate-simple CSV must be available and valid");
+    assert_eq!(table.rows.len(), 15);
+    assert_eq!(
+        table.types,
+        vec![
+            SltColumnType::Float32,
+            SltColumnType::Float64,
+            SltColumnType::Boolean
+        ]
+    );
+    assert_eq!(
+        table.rows.last().unwrap(),
+        &vec![
+            SltValue::Float32(0.00005_f32.to_bits()),
+            SltValue::Float64(0.000000000005_f64.to_bits()),
+            SltValue::Boolean(true)
+        ]
+    );
+    let expected = apply_slt_sort_mode(
+        table
+            .rows
+            .iter()
+            .map(|row| vec![row[2].clone()])
+            .collect::<SltRows>(),
+        QuerySortMode::RowSort,
+    );
+    let case = AdaptedCase {
+        tables: vec![table],
+        setup_sql: vec![create.into()],
+        query_sql: "SELECT c3 FROM aggregate_simple".into(),
+        expected_raw: render_slt_rows(&expected),
+        expected,
+        expected_types: "B".into(),
+        sort_mode: QuerySortMode::RowSort,
+    };
+    execute_case(&case)
+        .await
+        .expect("typed pinned core CSV must match the native runtime");
+
+    let window_create = "CREATE EXTERNAL TABLE annotated_data (a0 INTEGER, a INTEGER, b INTEGER, c INTEGER, d INTEGER) STORED AS CSV WITH ORDER (a ASC NULLS FIRST, b ASC, c ASC) LOCATION '../core/tests/data/window_2.csv' OPTIONS ('format.has_header' 'true');";
+    let window = load_external_table(window_create, &bindings)
+        .expect("pinned ordered window CSV must be available and valid");
+    assert_eq!(window.rows.len(), 100);
+    assert_eq!(
+        window.rows[0],
+        vec![
+            SltValue::Integer(1),
+            SltValue::Integer(0),
+            SltValue::Integer(0),
+            SltValue::Integer(0),
+            SltValue::Integer(0)
+        ]
+    );
+    assert_eq!(window.nullable, vec![true; 5]);
+}
+
 #[test]
 fn numeric_types_preserve_boundaries_nulls_and_reject_nonfinite_values() {
     let Statement::CreateTable(create) =
@@ -4484,6 +4554,30 @@ fn csv_numeric_ranges_and_nulls_are_checked() {
             assert!(result.is_err(), "unexpectedly accepted {content:?}");
         }
     }
+}
+
+#[test]
+fn external_fixture_accepts_and_validates_declared_order_columns() {
+    let root = tempfile::tempdir().unwrap();
+    let bytes = b"id\n1\n";
+    std::fs::write(root.path().join("ordered.csv"), bytes).unwrap();
+    let bindings = datafusion_fixture_policy::FileBindings {
+        root: root.path().into(),
+        workspace: PathBuf::new(),
+        manifest: format!(
+            "ordered.csv\t{}\t{}\n",
+            bytes.len(),
+            datafusion_fixture_policy::sha256_hex(bytes)
+        ),
+    };
+    let valid = "CREATE EXTERNAL TABLE items (id BIGINT NOT NULL) STORED AS CSV WITH ORDER (id ASC) LOCATION 'ordered.csv' OPTIONS ('format.has_header' 'true');";
+    let table = load_external_table(valid, &bindings).unwrap();
+    assert_eq!(table.rows, vec![vec![SltValue::Integer(1)]]);
+    let invalid = valid.replace("WITH ORDER (id ASC)", "WITH ORDER (missing ASC)");
+    assert!(load_external_table(&invalid, &bindings)
+        .unwrap_err()
+        .reason
+        .contains("undeclared column"));
 }
 
 #[test]
@@ -4640,7 +4734,6 @@ fn load_external_table(
         || create.temporary
         || create.unbounded
         || !create.table_partition_cols.is_empty()
-        || !create.order_exprs.is_empty()
         || !create.constraints.is_empty()
     {
         return Err(fail("unsupported external table declaration"));
@@ -4675,6 +4768,19 @@ fn load_external_table(
         columns.push(column.name.value.clone());
         types.push(kind);
         nullable.push(is_nullable);
+    }
+    for order_group in &create.order_exprs {
+        for order in order_group {
+            let Expr::Identifier(column) = &order.expr else {
+                return Err(fail("external table order must name a declared column"));
+            };
+            if !columns
+                .iter()
+                .any(|declared| declared.eq_ignore_ascii_case(&column.value))
+            {
+                return Err(fail("external table order names an undeclared column"));
+            }
+        }
     }
     let mut header = false;
     if create.file_type.eq_ignore_ascii_case("CSV") {
