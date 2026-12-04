@@ -9,6 +9,7 @@ Canonical entry points:
 - [Supported SQL admission contract](architecture/supported-sql.md) — exact view SQL family grammar and admission evidence.
 - [Repository README](../README.md) — project overview and local navigation.
 - [How-to guide](how-to.md) — local development startup and examples.
+- [Kache build cache](development/kache.md) — optional local setup and CI behavior.
 - [Integrated drift report, 2026-10-30](reviews/2026-10-30_DRIFT_REPORT.md) — differences recorded across all 68 scoped documents.
 - [EGM review plan](reviews/2026-10-30_EGM_REVIEW_PLAN.md) — target, reading set, reviewer rubrics, and selected execution mode.
 - [Completed EGM consolidated review](reviews/egm-2026-10-30/consolidated_review_report.md) — applicable stage results, documentation repairs, remaining product work, and evidence limits.
