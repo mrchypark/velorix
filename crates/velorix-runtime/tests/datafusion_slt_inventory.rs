@@ -3461,6 +3461,63 @@ mod runner {
         }
 
         #[tokio::test]
+        async fn query_block_insert_replays_for_isolated_followup() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("query-insert.slt"),
+                "statement ok\nCREATE TABLE users (id BIGINT);\n\nquery I\nINSERT INTO users VALUES (7);\n----\n\nquery I\nSELECT id FROM users;\n----\n7\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            assert_eq!(counts.get("isolated_pass"), Some(&1));
+            assert_eq!(counts.get("passed"), None);
+            let queries = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|record| record["kind"] == "query")
+                .collect::<Vec<_>>();
+            assert_eq!(queries.len(), 2);
+            assert_eq!(queries[0]["outcome"], "adapter_blocked");
+            assert_eq!(queries[0]["native_attempted"], false);
+            assert_eq!(queries[0]["native_query_execution_attempted"], false);
+            assert_eq!(queries[1]["outcome"], "isolated_pass");
+            assert_eq!(queries[1]["prior_query_unverified"], true);
+            assert_eq!(queries[1]["prior_setup_unverified"], false);
+            assert!(queries[1]["prior_setup_taint"].is_null());
+            assert!(queries[1].get("first_session_taint").is_none());
+        }
+
+        #[tokio::test]
+        async fn query_block_delete_still_taints_followup() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("query-delete.slt"),
+                "statement ok\nCREATE TABLE users (id BIGINT) AS VALUES (7);\n\nquery I\nDELETE FROM users;\n----\n\nquery I\nSELECT id FROM users;\n----\n7\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            assert_eq!(counts.get("adapter_blocked"), Some(&2));
+            assert_eq!(counts.get("passed"), None);
+            let followup = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|record| {
+                    record["kind"] == "query" && record["sql"] == "SELECT id FROM users;"
+                })
+                .unwrap();
+            assert_eq!(followup["detail"], "unreplayed_session_state");
+            assert_eq!(followup["first_session_taint"]["kind"], "unsafe_query");
+        }
+
+        #[tokio::test]
         async fn unrelated_external_table_isolated_but_unknown_setting_blocks() {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("suite");
@@ -4995,7 +5052,7 @@ mod runner {
                                 }
                             }
                             let prior_setup_taint_record = first_setup_taint.as_ref().map(|taint| json!({"statement_index":taint.statement_index, "sql":taint.sql, "reason":taint.reason}));
-                            let mut query_record = json!({"kind":"query", "root":root_file, "index":index, "source":loc.file(), "line":loc.line(), "location":loc.to_string(), "include_stack":include_stack, "duplicate_source_occurrence":duplicate, "sql":sql, "conditions":format!("{conditions:?}"), "condition_label":"Datafusion", "condition_evaluation":if skipped {"skipped"} else {"eligible"}, "connection":format!("{connection:?}"), "expected":format!("{expected:?}"), "retry":format!("{retry:?}"), "selection_path":if selected && strict_selected {"strict_prefix_dependency_filtered"} else if selected {"isolated_relation_scope"} else {"not_selected"}, "dialect":if selected {"generic_product_parser; generic_settings_replayed_in_oracle_for_executed_results"} else {"not_replayed"}, "generic_settings_before_query":generic_settings, "prior_statements":prior_statements.len(), "fixture_manifest":if active_setup.iter().any(|(setup, _)| is_external_setup(setup)) {Some("datafusion-local-files.tsv")} else {None}, "prior_setup_unverified":first_setup_taint.is_some(), "prior_setup_taint":prior_setup_taint_record, "outcome":outcome, "detail":detail});
+                            let mut query_record = json!({"kind":"query", "root":root_file, "index":index, "source":loc.file(), "line":loc.line(), "location":loc.to_string(), "include_stack":include_stack, "duplicate_source_occurrence":duplicate, "sql":sql, "conditions":format!("{conditions:?}"), "condition_label":"Datafusion", "condition_evaluation":if skipped {"skipped"} else {"eligible"}, "connection":format!("{connection:?}"), "expected":format!("{expected:?}"), "retry":format!("{retry:?}"), "selection_path":if selected && strict_selected {"strict_prefix_dependency_filtered"} else if selected {"isolated_relation_scope"} else {"not_selected"}, "dialect":if selected {"generic_product_parser; generic_settings_replayed_in_oracle_for_executed_results"} else {"not_replayed"}, "generic_settings_before_query":generic_settings, "prior_statements":prior_statements.len(), "fixture_manifest":if active_setup.iter().any(|(setup, _)| is_external_setup(setup)) {Some("datafusion-local-files.tsv")} else {None}, "prior_query_unverified":prior_query_unverified, "prior_setup_unverified":first_setup_taint.is_some(), "prior_setup_taint":prior_setup_taint_record, "outcome":outcome, "detail":detail});
                             query_record["source_preparation_scope"] =
                                 json!("registered_relations_from_query_dependencies");
                             query_record["native_attempted"] = json!(attempts.native.get());
@@ -5029,7 +5086,19 @@ mod runner {
                                 prior_query_unverified = true;
                             }
                             if !halted && !skipped {
-                                if let Err(reason) = readonly_statement_reason(sql) {
+                                let replayable_setup =
+                                    matches!(expected, QueryExpect::Results { .. })
+                                        && *connection == Connection::Default
+                                        && retry.is_none()
+                                        && safe_setup(sql);
+                                if replayable_setup {
+                                    history.push(EarlierStatement {
+                                        sql: sql.clone(),
+                                        expected: StatementExpect::Ok,
+                                        usable: true,
+                                    });
+                                    oracle_setup.push(sql.clone());
+                                } else if let Err(reason) = readonly_statement_reason(sql) {
                                     tainted = true;
                                     first_session_taint.get_or_insert_with(|| json!({"record_index":index, "location":{"source":loc.file(), "line":loc.line()}, "kind":"unsafe_query", "reason":reason}));
                                 }
