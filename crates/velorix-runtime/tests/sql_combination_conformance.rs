@@ -1,6 +1,7 @@
 #[allow(dead_code)]
 mod baseline {
     include!("../examples/incremental_sql_baseline.rs");
+    include!("support/sql_support_registry.rs");
 
     #[derive(Debug, PartialEq, Eq)]
     enum Expected {
@@ -440,6 +441,8 @@ mod baseline {
             }
         }
         assert_eq!(cases.len(), 214);
+        let mut registry_cases = load_sql_support_registry("sql_combination");
+        assert_eq!(registry_cases.len(), 214);
         let mut passed = 0;
         let mut unsupported = 0;
         let mut schema_mismatches = 0;
@@ -498,6 +501,16 @@ mod baseline {
                             "{index:03} expected {expected:?}, got {actual:?}: {sql} :: {reason}"
                         ));
                     }
+                    assert_sql_support_registry_case(
+                        &mut registry_cases,
+                        &format!("sql_combination.{index:03}"),
+                        family,
+                        sql,
+                        "passed",
+                        "rejected",
+                        "unclassified",
+                        None,
+                    );
                     continue;
                 }
                 Err(error) => {
@@ -518,6 +531,16 @@ mod baseline {
                         passed += 1;
                         family_counts.entry(family).or_default()[0] += 1;
                         println!("{index:03} PASSED {sql}");
+                        assert_sql_support_registry_case(
+                            &mut registry_cases,
+                            &format!("sql_combination.{index:03}"),
+                            family,
+                            sql,
+                            "passed",
+                            "passed",
+                            "supported_bounded",
+                            None,
+                        );
                     }
                     Err(error) => {
                         family_counts.entry(family).or_default()[3] += 1;
@@ -545,6 +568,16 @@ mod baseline {
                     passed += 1;
                     family_counts.entry(family).or_default()[0] += 1;
                     println!("{index:03} PASSED {sql}");
+                    assert_sql_support_registry_case(
+                        &mut registry_cases,
+                        &format!("sql_combination.{index:03}"),
+                        family,
+                        sql,
+                        "passed",
+                        "passed",
+                        "supported_bounded",
+                        None,
+                    );
                 }
                 other => {
                     family_counts.entry(family).or_default()[3] += 1;
@@ -574,6 +607,11 @@ mod baseline {
             failures.is_empty(),
             "{} combinations failed",
             failures.len()
+        );
+        assert!(
+            registry_cases.is_empty(),
+            "{} SQL-combination registry cases were not observed",
+            registry_cases.len()
         );
         assert_eq!(passed, 214);
     }

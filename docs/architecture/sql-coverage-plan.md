@@ -41,6 +41,30 @@ describes the current supported shapes.
   including the source146/148 and source133 sections, is historical; their
   then-current limitations are not statements about source240.
 
+### Current query-level support registry
+
+- [sql-support-registry-v1.jsonl](../../crates/velorix-runtime/tests/fixtures/sql-support-registry-v1.jsonl)
+  fixes the current generated test inventory at **249 rows**: 214 SQL
+  combination cases and 35 window/DAG cases. Each row records a stable case
+  ID, generator origin, exact SQL and SHA-256, feature family, expected and
+  observed outcome, support status, and separate admission/runtime/API/restart/
+  late-data evidence references.
+- Current observed distribution is 214 combination passes; for the window/DAG
+  suite, **9 supported, 14 intentionally rejected negative cases and 12
+  unqualified probes**. Probe success is stored as `unverified`, not as support.
+  The rejected rows remain `unclassified` because the current test expects a
+  rejection but does not establish that the SQL is permanently outside the
+  product scope.
+- The two generated test functions load this registry and require an exact
+  match for every case ID, family, SQL, SQL hash, expectation, observation and
+  status. Extra or missing rows fail the tests. API, restart and late-data
+  evidence arrays are empty for every current generated case; runtime success
+  therefore does not imply lifecycle qualification.
+- Regenerate the snapshot only from complete passing logs with
+  `scripts/generate-sql-support-registry.sh <sql-combination-log> <window-log>
+  crates/velorix-runtime/tests/fixtures/sql-support-registry-v1.jsonl`. The
+  generator rejects incomplete logs or an observation/expectation mismatch.
+
 ### Historical bounded anonymous-derived evidence — source146 native / source148 API
 
 - The bounded one-source typed projection/filter and single-input aggregate

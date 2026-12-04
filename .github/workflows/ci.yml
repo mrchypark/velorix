@@ -49,6 +49,7 @@ jobs:
           bash -n scripts/run-versitygw-s3-gate.sh
           bash -n scripts/check-no-external-runtime-artifacts.sh
           sh -n scripts/check-rust-toolchain-contract.sh
+          sh -n scripts/generate-sql-support-registry.sh
           sh -n scripts/check-rhiza-operator-manifests-contract.sh
           sh -n scripts/check-rhiza-go-toolchain-contract.sh
           sh -n scripts/check-rhiza-local-k8s-contract.sh

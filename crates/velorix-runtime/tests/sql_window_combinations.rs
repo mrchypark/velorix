@@ -5,6 +5,7 @@ mod baseline {
     #[cfg(test)]
     mod generated_window_sql {
         use super::*;
+        include!("support/sql_support_registry.rs");
 
         const WINDOW_DATAFUSION_SQL: &str = "SELECT customer_id, date_bin(INTERVAL '2' MINUTE, event_time, TIMESTAMP '1970-01-01 00:00:00') AS window_start, SUM(amount) AS total FROM orders GROUP BY customer_id, window_start";
         const WINDOW_TOTALS_SQL: &str = "SELECT window_start, SUM(total) AS total FROM customer_window_totals GROUP BY window_start";
@@ -41,6 +42,8 @@ mod baseline {
             }
 
             let cases = generate_cases();
+            let mut registry_cases = load_sql_support_registry("sql_window");
+            assert_eq!(registry_cases.len(), 35);
             let mut passed = 0;
             let mut rejected = 0;
             let mut errors = 0;
@@ -109,6 +112,17 @@ mod baseline {
                     Expected::Rejected => actual.starts_with("REJECTED:"),
                     Expected::Probe => actual.starts_with("PROBE:"),
                 };
+                let (registry_observed, support_status) = match case.expected {
+                    Expected::Supported if matches_expectation => ("passed", "supported_bounded"),
+                    Expected::Rejected if matches_expectation => ("rejected", "unclassified"),
+                    Expected::Probe if matches_expectation => ("probe", "unverified"),
+                    _ => ("unexpected", "unclassified"),
+                };
+                let expected_outcome = match case.expected {
+                    Expected::Supported => "passed",
+                    Expected::Rejected => "rejected",
+                    Expected::Probe => "probe",
+                };
                 println!(
                     "CASE {index:03} {} {} {:?} :: {}",
                     case.family,
@@ -117,6 +131,16 @@ mod baseline {
                     case.sql.join(" ; ")
                 );
                 println!("CLASS {index:03} {actual}");
+                assert_sql_support_registry_case(
+                    &mut registry_cases,
+                    &format!("sql_window.{index:03}"),
+                    case.family,
+                    &case.sql.join(" ; "),
+                    expected_outcome,
+                    registry_observed,
+                    support_status,
+                    Some(&case.label),
+                );
                 if !matches_expectation {
                     unexpected.push(format!(
                         "case {index:03} {} expected {:?}, got {actual}; SQL={:?}",
@@ -138,6 +162,11 @@ mod baseline {
                 unexpected.is_empty(),
                 "{} unexpected outcomes",
                 unexpected.len()
+            );
+            assert!(
+                registry_cases.is_empty(),
+                "{} window registry cases were not observed",
+                registry_cases.len()
             );
             assert!(passed > 0 && rejected > 0);
         }
