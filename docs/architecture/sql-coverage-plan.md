@@ -163,6 +163,30 @@ and 38 qualified-relation cases. All 64 remaining prior parse failures occur in
 expected parser errors. These are first-reason counts, so later setup blockers
 remain unmeasured for the affected queries.
 
+Source260 is a working-tree fixture-expansion measurement on top of source255.
+The fixture fetch map now derives pinned raw-source locations by repository
+prefix while the manifest remains the explicit size/SHA-256 authority. It adds
+three DataFusion core CSV fixtures from commit
+`7d3835c71f30cbd3c3ae4041732267f1f453097a`: `aggregate_simple.csv` (434 bytes,
+SHA-256 `291fc33adf257ee1fc3063ed8943cb51ea965a2031b61c90243a5a61dc11de9b`),
+`window_1.csv` (1,139 bytes, SHA-256
+`8411b4b17e70e68db1b52c2decea96ad44f99c9ca4bcc5bd53b2d31d78f4e201`) and
+`window_2.csv` (1,101 bytes, SHA-256
+`d1614158069eb418556073b4fa76c10187c2b1b2ea0e34efb15bffc42913d6e9`).
+External-table `WITH ORDER` clauses are accepted only when every expression is
+a declared column; the metadata is not treated as a SQL result-order guarantee.
+
+The same 504 files / 15,173 queries completed with no parse or execution
+failures: **22 passed, 433 isolated passes, 6,169 admission rejections and
+8,531 adapter blocks**, with the same 9 error-policy, 1 numeric-policy and 8
+order-policy differences. Report SHA-256 is
+`44e5570ef454f83ca318c73623902f0e5378084074e8701fa1cebf09637808ae`.
+Compared with source255, adapter blocks decrease by 43, admission rejections
+increase by 42 and isolated passes increase by one. The exact transition set is
+42 adapter-block-to-admission moves and one adapter-block-to-isolated-pass move;
+there are no pass regressions. These fixtures expose prerequisites but do not
+close the remaining fixture, engine or public lifecycle requirements.
+
 ### Current query-level support registry
 
 - [sql-support-registry-v1.jsonl](../../crates/velorix-runtime/tests/fixtures/sql-support-registry-v1.jsonl)
