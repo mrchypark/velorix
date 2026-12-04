@@ -55,9 +55,13 @@ describes the current supported shapes.
   SLT adapter **99 / 0 failed / 2 ignored**, runtime library **218 / 0 failed**,
   materialized runtime integration **286 / 0 failed**, and workspace all-target
   Clippy `-D warnings` passed. Full API **525 / 0 failed / 5 ignored** and the
-  deep typed-expression probe remain source247 results. The source252
-  working tree has not been rerun in CI; the listed source247 CI result does
-  not qualify this snapshot.
+  deep typed-expression probe remain source247 results. The exact source252
+  branch [CI run 47394453099](https://github.com/mrchypark/velorix/actions/runs/47394453099)
+  passed all nine jobs, including the pinned corpus gate and benchmark smoke
+  gate. Its corpus artifact
+  `sql-corpus-inventory-47394453099-1` has SHA-256
+  `aa435b864b28e22ab3a6b45e06d86ac10bb2e7b98d9a2268102deaa0c9a9506f`
+  and the same outcome totals as the local report.
 - Recursive SLT parsing exceeds the default test-thread stack. The corpus CI
   step now sets `RUST_MIN_STACK=16777216`; this changes only the diagnostic test
   process and does not add a product execution path or claim general SQL
