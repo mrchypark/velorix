@@ -21310,8 +21310,15 @@ async fn rest_two_relation_join_right_cte_source_filter_view_materializes_output
 
 #[tokio::test]
 async fn rest_two_relation_join_two_cte_source_filter_view_materializes_outputs() {
-    let state =
-        test_api_state_with_store(Arc::new(InMemory::new()), "api-test-join-two-cte", false).await;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_api_state_with_store(store.clone(), "api-test-join-two-cte-a", false).await;
+    let restart_meta = Arc::clone(
+        state
+            .meta_store
+            .as_ref()
+            .expect("restart fixture requires Meta"),
+    );
+    let restart_owner_id = state.owner_id.clone();
     let router = app(state);
 
     for catalog in [test_scores_catalog(), test_accounts_catalog()] {
@@ -21407,6 +21414,83 @@ async fn rest_two_relation_join_two_cte_source_filter_view_materializes_outputs(
     assert_eq!(
         query_response.1["rows"],
         json!([{"account_id": "alice", "sum": 17, "count": 2}])
+    );
+
+    let restarted_state = restart_test_api_state_with_store(
+        restart_meta,
+        restart_owner_id,
+        store,
+        "api-test-join-two-cte-b",
+        true,
+    )
+    .await;
+    let restored = restarted_state
+        .restore_standing_program_runtimes_from_active_views()
+        .await
+        .unwrap();
+    assert_eq!(restored, 1);
+    let restarted_router = app(restarted_state);
+    let restarted_query = call_json(
+        &restarted_router,
+        Method::POST,
+        "/v1/views/scores_by_account_two_cte/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(restarted_query.0, StatusCode::OK, "{restarted_query:?}");
+    assert_eq!(restarted_query.1["rows"], query_response.1["rows"]);
+
+    let late_ingest = call_json(
+        &restarted_router,
+        Method::POST,
+        "/v1/relations/ingest",
+        json!({
+            "batches": [
+                {
+                    "relation_id": "scores",
+                    "relation_version": "2026-05-24.v1",
+                    "stream_id": "scores-join-two-cte-stream",
+                    "partition_id": 0,
+                    "start_offset_inclusive": 4,
+                    "rows": [{"user_id": "dave", "score": 6}]
+                },
+                {
+                    "relation_id": "accounts",
+                    "relation_version": "2026-05-24.v1",
+                    "stream_id": "accounts-join-two-cte-stream",
+                    "partition_id": 0,
+                    "start_offset_inclusive": 3,
+                    "rows": [{"account_id": "dave", "limit": 90, "tier": "silver"}]
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(late_ingest.0, StatusCode::CREATED, "{late_ingest:?}");
+    assert_eq!(late_ingest.1["materialization"]["status"], "completed");
+    let late_query = call_json(
+        &restarted_router,
+        Method::POST,
+        "/v1/views/scores_by_account_two_cte/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(late_query.0, StatusCode::OK, "{late_query:?}");
+    let mut rows = late_query.1["rows"].as_array().unwrap().clone();
+    rows.sort_by(|left, right| {
+        left["account_id"]
+            .as_str()
+            .cmp(&right["account_id"].as_str())
+    });
+    assert_eq!(
+        rows,
+        json!([
+            {"account_id": "alice", "sum": 17, "count": 2},
+            {"account_id": "dave", "sum": 6, "count": 1}
+        ])
+        .as_array()
+        .unwrap()
+        .clone()
     );
 }
 
