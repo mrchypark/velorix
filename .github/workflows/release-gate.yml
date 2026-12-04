@@ -154,7 +154,7 @@ jobs:
           fi
 
       - name: Install Rust 1.100.1
-        uses: dtolnay/rust-toolchain@1.100.1
+        uses: ./.github/actions/install-build-rust
 
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2

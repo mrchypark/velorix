@@ -27,7 +27,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Install Rust 1.100.1
-        uses: dtolnay/rust-toolchain@1.100.1
+        uses: ./.github/actions/install-build-rust
 
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2
@@ -159,7 +159,7 @@ jobs:
 
       - name: Install Rust 1.100.1
         if: steps.config.outputs.benchmark_configured == 'true' || steps.config.outputs.live_s3_configured == 'true'
-        uses: dtolnay/rust-toolchain@1.100.1
+        uses: ./.github/actions/install-build-rust
 
       - name: Cache cargo build artifacts
         if: steps.config.outputs.benchmark_configured == 'true' || steps.config.outputs.live_s3_configured == 'true'
