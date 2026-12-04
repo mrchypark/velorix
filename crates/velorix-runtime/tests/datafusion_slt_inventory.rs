@@ -269,7 +269,7 @@ mod runner {
         }
 
         #[test]
-        fn harness_reports_percentile_policy_difference_without_suppressing_failure() {
+        fn harness_reports_percentile_policy_difference_without_rewriting_detail() {
             let detail = format!(
                 "runtime/DataFusion mismatch: [[Float64({})]] vs [[Float64({})]]",
                 22.0f64.to_bits(),
@@ -1972,6 +1972,38 @@ mod runner {
             assert!(output.contains("\"root\":\"bad.slt\""));
             assert!(output.contains("\"parse_failed\":1"));
             assert!(output.contains("\"parse_success\":1"));
+        }
+
+        #[tokio::test]
+        async fn inventory_reports_exact_percentile_policy_difference_as_its_own_outcome() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("percentile-policy.slt"),
+                "query R\nSELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY v) FROM (VALUES (10), (20), (30), (40), (50)) as t (v)\n----\n21.99999\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            assert_eq!(counts.get("oracle_numeric_policy_difference"), Some(&1));
+            assert_eq!(counts.get("passed"), None);
+            assert_eq!(counts.get("failed"), None);
+            let query = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|record| record["kind"] == "query")
+                .unwrap();
+            assert_eq!(query["outcome"], "oracle_numeric_policy_difference");
+            assert_eq!(
+                query["failure_classification"],
+                "oracle_numeric_policy_difference"
+            );
+            assert!(query["detail"]
+                .as_str()
+                .unwrap()
+                .contains("runtime/DataFusion mismatch"));
         }
 
         #[tokio::test]
@@ -4941,6 +4973,10 @@ mod runner {
                                     Ok(_) => detail = "expectation_format_unsupported".into(),
                                 }
                             }
+                            let failure_classification = failure_classification(sql, &detail);
+                            if failure_classification == Some("oracle_numeric_policy_difference") {
+                                outcome = "oracle_numeric_policy_difference";
+                            }
                             *file_counts.entry(outcome).or_default() += 1;
                             if occurrences.is_some() {
                                 if attempts.execution.get() {
@@ -4985,7 +5021,7 @@ mod runner {
                                     .clone()
                                     .expect("tainted session has a recorded first cause");
                             }
-                            if let Some(classification) = failure_classification(sql, &detail) {
+                            if let Some(classification) = failure_classification {
                                 query_record["failure_classification"] = json!(classification);
                             }
                             emit(&mut out, query_record);

@@ -8,26 +8,29 @@ describes the current supported shapes.
 
 ## Current verification and limits
 
-### Latest bounded evidence — source236
+### Latest bounded evidence — source240
 
-- Source236 completed the pinned 504-file / 15,173-query corpus with zero parse
-  failures: **21 passed, 247 isolated passes, 2,153 admission rejections,
-  12,751 adapter blocks and 1 failure**. The remaining failure is
+- Source240 completed the pinned 504-file / 15,173-query corpus with zero parse
+  or unexplained execution failures: **21 passed, 247 isolated passes, 2,153
+  admission rejections, 12,751 adapter blocks and 1 oracle numeric policy
+  difference**. The policy difference is
   `aggregate.slt:4478`; exact interpolation returns `22.0` where the original
   DataFusion expectation is `21.99999`. It is retained as
-  `oracle_numeric_policy_difference`, not excluded or rewritten as a pass.
+  `oracle_numeric_policy_difference`, not excluded or rewritten as a pass. The
+  CI gate permits exactly this pinned row; another row or an additional policy
+  difference fails the corpus gate.
 - Twelve earlier execution failures no longer fail: the eight row-reorder or
   whitespace-rendering cases are compared according to their SQL and SLT
   contracts only when the query has no top-level `ORDER BY`; the four Spark
   cases are explicitly adapter-blocked because the required Spark session was
   not replayed. Explicit `ORDER BY`, `rowsort`, value modes and hashes remain
   strict.
-- The full workspace test suite, inventory **180 / 0 failed / 9 ignored**,
+- The full workspace test suite, inventory **181 / 0 failed / 9 ignored**,
   runtime library **212**, materialized runtime integration **286**, and
   workspace all-target Clippy `-D warnings` passed. The deep typed-expression
   probe also passed at depths **128, 512 and 1024 on a 2 MiB worker stack**
   after scalar evaluation moved to a heap task stack. Core library **144 / 1
-  benchmark ignored**, Core view-plan **403**, and full API **523 / 5 ignored**
+  benchmark ignored**, Core view-plan **403**, and full API **525 / 5 ignored**
   remain additional current results.
 - Recursive SLT parsing exceeds the default test-thread stack. The corpus CI
   step now sets `RUST_MIN_STACK=16777216`; this changes only the diagnostic test
@@ -36,7 +39,7 @@ describes the current supported shapes.
   35 supported SQL forms.
 - All twelve completion requirements remain open. The dated evidence below,
   including the source146/148 and source133 sections, is historical; their
-  then-current limitations are not statements about source236.
+  then-current limitations are not statements about source240.
 
 ### Historical bounded anonymous-derived evidence — source146 native / source148 API
 
@@ -148,8 +151,8 @@ describes the current supported shapes.
   publicly admitted within the validated grammar and its use as a derived-view
   input was rejected. Those tests used in-memory metadata and object storage
   and a fresh `ApiState` in the same process.
-- Source113 is historical. The current completed corpus is source236 above;
-  its one retained failure is the approved exact-percentile policy difference.
+- Source113 is historical. The current completed corpus is source240 above;
+  its one retained policy difference is the approved exact-percentile exception.
   The 12,751 adapter blocks and 2,153 admission rejections remain coverage gaps,
   so neither a whole-SQL nor a full-compatibility claim follows.
 - Source116 inventory **144 passed / 5 ignored**, but its official-corpus run
@@ -358,12 +361,12 @@ The following items preserve the twelve requirements of the active goal.
 4. [ ] **Multi-rel / CTE:** complete generic multiple-relation and CTE behavior with admission, runtime, restart, and fail-closed evidence. Source56/57 verify only the bounded one-physical-source nonrecursive CTE slice and one named public lifecycle; comprehensive public CTE lifecycle proof, arbitrary multi-source composition, and the listed unsupported CTE forms remain open and Planned, not product exclusions.
 5. [ ] **External fixtures:** load required CSV/Parquet and other applicable fixtures from isolated, pinned local sources with faithful schemas and NULL semantics; do not access existing user data or live cloud archives. Record fixture identities and digests.
 6. [ ] **Result / error:** compare materialized results with the original expectations and independent oracle, preserving types, NULLs, duplicates, sorting, value-wise formats and hashes; confirm expected errors originate from the target SQL.
-7. [ ] **Engine gaps:** resolve observed combination and original-corpus gaps. Source236 retains one explicitly classified exact-percentile policy difference, 2,153 admission rejections and 12,751 adapter blocks. The prior NoSort, whitespace-rendering and unreplayed-Spark failures are resolved without changing the original fixtures. Record each remaining gap as supported, planned, or an explicitly decided product exclusion.
+7. [ ] **Engine gaps:** resolve observed combination and original-corpus gaps. Source240 retains one explicitly classified exact-percentile policy difference, 2,153 admission rejections and 12,751 adapter blocks. The prior NoSort, whitespace-rendering and unreplayed-Spark failures are resolved without changing the original fixtures. Record each remaining gap as supported, planned, or an explicitly decided product exclusion.
 8. [ ] **Generic DAG:** complete generic dependency graph behavior across depth and branching, including propagation, restart, update, and retraction; named two/three-stage cases alone do not close this item.
 9. [ ] **Public admission:** route required capabilities through the common public admission/runtime path and verify default/configured policies. Source130/133 add bounded published Constant consumer and new-scope evidence; broader DAG, negative-scope and downstream published event-time/frontier admission remain open.
 10. [ ] **API lifecycle:** verify admission through materialized output, recovery and late data for all in-scope families. Source120 Constant five-case and full API495/2ignored results cover InMemory stores and same-process fresh ApiState; they do not close the full lifecycle matrix or establish OS/actual-storage restart.
 11. [ ] **Storage / performance:** verify checkpoint publication failures, actual applicable storage adapters, recovery and correction retries; measure initial computation, reused reads, CPU, memory and S3 logical calls for the completed SQL scope.
-12. [ ] **Docs / CI:** reconcile the final source with required gates. Source236 full workspace, deep-expression 2MiB stack, inventory180/9ignored, runtime212, materialized286 and workspace Clippy passed; Core144/1ignored, planner403 and API523/5ignored also passed. The corpus CI step now sizes the test stack explicitly and still fails on any execution failure. Providers, performance, new CI and push remain unqualified. All twelve requirements remain open.
+12. [ ] **Docs / CI:** reconcile the final source with required gates. Source240 full workspace, deep-expression 2MiB stack, inventory181/9ignored, runtime212, materialized286 and workspace Clippy passed; Core144/1ignored, planner403 and API525/5ignored also passed. The corpus CI step sizes the test stack explicitly, permits only the pinned exact-percentile policy-difference row, and still fails on every unexplained execution failure. Providers, performance, new CI and push remain unqualified. All twelve requirements remain open.
 
 Do not declare the active goal complete by narrowing it to currently bounded
 families. Unsupported in-scope SQL remains Planned/Unclassified until its gap

@@ -211,12 +211,14 @@ process**. They are not S3/Rhiza, OS-restart, provider-parity, complete fault-
 matrix or performance evidence. Source75's separate local-S3 stale Meta-CAS
 component does not turn this Constant test into actual-storage recovery proof.
 
-The latest **completed** original DataFusion 55.1.0 diagnostic is source236:
+The latest **completed** original DataFusion 55.1.0 diagnostic is source240:
 504 files / 15,173 queries, **21 passed / 247 isolated passes / 2,153
-admission rejections / 12,751 adapter blocks / 1 failed**, with zero parse
-failures. The one retained failure is `aggregate.slt:4478`: exact interpolation
-returns `22.0`, while DataFusion's expectation truncates to `21.99999`. It is
-classified as `oracle_numeric_policy_difference` and is not converted to a pass.
+admission rejections / 12,751 adapter blocks / 1 oracle numeric policy
+difference**, with zero parse or unexplained execution failures. The one
+retained policy difference is `aggregate.slt:4478`: exact interpolation returns
+`22.0`, while DataFusion's expectation truncates to `21.99999`. It is reported
+as `oracle_numeric_policy_difference` and is not converted to a pass. The corpus
+gate accepts exactly that pinned row and rejects any other policy difference.
 
 The eight prior row-order and whitespace-rendering differences now pass only
 when the query has no top-level `ORDER BY`; explicit `ORDER BY`, `sort`, value

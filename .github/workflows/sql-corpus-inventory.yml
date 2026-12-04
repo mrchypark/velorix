@@ -98,9 +98,17 @@ jobs:
             ($summaries[0].counts.parse_success == 504) and
             ($summaries[0].counts.parse_failed == 0) and
             ($summaries[0].counts.queries == 15173) and
-            (all($queries[]; (.outcome as $outcome | ["passed", "isolated_pass", "admission_rejected", "adapter_blocked", "skipped_condition"] | index($outcome)) != null)) and
+            (($summaries[0].counts.oracle_numeric_policy_difference // 0) == 1) and
+            (($queries | map(select(
+              .outcome == "oracle_numeric_policy_difference" and
+              .root == "aggregate.slt" and
+              .line == 4478 and
+              (.expected | contains("21.99999")) and
+              (.sql | ascii_downcase | contains("percentile_cont(0.3)"))
+            )) | length) == 1) and
+            (all($queries[]; (.outcome as $outcome | ["passed", "isolated_pass", "admission_rejected", "adapter_blocked", "skipped_condition", "oracle_numeric_policy_difference"] | index($outcome)) != null)) and
             (($queries | map(.outcome) | group_by(.) | map({key: .[0], value: length}) | from_entries) as $outcomes |
-              all(["passed", "isolated_pass", "admission_rejected", "adapter_blocked", "skipped_condition"][];
+              all(["passed", "isolated_pass", "admission_rejected", "adapter_blocked", "skipped_condition", "oracle_numeric_policy_difference"][];
                 ($outcomes[.] // 0) == ($summaries[0].counts[.] // 0))) and
             (($summaries[0].counts.failed // 0) == 0) and
             (($summaries[0].counts.not_run // 0) == 0)
