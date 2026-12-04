@@ -24,16 +24,14 @@ does not imply materialized-view support; unsupported ordering and cast shapes
 must continue to fail closed. The duplicate parser versions require explicit
 review against the final cargo-deny diagnostics, not an advisory suppression.
 
-Development and normal CI builds are pinned to Rust `1.98.1` in
-`rust-toolchain.toml` and every non-MSRV `dtolnay/rust-toolchain` action. The
-official `rust:1.98.1-bookworm` image tag was not available when this policy
-was updated, so product builders retain the verified digest-pinned
-`rust:1.98.0-bookworm` base and install/select Rust `1.98.1` through its
-bundled official `rustup`; each builder verifies `rustc 1.98.1` before compiling.
-The install disables rustup self-updates, so the builder does not replace its
-bootstrapping client with an unpinned version. This preserves a reproducible
-base image while keeping build output on the current stable toolchain. Revisit the base image pin when the exact official
-`1.98.1-bookworm` tag is published.
+Development and normal CI builds are pinned to Rust `1.100.1` in
+`rust-toolchain.toml` and every non-MSRV `dtolnay/rust-toolchain` action.
+Product builders use the digest-pinned official `rust:1.100.1-bookworm` image
+and verify `rustc 1.100.1` before compiling.
+
+Previously, the official `rust:1.98.1-bookworm` tag was unavailable, so
+builders used a digest-pinned `rust:1.98.0-bookworm` base and installed Rust
+`1.98.1` with rustup self-updates disabled.
 
 Machine-readable local policy lives in `dependency-governance.json`. Validate it
 with:

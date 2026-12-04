@@ -1,45 +1,305 @@
 # SQL coverage inventory and completion plan
 
-**Current evidence snapshot:** 2026-12-03, for the active SQL completion goal. This is a
-fixed-scope inventory and evidence ledger, not a promise of general SQL
-compatibility. The authoritative feature contract is
-[`supported-sql.md`](supported-sql.md); code and test references below are
-repository-relative links.
+**Working-tree evidence, 2026-12-04; all twelve requirements remain open.** This ledger
+records bounded evidence, not general SQL compatibility. Historical details
+are in `target/sql-verification-20261202/STATUS.md` (local, Git-ignored);
+the [admission contract](supported-sql.md)
+describes the current supported shapes.
 
-## Fixed corpus and version
+## Current verification and limits
 
-| Corpus | Pinned identity | Snapshot result | What it establishes |
-| --- | --- | --- | --- |
-| Generated SQL combinations | `crates/velorix-runtime/tests/sql_combination_conformance.rs`; deterministic generator asserts exactly 214 cases | 9 tests passed; 194 accepted and 20 left-aggregate cases remain unsupported | Bounded runtime-family combinations over registered test schemas. This is not a public API run for all 214 statements. |
-| Generated window/DAG combinations | `crates/velorix-runtime/tests/sql_window_combinations.rs`; generator asserts 35 cases | 13 tests passed; the original three-stage case is classified `Supported`, not `RunnerError` | The corpus still contains Supported, Rejected, and Probe outcomes. Probes do not establish support. A named case does not close general DAG scope. |
-| Upstream SQLLogicTest inventory | DataFusion `55.1.0`, pinned by workspace `Cargo.toml`/`Cargo.lock`; local-only, Git-ignored report `target/sql-verification-20261202/official-corpus-gated.jsonl` | 1 pass, 3 isolated passes, 50 admission rejections, 15,119 blocked; 504 parsed successfully, 0 parse failures | The gate verified the exact 504-file corpus against the pinned manifest before inventory. Counts are report occurrences, not unique SQL strings. Isolated means unrelated earlier statements were not replayed; blocked occurrences were not executed and are not support evidence. The CI artifact retains the raw JSONL for each run. |
-| Focused verification suites | Core planner, runtime library/integration, API, and inventory results in local-only, Git-ignored `target/sql-verification-20261202/STATUS.md` | Core 380; runtime library 96 and runtime integration 269 passed after the shared published-input fence change; inventory 60 passed / 3 ignored; API 470 passed in an earlier run before that fence change | Bounded evidence; the latest API behavior with the shared fence still requires remote CI. These totals do not close the twelve-item goal or imply general SQL support. |
+### Latest bounded evidence — source236
 
-The pull-request/manual workflow `.github/workflows/sql-corpus-inventory.yml`
-downloads and verifies the pinned archive, runs the exact ignored inventory,
-checks that report rows and summary counts agree, and uploads the raw JSONL as
-`sql-corpus-inventory-<run-id>-<attempt>` even when the job fails. This is
-inventory evidence, not SQL certification. Local report paths in this
-document are inline code because `target/` is ignored by Git and is not
-available to pull-request readers.
+- Source236 completed the pinned 504-file / 15,173-query corpus with zero parse
+  failures: **21 passed, 247 isolated passes, 2,153 admission rejections,
+  12,751 adapter blocks and 1 failure**. The remaining failure is
+  `aggregate.slt:4478`; exact interpolation returns `22.0` where the original
+  DataFusion expectation is `21.99999`. It is retained as
+  `oracle_numeric_policy_difference`, not excluded or rewritten as a pass.
+- Twelve earlier execution failures no longer fail: the eight row-reorder or
+  whitespace-rendering cases are compared according to their SQL and SLT
+  contracts only when the query has no top-level `ORDER BY`; the four Spark
+  cases are explicitly adapter-blocked because the required Spark session was
+  not replayed. Explicit `ORDER BY`, `rowsort`, value modes and hashes remain
+  strict.
+- The full workspace test suite, inventory **180 / 0 failed / 9 ignored**,
+  runtime library **212**, materialized runtime integration **286**, and
+  workspace all-target Clippy `-D warnings` passed. The deep typed-expression
+  probe also passed at depths **128, 512 and 1024 on a 2 MiB worker stack**
+  after scalar evaluation moved to a heap task stack. Core library **144 / 1
+  benchmark ignored**, Core view-plan **403**, and full API **523 / 5 ignored**
+  remain additional current results.
+- Recursive SLT parsing exceeds the default test-thread stack. The corpus CI
+  step now sets `RUST_MIN_STACK=16777216`; this changes only the diagnostic test
+  process and does not add a product execution path or claim general SQL
+  support. The 35-case window/DAG inventory still includes negative cases, not
+  35 supported SQL forms.
+- All twelve completion requirements remain open. The dated evidence below,
+  including the source146/148 and source133 sections, is historical; their
+  then-current limitations are not statements about source236.
 
-The owning verification report records the official source archive as DataFusion commit
-`7d3835c71f30cbd3c3ae4041732267f1f453097a`, downloaded from its commit-pinned
-codeload URL; its archive SHA-256 is
-`834617ffbc71fe94e6e8a19df377ec11afffc5f8457b31b6918ea554b34d2c3a`. The
-source-file manifest SHA-256 is
-`e5852e6fb863941fd7eb1229d2a09458d473c6c733786d4cb5d4a0927f0d3573` and pins
-the exact 504 `.slt` paths and contents relative to the pinned upstream checkout
-root. The ignored inventory strips the fixed
-`datafusion/sqllogictest/test_files/` prefix when checking the extracted
-`test_files` directory. It verifies this manifest and corpus before executing
-any case. This per-file manifest is not a single digest of the complete source
-tree. The locally inspected repository HEAD was
-`48af76d3c04e597592cddfd083e554dacc7dd98d`; this identifies the documentation
-working tree only and is not evidence that the upstream checkout or every
-uncommitted change has that identity. The gated report records the inventory
-run after exact manifest validation of the extracted `test_files` layout.
+### Historical bounded anonymous-derived evidence — source146 native / source148 API
 
+- The bounded one-source typed projection/filter and single-input aggregate
+  paths now accept an anonymous derived SELECT without exposing inner relation
+  qualifiers. Duplicate intermediate names, wrong output schema and unsupported
+  clauses fail closed; anonymous aggregate ORDER BY and UNION-to-aggregate are
+  not supported by that addition. At that snapshot a common NativeOperatorGraph
+  foundation existed, but the public general SQL DAG factory was unconnected/unverified.
+- Source145 full Core planner: **390 passed** (0.82s). Source146's only change
+  was a two-line projection-fixture output-key correction; Core production was
+  unchanged. Source146 Core library **139 passed / 1 benchmark ignored** (1.61s),
+  runtime library **113 passed** (0.86s), full materialized runtime **273 passed**
+  (2.86s), fmt and all-target Clippy `-D warnings` passed (1m02s).
+- Native named projection/filter and grouped aggregate cases verify Arrow
+  checkpoint restore, duplicate epochs, signed retraction and subsequent append;
+  the hidden-qualifier negative also passes. These are not event-time tests.
+- Source147 exact default-policy HTTP test: **1 passed** (0.24s), covering two
+  query shapes with JSON/Arrow values/names, hidden-weight exclusion, projection
+  and singleton-SUM keyless schemas, duplicate ingest, same-InMemory-store/Meta
+  fresh ApiState restore with exact checkpoint GET, and append. Source148 adds
+  exact JSON/Arrow type/nullability assertions; its FULL API suite passed **507 /
+  0 failed / 4 ignored**, including the expanded named case, in **90.36s serial
+  with one test thread**. fmt and workspace all-target Clippy `-D warnings` passed
+  (14.18s); all 91 source hashes matched before/after. Earlier native Core/runtime
+  code/tests are hash-identical, not newly executed at148. The serial suite time
+  is not an HTTP benchmark or comparable to earlier parallel-suite timings. No
+  OS/Rhiza/S3 restart, CPU/RSS/product-performance or full-corpus qualification.
+- Preserve all earlier failures in ignored STATUS, including source144 Core
+  and runtime REDs and source145's projection fixture creation failure. All
+  twelve requirements remain open; public generic DAG completion is not claimed.
+
+### Earlier test-adapter evidence — source142
+
+- Inventory unit tests: 154 passed / 6 ignored in 0.93s. Four NULL-order
+  provenance tests passed after source140's one pass / three failures; an
+  intervening source141 compile error was corrected. Native source-free CTAS
+  SELECT fixture preparation now compares schema and typed rows with the
+  independently executed original DataFusion CTAS, including NULL, text,
+  duplicates and empty-result controls. It is test-adapter functionality,
+  not product SQL CTAS syntax support.
+- The three-original-occurrence partial harness passed once, but its SQL
+  results were zero successes, one admission rejection and two adapter blocks.
+  The UNION CTAS prepared before rejection of the unaliased derived
+  COUNT-over-UNION query; the two aggregate VALUES-wrapper setups remained
+  blocked. The report has qualification false: 142 queries seen, three
+  selected, 139 omitted and 1,946 unscanned raw records. Frozen bytes and
+  hashes, include rejection and a semantic-prefix cutoff do not bound the
+  whole-root parse or prove stack safety. No full 15,173-query rerun or
+  projected pass count follows from this partial run.
+- Source139 and source143 fmt and workspace all-target Clippy are earlier-snapshot
+  evidence; source142's pending labels below are historical. All twelve
+  requirements remain open.
+
+### Historical bounded source-free DAG evidence — source133
+
+- Source138 proof-cache focused unit: 1 passed after source137's v1 budget
+  hook regression failed. This checks hit/miss hooks, not cumulative legacy
+  HTTP policy end to end. One same-process Floci S3 cache OFF/ON test passed
+  with Arrow wire and saved-state validation. In its three-row, two-view
+  fixture, initial GETs were 47/20, same-state reuse 17/0 and first query
+  after cold `ApiState` construction 17/0; reuse PUTs were zero in both
+  modes. Each constructor included 57 GET, 76 PUT, 19 LIST and 19
+  delete-stream calls. Configured cache was 1 MiB memory / 8 MiB disk;
+  close, reopen and cleanup passed, while per-tier hits and physical disk
+  allocation were not measured. This single pair does not prove a release
+  performance gate, network HTTP benchmark, OS restart, Rhiza or provider
+  parity. Source139 fmt and workspace all-target Clippy subsequently passed
+  on those earlier snapshots; no new full API or corpus result is implied.
+- Metadata-only declarations do not execute a view. On demand, an admitted
+  Constant leaf uses a `NoInputCut`; a published-input consumer bootstraps
+  and completes at its own cut. A validated new scope can reuse a complete
+  proof. The focused source130 new-scope test passed, including an API-only
+  cold `ApiState` read, unchanged owner/checkpoint and page-token binding.
+  This does not establish every scope or negative proof.
+- Source130 full API: 502 passed / 2 ignored; fmt and workspace all-target
+  Clippy passed. Source133 full API: 503 passed / 3 ignored; the counter unit
+  and one Floci S3 DAG component test each passed. The latter checked Arrow
+  wire output and stored Arrow readback, with Foyer off; cold-constructor
+  probes are included in its counts. Metadata is in memory and the cold
+  `ApiState` is in the same process: OS restart and Rhiza remain unverified.
+  Source134's single same-process cache OFF/ON S3 fixture pair passed with
+  cache close, reopen and cleanup; disk hits and actual allocation were not
+  measured. Two focused incomplete/unbound-cut and generation-token negative
+  tests also passed. These observations do not establish all negative proofs,
+  provider parity, OS restart, Rhiza, HTTP benchmarking or a 10% performance
+  release gate.
+- Source133's SQL-combination suite passed 12 test functions in 11.60s. One generated
+  function asserts 214 native-versus-DataFusion cases: 30 filter/projection,
+  144 aggregation, 20 inner join and 20 left join; all expect successful
+  admission. Its log explicitly reports 214 passed, zero unsupported, zero
+  schema mismatches and zero expectation or execution failures. The other 11
+  test functions are separate, not the source of the 214 count.
+
+### Historical bounded public Constant evidence — source120
+
+- Manifest SHA-256:
+  `a039b0cfca380cb59ae678145f1dc1c0543b8d56759e66087671e3549541b895`.
+  Five focused Constant tests **passed / 0 failed / 0 ignored** (0.54s),
+  including metadata-only declaration, first JSON/Arrow demand, typed NULLs,
+  duplicate/empty output, reuse, API-only cold read with another owner and no
+  local compute/factory create, unchanged pointer/owner, missing/corrupt payload
+  rejection, foreign-owner/actual owner-loss fencing and budget guards.
+- The full API regression passed **495 tests / 2 ignored** (17.87s), with
+  posthash checks passed. fmt and workspace all-target Clippy `-D warnings`
+  passed (20.41s). Runtime library **113 passed** (0.50s) and materialized
+  integration **270 passed** (0.76s); final posthash checks passed.
+- At that snapshot, standalone source-free Constant `SELECT`/`VALUES` was
+  publicly admitted within the validated grammar and its use as a derived-view
+  input was rejected. Those tests used in-memory metadata and object storage
+  and a fresh `ApiState` in the same process.
+- Source113 is historical. The current completed corpus is source236 above;
+  its one retained failure is the approved exact-percentile policy difference.
+  The 12,751 adapter blocks and 2,153 admission rejections remain coverage gaps,
+  so neither a whole-SQL nor a full-compatibility claim follows.
+- Source116 inventory **144 passed / 5 ignored**, but its official-corpus run
+  aborted with stack overflow/SIGABRT134, no summary and incomplete JSONL.
+  Prefix counts are not full totals and the interruption remains unresolved.
+  The separate admitted deep-expression evaluator-stack failure remains open.
+  No whole-SQL/runtime-complete, CI-ready, actual-storage recovery or performance
+  completion claim. All twelve requirements below remain open. Detailed
+  snapshot history and prior failures remain in ignored STATUS.
+
+### Historical verification — source69
+
+- Source69 manifest SHA-256 is
+  `2f88a65bc26df6a5c0252741520e9d7efec4c6c8299b8ba0669e1adf6a556c8d`.
+  Inventory: 135 passed / 5 ignored; workspace all-target Clippy passed.
+  Source69 did not change native production code. The previous source65 core
+  result was 113 passed / 1 benchmark ignored; source67 recorded runtime 106,
+  materialized integration 269, own SQL 214 cases, API 489 / 1 benchmark
+  ignored, planner 387 and 13 window test functions including rejections.
+  These are bounded earlier-snapshot results, not a general compatibility or
+  production performance claim.
+- The source69 original 55.1.0 corpus ran 504 files / 15,173 queries in
+  57.30 seconds: 3 faithful, 100 isolated, 641 admission rejected, 14,424
+  adapter blocked and 5 failed; zero parse failures, exit 101, gate false.
+  The NoSort failures are `array/array_literal.slt:79`, `coalesce.slt:153`,
+  `references.slt:72`, `references.slt:79` and `select.slt:148`. No order
+  expectation is waived; product ordering and vendor EXPLAIN scope are pending.
+- Source69 Floci 2.6.0 S3 run: 6 SDK-target tests passed (4 use S3, 2 check
+  configuration); 5 fault scenario files passed. Metadata CAS is missing, so
+  the six-scenario matrix is incomplete. Faults were injected locally around
+  a real S3-compatible adapter, not Rhiza or an OS restart. Provider parity,
+  GCS/Azure, operation counts and performance remain unverified. The container
+  is gone; anonymous `/app/data` volume cleanup is unverified. The pinned image
+  remains cached.
+
+The entries below retain their original snapshot scope and are historical;
+where they use words such as “current”, read them in that snapshot's context.
+
+- Source60 expands the bounded native CTE/derived path to admitted typed
+  intermediate expressions. Core 112 / 1 benchmark ignored, numeric/CTE
+  runtime 3, typed stages 11 and inventory 125 / 5 ignored passed. Source62's
+  computed CTE public lifecycle passed, including scoped demand, exact
+  checkpoint recovery and append; full API 489 / 1 benchmark ignored passed.
+  This remains same-owner in-process InMemory evidence. Broader runtime and
+  final all-target Clippy revalidation after this expansion remain pending.
+- Source62 adapter preparation supports inert CTAS VALUES casts and arithmetic
+  with common primitive type inference, NULLs, duplicates and explicit schemas;
+  INSERT's declared-type path is unchanged. All 129 inventory tests passed /
+  5 ignored. Source61 had 128 passed / 1 failed: the all-NULL rejection lost
+  its precise diagnostic. Source62 restored that diagnostic, retaining the
+  original test. This is setup preparation, not native source-free query
+  execution. At that snapshot the newest original corpus result was source56;
+  no new original-corpus pass count is claimed for source60/62.
+- Source56 historical focused verification: the fresh 48-source manifest is
+  `080e6345b69ee4ce19ff6b82f92509c0e6cc8d66cbe9d7ad64ef8cd8b99804f2`.
+  Core library 110 passed / 1 benchmark ignored; core planner 387; numeric
+  projection 2; typed stages 10; runtime library 106; materialized runtime
+  269; SQL-combination suite 12 test functions; window combinations 13
+  test functions (including expected rejections);
+  inventory 125 passed / 5 ignored. These focused results passed; ignored cases
+  are not passes. Source56 itself had no public CTE API result; the follow-up is
+  recorded below.
+- Source57 kept production code identical to source56 and added the bounded
+  public CTE/derived API case (fresh 48-file manifest SHA-256
+  `b95008ec6be3dee978cdc39505b5b355f28775a840f0bd4d0b41657205773786`). The
+  targeted test passed 1/1; its full API result was 488 passed / 1
+  normalization benchmark ignored in 19.13 seconds; this is not a performance
+  result. `public_cte_derived_scoped_demand_recovers_checkpoint_in_fresh_state_and_appends`
+  covers NoBackfill/view-before-input, duplicate/NULL rows, requested-scope
+  reuse, JSON/default Arrow, fresh same-owner `ApiState`, an exact saved
+  checkpoint GET during first public demand before the inspection helper, and
+  continued append/checkpoint reuse. The GET is not an ingest-staging read.
+  Recovery is in-process `InMemory`, not OS restart, late-watermark or live
+  provider evidence. The three existing default/advanced/ALL UNION API cases
+  also passed through their shared enum helper. Source57 fmt, actionlint, and
+  the toolchain contract passed. Source57 all-target Clippy then failed on
+  helpers placed after the test module. Source58 moved the helpers before
+  that module without semantic changes: workspace all-target Clippy with
+  `-D warnings`, fmt and core library 110 / 1 benchmark ignored passed.
+- Source56 pinned DataFusion 55.1.0 original diagnostic: 504 files / 15,173
+  queries = 3 faithful + 100 isolated + 622 admission rejected + 14,445
+  adapter blocked + 3 original NoSort failures; 0 parse failures, 59.14 seconds.
+  The strict gate was false (test exit 101, gate exit 1). Rejected, blocked,
+  isolated, and failed occurrences are not faithful passes; NoSort expectations
+  were not waived.
+- Source53: runtime library 106, integration 269, SQL-combination suite
+  12 test functions, and window suite 13 test functions passed
+  (including expected rejections). fmt and workspace all-target Clippy passed.
+  Full API: 487 passed / 1 normalization benchmark ignored, in 18.39 seconds.
+- Historical Source47 partial-manifest run (not a complete-source attestation):
+  core 107 passed (one benchmark ignored), planner 387, runtime
+  library 105, integration 269, SQL-combination suite 12 functions, inventory
+  123 passed / 5 ignored, and Clippy passed.
+- Historical Source47 original DataFusion 55.1.0 diagnostic: 504 files, 15,173 queries,
+  3 faithful, 100 isolated, 620 admission rejected, 14,447 adapter blocked,
+  and 3 original NoSort failures; 57.37 seconds, gate false. Isolated,
+  rejected and blocked are not faithful passes; strict NoSort is not waived.
+- Source46 oracle metadata analysis corrected CASE and heterogeneous UNION
+  type misclassification: native admission rejects these cases. This is not
+  new native support. The immutable UDF no-execution regression passed.
+- Source48 advanced public DISTINCT lifecycle: 1 passed; source49 default
+  and advanced: 2 passed. Source49 full API: 484 passed, 2 obsolete negative
+  UNION ALL tests failed, 1 ignored. Source51 moved the valid SQL to a
+  positive ALL lifecycle (initial Alice 4 / Carol 1; append Alice 6 / Carol 1
+  / Dave 1), retained mixed ALL/DISTINCT negative cases, and passed 3 focused
+  public plus 2 negative tests. These prove only the bounded lifecycle in
+  the admission contract, not OS restart, live providers or late watermarks.
+- Source50 F32 signed zero failed (2 rows instead of 1); F64 and U64 MAX
+  passed in source49. Source53 shared typed-zero normalization passed the
+  focused F32/F64 signed-zero and U64 MAX boundary test (1 test). This is
+  the current production root fix. Source53 inventory: 125 passed / 5 ignored.
+  The raw original diagnostic for source53 was pending at that snapshot.
+- Source53 test-harness CTE preparation covered lexical-name bookkeeping,
+  including shadowing and recursive/forward alias cases. That harness behavior
+  is not product SQL support. Source56 native lowering now supports one
+  physical source through nonrecursive CTE chains and derived wrappers with
+  direct intermediate projections/aliases and filters, plus outer typed scalar
+  expressions and lazy `CASE`. The former identity-CTE negative is now a
+  positive equality check against the direct native plan. Source60/62 also
+  verify admitted typed intermediate computations and the named public
+  computed CTE lifecycle. Multi-source composition, recursive/unused/shadowing forms,
+  nested `WITH`, and intermediate `ORDER BY`/`GROUP BY`/`LIMIT` remain **Planned**,
+  not exclusions. Public API verification is limited to the named direct and
+  computed cases above and does not complete generic multi-rel/CTE lifecycle. The
+  source56 original-corpus diagnostic remains incomplete under its strict
+  NoSort gate.
+- Source47–50 manifests omitted one new runtime SetOps file, so those logs
+  remain historical execution evidence, not all-source attestations. Source51
+  used a fresh Git-derived 47-file list. Source53 verified all 47 Git-source
+  hashes before and after its checks. Source56 used a fresh 48-source manifest;
+  earlier source47–50 results are not complete-source attestations.
+- Default `cargo-deny --offline` failed on 5 unmaintained advisories. The
+  existing CI `-W unmaintained` policy and governance mapping for 15
+  duplicates / 5 unmaintained advisories passed; no exception or policy
+  was added. The existing CLI validator was reused, without a new build.
+
+Generic native homogeneous UNION supports compatible typed scalar projections
+and WHERE branches, keyless bag output, counts-based DISTINCT retractions and
+Arrow restore. Mixed ALL/DISTINCT trees, branch joins/group/order/limit and
+common-DAG reference UNION remain planned. PlanV2 carries no legacy
+compatibility claim. Existing keyed same-relation INTERSECT/EXCEPT remains.
+
+The corpus is pinned to DataFusion commit
+`7d3835c71f30cbd3c3ae4041732267f1f453097a`, archive SHA-256
+`834617ffbc71fe94e6e8a19df377ec11afffc5f8457b31b6918ea554b34d2c3a`,
+and 504-file manifest SHA-256
+`e5852e6fb863941fd7eb1229d2a09458d473c6c733786d4cb5d4a0927f0d3573`.
+The manifest identifies those files, not the complete upstream tree.
+Existing GCS/IED data remains untouched; live providers and performance are
+unverified. EXPLAIN/vendor-plan assertion scope remains undecided.
 ## Product boundary
 
 Velorix admits schema-bound standing views into its internal materialized
@@ -67,7 +327,11 @@ it must not be represented as a supported or silently-fallback capability.
 | SQL feature family | Scope/status | Admission evidence | Runtime evidence | API evidence | Restart evidence | Late-data/retraction evidence and remaining gap |
 | --- | --- | --- | --- | --- | --- | --- |
 | Filters and projections | **Supported**, bounded predicates and typed projections | Planner lowering in [view_plan/mod.rs](../../crates/velorix-core/src/view_plan/mod.rs); public admission in [view_admission.rs](../../crates/velorix-api/src/view_admission.rs) | [sql_combination_conformance.rs](../../crates/velorix-runtime/tests/sql_combination_conformance.rs) | API examples in [tests.rs](../../crates/velorix-api/src/tests.rs) | API published-output/checkpoint evidence exists, but no per-corpus-case matrix | `epoch_sum_checks_the_final_group_value` in the runtime test covers representative internal retraction/restart. Every generated case lacks API/restart/late-input proof. |
-| Grouping; `SUM`, `COUNT`, `MIN`, `MAX`, `AVG` | **Supported**, validated key/type/nullability shapes | Planner [view_plan/mod.rs](../../crates/velorix-core/src/view_plan/mod.rs); API admission [view_admission.rs](../../crates/velorix-api/src/view_admission.rs) | [sql_combination_conformance.rs](../../crates/velorix-runtime/tests/sql_combination_conformance.rs): 194 accepted / 20 left-aggregate cases unsupported | `rest_composite_and_global_aggregates_survive_restart_and_final_retraction` in [tests.rs](../../crates/velorix-api/src/tests.rs) | Named API case verifies restart | Representative retraction covered. No blanket evidence for arbitrary types, expressions, or all accepted combinations. |
+| Bounded nonrecursive CTE source lowering | **Supported, bounded named default-public cases** | Source60 core 112 / 1 benchmark ignored; original formerly rejected direct/computed SQL retained as positive cases | Source60 numeric/CTE runtime 3 and typed stages 11 passed; broader source56 runtime 106 / materialized 269 are historical baseline | Source62 full API 489 / 1 benchmark ignored; direct and computed CTE named lifecycle cases | Exact saved-checkpoint GET and fresh same-owner ApiState recovery through InMemory | One physical source, chains/derived wrappers, admitted typed intermediate expressions/aliases/filters and lazy CASE. Multi-source composition, recursive/unused/shadowing forms, nested WITH and intermediate ORDER/GROUP/LIMIT remain Planned. OS restart, late-watermark, live-provider and comprehensive lifecycle proof remain open. |
+| Anonymous derived SELECT | **Supported, bounded named cases** | Source145 full planner390 passed; optional visible alias with hidden-inner-qualifier rejection | Source146 full materialized273 passed, including projection/filter and grouped aggregate Arrow restore, duplicate epoch and signed changes | Source148 full API507/4ignored includes the named projection/singleton SUM Router case with values/names/PK/type/nullability/ingest retries/append; 90.36s is serial suite duration | Fresh same-owner ApiState with the same InMemory Meta/store and exact checkpoint GET | No OS/Rhiza/S3 restart, event-time lateness or generic DAG qualification. TypedMap is keyless; grouped aggregates use inferred group keys. Anonymous aggregate ORDER BY and UNION-to-aggregate remain unsupported. |
+| Generic homogeneous UNION | **Supported**, bounded compatible typed scalar projections and WHERE branches; DISTINCT or ALL | Native admission; mixed trees and branch joins/group/order/limit rejected | Counts-based DISTINCT partial/final retraction and Arrow restore; source53 typed-zero boundary passed | Source51 focused public lifecycle and negative tests passed | Same-owner in-memory restore and exact checkpoint GET | General DAG reference UNION, OS restart, live providers and late-watermark proof remain open. |
+| Grouping; `SUM`, `COUNT`, `MIN`, `MAX`, `AVG` | **Supported**, bounded key/type/nullability shapes | Planner [view_plan/mod.rs](../../crates/velorix-core/src/view_plan/mod.rs); API admission [view_admission.rs](../../crates/velorix-api/src/view_admission.rs) | Source31 generated corpus 214/214; native unaliased global SUM has nullable Int64 output `sum`. | Source23 API suite includes the exact public-default unaliased SUM test. | Same-owner InMemoryStore and fresh ApiState restore. | No event time in this test; OS restart, live cloud and full lifecycle qualification remain open. |
+| Native Boolean truth predicates | **Supported**, bounded default-public/runtime evidence | Source31 planner 386 passed; six truth predicates | Source23 Boolean test: nullable and duplicate rows, replacement, append, Arrow restore and continued update | Source32 Boolean HTTP tests passed default-policy declaration, ingest and query | Exact checkpoint GET and same-owner API reconstruction; Arrow restore in native runtime | No event-time lateness, OS restart or live-provider proof. |
 | Two-relation inner join with aggregation | **Supported**, narrow validated shapes | Core [view_plan/mod.rs](../../crates/velorix-core/src/view_plan/mod.rs); API [view_admission.rs](../../crates/velorix-api/src/view_admission.rs) | [sql_combination_conformance.rs](../../crates/velorix-runtime/tests/sql_combination_conformance.rs); runtime [materialized_view_runtime.rs](../../crates/velorix-runtime/tests/materialized_view_runtime.rs) | `rest_two_relation_join_view_materialized_output_survives_api_restart` in [tests.rs](../../crates/velorix-api/src/tests.rs) | Named REST case verifies restart | Internal retractions appear in fixtures; API late-data evidence is incomplete. Generic join DAG remains **Planned**. |
 | Outer join and typed join projection | **Supported**, bounded validated forms | Core planner [view_plan/mod.rs](../../crates/velorix-core/src/view_plan/mod.rs) and API [view_admission.rs](../../crates/velorix-api/src/view_admission.rs) | [typed_join_project_runtime.rs](../../crates/velorix-runtime/tests/typed_join_project_runtime.rs) | Named API cases in [tests.rs](../../crates/velorix-api/src/tests.rs) | API restart evidence exists for bounded families | Runtime retractions are covered; full corpus/API lifecycle proof is missing. |
 | Event-time `TUMBLE`, `HOP`, `SESSION` | **Supported** by public default policy within validated constraints | Default policy [view_admission.rs](../../crates/velorix-api/src/view_admission.rs); `public_1_0_admits_event_time_window_sql_by_default` in [tests.rs](../../crates/velorix-api/src/tests.rs) | Runtime integration 269 passes include TUMBLE/HOP full-row published correction, source Reject/Drop unchanged, undo/restart/hash/encoding fences; window/DAG corpus 13 tests passed | `rest_hopping_window_advanced_aggregate_view_survives_api_restart` and `public_three_stage_aggregate_filter_projection_survives_late_insert_and_restart` | Named public three-stage old-time insert/restart verified | Public downstream published event-time/frontier contract remains unimplemented; do not infer it from runtime correction evidence or the named API case. |
@@ -78,58 +342,11 @@ it must not be represented as a supported or silently-fallback capability.
 | Product-input `DELETE` | **Outside product by explicit decision** | Public input accepts schema-bound ingestion; SQL view admission has no input-DELETE contract | Internal signed multiplicity/retractions remain runtime semantics | No API promise for SQL `DELETE` input | No SQL `DELETE` recovery contract | Keep product-input DELETE excluded. Internal retraction is tested runtime behavior and is not a business-domain SQL feature. |
 | Jar/compiler-based view creation, external execution, or deployment | **Outside product by explicit architecture constraint** | Views are admitted into the internal materialized-view runtime | Internal runtime evidence only | No external compiler/runtime deployment API | Restart recovers metadata and storage checkpoints | Do not add such an execution path. This exclusion does not narrow SQL grammar or excuse unclassified corpus cases. |
 
-## Exact reproduction
-
-Run from the repository root with an adequate disk budget. Commands below are
-serialized; do not run the large official inventory concurrently with Cargo
-builds. Use `CARGO_TARGET_DIR=target` to reuse the repository target directory.
-
-```sh
-git rev-parse HEAD
-CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=target cargo test --locked -p velorix-runtime --test sql_combination_conformance -- --nocapture
-CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=target cargo test --locked -p velorix-runtime --test sql_window_combinations -- --nocapture
-CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=target cargo test --locked -p velorix-api public_1_0_admits_event_time_window_sql_by_default
-CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=target cargo test --locked -p velorix-api rest_composite_and_global_aggregates_survive_restart_and_final_retraction
-```
-
-The two integration tests above reproduce the fixed generated corpora. The API
-commands are focused admission/lifecycle spot checks, not full feature-matrix
-verification. Latest measured totals and the additional API three-stage case
-are recorded in the local-only, Git-ignored
-`target/sql-verification-20261202/STATUS.md`.
-
-For upstream inventory, download the verified commit archive (not a moving
-tag), verify the archive SHA-256, then extract it at the expected path. The
-ignored inventory verifies the exact 504-file set and contents against its
-pinned manifest before executing any case. Choose a new report path; the
-inventory refuses to replace an existing report:
-
-```sh
-set -eu
-test ! -e target/datafusion-slt-55.1.0/pinned
-mkdir -p target/datafusion-slt-55.1.0/pinned target/sql-verification-20261202
-curl -fL --retry 3 \
-  https://codeload.github.com/apache/datafusion/tar.gz/7d3835c71f30cbd3c3ae4041732267f1f453097a \
-  -o target/datafusion-slt-55.1.0/datafusion-7d3835c71f30cbd3c3ae4041732267f1f453097a.tar.gz
-printf '%s  %s\n' \
-  834617ffbc71fe94e6e8a19df377ec11afffc5f8457b31b6918ea554b34d2c3a \
-  target/datafusion-slt-55.1.0/datafusion-7d3835c71f30cbd3c3ae4041732267f1f453097a.tar.gz \
-  | shasum -a 256 -c -
-tar -xzf target/datafusion-slt-55.1.0/datafusion-7d3835c71f30cbd3c3ae4041732267f1f453097a.tar.gz \
-  -C target/datafusion-slt-55.1.0/pinned --strip-components=1
-VELORIX_SLT_REPORT="$PWD/target/sql-verification-20261202/official-rerun.jsonl" \
-  CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=target \
-  cargo test --locked -p velorix-runtime --test datafusion_slt_inventory \
-  runner::inventory_runner::official_suite_inventory -- --ignored --exact --nocapture
-```
-
-The exact test filter is `runner::inventory_runner::official_suite_inventory`;
-with `--exact`, a shortened filter runs zero tests. The inventory must find the
-pinned `test_files` directory and receive a new `VELORIX_SLT_REPORT` path. The SQLLogicTest adapter test is also
-ignored and requires `DATAFUSION_SLT_ROOT`; it is not a substitute for the
-official inventory. Preserve reports and record commit/tree digest, command,
-Cargo.lock identity, and exact status counts. Never count isolated cases as
-ordinary execution passes.
+Published correction inputs require `output_schema_hash` and exact full-row
+membership checks. The committed runtime evidence covers same-version
+checkpoint restart/re-correction; compatibility for older published
+checkpoints missing that hash or membership state is not guaranteed. There
+is no automatic migration or guessed hash.
 
 ## Active SQL completion goal checklist (12 items)
 
@@ -138,15 +355,15 @@ The following items preserve the twelve requirements of the active goal.
 1. [ ] **Scope:** establish the entire authorized SQL scope. Product-input `DELETE` and jar/compiler execution or deployment remain explicit exclusions. EXPLAIN/vendor-plan assertion scope is pending the user decision; keep it unclassified and do not mark it outside product. Hard SQL cannot be removed from scope to close the goal.
 2. [ ] **Session:** replay settings, conditional execution, connections, ordered setup, CREATE/DROP/recreate and expected errors; verify state after failed statements rather than skipping prerequisites.
 3. [ ] **Input:** cover multiple explicit relation schemas and ingest, including key/type/nullability contracts and internal retractions; keep public input `DELETE` excluded.
-4. [ ] **Multi-rel / CTE:** complete generic multiple-relation and CTE behavior with admission, runtime, restart, and fail-closed evidence.
+4. [ ] **Multi-rel / CTE:** complete generic multiple-relation and CTE behavior with admission, runtime, restart, and fail-closed evidence. Source56/57 verify only the bounded one-physical-source nonrecursive CTE slice and one named public lifecycle; comprehensive public CTE lifecycle proof, arbitrary multi-source composition, and the listed unsupported CTE forms remain open and Planned, not product exclusions.
 5. [ ] **External fixtures:** load required CSV/Parquet and other applicable fixtures from isolated, pinned local sources with faithful schemas and NULL semantics; do not access existing user data or live cloud archives. Record fixture identities and digests.
 6. [ ] **Result / error:** compare materialized results with the original expectations and independent oracle, preserving types, NULLs, duplicates, sorting, value-wise formats and hashes; confirm expected errors originate from the target SQL.
-7. [ ] **Engine gaps:** resolve observed combination and official-corpus gaps, including the 20 unsupported left-aggregate combinations; record each as supported, planned, or an explicitly decided product exclusion.
+7. [ ] **Engine gaps:** resolve observed combination and original-corpus gaps. Source236 retains one explicitly classified exact-percentile policy difference, 2,153 admission rejections and 12,751 adapter blocks. The prior NoSort, whitespace-rendering and unreplayed-Spark failures are resolved without changing the original fixtures. Record each remaining gap as supported, planned, or an explicitly decided product exclusion.
 8. [ ] **Generic DAG:** complete generic dependency graph behavior across depth and branching, including propagation, restart, update, and retraction; named two/three-stage cases alone do not close this item.
-9. [ ] **Public admission:** route required capabilities through the common public admission/runtime path; integrate needed test-only published-view helpers or remove redundant ones and migrate their meaningful tests. Verify default and configured policies. The named aggregate/filter/projection three-stage API case now passes; downstream published event-time/frontier admission is not implemented.
-10. [ ] **API lifecycle:** verify admission through materialized output, restart, and late data at API level for all in-scope families. Current API total is 470 passed / 1 ignored, including the named three-stage old-time insert/restart flow; this does not close the full matrix.
+9. [ ] **Public admission:** route required capabilities through the common public admission/runtime path and verify default/configured policies. Source130/133 add bounded published Constant consumer and new-scope evidence; broader DAG, negative-scope and downstream published event-time/frontier admission remain open.
+10. [ ] **API lifecycle:** verify admission through materialized output, recovery and late data for all in-scope families. Source120 Constant five-case and full API495/2ignored results cover InMemory stores and same-process fresh ApiState; they do not close the full lifecycle matrix or establish OS/actual-storage restart.
 11. [ ] **Storage / performance:** verify checkpoint publication failures, actual applicable storage adapters, recovery and correction retries; measure initial computation, reused reads, CPU, memory and S3 logical calls for the completed SQL scope.
-12. [ ] **Docs / CI:** reconcile evidence against final code and satisfy all required gates before declaring the active goal complete. After the shared published-input fence change, runtime library (96), runtime integration (269), and workspace all-target clippy `-D warnings` passed. Final fmt check passed. CI-style `cargo deny check -W unmaintained` passed; dependency-governance manifest validation passed using the existing `target/debug/velorix-cli` against the same cargo-deny diagnostics (15 duplicate and 5 unmaintained warnings matched configured exceptions; no CLI rebuild). API 470 is from before the shared fence change; current fence API verification awaits remote CI. Remote CI has not run. Do not call the whole CI passed or declare the goal complete.
+12. [ ] **Docs / CI:** reconcile the final source with required gates. Source236 full workspace, deep-expression 2MiB stack, inventory180/9ignored, runtime212, materialized286 and workspace Clippy passed; Core144/1ignored, planner403 and API523/5ignored also passed. The corpus CI step now sizes the test stack explicitly and still fails on any execution failure. Providers, performance, new CI and push remain unqualified. All twelve requirements remain open.
 
 Do not declare the active goal complete by narrowing it to currently bounded
 families. Unsupported in-scope SQL remains Planned/Unclassified until its gap

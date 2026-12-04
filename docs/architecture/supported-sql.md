@@ -1,58 +1,331 @@
 # Supported materialized-view SQL
 
-**Current evidence snapshot: 2026-12-03.** This is the canonical SQL
-admission contract for `POST /v1/views`; the capability matrix below records
-bounded evidence and current qualification gaps, not general SQL compatibility.
-It is deliberately narrower than parser acceptance and than SQL accepted by a
-read-only query over an already materialized output. A view is admitted only
-when registered input catalogs resolve, output-schema derivation succeeds, a
-typed `VelorixLogicalViewPlanV1` is built, the native runtime accepts it, and
-public-policy checks pass. Unsupported SQL or view shapes fail closed with a
-clear 4xx admission error; there is no source-recomputation fallback.
+## Standalone source-free Constant views
 
-The local verification evidence is recorded in
-`target/sql-verification-20261202/STATUS.md` (local-only; ignored by Git):
-core planner tests passed 380; runtime library/integration tests passed 96/269;
-inventory passed 60 with 3 ignored; 9 SQL-combination tests passed with 194 of
-214 cases accepted and 20 left-aggregate cases unsupported; the 35 window/DAG
-cases ran in 13 passing tests, including the three-stage case as Supported;
-and API tests passed 470 with 1 ignored in the earlier run before the latest
-shared published-input fence change. The official report
-`target/sql-verification-20261202/official-corpus-gated.jsonl` (local-only;
-ignored by Git)
-records 1 pass, 3 isolated passes, 50 admission rejections, and 15,119 blocked
-occurrences; all 504 files parsed successfully. Isolated passes and blocked
-occurrences do not establish ordinary end-to-end support. These bounded
-results do not claim that all SQL is supported. Core 380, inventory 60/3,
-SQL-combination 9, window/DAG 13, and API 470/1 are from before the final
-shared fence validation; runtime 96/269 and clippy were rerun after it.
+`POST /v1/views` admits bounded source-free `SELECT` and `VALUES` through the
+native Constant planner/runtime, without registering an input relation or
+supplying input selectors. Output columns and types are derived from the SQL;
+no external compiler or source-query recomputation fallback is involved.
 
-Workspace `cargo fmt --check` and
-`cargo clippy --workspace --all-targets -- -D warnings` passed. The CI-style
-`cargo deny check -W unmaintained` passed. Dependency-governance manifest
-validation also passed using the existing `target/debug/velorix-cli` against
-the diagnostics from that cargo-deny run: 15 duplicate and 5 unmaintained
-warnings matched the configured exceptions; no new CLI build was performed.
-After the shared published-input fence change, runtime library 96 tests,
-runtime integration 269 tests, and workspace all-target clippy
-`-D warnings` passed. API 470 is from the earlier run; the latest API behavior
-with this fence still requires remote CI. Final `cargo fmt --check` passed;
-remote CI has not run. This is not a whole-CI-pass claim.
+- `SELECT` has scalar projections and an optional admitted Boolean `WHERE`.
+  A false predicate produces an empty materialized result. Bare projected
+  `NULL` requires a supported explicit type, for example
+  `SELECT CAST(NULL AS BIGINT) AS n`.
+- `VALUES` requires nonempty rectangular rows with compatible column types.
+  Duplicates and typed NULLs are preserved as a keyless bag; an untyped NULL
+  can take the established column type, but an all-untyped-NULL column is
+  rejected. Use supported explicit casts for otherwise differing types.
+- Only admitted scalar expressions/types are supported. Source references,
+  grouping/aggregate/window shapes, `DISTINCT`, `WITH`, `ORDER BY`, and
+  `LIMIT`/`FETCH` are not part of this standalone Constant grammar. Unsupported
+  expressions and clauses fail closed; planner/state budgets still apply.
+- A published Constant output can be an input to an admitted derived view.
+  This bounded path does not establish general SQL or arbitrary DAG coverage.
 
-EXPLAIN/vendor-plan assertions remain an unresolved scope question. They are
-not classified as outside product pending the user's decision.
+Declaration records metadata without calculating output or publishing a runtime
+checkpoint. First demand computes and publishes under an owner fence, including
+an initialized native checkpoint and `NoInputCut`, then activates the view.
+An already complete Active view can be read without acquiring a compute owner
+only after validating the authoritative Meta pointer, referenced body/payload
+and output commitments, NoInputCut, current generation/plan/spec/schema and
+full-completion binding. Missing/corrupt state fails closed rather than being
+recomputed. An empty source cut alone does not certify completion.
 
-The reproducible corpus inventory, feature scope, evidence boundaries, and
-completion gates are maintained in
-[`sql-coverage-plan.md`](sql-coverage-plan.md).
+For the tested source-free published DAG, declaration remains metadata-only.
+Demand computes the Constant leaf with its `NoInputCut`; each published-input
+consumer establishes its own input cut and bootstrap completion proof. A
+completed full-scope proof can serve a new validated scope without computing
+again. The named API-only cold-reader test preserves owner and checkpoint
+identity and validates the page-token scope binding; it covers bounded cases,
+not every scope or negative proof combination.
 
-The CI workflow calls `.github/workflows/sql-corpus-inventory.yml` for pull
-requests, main pushes, and manual CI runs. The inventory workflow can also run
-manually; it retains its raw JSONL as the
-`sql-corpus-inventory-<run-id>-<attempt>` artifact, including on failure. The
-ignored local report paths above are evidence from the named local snapshot;
-the CI artifact is the reviewable report for each workflow run. Inventory
-counts do not certify general SQL support.
+Explicit materialization budgets without authoritative relation ingest are
+allowed for a verified Constant view or a verified source-free published
+closure: every leaf must be a verified native Constant and each published
+edge must match its producer. The exception does not
+relax relation-bound admission or permit explicit materialization controls with
+an epoch or page token. Query selectors remain validated and run over published
+output, not the source SQL.
+
+### Source-free NativeDag VALUES sources
+
+The public API and native runtime support bounded source-free NativeDag plans
+over inline `VALUES`, including admitted projections, filters, UNION ALL and
+aggregate shapes. Derived aliases and column aliases bind against the typed
+VALUES fields. The Constant row type, NULL, duplicate and expression-budget
+rules above apply; signed Int64 literals include `-9223372036854775808` and
+reject out-of-range magnitudes. NativeDag VALUES expressions additionally reject
+UDF and JSON nodes. Unsupported scalar expressions fail closed. Registered-relation
+and VALUES sources cannot be mixed in an admitted NativeDag; SQL joins over
+VALUES remain unsupported. Admitted continuous-percentile shapes are described
+in the table below.
+
+Declaration persists the view specification without creating a runtime, acquiring
+an owner or publishing a checkpoint. The first query materializes the literal
+bag and returns Arrow output. Published consumers use an actual input cut;
+source-free producers can publish a validated no-input proof. Native factory
+tests cover duplicates/NULL, exact integer AVG, initial COUNT retraction,
+checkpoint restore and no-input proof. The `public_values_*` API tests cover
+declaration, published consumers and fresh-ApiState recovery with an in-memory
+store. Mixed-source tests are engine-component evidence, not mixed SQL admission.
+These checks do not qualify the full SQL corpus, OS restart, storage providers
+or performance.
+
+## Shared scalar contracts (bounded)
+
+`LENGTH`, `CHAR_LENGTH` and `CHARACTER_LENGTH` count Unicode characters, return
+Int32 and preserve NULL. `NULLIF` has validated Int64, Float64 and Utf8 kernels,
+including equal/unequal strings and NULL inputs. Pure Int32 `NULLIF` and other
+scalar families are not covered. For `+`, `-`, `*`, `/` and `%`, two bare
+NULL operands produce nullable Int64; one bare NULL takes the other operand's
+supported numeric type context. Explicitly typed NULL participates in ordinary
+type inference and promotion rather than being treated as bare NULL. These
+contracts do not establish every CASE NULL-default/type
+combination.
+
+Evidence: source112 core139/1 benchmark ignored and typed stages19, followed by
+source113 numeric4 with DataFusion typed comparison, Arrow restore, retraction
+and late append. The two prior NULL-type corpus failures became isolated passes
+in source113; this does not establish faithful session replay. See the
+[planner/scalar tests](../../crates/velorix-core/src/view_plan/mod.rs) and
+[numeric runtime tests](../../crates/velorix-runtime/tests/typed_numeric_projection.rs).
+
+## Measured evidence and remaining limits
+
+### Bounded anonymous derived sources — source146 native / source148 API
+
+Native admission accepts an anonymous derived `SELECT` over one registered
+source in the bounded typed projection/filter and single-input aggregate paths.
+Inner and outer filters retain their own column bindings. An anonymous input
+does not expose the inner physical relation name or an internal node name as an
+outer qualifier. Ambiguous intermediate names, invalid output schemas and
+unsupported clauses fail closed; anonymous aggregate `ORDER BY` remains
+unsupported. This does not add UNION-to-aggregate or a public general DAG factory.
+
+Source145's full Core planner target passed **390 tests** (0.82s). Source146
+changed only the runtime projection fixture's output key; Core production hashes
+were unchanged. Source146 passed Core library **139 / 1 benchmark ignored**
+(1.61s), runtime library **113** (0.86s), and full materialized integration
+**273** (2.86s), plus fmt and workspace all-target Clippy `-D warnings` (1m02s).
+The new projection/filter and grouped aggregate cases exercise anonymous and
+explicit-alias forms, signed retraction, subsequent append, duplicate-epoch
+replay and native Arrow checkpoint restore. The projection uses the inferred
+keyless TypedMap output contract. These are not event-time lateness tests.
+
+Source147's single exact default-policy Router HTTP test passed (0.24s), covering
+an anonymous filtered projection and singleton `SUM`. It checks JSON/Arrow values
+and column names, hidden-weight exclusion, inferred keyless output for these two
+shapes, duplicate ingest before/after restore, continued append, and an exact
+checkpoint GET after fresh ApiState construction with the same InMemory Meta and
+object store. Singleton SUM's empty key does not imply all aggregate outputs are
+keyless. Source148 added exact JSON/Arrow output type/nullability assertions;
+the full API suite passed **507 tests / 0 failed / 4 ignored**, including that
+expanded named test, in **90.36s with one test thread**. Source148 fmt and workspace
+all-target Clippy `-D warnings` passed (14.18s), and all 91 source hashes matched
+before and after. Backend production/test hashes preserve the earlier native
+results above; they are not newly executed source148 native suites. The serial
+suite duration is not an HTTP benchmark and is not compared with earlier
+parallel-suite times. No OS/Rhiza/S3 restart, event-time lateness, CPU/RSS or
+product-performance qualification, general DAG or complete SQL coverage follows
+from these results. See
+[Core scope tests](../../crates/velorix-core/tests/view_plan.rs),
+[native lifecycle tests](../../crates/velorix-runtime/tests/materialized_view_runtime.rs)
+and [the named REST test](../../crates/velorix-api/src/tests.rs).
+
+### Earlier adapter and storage evidence
+
+Source142's test adapter inventory passed 154 tests / 6 ignored. Four focused
+NULL-order provenance tests passed after source140's RED result of one pass /
+three failures; the source141 compile error was corrected before source142.
+The test adapter now prepares admitted source-free CTAS SELECT fixtures using
+native rows and checks schema and typed bags against independent DataFusion,
+including NULL, text, duplicates and empty-result controls. This is fixture
+preparation, not product SQL CTAS admission.
+
+The source142 partial diagnostic selected three original occurrences: its
+one harness test passed, but SQL outcomes were zero successful, one admission
+rejected and two adapter blocked. The UNION fixture was prepared, then its
+unaliased derived COUNT-over-UNION query was rejected; both aggregate
+VALUES-wrapper setups remained blocked. The partial report records 142 queries
+seen, three selected, 139 omitted and 1,946 unscanned raw records, with
+qualification false. The selector uses hash-verified frozen records, rejects
+includes and stops semantic processing after the last selected record; full
+root parsing and preceding visitors remain outside that cutoff. This is not a
+stack-safety proof or a new complete 15,173-query corpus result.
+
+Source138's proof-cache fix passed one focused unit test (0.13s) after the
+source137 v1 budget-hook regression failed as expected. The v2 test checks
+hook-level hit/miss accounting; it does not establish cumulative legacy HTTP
+policy behavior end to end. One local Floci S3 cache OFF/ON test passed with
+Arrow wire output and saved-state validation. For its three-row, two-view
+synthetic fixture, initial logical GETs were 47/20, same-state reuse 17/0,
+and the first query after same-process cold `ApiState` construction 17/0;
+reuse PUTs were zero in both modes. Constructor capability probes contributed
+57 GET, 76 PUT, 19 LIST and 19 delete-stream calls in each mode. Cache
+OFF/ON in-process wall times were 346.7/208.2 ms initially, 76.0/27.0 ms
+on reuse, 301.5/334.9 ms for construction and 105.7/56.0 ms for the cold
+first query. The whole unoptimized test process took 2.38 s with 0.95 s user,
+0.12 s system and peak RSS 89,751,552 bytes; these are not per-stage CPU/RSS.
+Cache close/reopen and cleanup passed with 1 MiB memory / 8 MiB disk configured;
+per-tier hits and physical disk allocation were not measured. This one pair
+is not a release-gate, network HTTP benchmark, OS-restart, Rhiza or provider
+parity result. Source139 and source143 fmt and workspace all-target Clippy passed
+on their respective snapshots; they do not establish new API or corpus results.
+
+Source130's focused new-scope test passed once; its full API suite passed
+502 tests / 2 ignored, and fmt and workspace all-target Clippy passed. Source133
+API passed 503 tests / 3 ignored, the logical-counter unit test passed, and
+one local Floci S3 source-free published-DAG component test passed with Arrow
+wire output and saved Arrow readback. The S3 test used Foyer off; its cold
+ApiState phase includes constructor capability probes. It uses the same test
+process and in-memory metadata, and does not prove process restart or Rhiza
+recovery. Source134's single in-process cache OFF/ON S3 fixture pair passed,
+including cache close, reopen and cleanup. With 1 MiB memory and 8 MiB disk
+configured, logical GET attempts were 47/23 at initial computation, 17/3 on
+same-state reuse and 17/3 on the first query after a fresh `ApiState`. Both
+constructors made 57 GET, 76 PUT, 19 LIST and 19 delete-stream calls including
+capability probes. Disk hits and actual disk allocation were not measured.
+These are single-fixture observations, not a 10% release-gate or production
+performance result. Source134 also passed two focused negative scope-proof
+tests; this does not establish all negative cases. Logical object-store attempts and the
+in-process Router timings are bounded observations, not network API benchmarks
+or complete CPU, per-phase RSS, SDK-retry or transferred-byte measurements.
+
+Historical source120 manifest SHA-256:
+`a039b0cfca380cb59ae678145f1dc1c0543b8d56759e66087671e3549541b895`.
+Five focused tests passed, zero failed/ignored (0.54s): declaration without
+calculation; first JSON/Arrow output with typed NULLs, duplicates and empty
+results; reuse; a cold reader with a different owner ID and API-only role,
+local compute disabled, zero factory creates and unchanged pointer/owner;
+missing/corrupt payload HTTP rejection without create; foreign-owner and actual
+publication-barrier owner-loss fencing; and explicit-budget guards.
+The full API regression passed **495 tests / 2 ignored** (17.87s).
+Source/posthash checks passed. Source120 fmt and workspace all-target Clippy
+`-D warnings` passed (20.41s). Runtime library **113 passed** (0.50s) and
+materialized integration **270 passed** (0.76s). The final posthash check
+matched all source hashes.
+
+Those source120 API results use the real Router HTTP handlers with JSON/Arrow, but
+**InMemoryMetaStore + InMemory ObjectStore and fresh ApiState in the same
+process**. They are not S3/Rhiza, OS-restart, provider-parity, complete fault-
+matrix or performance evidence. Source75's separate local-S3 stale Meta-CAS
+component does not turn this Constant test into actual-storage recovery proof.
+
+The latest **completed** original DataFusion 55.1.0 diagnostic is source236:
+504 files / 15,173 queries, **21 passed / 247 isolated passes / 2,153
+admission rejections / 12,751 adapter blocks / 1 failed**, with zero parse
+failures. The one retained failure is `aggregate.slt:4478`: exact interpolation
+returns `22.0`, while DataFusion's expectation truncates to `21.99999`. It is
+classified as `oracle_numeric_policy_difference` and is not converted to a pass.
+
+The eight prior row-order and whitespace-rendering differences now pass only
+when the query has no top-level `ORDER BY`; explicit `ORDER BY`, `sort`, value
+mode and hash expectations remain strict. The four prior Spark FLOOR type
+failures are adapter-blocked because the Spark session was not replayed, not
+reported as faithful passes. Source113 and source116 remain historical. The
+large adapter and admission counts above prevent a whole-SQL or full
+compatibility claim, and all twelve requirements remain open.
+
+The shared scalar evaluator uses an explicit heap task stack. The 2 MiB worker
+probe passes admission, typed-program validation/compilation, evaluation and
+iterative drain at depths 128, 512 and 1024, while the existing expression and
+node budgets still bound accepted input. This does not claim unbounded depth or
+replace the comparison above.
+
+Detailed snapshot history and failures are retained in
+`target/sql-verification-20261202/STATUS.md` (local, Git-ignored).
+
+### Integer AVG arithmetic policy
+
+The approved oracle for integer `AVG` is the exact mathematical sum and count,
+accumulated as integers within each kernel's existing checked bounds, with one
+correctly rounded floating-point result. The shared final-ratio helper is used
+by NativeDag, scalar, window, filtered and supported join integer paths. Each
+kernel retains its own checked accumulation bounds; this is not an engine-wide
+claim. For the cancellation example below, the approved result is the correctly
+rounded exact ratio 1/3; DataFusion 55.1.0 can produce 0.0. The exact rational
+oracle is normative for this integer AVG policy. Original SQL logic test
+expectations remain unchanged.
+
+Source187's focused public NativeDag self-UNION test passed for
+`[9007199254740992, 1, -9007199254740992]` (1/3), followed by an append of
+`3` (1.0), with fresh in-process API states, lease expiry and checkpoint reads.
+Source192 runtime tests passed, including 1,190 independent rational-oracle
+cases; four native conformance tests passed, covering rounding and restoration.
+Source207 subsequently passed 198 runtime-library tests, 281 materialized
+integration tests, and 12 SQL conformance test functions; one function checked
+214 generated SQL combinations against DataFusion. These results are specific
+to source207. Source208 passed eight focused public API tests; its full API
+run was interrupted by another build. Additional SUM state validation and
+nullable-SUM routing still require final verification.
+
+In the source186 selected three-query diagnostic, one occurrence passed in
+isolation and two Float32 `MEDIAN` occurrences were rejected at admission.
+Source196 later selected five original occurrences: four MEDIAN and
+one UNION COUNT, all isolated passes with prior state unverified. The bounded
+NativeDag path now implements Float32 and Float64 MEDIAN; this does not turn
+the source186 rejections into historical passes or establish full-file replay.
+These results do not qualify the full original 15,173-query corpus, OS restart,
+storage providers, performance, or CI.
+
+## Earlier bounded relation-query evidence
+
+The following dated results retain their original snapshot scope and are not
+current aggregate test totals.
+
+**Working-tree evidence, 2026-12-03; snapshot-specific.** The native runtime now
+admits bounded homogeneous `UNION` (implicit or explicit DISTINCT) and
+`UNION ALL` across compatible typed scalar-projection and WHERE branches.
+Output is keyless: ALL preserves row multiplicities, while DISTINCT retains
+counts to maintain presence across partial/final retractions and Arrow restore.
+Mixed ALL/DISTINCT trees and branch joins, grouping,
+ordering and limits remain unsupported and planned. A common-DAG reference
+UNION is not yet implemented. PlanV2 makes no legacy-compatibility claim.
+
+Source51 public tests cover default and advanced policies, no-backfill and
+view-first creation, nullable duplicates, scope-on-request and reuse (Arrow
+decode and JSON), exact checkpoint GET, fresh same-owner in-memory restore,
+and incremental append. Mixed ALL/DISTINCT remains a negative test.
+These bounded tests do not prove an OS restart, a live provider, or watermark
+lateness. See [verification and open requirements](sql-coverage-plan.md).
+Historical evidence is in `target/sql-verification-20261202/STATUS.md`
+(local, Git-ignored).
+
+Source56 adds bounded **native planner/runtime** support for one-physical-source
+nonrecursive CTE chains and derived wrappers with direct intermediate
+projections, aliases, and filters; outer typed scalar expressions, including
+lazy `CASE`, are preserved. The exact identity-CTE case that had been an
+obsolete negative is now a positive equality check against its direct native
+plan. Source57 adds one public default-policy CTE/derived case:
+`public_cte_derived_scoped_demand_recovers_checkpoint_in_fresh_state_and_appends`.
+It passed within the full API result of 488 passed / 1 normalization benchmark
+ignored (19.13 seconds, not a performance result). The case covers
+NoBackfill/view-before-input, duplicate and NULL rows, requested-scope reuse,
+JSON and default Arrow output, fresh same-owner `ApiState` recovery, an exact
+saved-checkpoint GET asserted during the first public demand before inspection,
+and continued append with checkpoint reuse; it is not an ingest-staging GET.
+The same source57 API run passed the three existing default/advanced/ALL UNION
+cases through their shared enum helper. Source60 extends intermediate
+projections to admitted typed scalar expressions, with expansion checks before
+alias substitution and validation of unused expressions. Core library 112,
+numeric/CTE runtime 3 and typed stages 11 passed. Source62 adds
+`public_computed_cte_scoped_demand_recovers_checkpoint_in_fresh_state_and_appends`;
+the full API suite passed 489 / 1 normalization benchmark ignored. Both named
+CTE cases use the lifecycle above. Recovery is in-process `InMemory`, not
+an OS restart, late-watermark proof, or live-provider result. Multi-source
+composition, recursive/unused/shadowing
+forms, nested `WITH`, and intermediate `ORDER BY`, `GROUP BY`, or `LIMIT` remain
+**Planned**, not product exclusions. The separate narrow recursive fixpoint
+grammar below is unchanged.
+
+This is the SQL admission contract for `POST /v1/views`. Relation-bound views
+require registered schemas, derived output, a typed native plan and public-policy
+checks. Standalone Constant views derive output without registered inputs as
+described above. Unsupported shapes fail closed, without source recomputation.
+EXPLAIN/vendor-plan assertion scope remains undecided. Do not classify it as
+outside product. The public SQL contract excludes input `DELETE`, while internal
+signed retractions remain runtime maintenance. The runtime must execute admitted
+views natively without a DataFusion source-query fallback.
 
 The SQL matrix describes public admission in configured server mode. Configured
 startup defaults authoritative relation ingest on, which makes new views
@@ -70,7 +343,8 @@ source-query or view-admission path.
 
 1. `POST /v1/relations` registers an explicit relation schema and key.
 2. An ingest endpoint validates schema-bound rows and commits an ingest epoch.
-3. `POST /v1/views` resolves registered schemas and admits a typed native plan.
+3. `POST /v1/views` admits a typed native plan from registered schemas, or
+   derives a standalone Constant view without input relations.
 4. In configured authoritative mode, new-view materialization is deferred;
    queries and explicit backfill advance bounded demand work. Legacy mode
    retains eligible eager ingest updates. Existing eager checkpoints keep their
@@ -79,6 +353,8 @@ source-query or view-admission path.
    demand query may return `202 Accepted` while required work remains or is
    paused/yielded; `200 OK` means the requested step/scope is complete at its
    declared cut, not necessarily that the whole view is complete.
+
+Standalone Constant views are demand-managed even without relation ingest.
 
 New authoritative declarations carry a deferred `backfill_required` lifecycle
 reason even for empty input, but a query can advance demand materialization
@@ -129,17 +405,22 @@ and does not require this flag.
 
 | SQL family | Status | Exact bounded scope / evidence |
 | --- | --- | --- |
+| Source-free Constant and published consumers | Default public, bounded | Source-free scalar `SELECT` with optional admitted Boolean `WHERE`, or rectangular typed `VALUES`; bag output preserves NULLs/duplicates. Tested published-input consumers bootstrap at their own cuts and can reuse a complete proof for validated new scopes. Source130/133 evidence and limitations are described above. |
+| Source-free NativeDag VALUES | Public API verified, bounded | Admitted typed VALUES sources with bounded NativeDag operators; no mixed registered-relation sources or VALUES joins. Factory and `public_values_*` tests cover the scope and restrictions described above. |
 | Filters and projections | Default public | One registered relation, key-preserving direct projection plus bounded `WHERE` predicates. `filter_project_*` plan tests and REST tests in `crates/velorix-api/src/tests.rs`. |
 | Computed Int64 projections | Default public | Registered Int64 columns/literals and the admitted deterministic arithmetic, casts, `abs`, `greatest`/`least`, `coalesce`, `CASE`, and `if` forms. Output key, type, and nullability must match the derived schema. `filter_project_sql_accepts_computed_int64_projection`. |
 | `SELECT DISTINCT` | Default public | Only when the output has a valid, non-duplicated output key; `DISTINCT ON` is rejected for filter/project views. The plan tests at `view_plan.rs:775` through `:887` cover admitted and rejected key shapes. |
-| Same-relation distinct set operations | Default public | `UNION DISTINCT`, `INTERSECT DISTINCT`, and `EXCEPT DISTINCT` only for validated filter/project branches over one relation with compatible direct projections; `ALL`, cross-relation branches, and unsupported computed branches fail closed. `filter_project_union_distinct_same_relation_lowers_to_filter_project_plan`, `filter_project_intersect_distinct_same_relation_lowers_to_filter_project_plan`, `filter_project_except_distinct_filtered_left_lowers_to_left_and_not_right`, and `rest_filter_project_union_distinct_view_materializes_outputs`. |
-| Bounded CTE / derived sources | Default public | Identity or single-source filter/direct-projection CTE and derived-table forms only, when required key/value/order/predicate columns remain traceable to catalog columns. They are not general, recursive, or multi-source subqueries. `filter_project_sql_accepts_identity_cte_source_filters`, `filter_project_sql_accepts_derived_table_source_filters`, and `rest_filter_project_derived_table_view_materializes_outputs`. |
-| Grouping and basic aggregates | Default public | Typed group keys plus `SUM`, `COUNT(*)`, `COUNT(column)`, `MIN`, `MAX`, `AVG`; global aggregation is limited to the admitted count shape. `single_key_aggregate_*` and `rest_composite_and_global_aggregates_survive_restart_and_final_retraction`. |
+| Generic homogeneous UNION | Default public, bounded | Compatible typed scalar projection and WHERE branches over registered relations; implicit/explicit DISTINCT or homogeneous ALL. Keyless ALL preserves multiplicity; DISTINCT retains counts for partial/final retractions and Arrow restore. Source51 focused public lifecycle and negative tests passed. Mixed ALL/DISTINCT trees and branch joins, grouping, ordering and limits fail closed. |
+| Same-relation distinct set operations | Default public | Existing key-preserving specialization for DISTINCT `UNION`, `INTERSECT`, and `EXCEPT` uses validated filter/project branches over one relation with compatible direct projections. Cross-relation `INTERSECT`/`EXCEPT` and unsupported computed branches fail closed. Generic bag UNION, including cross-relation UNION ALL, is described in the preceding row. `filter_project_union_distinct_same_relation_lowers_to_filter_project_plan`, `filter_project_intersect_distinct_same_relation_lowers_to_filter_project_plan`, `filter_project_except_distinct_filtered_left_lowers_to_left_and_not_right`, and `rest_filter_project_union_distinct_view_materializes_outputs`. |
+| Bounded nonrecursive CTE sources | Default public, bounded named cases verified | One physical source. Nonrecursive chains and derived wrappers with admitted typed intermediate projections/aliases and filters; lazy filter composition. Source60 core 112, numeric/CTE runtime 3 and typed stages 11 passed. The direct and computed CTE lifecycle cases above passed in source62's full API suite (489 / 1 benchmark ignored). These cover scoped demand and same-owner in-process `InMemory` checkpoint recovery, not OS restart. Multi-source composition, recursive forms in this path, unused or shadowed CTE names, nested `WITH`, and intermediate `ORDER BY`/`GROUP BY`/`LIMIT` remain Planned. |
+| Derived-table sources | Default public, bounded named cases | Existing bounded direct-source forms plus anonymous typed projection/filter and single-input aggregate sources. Source146 native lifecycle and source148 API evidence, including exact type/nullability assertions for the named projection/singleton SUM test, are scoped above. Anonymous inputs do not expose inner qualifiers; TypedMap output is keyless, while grouped aggregates retain inferred group keys. Anonymous aggregate ORDER BY, UNION-to-aggregate, broader derived and multi-source forms remain Planned. |
+| Grouping and basic aggregates | Default public, bounded shapes | Typed group keys plus `SUM`, `COUNT(*)`, `COUNT(column)`, `MIN`, `MAX`, `AVG`. Native keyless unaliased global `SUM(column + literal)` has nullable Int64 output named `sum`, preserving explicit aliases. The exact public-default API test passed in the source23 suite with same-owner in-memory restore and continued ingest, without event time or OS restart. `single_key_aggregate_*` and `rest_composite_and_global_aggregates_survive_restart_and_final_retraction` remain older bounded evidence. |
 | `COUNT(DISTINCT column)` | Default public | One supported aggregate input, including documented join restrictions; no multi-column or other distinct aggregates. `rest_two_relation_join_count_distinct_view_materializes_outputs`. |
 | `HAVING` and aggregate `FILTER` | Default public | Must bind exactly to a projected aggregate/admitted input. `rest_aggregate_having_view_materializes_outputs` and `rest_two_relation_join_having_view_materializes_outputs`. |
 | Latest / arg extrema | Default public | One `arg_min(value, ordering)` or `arg_max(value, ordering)`, grouped by the input primary key. `latest_by_key_*` plan tests. |
 | Top-K | Default public | `ORDER BY` plus literal positive `LIMIT`/`FETCH`, optional literal non-negative `OFFSET`; public limit is 1,000. |
 | Inner join | Default public | Two registered inputs with validated equality/key restrictions and admitted aggregate/project shapes. `rest_two_relation_join_view_materialized_output_survives_api_restart`. |
+| Native Boolean truth predicates | Default public and native runtime, bounded evidence | Six truth predicates pass native runtime comparisons against DataFusion and a truth table, including replacement and Arrow restore. Source32 focused HTTP cases verify default-policy declaration, duplicate/NULL input, query, exact checkpoint GET, same-owner reconstruction and continued input. No event-time lateness, OS restart or live-provider proof. |
 | Typed two-input join projections and post-join filters | Default public path; API E2E/restart verification pending | One INNER, LEFT, or FULL equijoin; direct and typed computed projections may reference either input, and a typed boolean `WHERE` filters joined rows. FULL JOIN derives its internal coalesced equality key independently of projected payload columns. Runtime coverage: `computed_join_projection_filter_retractions_and_restart_use_join_deltas`, `full_join_output_key_tracks_coalesced_key_after_computed_projection`, and `full_join_payload_only_projection_preserves_values_and_multiplicity`. |
 | Outer joins | Default public | Narrow left/right grouped forms and a narrow full join with the required coalesced key; raw/general outer joins are rejected. `rest_left_join_left_group_key_view_materializes_unmatched_left_rows` and `rest_right_join_swaps_operands_and_materializes_unmatched_right_rows`. |
 | Self join | Default public | Two aliases of one relation, one non-primary scalar equality, global `COUNT(*)` only. `rest_self_join_atomic_fanout_survives_restart_replay_and_final_retract`. |
@@ -147,14 +428,27 @@ and does not require this flag.
 | Three-way join | Default public | Exactly three inputs, left-deep inner joins, complete composite-PK equalities, root-PK projection/grouping, and one `COUNT(*)`. `rest_three_input_composite_pk_join_uses_binary_dag_and_survives_restart`. |
 | Cross join | Default public | Specifically validated two-input cross-join projection (`validate_supported_cross_join_sql`), not general join composition. `rest_join_families_materialize_retract_and_restart` checks all Cartesian pairs, API-state restore and post-restore retraction. |
 | Event-time windows | Default public, bounded | `TUMBLE`, `HOP`, and `SESSION` over the validated aggregate shape and declared event-time/watermark contract. Latest runtime integration verifies TUMBLE/HOP full-row published corrections, output schema hash and membership fences, unchanged source `Reject`/`DropWithEvidence`, undo, same-version restart, and encoding fences. `tumbling_event_time_aggregate_sql_accepts_subsecond_interval_units` and `rest_hopping_window_advanced_aggregate_view_survives_api_restart`. |
-| Three-stage aggregate/filter/projection | Named path verified; general DAG remains planned | Window/DAG corpus classifies the original three-stage case as `Supported`, not `RunnerError`. `public_three_stage_aggregate_filter_projection_survives_late_insert_and_restart` passed in the API run before the latest shared fence change; latest-fence API verification awaits remote CI. Downstream published event-time/frontier semantics remain unimplemented; arbitrary multi-stage late correction is not established. |
+| Three-stage aggregate/filter/projection | Named path verified; general DAG remains planned | Window/DAG corpus classifies the original three-stage case as `Supported`, not `RunnerError`. `public_three_stage_aggregate_filter_projection_survives_late_insert_and_restart` passed in remote CI `46930229052` with the common schema-hash fence. Downstream published event-time/frontier semantics remain unimplemented; arbitrary multi-stage late correction is not established. |
 | Recursive CTE | Default public | The default API reaches the narrow positive `UNION DISTINCT` fixpoint grammar; arbitrary recursive SQL is rejected. Two-CTE definitions are admission-validated, but execution follows the first CTE because the outer query selects only it. Restore recomputes and validates that reachable closure. Runtime evidence: `recursive_cte_materializes_closure_exactly_across_retract_restart_and_fail_closed`; API admission-to-materialization-to-restart evidence: `rest_recursive_cte_outer_first_ignores_disjoint_second_cte_across_restore` (disjoint second-CTE input is excluded from output). |
 | Interval join | Default public | Two-input inner overlap with exact strict endpoint comparisons and bounded projection, with no grouping or `HAVING`. Runtime evidence: `interval_join_materializes_overlap_retraction_and_restart`; public API evidence: `rest_join_families_materialize_retract_and_restart`, including disjoint/touching intervals, API-state restore and post-restore retraction. |
 | Temporal/as-of join | Default public | The default API can reach the bounded two-input temporal/equality/projection validator/runtime. Runtime evidence: `temporal_join_materializes_asof_match_and_retracts`; API restart/retraction evidence: `rest_temporal_asof_join_materializes_retracts_and_restores`. |
-| Percentile and median | Default public | Grouped `median`, `percentile_disc`, and `percentile_cont` use direct Int64 input columns and validated numeric literal percentiles in `[0, 1]`; global median, string/Decimal128 inputs, and invalid percentile shapes/types fail closed during admission. They are not supported in join output-schema construction. Public factory evidence: `rest_grouped_median_and_percentiles_materialize_and_survive_api_restart`; rejection evidence: `rest_percentile_admission_rejects_global_invalid_and_non_int64_inputs`; runtime evidence: `percentile_aggregates_are_exact_across_retract_and_restart`. |
+| Continuous percentile (NativeDag) | Default public, bounded | `PERCENTILE_CONT` and `QUANTILE_CONT` accept admitted Int8/16/32/64, UInt8/16/32/64, Float32, and Float64 input expressions in supported grouped or global NativeDag shapes, including source-free VALUES. Two-argument `(value, p)` and inline `ORDER BY` or `WITHIN GROUP (ORDER BY value)` forms are supported; ordering has one expression, and an explicit value must match it. ASC/DESC and `NULLS FIRST`/`NULLS LAST` are accepted; NULL samples are excluded regardless of NULL placement, and an empty non-NULL population returns NULL. Float32 produces Float32; integer and Float64 inputs produce Float64. Floating samples must be finite; non-finite input errors at runtime. The percentile parameter is a finite numeric literal in `[0,1]`, optionally nested or unary-signed. Aggregate `FILTER`, `DISTINCT`, window `OVER`, arithmetic percentile expressions and `CAST` of the percentile parameter are unsupported. Public lifecycle evidence: `public_percentile_grouped_late_retry_projection_and_fresh_recovery`; independent exact-oracle evidence: `matches_go_exact_percentile_fixture`. |
+| Median and specialized percentile | Default public, bounded paths | The grouped specialization supports direct Int64 `median`, `percentile_disc`, and `percentile_cont` with validated percentile literals in `[0, 1]`; it does not support these in join output-schema construction. A separate bounded NativeDag path supports Float32/Float64 MEDIAN, including grouped and global shapes. Other shapes and types remain subject to admission; the evidence and limits above do not establish general median support. Public factory evidence for the Int64 specialization: `rest_grouped_median_and_percentiles_materialize_and_survive_api_restart`; runtime evidence: `percentile_aggregates_are_exact_across_retract_and_restart`. |
 | `ROW_NUMBER`, `RANK`, `DENSE_RANK` | Experimental-gated | One relation with validated partition/order/tie-breaker and bounded rank-filter form. Default admission returns an explicit experimental-disabled error; `public_1_0_rejects_experimental_view_surfaces_by_default`. |
-| Scalar aggregate subquery filter | Default public | Narrow two-input outer comparison against one unfiltered inner global `SUM`, `COUNT`, `MIN`, `MAX`, or `AVG` (including `COUNT(*)`), not arbitrary subqueries. The public factory dispatches `ScalarAggregateFilter`; API evidence: `rest_scalar_aggregate_modifier_admission_and_plain_matrix`. This does not broaden standalone global aggregate views beyond `COUNT(*)`. |
+| Scalar aggregate subquery filter | Default public | Narrow two-input outer comparison against one unfiltered inner global `SUM`, `COUNT`, `MIN`, `MAX`, or `AVG` (including `COUNT(*)`), not arbitrary subqueries. The public factory dispatches `ScalarAggregateFilter`; API evidence: `rest_scalar_aggregate_modifier_admission_and_plain_matrix`. Standalone global SUM has separate source23 API evidence in the grouping row; arbitrary subquery/global aggregate shapes remain unverified. |
 | Analytic navigation frames | Experimental-gated; API end-to-end evidence pending | `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, and `NTH_VALUE` with the bounded ROWS grammar are admitted when `VELORIX_EXPERIMENTAL_ADVANCED_VIEW_FEATURES=true`; default admission rejects `OVER`. Runtime coverage: `analytic_window_frames_navigation_materializes_and_restores`. The flag also enables event-time admission, which is enabled by default. |
+
+NativeDag continuous percentile uses the exact binary Float64 value of `p` and
+the exact finite samples to linearly interpolate at rank `p * (N - 1)` over
+the ordered non-NULL weighted population. It rounds once to the output type,
+ties to even, subject to runtime resource and input validation. Exact rational
+arithmetic is the truth oracle for this policy; a six-digit DataFusion result
+does not replace that truth. Original SQLLogicTest expectations remain
+unchanged and discrepancies must be reported. Aggregate `FILTER`, arithmetic
+or `CAST` percentile-parameter expressions, `DISTINCT`, `OVER`, and nonnumeric
+inputs fail closed during admission. The independent Go fixture
+provenance records the generator, test, module and wrapper hashes; see
+`crates/velorix-runtime/tests/fixtures/exact_percentile_go.provenance.txt`.
 
 <a id="event-time-windows-and-bounded-corrections"></a>
 
@@ -312,13 +606,10 @@ Focused planner fixtures are
 `projected_event_time_window_alias_fails_closed`, and
 `correction_policy_requires_positive_hot_retention_and_fixed_windows_only` and
 `correction_policy_lowering_preserves_sql_identity_and_absent_policy`.
-Latest final-fence verification: runtime library 96 passed, runtime integration
-269 passed, and workspace all-target clippy `-D warnings` passed. Runtime
-integration includes TUMBLE/HOP full-row published corrections, unchanged
-source Reject/Drop behavior, transactional undo, restart, hash, and encoding
-fences. The API 470 total and core planner 380 total are from the earlier
-pre-fence run; latest fence API verification awaits remote CI. Runtime evidence
-also includes:
+The named runtime correction tests below cover bounded same-version behavior;
+see the ledger for snapshot-specific verification and unresolved lifecycle work.
+
+Runtime evidence also includes:
 
 - `late_correction_hop_hydrates_only_expired_fanout_atomically`: targeted cold hydration and atomic HOP fanout.
 - `cold_correction_exports_bounded_chunks_and_keeps_pending_rows_in_rollback_checkpoint`: bounded chunk export and rollback state.
@@ -330,12 +621,6 @@ Cold restore validates hash, object key, epoch, and program identity before
 using archived state. These checks establish affected-window recovery without
 a full-source recomputation fallback.
 
-API verification passed 470 tests with 1 ignored. The named public three-stage
-aggregate/filter/projection test covers old-time insertion and restart. It does
-not implement the public event-time/frontier contract for downstream published
-relations. This API total predates the latest common published-input fence;
-that fence's API behavior awaits remote CI. Workspace all-target clippy and
-the final `cargo fmt --check` passed after the final fence change.
 API fixtures
 `rest_default_window_far_late_extrema_and_avg_load_only_affected_state` and
 `authoritative_default_window_far_late_extrema_and_avg_load_only_affected_state`
@@ -357,7 +642,7 @@ The table lists bounded admitted families; omission alone does not establish a
 product exclusion. Unsupported view shapes such as arbitrary subqueries,
 general navigation frames, recursive forms outside the validated grammar,
 unsupported join compositions, four-or-more-input views, unsupported distinct
-aggregates, `UNION ALL`, `ROLLUP`/`CUBE`/`GROUPING SETS`, DDL/DML, and multiple
+aggregates, unsupported UNION shapes, `ROLLUP`/`CUBE`/`GROUPING SETS`, DDL/DML, and multiple
 statements fail closed during admission. Query-time SQL is a separate
 read-only DataFusion surface over one published output table; it never expands
 materialization support. EXPLAIN/vendor-plan assertions remain unclassified
