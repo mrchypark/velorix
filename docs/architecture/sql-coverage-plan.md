@@ -137,6 +137,32 @@ query keys. The benchmark PR-smoke gate also passed; that smoke is not release,
 actual-storage, public API lifecycle, restart, late-data or performance
 certification.
 
+Source255 is code commit `1fb5e7eb976c8136ad9dbbd7e449930530dddce8`. A prior
+statement that the DataFusion parser rejects is now checked against the oracle
+only when the SLT record expects an error. It is omitted from replay only when
+the oracle also fails with a parser error that matches the expectation;
+unexpected success, non-parser failure and an unexpected error shape remain
+fail-closed. Statements expected to succeed still require the normal parser and
+setup path.
+
+The same 504 files / 15,173 queries completed with no parse or execution
+failures: **22 passed, 432 isolated passes, 6,127 admission rejections, 8,574
+adapter blocks, 9 oracle error-policy differences, 1 oracle numeric-policy
+difference and 8 oracle order-policy differences**. Report SHA-256 is
+`1f6e461bba2ac657ea2ab257ea5bf45c9f9684113a3e49b34af6631299981eef`.
+Compared with source254, adapter blocks decrease by 265, admission rejections
+increase by 194 and isolated passes increase by 71. The transition comparison
+contains exactly 194 adapter-block-to-admission moves and 71
+adapter-block-to-isolated-pass moves; faithful passes and existing isolated
+passes do not regress.
+
+The remaining first-blocking setup reasons are 476 required CREATE cases, 64
+prior parse failures, 63 missing relation setups, 42 unsupported INSERT cases
+and 38 qualified-relation cases. All 64 remaining prior parse failures occur in
+`struct.slt` and are expected-success struct-literal setup syntax rather than
+expected parser errors. These are first-reason counts, so later setup blockers
+remain unmeasured for the affected queries.
+
 ### Current query-level support registry
 
 - [sql-support-registry-v1.jsonl](../../crates/velorix-runtime/tests/fixtures/sql-support-registry-v1.jsonl)
