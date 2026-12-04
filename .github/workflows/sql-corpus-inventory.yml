@@ -57,6 +57,7 @@ jobs:
           set -euo pipefail
           for probe in \
             runner::pinned_csv_preserves_types_and_matches_native_projection \
+            runner::pinned_core_csv_preserves_types_and_matches_native_projection \
             runner::inventory_runner::scoped_pinned_external_and_mixed_inputs_use_verified_batches; do
             probe_log="$RUNNER_TEMP/strict-csv-probe-${probe//::/-}-${{ github.run_id }}-${{ github.run_attempt }}.log"
             cargo test --locked -p velorix-runtime --test datafusion_slt_inventory \
