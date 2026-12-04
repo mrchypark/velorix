@@ -96,10 +96,11 @@ query outputs in the `R` result channel remain explicitly blocked, and Decimal
 projection is not admitted by the product typed-map path. That is test-fixture
 and diagnostic coverage, not Decimal SQL support.
 
-### Working-tree view-fixture expansion after source253
+### View-fixture expansion in source254
 
-The current working tree expands a required `CREATE VIEW` or `CREATE OR REPLACE
-VIEW` into the query AST before the existing relation/query admission path.
+Source254 is code commit `1ca2b5a15186a7f4f7626ccd350a0931ce52d6db`. It
+expands a required `CREATE VIEW` or `CREATE OR REPLACE VIEW` into the query
+AST before the existing relation/query admission path.
 Definitions remain test-fixture preparation only: they are not replayed as
 Velorix product views. Only single-part definitions without materialization,
 temporary/session state, options, external storage, volatile functions or
@@ -123,9 +124,18 @@ records, 1,098 setup failures and 3,625 other adapter failures. Within setup,
 442 remain blocked by CREATE fixture support, 438 by prior-statement parsing and
 63 by missing relation setup; the 1,072 view prerequisites counted in the
 previous working tree no longer remain as that first-blocking reason. These
-counts record the first reason only. This working-tree result has not passed
-exact-head CI, actual storage, public API lifecycle, restart, late-data or
-performance qualification.
+counts record the first reason only.
+
+[CI run 47413408599](https://github.com/mrchypark/velorix/actions/runs/47413408599)
+passed all nine jobs on the source254 code commit. Corpus artifact
+`sql-corpus-inventory-47413408599-1` has GitHub digest
+`sha256:28eb92fa311c6e6c97b67f8d60402811ac06ed1b00a00b9d7abda2bb901aa436`;
+the extracted report SHA-256 is
+`cb44bc9b1d2659a80e076cf694976b501ff9204610023755fdac4e80bb3b5e72`.
+The local and CI reports have no outcome/detail differences across all 15,173
+query keys. The benchmark PR-smoke gate also passed; that smoke is not release,
+actual-storage, public API lifecycle, restart, late-data or performance
+certification.
 
 ### Current query-level support registry
 
