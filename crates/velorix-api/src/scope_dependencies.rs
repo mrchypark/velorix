@@ -761,9 +761,7 @@ fn page_scalar_from_array(array: &ArrayRef, row: usize) -> Option<Option<PageSca
         return Some(Some(PageScalar::Int(i64::from(array.value(row)))));
     }
     if let Some(array) = array.as_any().downcast_ref::<UInt64Array>() {
-        return i64::try_from(array.value(row))
-            .ok()
-            .map(|value| Some(PageScalar::Int(value)));
+        return Some(Some(PageScalar::UInt(array.value(row))));
     }
     if let Some(array) = array.as_any().downcast_ref::<UInt32Array>() {
         return Some(Some(PageScalar::Int(i64::from(array.value(row)))));
@@ -845,8 +843,8 @@ fn output_scalar_from_integer(value: i64, data_type: Option<&SqlDataType>) -> Op
         | SqlDataType::Int64
         | SqlDataType::UInt8
         | SqlDataType::UInt16
-        | SqlDataType::UInt32
-        | SqlDataType::UInt64 => Some(PageScalar::Int(value)),
+        | SqlDataType::UInt32 => Some(PageScalar::Int(value)),
+        SqlDataType::UInt64 => u64::try_from(value).ok().map(PageScalar::UInt),
         SqlDataType::Timestamp { timezone: None } => Some(PageScalar::Timestamp(value)),
         _ => None,
     }
@@ -990,27 +988,25 @@ fn runtime_scalar_from_array(array: &ArrayRef, row: usize) -> Option<RuntimeScal
         return Some(RuntimeScalarValue::Int64(array.value(row)));
     }
     if let Some(array) = array.as_any().downcast_ref::<Int32Array>() {
-        return Some(RuntimeScalarValue::Int64(i64::from(array.value(row))));
+        return Some(RuntimeScalarValue::Int32(array.value(row)));
     }
     if let Some(array) = array.as_any().downcast_ref::<Int16Array>() {
-        return Some(RuntimeScalarValue::Int64(i64::from(array.value(row))));
+        return Some(RuntimeScalarValue::Int16(array.value(row)));
     }
     if let Some(array) = array.as_any().downcast_ref::<Int8Array>() {
-        return Some(RuntimeScalarValue::Int64(i64::from(array.value(row))));
+        return Some(RuntimeScalarValue::Int8(array.value(row)));
     }
     if let Some(array) = array.as_any().downcast_ref::<UInt64Array>() {
-        return i64::try_from(array.value(row))
-            .ok()
-            .map(RuntimeScalarValue::Int64);
+        return Some(RuntimeScalarValue::UInt64(array.value(row)));
     }
     if let Some(array) = array.as_any().downcast_ref::<UInt32Array>() {
-        return Some(RuntimeScalarValue::Int64(i64::from(array.value(row))));
+        return Some(RuntimeScalarValue::UInt32(array.value(row)));
     }
     if let Some(array) = array.as_any().downcast_ref::<UInt16Array>() {
-        return Some(RuntimeScalarValue::Int64(i64::from(array.value(row))));
+        return Some(RuntimeScalarValue::UInt16(array.value(row)));
     }
     if let Some(array) = array.as_any().downcast_ref::<UInt8Array>() {
-        return Some(RuntimeScalarValue::Int64(i64::from(array.value(row))));
+        return Some(RuntimeScalarValue::UInt8(array.value(row)));
     }
     if let Some(array) = array.as_any().downcast_ref::<Float64Array>() {
         let value = array.value(row);
@@ -1019,10 +1015,10 @@ fn runtime_scalar_from_array(array: &ArrayRef, row: usize) -> Option<RuntimeScal
             .then_some(RuntimeScalarValue::Float64(value));
     }
     if let Some(array) = array.as_any().downcast_ref::<Float32Array>() {
-        let value = f64::from(array.value(row));
+        let value = array.value(row);
         return value
             .is_finite()
-            .then_some(RuntimeScalarValue::Float64(value));
+            .then_some(RuntimeScalarValue::Float32(value));
     }
     if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
         return Some(RuntimeScalarValue::Utf8(array.value(row).to_string()));
@@ -1045,6 +1041,17 @@ fn page_scalar_from_runtime(value: RuntimeScalarValue) -> Option<Option<PageScal
     match value {
         RuntimeScalarValue::Null(_) => Some(None),
         RuntimeScalarValue::Boolean(value) => Some(Some(PageScalar::Bool(value))),
+        RuntimeScalarValue::Int8(value) => Some(Some(PageScalar::Int(i64::from(value)))),
+        RuntimeScalarValue::Int16(value) => Some(Some(PageScalar::Int(i64::from(value)))),
+        RuntimeScalarValue::Int32(value) => Some(Some(PageScalar::Int(i64::from(value)))),
+        RuntimeScalarValue::UInt8(value) => Some(Some(PageScalar::Int(i64::from(value)))),
+        RuntimeScalarValue::UInt16(value) => Some(Some(PageScalar::Int(i64::from(value)))),
+        RuntimeScalarValue::UInt32(value) => Some(Some(PageScalar::Int(i64::from(value)))),
+        RuntimeScalarValue::UInt64(value) => Some(Some(PageScalar::UInt(value))),
+        RuntimeScalarValue::Float32(value) if value.is_finite() => {
+            Some(Some(PageScalar::Float(f64::from(value))))
+        }
+        RuntimeScalarValue::Float32(_) => None,
         RuntimeScalarValue::Int64(value) => Some(Some(PageScalar::Int(value))),
         RuntimeScalarValue::Float64(value) if value.is_finite() => {
             Some(Some(PageScalar::Float(value)))
@@ -1131,6 +1138,7 @@ fn compare_page_scalars(left: &PageScalar, right: &PageScalar) -> Option<std::cm
         (PageScalar::Utf8(left), PageScalar::Utf8(right)) => left.partial_cmp(right),
         (PageScalar::Bool(left), PageScalar::Bool(right)) => left.partial_cmp(right),
         (PageScalar::Int(left), PageScalar::Int(right)) => left.partial_cmp(right),
+        (PageScalar::UInt(left), PageScalar::UInt(right)) => left.partial_cmp(right),
         (PageScalar::Timestamp(left), PageScalar::Timestamp(right)) => left.partial_cmp(right),
         (PageScalar::Float(left), PageScalar::Float(right))
             if left.is_finite() && right.is_finite() =>
@@ -1161,6 +1169,27 @@ mod tests {
         BuiltinScalarFunctionV1, RuntimeScalarTypeV1, SupportedTumblingWindowPlan, TypedExprKindV1,
         TypedExprNodeV1, TypedExprProgramV1,
     };
+
+    #[test]
+    fn uint64_page_values_keep_full_precision() {
+        let values: ArrayRef = Arc::new(arrow::array::UInt64Array::from(vec![u64::MAX]));
+        assert_eq!(
+            page_scalar_from_array(&values, 0),
+            Some(Some(PageScalar::UInt(u64::MAX)))
+        );
+        assert_eq!(
+            runtime_scalar_from_array(&values, 0),
+            Some(RuntimeScalarValue::UInt64(u64::MAX))
+        );
+        assert_eq!(
+            page_scalar_from_runtime(RuntimeScalarValue::UInt64(u64::MAX)),
+            Some(Some(PageScalar::UInt(u64::MAX)))
+        );
+        assert_eq!(
+            output_scalar_from_integer(-1, Some(&SqlDataType::UInt64)),
+            None
+        );
+    }
 
     fn column(name: &str, data_type: SqlDataType, nullable: bool) -> ColumnSchema {
         ColumnSchema {
@@ -1375,7 +1404,7 @@ mod tests {
                 column("grp", SqlDataType::Int64, false),
                 column("amount", SqlDataType::Int64, false),
                 column("double", SqlDataType::Int64, false),
-                column("tag_len", SqlDataType::Int64, false),
+                column("tag_len", SqlDataType::Int32, false),
             ],
             vec!["grp".to_string()],
         );
@@ -1387,7 +1416,7 @@ mod tests {
             },
         };
         let root = TypedExprNodeV1 {
-            result_type: RuntimeScalarTypeV1::Int64,
+            result_type: RuntimeScalarTypeV1::Int32,
             nullable: false,
             kind: TypedExprKindV1::Call {
                 function: BuiltinScalarFunctionV1::Length,
@@ -1483,6 +1512,9 @@ mod tests {
             }],
             output_columns: vec![column("renamed", SqlDataType::Int64, false)],
             predicate: None,
+            global_group: false,
+            group_key_column_ids: Vec::new(),
+            input_column_ids: Vec::new(),
         };
         let scope = dependencies(
             typed_map_plan(&plan).unwrap().unwrap(),

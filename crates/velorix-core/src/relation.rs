@@ -98,6 +98,7 @@ pub enum VelorixRelationSourceV1 {
         producer_view_id: String,
         producer_view_generation: u64,
         output_stream_id: String,
+        output_schema_hash: String,
     },
 }
 
@@ -1624,6 +1625,7 @@ enum IncrementalValueColumn<'a> {
     Int64(&'a Int64Array),
     Float64(&'a Float64Array),
     Decimal128(&'a Decimal128Array, u8, u8),
+    Scalar(IncrementalKeyColumn<'a>),
 }
 
 impl IncrementalKeyColumn<'_> {
@@ -1736,6 +1738,7 @@ impl IncrementalValueColumn<'_> {
             Self::Int64(column) => column.is_null(row),
             Self::Float64(column) => column.is_null(row),
             Self::Decimal128(column, _, _) => column.is_null(row),
+            Self::Scalar(column) => column.is_null(row),
         }
     }
 
@@ -1763,6 +1766,7 @@ impl IncrementalValueColumn<'_> {
                 *precision,
                 *scale
             )?)),
+            Self::Scalar(column) => column.json_value(row),
         }
     }
 }
@@ -1866,12 +1870,7 @@ fn incremental_value_column<'a>(
             decimal128_column(batch, column.name.as_str())
                 .map(|array| IncrementalValueColumn::Decimal128(array, *precision, *scale))
         }
-        _ => Err(IncrementalInputAdapterError::MalformedArrowInput {
-            reason: format!(
-                "prototype adapter value column `{}` must be Utf8, Int64, Float64, or Decimal128",
-                column.name
-            ),
-        }),
+        _ => incremental_key_column(batch, column).map(IncrementalValueColumn::Scalar),
     }
 }
 

@@ -1,0 +1,7018 @@
+//! Incremental typed Arrow DAG execution; admission remains controlled by Core.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use crate::compiled_expression::CompiledTypedExpr;
+use crate::materialized_view_runtime::expression_eval::RuntimeScalarValue;
+use arrow::array::{Array, BooleanArray, Int64Array};
+use arrow::compute::{filter, filter_record_batch};
+use arrow::datatypes::{DataType, SchemaRef};
+use arrow::record_batch::RecordBatch;
+use velorix_core::relation::{
+    validate_record_batch_matches_catalog, VelorixRelationCatalogV1, VelorixRelationSourceV1,
+};
+use velorix_core::standing_program::{
+    EpochIdempotencyKey, InputEventTimeFrontier, RelationFrontier, RelationInputBatch,
+    RelationInputEncodingV1,
+};
+use velorix_core::view_plan::{RuntimeScalarTypeV1, TypedExprProgramV1};
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SourceId {
+    pub relation_id: String,
+    pub relation_version: String,
+    pub schema_fingerprint: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ChangeBatch {
+    pub rows: RecordBatch,
+    pub weights: Int64Array,
+}
+
+impl ChangeBatch {
+    pub(crate) fn new(rows: RecordBatch, weights: Int64Array) -> Result<Self, String> {
+        if rows.num_rows() != weights.len()
+            || weights.null_count() != 0
+            || weights.values().contains(&0)
+        {
+            return Err("invalid change weights".into());
+        }
+        Ok(Self { rows, weights })
+    }
+}
+
+struct StagedRoots {
+    inputs: BTreeMap<SourceId, Vec<ChangeBatch>>,
+    frontiers: Vec<RelationFrontier>,
+    event_frontiers: Vec<InputEventTimeFrontier>,
+}
+
+/// Validate and stage actual source catalogs, rows and progress without mutation.
+/// Published-input bindings are deliberately rejected until their full contract is wired.
+fn stage_real_roots(
+    catalogs: &[VelorixRelationCatalogV1],
+    inputs: &[RelationInputBatch],
+    frontiers: &[RelationFrontier],
+    event_frontiers: &[InputEventTimeFrontier],
+) -> Result<StagedRoots, String> {
+    let mut staged = StagedRoots {
+        inputs: BTreeMap::new(),
+        frontiers: frontiers.to_vec(),
+        event_frontiers: event_frontiers.to_vec(),
+    };
+    for input in inputs {
+        if input.stream_id.trim().is_empty()
+            || input.end_offset_exclusive < input.start_offset_inclusive
+            || (input.batches.is_empty() && input.encoding.is_source())
+        {
+            return Err("invalid source input envelope".into());
+        }
+        let matches: Vec<_> = catalogs
+            .iter()
+            .filter(|catalog| {
+                catalog.relation_schema.relation_id == input.relation_id
+                    && catalog.relation_schema.relation_version == input.relation_version
+                    && catalog.schema_fingerprint.to_string() == input.schema_fingerprint
+            })
+            .collect();
+        let [catalog] = matches.as_slice() else {
+            return Err("source catalog identity mismatch".into());
+        };
+        catalog.validate().map_err(|error| error.to_string())?;
+        match (&catalog.relation_source, &input.encoding) {
+            (
+                VelorixRelationSourceV1::SourceRelation,
+                RelationInputEncodingV1::SourceRelationV1,
+            ) => {}
+            (
+                VelorixRelationSourceV1::PublishedViewOutput { .. },
+                RelationInputEncodingV1::PublishedRelationDeltaV1 { .. },
+            ) => {
+                super::published_input_empty_delta(input, catalog).map_err(|e| e.to_string())?;
+            }
+            _ => return Err("input origin and encoding mismatch".into()),
+        }
+        let weight = catalog
+            .relation_schema
+            .columns
+            .iter()
+            .position(|column| column.column_id == catalog.relation_schema.weight_column_id)
+            .ok_or("missing weight column")?;
+        let visible: Vec<_> = (0..catalog.relation_schema.columns.len())
+            .filter(|index| *index != weight)
+            .collect();
+        let source = SourceId {
+            relation_id: input.relation_id.clone(),
+            relation_version: input.relation_version.clone(),
+            schema_fingerprint: input.schema_fingerprint.clone(),
+        };
+        for batch in &input.batches {
+            validate_record_batch_matches_catalog(catalog, batch)
+                .map_err(|error| error.to_string())?;
+            let weights = batch
+                .column(weight)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or("source weight must be Int64")?
+                .clone();
+            let rows = batch.project(&visible).map_err(|error| error.to_string())?;
+            staged
+                .inputs
+                .entry(source.clone())
+                .or_default()
+                .push(ChangeBatch::new(rows, weights)?);
+        }
+        if let Some(watermark) = &input.event_time_watermark {
+            let event_column = catalog
+                .relation_schema
+                .columns
+                .iter()
+                .find(|column| column.column_id == watermark.event_time_column_id)
+                .ok_or("missing source event-time column")?;
+            if catalog.relation_schema.event_time_column_id.as_deref()
+                != Some(watermark.event_time_column_id.as_str())
+                || watermark.stream_id != input.stream_id
+                || watermark.partition_id != input.partition_id
+                || !matches!(
+                    &event_column.physical_arrow_type,
+                    velorix_core::relation::ArrowPhysicalTypeV1::Int64
+                        | velorix_core::relation::ArrowPhysicalTypeV1::Date32
+                        | velorix_core::relation::ArrowPhysicalTypeV1::TimestampNanosecond { .. }
+                )
+            {
+                return Err("source watermark binding mismatch".into());
+            }
+        }
+        super::advance_input_frontier(&mut staged.frontiers, input)
+            .map_err(|error| error.to_string())?;
+        super::advance_input_event_time_frontier(&mut staged.event_frontiers, input)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(staged)
+}
+
+fn scalar_type(data_type: &DataType) -> Result<RuntimeScalarTypeV1, String> {
+    use arrow::datatypes::TimeUnit;
+    Ok(match data_type {
+        DataType::Boolean => RuntimeScalarTypeV1::Boolean,
+        DataType::Int8 => RuntimeScalarTypeV1::Int8,
+        DataType::Int16 => RuntimeScalarTypeV1::Int16,
+        DataType::Int32 => RuntimeScalarTypeV1::Int32,
+        DataType::Int64 => RuntimeScalarTypeV1::Int64,
+        DataType::UInt8 => RuntimeScalarTypeV1::UInt8,
+        DataType::UInt16 => RuntimeScalarTypeV1::UInt16,
+        DataType::UInt32 => RuntimeScalarTypeV1::UInt32,
+        DataType::UInt64 => RuntimeScalarTypeV1::UInt64,
+        DataType::Float32 => RuntimeScalarTypeV1::Float32,
+        DataType::Float64 => RuntimeScalarTypeV1::Float64,
+        DataType::Utf8 => RuntimeScalarTypeV1::Utf8,
+        DataType::Date32 => RuntimeScalarTypeV1::Date32,
+        DataType::Timestamp(TimeUnit::Nanosecond, None) => RuntimeScalarTypeV1::TimestampNanosecond,
+        DataType::Decimal128(precision, scale) => RuntimeScalarTypeV1::Decimal128 {
+            precision: *precision,
+            scale: *scale,
+        },
+        _ => return Err("unsupported typed Arrow field".into()),
+    })
+}
+
+/// Validate every typed column reference against the resolved input schema,
+/// even when no input rows will be evaluated.
+fn validate_expression_bindings(
+    schema: &arrow::datatypes::Schema,
+    programs: &[&TypedExprProgramV1],
+    bindings: &[(String, usize)],
+) -> Result<(), String> {
+    use velorix_core::view_plan::{BuiltinScalarFunctionV1, TypedExprKindV1};
+    let mut fields = BTreeMap::new();
+    for (id, ordinal) in bindings {
+        if id.is_empty()
+            || *ordinal >= schema.fields().len()
+            || fields.insert(id.as_str(), *ordinal).is_some()
+        {
+            return Err("invalid typed column binding".into());
+        }
+    }
+    let mut used = BTreeSet::new();
+    for program in programs {
+        CompiledTypedExpr::compile(program).map_err(|error| error.to_string())?;
+        let mut pending = vec![&program.root];
+        while let Some(node) = pending.pop() {
+            match &node.kind {
+                TypedExprKindV1::Column { column_id } => {
+                    let ordinal = *fields
+                        .get(column_id.as_str())
+                        .ok_or("unbound typed column")?;
+                    let field = schema.field(ordinal);
+                    if scalar_type(field.data_type())? != node.result_type
+                        || field.is_nullable() != node.nullable
+                    {
+                        return Err("typed column input contract mismatch".into());
+                    }
+                    used.insert(column_id.as_str());
+                }
+                TypedExprKindV1::Literal { .. } => {}
+                TypedExprKindV1::Call { function, args } => {
+                    if matches!(
+                        function,
+                        BuiltinScalarFunctionV1::JsonValid
+                            | BuiltinScalarFunctionV1::JsonExtractString
+                    ) {
+                        return Err("JSON has no bounded typed evaluation contract".into());
+                    }
+                    pending.extend(args)
+                }
+                TypedExprKindV1::UdfCall { .. } => {
+                    return Err("UDF has no bounded typed evaluation contract".into())
+                }
+            }
+        }
+    }
+    if used.len() != fields.len() {
+        return Err("unused typed column binding".into());
+    }
+    Ok(())
+}
+
+fn bound_column<'a>(
+    batch: &'a RecordBatch,
+    bindings: &[(String, usize)],
+    id: &str,
+) -> Option<&'a dyn Array> {
+    let index = bindings.iter().find(|(name, _)| name == id)?.1;
+    batch.columns().get(index).map(|array| array.as_ref())
+}
+
+fn column_string_size(array: &dyn Array, row: usize) -> Option<usize> {
+    if row >= array.len() {
+        return None;
+    }
+    if array.is_null(row) {
+        return Some(0);
+    }
+    if array.data_type() == &DataType::Utf8 {
+        let strings = array.as_any().downcast_ref::<arrow::array::StringArray>()?;
+        usize::try_from(strings.value_length(row)).ok()
+    } else {
+        Some(0)
+    }
+}
+
+fn fixed_scalar_bytes(data_type: RuntimeScalarTypeV1) -> usize {
+    match data_type {
+        RuntimeScalarTypeV1::Boolean | RuntimeScalarTypeV1::Int8 | RuntimeScalarTypeV1::UInt8 => 1,
+        RuntimeScalarTypeV1::Int16 | RuntimeScalarTypeV1::UInt16 => 2,
+        RuntimeScalarTypeV1::Int32
+        | RuntimeScalarTypeV1::UInt32
+        | RuntimeScalarTypeV1::Float32
+        | RuntimeScalarTypeV1::Date32 => 4,
+        RuntimeScalarTypeV1::Int64
+        | RuntimeScalarTypeV1::UInt64
+        | RuntimeScalarTypeV1::Float64
+        | RuntimeScalarTypeV1::TimestampNanosecond => 8,
+        RuntimeScalarTypeV1::Decimal128 { .. } => 16,
+        RuntimeScalarTypeV1::Utf8 => 0,
+    }
+}
+
+fn fixed_project_bytes(schema: &arrow::datatypes::Schema, rows: usize) -> Result<usize, String> {
+    // Count nullable fixed-width slots conservatively; actual NULL values are unchanged.
+    let width = schema
+        .fields()
+        .iter()
+        .try_fold(std::mem::size_of::<i64>(), |sum, field| {
+            sum.checked_add(fixed_scalar_bytes(scalar_type(field.data_type())?))
+                .ok_or_else(|| "DAG work byte overflow".to_owned())
+        })?;
+    rows.checked_mul(width)
+        .ok_or_else(|| "DAG work byte overflow".to_owned())
+}
+
+fn batch_work(
+    batch: &ChangeBatch,
+    columns: Option<&[usize]>,
+    keep: Option<&[bool]>,
+) -> Result<(usize, usize), String> {
+    let rows = keep.map_or(batch.rows.num_rows(), |mask| {
+        mask.iter().filter(|v| **v).count()
+    });
+    let mut bytes = rows
+        .checked_mul(std::mem::size_of::<i64>())
+        .ok_or("DAG work byte overflow")?;
+    let count = columns.map_or(batch.rows.num_columns(), <[usize]>::len);
+    for position in 0..count {
+        let index = columns.map_or(position, |indices| indices[position]);
+        let array = batch.rows.column(index);
+        let width = fixed_scalar_bytes(scalar_type(array.data_type())?);
+        for row in 0..array.len() {
+            if keep.is_some_and(|mask| !mask[row]) {
+                continue;
+            }
+            let amount = if array.is_null(row) {
+                0
+            } else if width == 0 {
+                column_string_size(array.as_ref(), row).ok_or("invalid string array")?
+            } else {
+                width
+            };
+            bytes = bytes.checked_add(amount).ok_or("DAG work byte overflow")?;
+        }
+    }
+    Ok((rows, bytes))
+}
+
+fn reserve_work(
+    rows: usize,
+    bytes: usize,
+    total_rows: &mut usize,
+    remaining_bytes: &mut usize,
+    limits: super::RuntimeResourceLimits,
+) -> Result<(), String> {
+    let next_rows = total_rows
+        .checked_add(rows)
+        .filter(|n| *n <= limits.max_expansion_rows)
+        .ok_or("DAG work row limit")?;
+    let next_bytes = remaining_bytes
+        .checked_sub(bytes)
+        .ok_or("DAG work byte limit")?;
+    *total_rows = next_rows;
+    *remaining_bytes = next_bytes;
+    Ok(())
+}
+
+fn scalar_logical_bytes(value: &RuntimeScalarValue) -> usize {
+    match value {
+        RuntimeScalarValue::Null(_) => 0,
+        RuntimeScalarValue::Boolean(_)
+        | RuntimeScalarValue::Int8(_)
+        | RuntimeScalarValue::UInt8(_) => 1,
+        RuntimeScalarValue::Int16(_) | RuntimeScalarValue::UInt16(_) => 2,
+        RuntimeScalarValue::Int32(_)
+        | RuntimeScalarValue::UInt32(_)
+        | RuntimeScalarValue::Float32(_)
+        | RuntimeScalarValue::Date32(_) => 4,
+        RuntimeScalarValue::Int64(_)
+        | RuntimeScalarValue::UInt64(_)
+        | RuntimeScalarValue::Float64(_)
+        | RuntimeScalarValue::TimestampNanosecond(_) => 8,
+        RuntimeScalarValue::Decimal128 { .. } => 16,
+        RuntimeScalarValue::Utf8(value) => value.len(),
+    }
+}
+
+fn arrow_scalar(array: &dyn Array, row: usize) -> Result<RuntimeScalarValue, String> {
+    use arrow::array::*;
+    if row >= array.len() {
+        return Err("scalar row outside batch".into());
+    }
+    let data_type = scalar_type(array.data_type())?;
+    if array.is_null(row) {
+        return Ok(RuntimeScalarValue::Null(data_type));
+    }
+    macro_rules! primitive {
+        ($array_type:ty, $variant:ident) => {
+            RuntimeScalarValue::$variant(
+                array
+                    .as_any()
+                    .downcast_ref::<$array_type>()
+                    .ok_or("invalid Arrow array")?
+                    .value(row),
+            )
+        };
+    }
+    Ok(match data_type {
+        RuntimeScalarTypeV1::Boolean => primitive!(BooleanArray, Boolean),
+        RuntimeScalarTypeV1::Int8 => primitive!(Int8Array, Int8),
+        RuntimeScalarTypeV1::Int16 => primitive!(Int16Array, Int16),
+        RuntimeScalarTypeV1::Int32 => primitive!(Int32Array, Int32),
+        RuntimeScalarTypeV1::Int64 => primitive!(Int64Array, Int64),
+        RuntimeScalarTypeV1::UInt8 => primitive!(UInt8Array, UInt8),
+        RuntimeScalarTypeV1::UInt16 => primitive!(UInt16Array, UInt16),
+        RuntimeScalarTypeV1::UInt32 => primitive!(UInt32Array, UInt32),
+        RuntimeScalarTypeV1::UInt64 => primitive!(UInt64Array, UInt64),
+        RuntimeScalarTypeV1::Float32 => primitive!(Float32Array, Float32),
+        RuntimeScalarTypeV1::Float64 => primitive!(Float64Array, Float64),
+        RuntimeScalarTypeV1::Utf8 => RuntimeScalarValue::Utf8(
+            array
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or("invalid Arrow array")?
+                .value(row)
+                .to_owned(),
+        ),
+        RuntimeScalarTypeV1::Date32 => primitive!(Date32Array, Date32),
+        RuntimeScalarTypeV1::TimestampNanosecond => {
+            primitive!(TimestampNanosecondArray, TimestampNanosecond)
+        }
+        RuntimeScalarTypeV1::Decimal128 { scale, .. } => RuntimeScalarValue::Decimal128 {
+            unscaled: array
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .ok_or("invalid Arrow array")?
+                .value(row),
+            scale,
+        },
+    })
+}
+
+fn filter_changes(batch: &ChangeBatch, mask: &BooleanArray) -> Result<ChangeBatch, String> {
+    let rows = filter_record_batch(&batch.rows, mask).map_err(|error| error.to_string())?;
+    let filtered = filter(&batch.weights, mask).map_err(|error| error.to_string())?;
+    let weights = filtered
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("invalid filtered weights")?
+        .clone();
+    ChangeBatch::new(rows, weights)
+}
+
+fn values_batch(
+    node: &Node,
+    rows: &[Vec<TypedExprProgramV1>],
+    total_rows: &mut usize,
+    remaining_bytes: &mut usize,
+    limits: super::RuntimeResourceLimits,
+) -> Result<ChangeBatch, String> {
+    let cells = rows
+        .len()
+        .checked_mul(node.schema.fields().len())
+        .ok_or("values cell overflow")?;
+    let bytes = fixed_project_bytes(&node.schema, rows.len())?
+        .checked_add(
+            cells
+                .checked_mul(std::mem::size_of::<RuntimeScalarValue>())
+                .ok_or("values size overflow")?,
+        )
+        .ok_or("values size overflow")?;
+    reserve_work(rows.len(), bytes, total_rows, remaining_bytes, limits)?;
+    let mut columns = vec![Vec::with_capacity(rows.len()); node.schema.fields().len()];
+    for row in rows {
+        if row.len() != columns.len() {
+            return Err("values row width mismatch".into());
+        }
+        for (index, program) in row.iter().enumerate() {
+            let expression = CompiledTypedExpr::compile(program).map_err(|e| e.to_string())?;
+            let value = expression
+                .evaluate_with_string_budget(&|_| None, &|_| None, remaining_bytes)
+                .map_err(|e| e.to_string())?;
+            columns[index].push(value);
+        }
+    }
+    let string_bytes = columns
+        .iter()
+        .flatten()
+        .try_fold(0usize, |n, value| match value {
+            RuntimeScalarValue::Utf8(text) => n
+                .checked_add(text.len())
+                .ok_or("values string size overflow"),
+            _ => Ok(n),
+        })?;
+    *remaining_bytes = remaining_bytes
+        .checked_sub(string_bytes)
+        .ok_or("values string byte limit")?;
+    let arrays = columns
+        .iter()
+        .zip(node.schema.fields())
+        .map(|(values, field)| scalar_array(values, field))
+        .collect::<Result<Vec<_>, _>>()?;
+    let batch = RecordBatch::try_new(node.schema.clone(), arrays).map_err(|e| e.to_string())?;
+    ChangeBatch::new(batch, Int64Array::from(vec![1; rows.len()]))
+}
+
+fn scalar_array(
+    values: &[RuntimeScalarValue],
+    field: &arrow::datatypes::Field,
+) -> Result<arrow::array::ArrayRef, String> {
+    use arrow::array::*;
+    let data_type = scalar_type(field.data_type())?;
+    macro_rules! collect_values {
+        ($variant:ident, $array_type:ty) => {{
+            let items = values
+                .iter()
+                .map(|value| match value {
+                    RuntimeScalarValue::$variant(value) => Ok(Some(*value)),
+                    RuntimeScalarValue::Null(actual)
+                        if *actual == data_type && field.is_nullable() =>
+                    {
+                        Ok(None)
+                    }
+                    _ => Err("typed projection scalar mismatch".to_owned()),
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Arc::new(<$array_type>::from(items)) as ArrayRef
+        }};
+    }
+    Ok(match data_type {
+        RuntimeScalarTypeV1::Boolean => collect_values!(Boolean, BooleanArray),
+        RuntimeScalarTypeV1::Int8 => collect_values!(Int8, Int8Array),
+        RuntimeScalarTypeV1::Int16 => collect_values!(Int16, Int16Array),
+        RuntimeScalarTypeV1::Int32 => collect_values!(Int32, Int32Array),
+        RuntimeScalarTypeV1::Int64 => collect_values!(Int64, Int64Array),
+        RuntimeScalarTypeV1::UInt8 => collect_values!(UInt8, UInt8Array),
+        RuntimeScalarTypeV1::UInt16 => collect_values!(UInt16, UInt16Array),
+        RuntimeScalarTypeV1::UInt32 => collect_values!(UInt32, UInt32Array),
+        RuntimeScalarTypeV1::UInt64 => collect_values!(UInt64, UInt64Array),
+        RuntimeScalarTypeV1::Float32 => collect_values!(Float32, Float32Array),
+        RuntimeScalarTypeV1::Float64 => collect_values!(Float64, Float64Array),
+        RuntimeScalarTypeV1::Date32 => collect_values!(Date32, Date32Array),
+        RuntimeScalarTypeV1::TimestampNanosecond => {
+            collect_values!(TimestampNanosecond, TimestampNanosecondArray)
+        }
+        RuntimeScalarTypeV1::Utf8 => {
+            let items = values
+                .iter()
+                .map(|value| match value {
+                    RuntimeScalarValue::Utf8(value) => Ok(Some(value.as_str())),
+                    RuntimeScalarValue::Null(actual)
+                        if *actual == data_type && field.is_nullable() =>
+                    {
+                        Ok(None)
+                    }
+                    _ => Err("typed projection scalar mismatch".to_owned()),
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Arc::new(StringArray::from(items)) as ArrayRef
+        }
+        RuntimeScalarTypeV1::Decimal128 { precision, scale } => {
+            let items = values
+                .iter()
+                .map(|value| match value {
+                    RuntimeScalarValue::Decimal128 {
+                        unscaled,
+                        scale: actual,
+                    } if *actual == scale => Ok(Some(*unscaled)),
+                    RuntimeScalarValue::Null(actual)
+                        if *actual == data_type && field.is_nullable() =>
+                    {
+                        Ok(None)
+                    }
+                    _ => Err("typed projection scalar mismatch".to_owned()),
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Arc::new(
+                Decimal128Array::from(items)
+                    .with_precision_and_scale(precision, scale)
+                    .map_err(|error| error.to_string())?,
+            ) as ArrayRef
+        }
+    })
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum NodeOp {
+    Scan(SourceId),
+    Values {
+        rows: Vec<Vec<TypedExprProgramV1>>,
+    },
+    Project {
+        input: String,
+        columns: Vec<usize>,
+    },
+    TypedFilter {
+        input: String,
+        program: TypedExprProgramV1,
+        bindings: Vec<(String, usize)>,
+    },
+    TypedProject {
+        input: String,
+        programs: Vec<TypedExprProgramV1>,
+        bindings: Vec<(String, usize)>,
+    },
+    UnionAll {
+        left: String,
+        right: String,
+    },
+    GlobalCount {
+        input: String,
+        count_column: Option<usize>,
+    },
+    GroupAggregate {
+        input: String,
+        group_ordinals: Vec<usize>,
+        group_programs: Vec<TypedExprProgramV1>,
+        aggregates: Vec<velorix_core::view_plan::generic_dag::GenericDagAggregateV1>,
+        outputs: Vec<velorix_core::view_plan::generic_dag::GenericDagAggregateOutputV1>,
+        bindings: Vec<(String, usize)>,
+    },
+}
+
+impl NodeOp {
+    fn inputs(&self) -> Vec<&str> {
+        match self {
+            Self::Scan(_) | Self::Values { .. } => Vec::new(),
+            Self::Project { input, .. }
+            | Self::TypedFilter { input, .. }
+            | Self::TypedProject { input, .. }
+            | Self::GroupAggregate { input, .. }
+            | Self::GlobalCount { input, .. } => vec![input],
+            Self::UnionAll { left, right } => vec![left, right],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Node {
+    pub id: String,
+    pub schema: SchemaRef,
+    pub op: NodeOp,
+}
+
+/// A stateless schedule for one change set. `max_nodes` must come from the
+/// enclosing runtime's established resource policy, not SQL text or this module.
+pub(crate) struct ArrowSchedule {
+    nodes: BTreeMap<String, Node>,
+    order: Vec<String>,
+    sources: BTreeMap<SourceId, SchemaRef>,
+    output: String,
+}
+
+impl ArrowSchedule {
+    /// Verify the complete Core logical identity against the runtime's actual bindings.
+    pub(crate) fn from_attested_logical_plan(
+        logical: &velorix_core::view_plan::VelorixLogicalViewPlanV1,
+        catalogs: &[VelorixRelationCatalogV1],
+        output_schema: &velorix_core::view_contract::RelationSchema,
+        max_nodes: usize,
+    ) -> Result<Self, String> {
+        use velorix_core::view_plan::{
+            generic_dag::validate_native_dag_runtime_binding, VelorixLogicalViewExecutionV1,
+        };
+        validate_native_dag_runtime_binding(logical, catalogs, output_schema)
+            .map_err(|error| error.to_string())?;
+        let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &logical.execution else {
+            return Err("expected native DAG execution".into());
+        };
+        Self::from_core_plan(plan, &logical.view_sql, catalogs, output_schema, max_nodes)
+    }
+
+    /// Construct only after the Core planner has revalidated the original SQL and roots.
+    /// This private constructor does not attest a checkpoint codec or enable dispatch.
+    pub(crate) fn from_core_plan(
+        plan: &velorix_core::view_plan::generic_dag::GenericDagPlanV1,
+        original_sql: &str,
+        catalogs: &[VelorixRelationCatalogV1],
+        output_schema: &velorix_core::view_contract::RelationSchema,
+        max_nodes: usize,
+    ) -> Result<Self, String> {
+        use arrow::datatypes::{Field, Schema};
+        use velorix_core::view_plan::generic_dag::{
+            validate_generic_dag_binding, GenericDagAggregateOutputV1, GenericDagAggregateV1,
+            GenericDagExprV1, GenericDagNodeKindV1,
+        };
+        validate_generic_dag_binding(plan, original_sql, catalogs, output_schema)
+            .map_err(|error| error.to_string())?;
+        let bindings =
+            |input: &str, exprs: &[&GenericDagExprV1]| -> Result<Vec<(String, usize)>, String> {
+                let mut result = BTreeMap::<String, usize>::new();
+                for expr in exprs {
+                    for binding in &expr.bindings {
+                        if binding.field.node_id != input {
+                            return Err("expression input binding mismatch".into());
+                        }
+                        let ordinal = usize::try_from(binding.field.ordinal)
+                            .map_err(|error| error.to_string())?;
+                        if result
+                            .insert(binding.column_id.clone(), ordinal)
+                            .is_some_and(|old| old != ordinal)
+                        {
+                            return Err("conflicting expression field binding".into());
+                        }
+                    }
+                }
+                Ok(result.into_iter().collect())
+            };
+        let mut nodes = Vec::with_capacity(plan.nodes.len());
+        for node in &plan.nodes {
+            let fields = node
+                .fields
+                .iter()
+                .map(|field| {
+                    super::output::arrow_data_type(&field.data_type)
+                        .map(|data_type| Field::new(&field.name, data_type, field.nullable))
+                        .map_err(|error| error.to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let schema = Arc::new(Schema::new(fields));
+            let op = match &node.kind {
+                GenericDagNodeKindV1::Values { rows } => {
+                    if rows.len() > max_nodes
+                        || rows
+                            .iter()
+                            .try_fold(0usize, |n, row| n.checked_add(row.len()))
+                            .is_none()
+                    {
+                        return Err("values row or cell limit".into());
+                    }
+                    NodeOp::Values { rows: rows.clone() }
+                }
+                GenericDagNodeKindV1::Scan {
+                    relation,
+                    source_column_ids,
+                } => {
+                    let roots: Vec<_> = catalogs
+                        .iter()
+                        .filter(|catalog| {
+                            catalog.relation_schema.relation_id == relation.relation_id
+                                && catalog.relation_schema.relation_version
+                                    == relation.relation_version
+                                && catalog.schema_fingerprint.to_string()
+                                    == relation.schema_fingerprint
+                        })
+                        .collect();
+                    let [catalog] = roots.as_slice() else {
+                        return Err("scan root catalog mismatch".into());
+                    };
+                    let input = velorix_core::view_contract::catalog_input_relation_schema(catalog)
+                        .map_err(|error| error.to_string())?;
+                    let visible: Vec<_> = catalog
+                        .relation_schema
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, column)| {
+                            column.column_id != catalog.relation_schema.weight_column_id
+                        })
+                        .collect();
+                    if visible.len() != source_column_ids.len()
+                        || visible.len() != input.columns.len()
+                        || visible
+                            .iter()
+                            .zip(source_column_ids)
+                            .any(|((_, column), id)| &column.column_id != id)
+                        || input
+                            .columns
+                            .iter()
+                            .zip(&node.fields)
+                            .any(|(column, field)| {
+                                column.name != field.name
+                                    || column.data_type != field.data_type
+                                    || column.nullable != field.nullable
+                            })
+                    {
+                        return Err("scan source-column binding mismatch".into());
+                    }
+                    let physical = velorix_core::relation::datafusion_schema_from_catalog(catalog)
+                        .map_err(|error| error.to_string())?;
+                    let indices: Vec<_> = visible.iter().map(|(index, _)| *index).collect();
+                    let visible_schema = physical
+                        .project(&indices)
+                        .map_err(|error| error.to_string())?;
+                    if visible_schema
+                        .fields()
+                        .iter()
+                        .zip(schema.fields())
+                        .any(|(a, b)| {
+                            a.data_type() != b.data_type() || a.is_nullable() != b.is_nullable()
+                        })
+                    {
+                        return Err("scan physical Arrow layout mismatch".into());
+                    }
+                    NodeOp::Scan(SourceId {
+                        relation_id: relation.relation_id.clone(),
+                        relation_version: relation.relation_version.clone(),
+                        schema_fingerprint: relation.schema_fingerprint.clone(),
+                    })
+                }
+                GenericDagNodeKindV1::Filter { input, predicate } => NodeOp::TypedFilter {
+                    input: input.clone(),
+                    program: predicate.program.clone(),
+                    bindings: bindings(input, &[predicate])?,
+                },
+                GenericDagNodeKindV1::Project { input, expressions } => NodeOp::TypedProject {
+                    input: input.clone(),
+                    programs: expressions
+                        .iter()
+                        .map(|expr| expr.program.clone())
+                        .collect(),
+                    bindings: bindings(input, &expressions.iter().collect::<Vec<_>>())?,
+                },
+                GenericDagNodeKindV1::UnionAll { inputs } => {
+                    let [left, right] = inputs.as_slice() else {
+                        return Err("UNION ALL must have two inputs".into());
+                    };
+                    NodeOp::UnionAll {
+                        left: left.clone(),
+                        right: right.clone(),
+                    }
+                }
+                GenericDagNodeKindV1::Aggregate {
+                    input,
+                    group_keys,
+                    aggregates,
+                    output,
+                } if group_keys.is_empty()
+                    && matches!(
+                        aggregates.as_slice(),
+                        [GenericDagAggregateV1::Count { input: None }]
+                    )
+                    && matches!(
+                        output.as_slice(),
+                        [GenericDagAggregateOutputV1::Aggregate { index: 0 }]
+                    ) =>
+                {
+                    NodeOp::GlobalCount {
+                        input: input.clone(),
+                        count_column: None,
+                    }
+                }
+                GenericDagNodeKindV1::Aggregate {
+                    input,
+                    group_keys,
+                    aggregates,
+                    output,
+                } => {
+                    let mut exprs = group_keys.iter().collect::<Vec<_>>();
+                    for aggregate in aggregates {
+                        match aggregate {
+                            GenericDagAggregateV1::Count { input: None } => {}
+                            GenericDagAggregateV1::Count { input: Some(expr) } => exprs.push(expr),
+                            GenericDagAggregateV1::Median { input: expr } => {
+                                if !matches!(
+                                    expr.program.root.result_type,
+                                    RuntimeScalarTypeV1::Float32 | RuntimeScalarTypeV1::Float64
+                                ) {
+                                    return Err("MEDIAN requires Float32 or Float64 input".into());
+                                }
+                                exprs.push(expr);
+                            }
+                            GenericDagAggregateV1::PercentileCont {
+                                input: expr,
+                                percentile_bits,
+                                ..
+                            } => {
+                                let p = f64::from_bits(*percentile_bits);
+                                if !super::exact_percentile::numeric_type(
+                                    expr.program.root.result_type,
+                                ) || !p.is_finite()
+                                    || !(0.0..=1.0).contains(&p)
+                                {
+                                    return Err(
+                                        "invalid continuous percentile type or parameter".into()
+                                    );
+                                }
+                                exprs.push(expr);
+                            }
+                            GenericDagAggregateV1::Sum { input: expr }
+                            | GenericDagAggregateV1::Min { input: expr }
+                            | GenericDagAggregateV1::Max { input: expr }
+                            | GenericDagAggregateV1::Avg { input: expr } => {
+                                if expr.program.root.result_type != RuntimeScalarTypeV1::Int64 {
+                                    return Err(
+                                        "non-Int64 aggregate not implemented by runtime".into()
+                                    );
+                                }
+                                exprs.push(expr);
+                            }
+                        }
+                    }
+                    let mut group_ordinals = Vec::new();
+                    for key in group_keys {
+                        if matches!(
+                            key.program.root.result_type,
+                            RuntimeScalarTypeV1::Float32 | RuntimeScalarTypeV1::Float64
+                        ) {
+                            return Err("floating group keys not implemented by runtime".into());
+                        }
+                        let [binding] = key.bindings.as_slice() else {
+                            return Err("invalid group key binding".into());
+                        };
+                        if binding.field.node_id != *input {
+                            return Err("invalid group input".into());
+                        }
+                        group_ordinals.push(
+                            usize::try_from(binding.field.ordinal).map_err(|e| e.to_string())?,
+                        );
+                    }
+                    NodeOp::GroupAggregate {
+                        input: input.clone(),
+                        group_ordinals,
+                        group_programs: group_keys.iter().map(|key| key.program.clone()).collect(),
+                        aggregates: aggregates.clone(),
+                        outputs: output.clone(),
+                        bindings: bindings(input, &exprs)?,
+                    }
+                }
+                GenericDagNodeKindV1::Output { input } => NodeOp::Project {
+                    input: input.clone(),
+                    columns: (0..node.fields.len()).collect(),
+                },
+            };
+            nodes.push(Node {
+                id: node.node_id.clone(),
+                schema,
+                op,
+            });
+        }
+        Self::new(nodes, plan.output_node_id.clone(), max_nodes)
+    }
+
+    pub(crate) fn new(nodes: Vec<Node>, output: String, max_nodes: usize) -> Result<Self, String> {
+        if nodes.is_empty() || nodes.len() > max_nodes || output.is_empty() {
+            return Err("invalid graph size or output".into());
+        }
+        let mut by_id = BTreeMap::new();
+        let mut sources = BTreeMap::<SourceId, SchemaRef>::new();
+        for node in nodes {
+            if node.id.is_empty() {
+                return Err("empty node id".into());
+            }
+            if let NodeOp::Scan(source) = &node.op {
+                if source.relation_id.is_empty()
+                    || source.relation_version.is_empty()
+                    || source.schema_fingerprint.is_empty()
+                {
+                    return Err("invalid source identity".into());
+                }
+                if let Some(schema) = sources.get(source) {
+                    if schema.as_ref() != node.schema.as_ref() {
+                        return Err("conflicting scan schemas".into());
+                    }
+                } else {
+                    sources.insert(source.clone(), Arc::clone(&node.schema));
+                }
+            }
+            if by_id.insert(node.id.clone(), node).is_some() {
+                return Err("duplicate node id".into());
+            }
+        }
+        if !by_id.contains_key(&output) {
+            return Err("missing output".into());
+        }
+        let mut reachable = BTreeSet::new();
+        let mut pending = vec![output.clone()];
+        while let Some(id) = pending.pop() {
+            if !reachable.insert(id.clone()) {
+                continue;
+            }
+            let node = by_id.get(&id).ok_or("missing input node")?;
+            pending.extend(node.op.inputs().into_iter().map(str::to_owned));
+        }
+        if reachable.len() != by_id.len() {
+            return Err("unreachable node".into());
+        }
+        let mut remaining: BTreeSet<String> = by_id.keys().cloned().collect();
+        let mut finished = BTreeSet::<String>::new();
+        let mut order = Vec::with_capacity(by_id.len());
+        while !remaining.is_empty() {
+            let ready = remaining
+                .iter()
+                .find(|id| {
+                    by_id[*id]
+                        .op
+                        .inputs()
+                        .iter()
+                        .all(|input| finished.contains(*input))
+                })
+                .cloned()
+                .ok_or("cyclic graph")?;
+            let node = &by_id[&ready];
+            match &node.op {
+                NodeOp::Scan(_) => {}
+                NodeOp::Values { rows } => {
+                    for row in rows {
+                        if row.len() != node.schema.fields().len() {
+                            return Err("values row width mismatch".into());
+                        }
+                        validate_expression_bindings(
+                            &arrow::datatypes::Schema::empty(),
+                            &row.iter().collect::<Vec<_>>(),
+                            &[],
+                        )?;
+                        for (program, field) in row.iter().zip(node.schema.fields()) {
+                            if scalar_type(field.data_type())? != program.root.result_type
+                                || (!field.is_nullable() && program.root.nullable)
+                            {
+                                return Err("values output binding mismatch".into());
+                            }
+                        }
+                    }
+                }
+                NodeOp::Project { input, columns } => {
+                    let schema = &by_id[input].schema;
+                    if columns.iter().any(|index| *index >= schema.fields().len()) {
+                        return Err("projection column outside input schema".into());
+                    }
+                    let projected = schema.project(columns).map_err(|error| error.to_string())?;
+                    if &projected != node.schema.as_ref() {
+                        return Err("projection schema mismatch".into());
+                    }
+                }
+                NodeOp::TypedFilter {
+                    input,
+                    program,
+                    bindings,
+                } => {
+                    let schema = &by_id[input].schema;
+                    if schema.as_ref() != node.schema.as_ref()
+                        || program.root.result_type != RuntimeScalarTypeV1::Boolean
+                    {
+                        return Err("typed filter schema mismatch".into());
+                    }
+                    validate_expression_bindings(schema, &[program], bindings)?;
+                }
+                NodeOp::TypedProject {
+                    input,
+                    programs,
+                    bindings,
+                } => {
+                    let schema = &by_id[input].schema;
+                    if programs.is_empty() || programs.len() != node.schema.fields().len() {
+                        return Err("typed projection width mismatch".into());
+                    }
+                    validate_expression_bindings(
+                        schema,
+                        &programs.iter().collect::<Vec<_>>(),
+                        bindings,
+                    )?;
+                    for (program, field) in programs.iter().zip(node.schema.fields()) {
+                        if scalar_type(field.data_type())? != program.root.result_type
+                            || (!field.is_nullable() && program.root.nullable)
+                        {
+                            return Err("typed projection output binding mismatch".into());
+                        }
+                    }
+                }
+                NodeOp::UnionAll { left, right } => {
+                    let left_schema = &by_id[left].schema;
+                    let right_schema = &by_id[right].schema;
+                    if left_schema.fields().len() != right_schema.fields().len()
+                        || left_schema.fields().len() != node.schema.fields().len()
+                        || left_schema
+                            .fields()
+                            .iter()
+                            .zip(right_schema.fields())
+                            .zip(node.schema.fields())
+                            .any(|((left, right), output)| {
+                                left.data_type() != right.data_type()
+                                    || output.data_type() != left.data_type()
+                                    || output.name() != left.name()
+                                    || output.is_nullable()
+                                        != (left.is_nullable() || right.is_nullable())
+                            })
+                    {
+                        return Err("union schema mismatch".into());
+                    }
+                }
+                NodeOp::GlobalCount {
+                    input,
+                    count_column,
+                } => {
+                    if count_column.is_some_and(|index| index >= by_id[input].schema.fields().len())
+                        || node.schema.fields().len() != 1
+                        || node.schema.field(0).data_type() != &DataType::Int64
+                        || node.schema.field(0).is_nullable()
+                    {
+                        return Err("global count schema mismatch".into());
+                    }
+                }
+                NodeOp::GroupAggregate {
+                    input,
+                    group_ordinals,
+                    group_programs,
+                    aggregates,
+                    outputs,
+                    bindings,
+                } => {
+                    if group_ordinals
+                        .iter()
+                        .any(|n| *n >= by_id[input].schema.fields().len())
+                        || outputs.len() != node.schema.fields().len()
+                    {
+                        return Err("invalid group output".into());
+                    }
+                    let mut programs = group_programs.iter().collect::<Vec<_>>();
+                    for aggregate in aggregates {
+                        use velorix_core::view_plan::generic_dag::GenericDagAggregateV1 as A;
+                        match aggregate {
+                            A::Count { input: None } => {}
+                            A::Count { input: Some(expr) }
+                            | A::Sum { input: expr }
+                            | A::Min { input: expr }
+                            | A::Max { input: expr }
+                            | A::Avg { input: expr }
+                            | A::Median { input: expr }
+                            | A::PercentileCont { input: expr, .. } => programs.push(&expr.program),
+                        }
+                    }
+                    validate_expression_bindings(&by_id[input].schema, &programs, bindings)?;
+                }
+            }
+            remaining.remove(&ready);
+            finished.insert(ready.clone());
+            order.push(ready);
+        }
+        Ok(Self {
+            nodes: by_id,
+            order,
+            sources,
+            output,
+        })
+    }
+
+    /// Pure staging only: no mutation or externally visible output on error.
+    #[cfg(test)]
+    pub(crate) fn stage(
+        &self,
+        inputs: &BTreeMap<SourceId, Vec<ChangeBatch>>,
+    ) -> Result<Vec<ChangeBatch>, String> {
+        if self.nodes.values().any(|node| {
+            matches!(
+                &node.op,
+                NodeOp::GlobalCount { .. } | NodeOp::GroupAggregate { .. }
+            )
+        }) {
+            return Err("stateful node requires candidate count state".into());
+        }
+        self.stage_counts(inputs, &BTreeMap::new())
+            .map(|(output, _)| output)
+    }
+
+    /// Pure candidate state; the caller must supply the real epoch transaction.
+    #[cfg(test)]
+    pub(crate) fn stage_counts(
+        &self,
+        inputs: &BTreeMap<SourceId, Vec<ChangeBatch>>,
+        previous_counts: &BTreeMap<String, i64>,
+    ) -> Result<(Vec<ChangeBatch>, BTreeMap<String, i64>), String> {
+        self.stage_counts_with_limits(
+            inputs,
+            previous_counts,
+            super::RuntimeResourceLimits::default(),
+        )
+    }
+
+    #[cfg(test)]
+    fn stage_counts_with_limits(
+        &self,
+        inputs: &BTreeMap<SourceId, Vec<ChangeBatch>>,
+        previous_counts: &BTreeMap<String, i64>,
+        limits: super::RuntimeResourceLimits,
+    ) -> Result<(Vec<ChangeBatch>, BTreeMap<String, i64>), String> {
+        self.stage_counts_with_groups(inputs, previous_counts, &mut BTreeMap::new(), limits)
+    }
+
+    fn stage_counts_with_groups(
+        &self,
+        inputs: &BTreeMap<SourceId, Vec<ChangeBatch>>,
+        previous_counts: &BTreeMap<String, i64>,
+        group_states: &mut BTreeMap<String, GroupState>,
+        limits: super::RuntimeResourceLimits,
+    ) -> Result<(Vec<ChangeBatch>, BTreeMap<String, i64>), String> {
+        self.stage_counts_with_values(inputs, previous_counts, group_states, limits, false)
+    }
+
+    fn stage_counts_with_values(
+        &self,
+        inputs: &BTreeMap<SourceId, Vec<ChangeBatch>>,
+        previous_counts: &BTreeMap<String, i64>,
+        group_states: &mut BTreeMap<String, GroupState>,
+        limits: super::RuntimeResourceLimits,
+        emit_values: bool,
+    ) -> Result<(Vec<ChangeBatch>, BTreeMap<String, i64>), String> {
+        if previous_counts.iter().any(|(id, count)| {
+            *count < 0
+                || !matches!(
+                    self.nodes.get(id).map(|node| &node.op),
+                    Some(NodeOp::GlobalCount { .. })
+                )
+        }) {
+            return Err("invalid count state".into());
+        }
+        let mut next_counts = previous_counts.clone();
+        if inputs
+            .keys()
+            .any(|source| !self.sources.contains_key(source))
+        {
+            return Err("unknown source".into());
+        }
+        let mut staged = BTreeMap::<String, Vec<ChangeBatch>>::new();
+        let mut remaining_bytes = limits.max_expansion_bytes;
+        let mut total_rows = 0usize;
+        for id in &self.order {
+            let node = &self.nodes[id];
+            let output = match &node.op {
+                NodeOp::Values { rows } => {
+                    if emit_values && !rows.is_empty() {
+                        vec![values_batch(
+                            node,
+                            rows,
+                            &mut total_rows,
+                            &mut remaining_bytes,
+                            limits,
+                        )?]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                NodeOp::Scan(source) => inputs
+                    .get(source)
+                    .into_iter()
+                    .flatten()
+                    .map(|batch| {
+                        transform_batch(
+                            node,
+                            batch,
+                            &mut GroupBudget {
+                                total_rows: &mut total_rows,
+                                remaining_bytes: &mut remaining_bytes,
+                                limits,
+                                snapshot: false,
+                            },
+                        )
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+                NodeOp::Project { input, .. }
+                | NodeOp::TypedFilter { input, .. }
+                | NodeOp::TypedProject { input, .. } => staged[input]
+                    .iter()
+                    .map(|batch| {
+                        transform_batch(
+                            node,
+                            batch,
+                            &mut GroupBudget {
+                                total_rows: &mut total_rows,
+                                remaining_bytes: &mut remaining_bytes,
+                                limits,
+                                snapshot: false,
+                            },
+                        )
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+                NodeOp::UnionAll { left, right } => staged[left]
+                    .iter()
+                    .chain(&staged[right])
+                    .map(|batch| {
+                        transform_batch(
+                            node,
+                            batch,
+                            &mut GroupBudget {
+                                total_rows: &mut total_rows,
+                                remaining_bytes: &mut remaining_bytes,
+                                limits,
+                                snapshot: false,
+                            },
+                        )
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+                NodeOp::GroupAggregate {
+                    input,
+                    group_ordinals,
+                    aggregates,
+                    outputs,
+                    bindings,
+                    ..
+                } => stage_group_aggregate(
+                    id,
+                    &GroupPlan {
+                        input_schema: &self.nodes[input].schema,
+                        output_schema: &node.schema,
+                        group_ordinals,
+                        aggregates,
+                        outputs,
+                        bindings,
+                    },
+                    &staged[input],
+                    group_states,
+                    &mut GroupBudget {
+                        total_rows: &mut total_rows,
+                        remaining_bytes: &mut remaining_bytes,
+                        limits,
+                        snapshot: false,
+                    },
+                )?,
+                NodeOp::GlobalCount {
+                    input,
+                    count_column,
+                } => {
+                    let old = previous_counts.get(id).copied();
+                    let mut next = i128::from(old.unwrap_or(0));
+                    for batch in &staged[input] {
+                        for row in 0..batch.rows.num_rows() {
+                            if count_column
+                                .is_none_or(|column| !batch.rows.column(column).is_null(row))
+                            {
+                                next = next
+                                    .checked_add(i128::from(batch.weights.value(row)))
+                                    .ok_or("count overflow")?;
+                            }
+                        }
+                    }
+                    if next < 0 {
+                        return Err("negative count state".into());
+                    }
+                    let next = i64::try_from(next).map_err(|_| "count overflow")?;
+                    next_counts.insert(id.clone(), next);
+                    let mut values = Vec::new();
+                    let mut weights = Vec::new();
+                    if let Some(old) = old {
+                        if old != next {
+                            values.push(old);
+                            weights.push(-1);
+                        }
+                    }
+                    if old != Some(next) {
+                        values.push(next);
+                        weights.push(1);
+                    }
+                    if values.is_empty() {
+                        Vec::new()
+                    } else {
+                        let bytes = values
+                            .len()
+                            .checked_mul(2 * std::mem::size_of::<i64>())
+                            .ok_or("DAG work byte overflow")?;
+                        reserve_work(
+                            values.len(),
+                            bytes,
+                            &mut total_rows,
+                            &mut remaining_bytes,
+                            limits,
+                        )?;
+                        let batch = RecordBatch::try_new(
+                            node.schema.clone(),
+                            vec![Arc::new(Int64Array::from(values))],
+                        )
+                        .map_err(|error| error.to_string())?;
+                        vec![ChangeBatch::new(batch, Int64Array::from(weights))?]
+                    }
+                }
+            };
+            staged.insert(id.clone(), output);
+        }
+        let output = staged
+            .remove(&self.output)
+            .ok_or_else(|| "missing staged output".to_owned())?;
+        Ok((output, next_counts))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{ArrayRef, UInt64Array};
+    use arrow::datatypes::{Field, Schema};
+
+    #[test]
+    fn project_reserves_each_batch_before_next_expression() {
+        use velorix_core::view_plan::{
+            BuiltinScalarFunctionV1 as F, ScalarLiteralV1 as L, TypedExprKindV1 as K,
+            TypedExprNodeV1 as Expr,
+        };
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let column = Expr {
+            result_type: RuntimeScalarTypeV1::Int64,
+            nullable: false,
+            kind: K::Column {
+                column_id: "v".into(),
+            },
+        };
+        let literal = Expr {
+            result_type: RuntimeScalarTypeV1::Int64,
+            nullable: false,
+            kind: K::Literal {
+                value: L::Int64(10),
+            },
+        };
+        let program = TypedExprProgramV1 {
+            encoding_version: 1,
+            root: Expr {
+                result_type: RuntimeScalarTypeV1::Int64,
+                nullable: false,
+                kind: K::Call {
+                    function: F::DivideInt64,
+                    args: vec![literal.clone(), column],
+                },
+            },
+        };
+        let graph = ArrowSchedule::new(
+            vec![
+                Node {
+                    id: "scan".into(),
+                    schema: schema.clone(),
+                    op: NodeOp::Scan(source()),
+                },
+                Node {
+                    id: "project".into(),
+                    schema: schema.clone(),
+                    op: NodeOp::TypedProject {
+                        input: "scan".into(),
+                        programs: vec![program],
+                        bindings: vec![("v".into(), 0)],
+                    },
+                },
+            ],
+            "project".into(),
+            2,
+        )
+        .unwrap();
+        let make_batch = |value| {
+            ChangeBatch::new(
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(Int64Array::from(vec![value]))],
+                )
+                .unwrap(),
+                Int64Array::from(vec![1]),
+            )
+            .unwrap()
+        };
+        let inputs = BTreeMap::from([(source(), vec![make_batch(1), make_batch(0)])]);
+        let limits = super::super::RuntimeResourceLimits {
+            max_expansion_bytes: 56,
+            ..Default::default()
+        };
+        let error = graph
+            .stage_counts_with_limits(&inputs, &BTreeMap::new(), limits)
+            .err()
+            .unwrap();
+        assert!(error.contains("DAG work byte limit"), "{error}");
+
+        let constant = TypedExprProgramV1 {
+            encoding_version: 1,
+            root: literal,
+        };
+        let constant_graph = ArrowSchedule::new(
+            vec![
+                Node {
+                    id: "scan".into(),
+                    schema: schema.clone(),
+                    op: NodeOp::Scan(source()),
+                },
+                Node {
+                    id: "project".into(),
+                    schema: schema.clone(),
+                    op: NodeOp::TypedProject {
+                        input: "scan".into(),
+                        programs: vec![constant],
+                        bindings: vec![],
+                    },
+                },
+            ],
+            "project".into(),
+            2,
+        )
+        .unwrap();
+        let limits = super::super::RuntimeResourceLimits {
+            max_expansion_bytes: 64,
+            ..Default::default()
+        };
+        let (output, _) = constant_graph
+            .stage_counts_with_limits(&inputs, &BTreeMap::new(), limits)
+            .unwrap();
+        assert_eq!(output.len(), 2);
+    }
+
+    #[test]
+    fn fixed_project_preflight_counts_nullable_slots_and_checks_overflow() {
+        let schema = Schema::new(vec![
+            Field::new("n", DataType::Int64, true),
+            Field::new("m", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, true),
+        ]);
+        assert_eq!(fixed_project_bytes(&schema, 3).unwrap(), 60);
+        assert!(fixed_project_bytes(&schema, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn nullable_fixed_projection_preflights_before_matrix_and_preserves_nulls() {
+        use velorix_core::view_plan::{ScalarLiteralV1, TypedExprKindV1, TypedExprNodeV1};
+        let input = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let output = Arc::new(Schema::new(
+            (0..4)
+                .map(|i| Field::new(format!("c{i}"), DataType::Int64, true))
+                .collect::<Vec<_>>(),
+        ));
+        let program = TypedExprProgramV1 {
+            encoding_version: 1,
+            root: TypedExprNodeV1 {
+                result_type: RuntimeScalarTypeV1::Int64,
+                nullable: true,
+                kind: TypedExprKindV1::Literal {
+                    value: ScalarLiteralV1::Null {
+                        data_type: RuntimeScalarTypeV1::Int64,
+                    },
+                },
+            },
+        };
+        let graph = ArrowSchedule::new(
+            vec![
+                Node {
+                    id: "scan".into(),
+                    schema: input.clone(),
+                    op: NodeOp::Scan(source()),
+                },
+                Node {
+                    id: "project".into(),
+                    schema: output,
+                    op: NodeOp::TypedProject {
+                        input: "scan".into(),
+                        programs: vec![program; 4],
+                        bindings: vec![],
+                    },
+                },
+            ],
+            "project".into(),
+            2,
+        )
+        .unwrap();
+        let rows =
+            RecordBatch::try_new(input, vec![Arc::new(Int64Array::from(vec![1, 2]))]).unwrap();
+        let inputs = BTreeMap::from([(
+            source(),
+            vec![ChangeBatch::new(rows, Int64Array::from(vec![1, 1])).unwrap()],
+        )]);
+        let mut limits = super::super::RuntimeResourceLimits {
+            max_expansion_bytes: 80,
+            ..Default::default()
+        };
+        assert!(graph
+            .stage_counts_with_limits(&inputs, &BTreeMap::new(), limits)
+            .is_err());
+        limits.max_expansion_bytes = 256;
+        let (output, _) = graph
+            .stage_counts_with_limits(&inputs, &BTreeMap::new(), limits)
+            .unwrap();
+        assert!(output[0]
+            .rows
+            .columns()
+            .iter()
+            .all(|column| column.null_count() == 2));
+    }
+
+    fn source() -> SourceId {
+        SourceId {
+            relation_id: "real-relation".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: "fingerprint".into(),
+        }
+    }
+
+    #[test]
+    fn typed_column_bindings_are_checked_before_empty_input() {
+        use velorix_core::view_plan::{ScalarLiteralV1, TypedExprKindV1, TypedExprNodeV1};
+        fn column(data_type: RuntimeScalarTypeV1, nullable: bool) -> TypedExprProgramV1 {
+            TypedExprProgramV1 {
+                encoding_version: 1,
+                root: TypedExprNodeV1 {
+                    result_type: data_type,
+                    nullable,
+                    kind: TypedExprKindV1::Column {
+                        column_id: "c".into(),
+                    },
+                },
+            }
+        }
+        fn graph(
+            input_type: DataType,
+            input_nullable: bool,
+            program: TypedExprProgramV1,
+            bindings: Vec<(String, usize)>,
+        ) -> Result<ArrowSchedule, String> {
+            let input = Arc::new(Schema::new(vec![Field::new(
+                "visible",
+                input_type,
+                input_nullable,
+            )]));
+            let output = Arc::new(Schema::new(vec![Field::new(
+                "result",
+                DataType::Int64,
+                program.root.nullable,
+            )]));
+            ArrowSchedule::new(
+                vec![
+                    Node {
+                        id: "scan".into(),
+                        schema: input,
+                        op: NodeOp::Scan(source()),
+                    },
+                    Node {
+                        id: "project".into(),
+                        schema: output,
+                        op: NodeOp::TypedProject {
+                            input: "scan".into(),
+                            programs: vec![program],
+                            bindings,
+                        },
+                    },
+                ],
+                "project".into(),
+                2,
+            )
+        }
+        let bind = || vec![("c".to_string(), 0)];
+        for nullable in [false, true] {
+            let graph = graph(
+                DataType::Int64,
+                nullable,
+                column(RuntimeScalarTypeV1::Int64, nullable),
+                bind(),
+            )
+            .unwrap();
+            assert!(graph.stage(&BTreeMap::new()).unwrap().is_empty());
+        }
+        assert!(graph(
+            DataType::Utf8,
+            true,
+            column(RuntimeScalarTypeV1::Int64, false),
+            bind()
+        )
+        .is_err());
+        assert!(graph(
+            DataType::Int64,
+            true,
+            column(RuntimeScalarTypeV1::Int64, false),
+            bind()
+        )
+        .is_err());
+        assert!(graph(
+            DataType::Int64,
+            false,
+            column(RuntimeScalarTypeV1::Int64, true),
+            bind()
+        )
+        .is_err());
+        assert!(graph(
+            DataType::Int64,
+            false,
+            column(RuntimeScalarTypeV1::Int64, false),
+            vec![]
+        )
+        .is_err());
+        assert!(graph(
+            DataType::Int64,
+            false,
+            column(RuntimeScalarTypeV1::Int64, false),
+            vec![("c".into(), 1)]
+        )
+        .is_err());
+        assert!(graph(
+            DataType::Int64,
+            false,
+            column(RuntimeScalarTypeV1::Int64, false),
+            vec![("c".into(), 0), ("extra".into(), 0)]
+        )
+        .is_err());
+        assert!(graph(
+            DataType::Int64,
+            false,
+            column(RuntimeScalarTypeV1::Int64, false),
+            vec![("c".into(), 0), ("c".into(), 0)]
+        )
+        .is_err());
+        let literal = TypedExprProgramV1 {
+            encoding_version: 1,
+            root: TypedExprNodeV1 {
+                result_type: RuntimeScalarTypeV1::Int64,
+                nullable: false,
+                kind: TypedExprKindV1::Literal {
+                    value: ScalarLiteralV1::Int64(1),
+                },
+            },
+        };
+        assert!(graph(DataType::Int64, false, literal, vec![]).is_ok());
+    }
+
+    #[test]
+    fn typed_filter_binding_rejects_wrong_nullability_on_empty_input() {
+        use velorix_core::view_plan::{TypedExprKindV1, TypedExprNodeV1};
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "flag",
+            DataType::Boolean,
+            true,
+        )]));
+        let build = |nullable| {
+            ArrowSchedule::new(
+                vec![
+                    Node {
+                        id: "scan".into(),
+                        schema: schema.clone(),
+                        op: NodeOp::Scan(source()),
+                    },
+                    Node {
+                        id: "filter".into(),
+                        schema: schema.clone(),
+                        op: NodeOp::TypedFilter {
+                            input: "scan".into(),
+                            bindings: vec![("flag_id".into(), 0)],
+                            program: TypedExprProgramV1 {
+                                encoding_version: 1,
+                                root: TypedExprNodeV1 {
+                                    result_type: RuntimeScalarTypeV1::Boolean,
+                                    nullable,
+                                    kind: TypedExprKindV1::Column {
+                                        column_id: "flag_id".into(),
+                                    },
+                                },
+                            },
+                        },
+                    },
+                ],
+                "filter".into(),
+                2,
+            )
+        };
+        assert!(build(false).is_err());
+        assert!(build(true)
+            .unwrap()
+            .stage(&BTreeMap::new())
+            .unwrap()
+            .is_empty());
+    }
+
+    fn boolean_filter(input: &str) -> NodeOp {
+        use velorix_core::view_plan::{TypedExprKindV1, TypedExprNodeV1};
+        NodeOp::TypedFilter {
+            input: input.into(),
+            bindings: vec![("keep_id".into(), 1)],
+            program: TypedExprProgramV1 {
+                encoding_version: 1,
+                root: TypedExprNodeV1 {
+                    result_type: RuntimeScalarTypeV1::Boolean,
+                    nullable: true,
+                    kind: TypedExprKindV1::Column {
+                        column_id: "keep_id".into(),
+                    },
+                },
+            },
+        }
+    }
+
+    fn graph(schema: SchemaRef) -> ArrowSchedule {
+        ArrowSchedule::new(
+            vec![
+                Node {
+                    id: "scan".into(),
+                    schema: schema.clone(),
+                    op: NodeOp::Scan(source()),
+                },
+                Node {
+                    id: "a".into(),
+                    schema: schema.clone(),
+                    op: NodeOp::Project {
+                        input: "scan".into(),
+                        columns: vec![0, 1],
+                    },
+                },
+                Node {
+                    id: "b".into(),
+                    schema: schema.clone(),
+                    op: boolean_filter("scan"),
+                },
+                Node {
+                    id: "out".into(),
+                    schema,
+                    op: NodeOp::UnionAll {
+                        left: "a".into(),
+                        right: "b".into(),
+                    },
+                },
+            ],
+            "out".into(),
+            4,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn fanout_preserves_uint64_null_duplicates_and_signed_weights() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::UInt64, true),
+            Field::new("keep", DataType::Boolean, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(vec![
+                    Some(u64::MAX),
+                    None,
+                    Some(u64::MAX),
+                ])) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])),
+            ],
+        )
+        .unwrap();
+        let changes = ChangeBatch::new(batch, Int64Array::from(vec![1, -1, 1])).unwrap();
+        let output = graph(schema)
+            .stage(&BTreeMap::from([(source(), vec![changes])]))
+            .unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0].rows.num_rows(), 3);
+        assert_eq!(output[0].weights.values().as_ref(), &[1, -1, 1]);
+        assert!(output[0].rows.column(0).is_null(1));
+        assert_eq!(output[1].rows.num_rows(), 1);
+        assert_eq!(
+            output[1]
+                .rows
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+                .value(0),
+            u64::MAX
+        );
+        assert_eq!(output[1].weights.value(0), 1);
+    }
+
+    #[test]
+    fn union_aligns_position_names_and_nullability_without_copying_arrays() {
+        let left_schema = Arc::new(Schema::new(vec![Field::new(
+            "left_value",
+            DataType::Int64,
+            false,
+        )]));
+        let right_schema = Arc::new(Schema::new(vec![Field::new(
+            "right_value",
+            DataType::Int64,
+            true,
+        )]));
+        let output_schema = Arc::new(Schema::new(vec![Field::new(
+            "left_value",
+            DataType::Int64,
+            true,
+        )]));
+        let right_source = SourceId {
+            relation_id: "other-real-relation".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: "other-fingerprint".into(),
+        };
+        let graph = ArrowSchedule::new(
+            vec![
+                Node {
+                    id: "left".into(),
+                    schema: left_schema.clone(),
+                    op: NodeOp::Scan(source()),
+                },
+                Node {
+                    id: "right".into(),
+                    schema: right_schema.clone(),
+                    op: NodeOp::Scan(right_source.clone()),
+                },
+                Node {
+                    id: "out".into(),
+                    schema: output_schema.clone(),
+                    op: NodeOp::UnionAll {
+                        left: "left".into(),
+                        right: "right".into(),
+                    },
+                },
+            ],
+            "out".into(),
+            3,
+        )
+        .unwrap();
+        let left_rows =
+            RecordBatch::try_new(left_schema, vec![Arc::new(Int64Array::from(vec![5, 5]))])
+                .unwrap();
+        let right_rows = RecordBatch::try_new(
+            right_schema,
+            vec![Arc::new(Int64Array::from(vec![None, Some(5)]))],
+        )
+        .unwrap();
+        let right_array = right_rows.column(0).clone();
+        let inputs = BTreeMap::from([
+            (
+                source(),
+                vec![ChangeBatch::new(left_rows, Int64Array::from(vec![1, -1])).unwrap()],
+            ),
+            (
+                right_source,
+                vec![ChangeBatch::new(right_rows, Int64Array::from(vec![1, 2])).unwrap()],
+            ),
+        ]);
+        let output = graph.stage(&inputs).unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0].rows.schema().as_ref(), output_schema.as_ref());
+        assert_eq!(output[1].rows.schema().as_ref(), output_schema.as_ref());
+        assert!(Arc::ptr_eq(output[1].rows.column(0), &right_array));
+        assert!(output[1].rows.column(0).is_null(0));
+        assert_eq!(output[0].weights.values().as_ref(), &[1, -1]);
+        assert_eq!(output[1].weights.values().as_ref(), &[1, 2]);
+    }
+
+    #[test]
+    fn invalid_input_does_not_mutate_schedule_or_publish_partial_output() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::UInt64, true),
+            Field::new("keep", DataType::Boolean, true),
+        ]));
+        let graph = graph(schema.clone());
+        let wrong_schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::UInt64,
+            true,
+        )]));
+        let wrong = RecordBatch::try_new(
+            wrong_schema,
+            vec![Arc::new(UInt64Array::from(vec![Some(1)]))],
+        )
+        .unwrap();
+        let inputs = BTreeMap::from([(
+            source(),
+            vec![ChangeBatch::new(wrong, Int64Array::from(vec![1])).unwrap()],
+        )]);
+        assert!(graph.stage(&inputs).is_err());
+        assert!(graph.stage(&BTreeMap::new()).unwrap().is_empty());
+        assert!(ArrowSchedule::new(
+            vec![Node {
+                id: "loop".into(),
+                schema,
+                op: boolean_filter("loop")
+            }],
+            "loop".into(),
+            1
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn typed_filter_uses_compiled_expression_and_preserves_signed_weights() {
+        use velorix_core::view_plan::{TypedExprKindV1, TypedExprNodeV1};
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::UInt64, true),
+            Field::new("keep", DataType::Boolean, true),
+        ]));
+        let program = TypedExprProgramV1 {
+            encoding_version: 1,
+            root: TypedExprNodeV1 {
+                result_type: RuntimeScalarTypeV1::Boolean,
+                nullable: true,
+                kind: TypedExprKindV1::Column {
+                    column_id: "bound_keep".into(),
+                },
+            },
+        };
+        let graph = ArrowSchedule::new(
+            vec![
+                Node {
+                    id: "scan".into(),
+                    schema: schema.clone(),
+                    op: NodeOp::Scan(source()),
+                },
+                Node {
+                    id: "filter".into(),
+                    schema: schema.clone(),
+                    op: NodeOp::TypedFilter {
+                        input: "scan".into(),
+                        program,
+                        bindings: vec![("bound_keep".into(), 1)],
+                    },
+                },
+            ],
+            "filter".into(),
+            2,
+        )
+        .unwrap();
+        let rows = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(UInt64Array::from(vec![Some(u64::MAX), None, Some(1)])) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])),
+            ],
+        )
+        .unwrap();
+        let output = graph
+            .stage(&BTreeMap::from([(
+                source(),
+                vec![ChangeBatch::new(rows, Int64Array::from(vec![-1, 1, 1])).unwrap()],
+            )]))
+            .unwrap();
+        assert_eq!(output[0].rows.num_rows(), 1);
+        assert_eq!(output[0].weights.value(0), -1);
+        assert_eq!(
+            output[0]
+                .rows
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+                .value(0),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn typed_projection_preserves_uint64_null_and_weight() {
+        use velorix_core::view_plan::{TypedExprKindV1, TypedExprNodeV1};
+        let input = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::UInt64,
+            true,
+        )]));
+        let output = Arc::new(Schema::new(vec![Field::new(
+            "renamed",
+            DataType::UInt64,
+            true,
+        )]));
+        let program = TypedExprProgramV1 {
+            encoding_version: 1,
+            root: TypedExprNodeV1 {
+                result_type: RuntimeScalarTypeV1::UInt64,
+                nullable: true,
+                kind: TypedExprKindV1::Column {
+                    column_id: "bound_value".into(),
+                },
+            },
+        };
+        let graph = ArrowSchedule::new(
+            vec![
+                Node {
+                    id: "scan".into(),
+                    schema: input.clone(),
+                    op: NodeOp::Scan(source()),
+                },
+                Node {
+                    id: "project".into(),
+                    schema: output,
+                    op: NodeOp::TypedProject {
+                        input: "scan".into(),
+                        programs: vec![program],
+                        bindings: vec![("bound_value".into(), 0)],
+                    },
+                },
+            ],
+            "project".into(),
+            2,
+        )
+        .unwrap();
+        let rows = RecordBatch::try_new(
+            input,
+            vec![Arc::new(UInt64Array::from(vec![Some(u64::MAX), None]))],
+        )
+        .unwrap();
+        let result = graph
+            .stage(&BTreeMap::from([(
+                source(),
+                vec![ChangeBatch::new(rows, Int64Array::from(vec![1, -1])).unwrap()],
+            )]))
+            .unwrap();
+        let values = result[0]
+            .rows
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(values.value(0), u64::MAX);
+        assert!(values.is_null(1));
+        assert_eq!(result[0].weights.value(1), -1);
+    }
+
+    #[test]
+    fn global_count_over_fanout_initializes_and_retracts_without_mutation() {
+        let input = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::UInt64,
+            true,
+        )]));
+        let output = Arc::new(Schema::new(vec![Field::new(
+            "count",
+            DataType::Int64,
+            false,
+        )]));
+        let graph = ArrowSchedule::new(
+            vec![
+                Node {
+                    id: "scan".into(),
+                    schema: input.clone(),
+                    op: NodeOp::Scan(source()),
+                },
+                Node {
+                    id: "union".into(),
+                    schema: input.clone(),
+                    op: NodeOp::UnionAll {
+                        left: "scan".into(),
+                        right: "scan".into(),
+                    },
+                },
+                Node {
+                    id: "count".into(),
+                    schema: output,
+                    op: NodeOp::GlobalCount {
+                        input: "union".into(),
+                        count_column: None,
+                    },
+                },
+            ],
+            "count".into(),
+            3,
+        )
+        .unwrap();
+        let (initial, state0) = graph
+            .stage_counts(&BTreeMap::new(), &BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            initial[0]
+                .rows
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            0
+        );
+        assert_eq!(initial[0].weights.value(0), 1);
+        let rows = RecordBatch::try_new(
+            input,
+            vec![Arc::new(UInt64Array::from(vec![Some(u64::MAX)]))],
+        )
+        .unwrap();
+        let changes = |weight| {
+            BTreeMap::from([(
+                source(),
+                vec![ChangeBatch::new(rows.clone(), Int64Array::from(vec![weight])).unwrap()],
+            )])
+        };
+        let (added, state1) = graph.stage_counts(&changes(1), &state0).unwrap();
+        assert_eq!(state1["count"], 2);
+        assert_eq!(added[0].weights.values().as_ref(), &[-1, 1]);
+        let (removed, state2) = graph.stage_counts(&changes(-1), &state1).unwrap();
+        assert_eq!(state2["count"], 0);
+        assert_eq!(
+            removed[0]
+                .rows
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(1),
+            0
+        );
+        assert!(graph.stage_counts(&changes(-1), &state2).is_err());
+        assert_eq!(state2["count"], 0);
+    }
+
+    #[test]
+    fn actual_source_root_stages_weight_and_real_partition_frontier() {
+        use velorix_core::relation::{
+            datafusion_schema_from_catalog, ArrowPhysicalTypeV1, RelationColumnV1,
+            RelationOperationV1, RelationSemanticRoleV1, VelorixLogicalTypeV1,
+            VelorixRelationSchemaV1, CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID,
+        };
+        let schema = VelorixRelationSchemaV1 {
+            relation_id: "physical-source".into(),
+            relation_name: "physical_source".into(),
+            relation_version: "v1".into(),
+            columns: vec![
+                RelationColumnV1 {
+                    column_id: "value".into(),
+                    name: "value".into(),
+                    logical_type: VelorixLogicalTypeV1::Int64,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+                    nullable: false,
+                    ordinal: 0,
+                    semantic_role: RelationSemanticRoleV1::Value,
+                },
+                RelationColumnV1 {
+                    column_id: "weight".into(),
+                    name: "weight".into(),
+                    logical_type: VelorixLogicalTypeV1::Int64,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+                    nullable: false,
+                    ordinal: 1,
+                    semantic_role: RelationSemanticRoleV1::Weight,
+                },
+            ],
+            primary_key_column_ids: vec![],
+            weight_column_id: "weight".into(),
+            allowed_operations: vec![RelationOperationV1::Insert, RelationOperationV1::Delete],
+            event_time_column_id: Some("value".into()),
+        };
+        let catalog = VelorixRelationCatalogV1::from_relation_schema(
+            schema,
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            datafusion_schema_from_catalog(&catalog).unwrap(),
+            vec![
+                Arc::new(Int64Array::from(vec![7, 7])),
+                Arc::new(Int64Array::from(vec![1, -1])),
+            ],
+        )
+        .unwrap();
+        let input = RelationInputBatch::source_relation(
+            "physical-source".into(),
+            "v1".into(),
+            "source-stream".into(),
+            2,
+            catalog.schema_fingerprint.to_string(),
+            0,
+            2,
+            Some(velorix_core::standing_program::InputEventTimeWatermark {
+                stream_id: "source-stream".into(),
+                partition_id: 2,
+                event_time_column_id: "value".into(),
+                max_observed_event_time_ns: 7,
+                watermark_ns: 6,
+            }),
+            vec![batch],
+        );
+        let staged = stage_real_roots(
+            std::slice::from_ref(&catalog),
+            std::slice::from_ref(&input),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(staged.frontiers.len(), 1);
+        assert_eq!(staged.frontiers[0].relation_id, "physical-source");
+        assert_eq!(staged.frontiers[0].stream_id, "source-stream");
+        assert_eq!(staged.frontiers[0].partition_id, 2);
+        assert_eq!(staged.frontiers[0].committed_offset_exclusive, 2);
+        let source = SourceId {
+            relation_id: "physical-source".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: catalog.schema_fingerprint.to_string(),
+        };
+        assert_eq!(staged.inputs[&source][0].rows.num_columns(), 1);
+        assert_eq!(staged.inputs[&source][0].weights.value(1), -1);
+        let original = staged.frontiers.clone();
+        assert!(stage_real_roots(
+            std::slice::from_ref(&catalog),
+            std::slice::from_ref(&input),
+            &original,
+            &[]
+        )
+        .is_err());
+        assert_eq!(original[0].committed_offset_exclusive, 2);
+        let input_schema = staged.inputs[&source][0].rows.schema();
+        let count_schema = Arc::new(Schema::new(vec![Field::new(
+            "count",
+            DataType::Int64,
+            false,
+        )]));
+        let graph = ArrowSchedule::new(
+            vec![
+                Node {
+                    id: "scan".into(),
+                    schema: input_schema,
+                    op: NodeOp::Scan(source.clone()),
+                },
+                Node {
+                    id: "count".into(),
+                    schema: count_schema,
+                    op: NodeOp::GlobalCount {
+                        input: "scan".into(),
+                        count_column: None,
+                    },
+                },
+            ],
+            "count".into(),
+            2,
+        )
+        .unwrap();
+        let key = EpochIdempotencyKey::new("epoch-1").unwrap();
+        let engine = ArrowDag {
+            schedule: graph,
+            catalogs: vec![catalog.clone()],
+            plan_hash: "source-test-plan".into(),
+            physical_hash: "source-test-physical".into(),
+            limits: super::super::RuntimeResourceLimits::default(),
+        };
+        let previous = engine.initial_state().unwrap();
+        let PreparedEpoch::Candidate(candidate) = engine
+            .prepare_epoch(&previous, 1, &key, std::slice::from_ref(&input))
+            .unwrap()
+        else {
+            panic!("first epoch must be staged")
+        };
+        let (next, output) = candidate.into_parts();
+        assert_eq!(next.frontiers[0].committed_offset_exclusive, 2);
+        assert_eq!(next.event_frontiers[0].watermark_ns, 6);
+        assert_eq!(next.counts["count"], 0);
+        assert!(output.is_empty());
+        let next = engine
+            .restore_state(&engine.encode_state(&next).unwrap())
+            .unwrap();
+        assert_eq!(next.event_frontiers[0].watermark_ns, 6);
+        assert_eq!(
+            engine.output_bag(&next).unwrap()[0]
+                .rows
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            0
+        );
+        assert!(matches!(
+            engine
+                .prepare_epoch(&next, 1, &key, std::slice::from_ref(&input))
+                .unwrap(),
+            PreparedEpoch::Replay
+        ));
+        assert!(engine
+            .prepare_epoch(
+                &next,
+                2,
+                &EpochIdempotencyKey::new("stale-offset").unwrap(),
+                std::slice::from_ref(&input)
+            )
+            .is_err());
+        let mut regressed = input.clone();
+        regressed.start_offset_inclusive = 2;
+        regressed.end_offset_exclusive = 4;
+        let watermark = regressed.event_time_watermark.as_mut().unwrap();
+        watermark.max_observed_event_time_ns = 6;
+        watermark.watermark_ns = 5;
+        assert!(engine
+            .prepare_epoch(
+                &next,
+                2,
+                &EpochIdempotencyKey::new("stale-watermark").unwrap(),
+                &[regressed]
+            )
+            .is_err());
+        assert_eq!(next.event_frontiers[0].watermark_ns, 6);
+        let invalid_batch = RecordBatch::try_new(
+            datafusion_schema_from_catalog(&catalog).unwrap(),
+            vec![
+                Arc::new(Int64Array::from(vec![99])),
+                Arc::new(Int64Array::from(vec![-1])),
+            ],
+        )
+        .unwrap();
+        let invalid_input = RelationInputBatch::source_relation(
+            "physical-source".into(),
+            "v1".into(),
+            "source-stream".into(),
+            2,
+            catalog.schema_fingerprint.to_string(),
+            2,
+            3,
+            None,
+            vec![invalid_batch],
+        );
+        assert!(engine
+            .prepare_epoch(
+                &next,
+                2,
+                &EpochIdempotencyKey::new("epoch-2").unwrap(),
+                &[invalid_input],
+            )
+            .is_err());
+        assert_eq!(next.epoch, 1);
+        assert_eq!(next.frontiers[0].committed_offset_exclusive, 2);
+        assert_eq!(next.counts["count"], 0);
+    }
+
+    #[test]
+    fn source_bag_retraction_checks_exact_arrow_row_bits_without_mutating_old_state() {
+        use arrow::array::Float64Array;
+        use velorix_core::relation::{
+            datafusion_schema_from_catalog, ArrowPhysicalTypeV1, RelationColumnV1,
+            RelationOperationV1, RelationSemanticRoleV1, VelorixLogicalTypeV1,
+            VelorixRelationSchemaV1, CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID,
+        };
+        let column =
+            |id: &str, name: &str, ordinal, logical_type, physical_arrow_type, semantic_role| {
+                RelationColumnV1 {
+                    column_id: id.into(),
+                    name: name.into(),
+                    logical_type,
+                    physical_arrow_type,
+                    nullable: false,
+                    ordinal,
+                    semantic_role,
+                }
+            };
+        let catalog = VelorixRelationCatalogV1::from_relation_schema(
+            VelorixRelationSchemaV1 {
+                relation_id: "bit-source".into(),
+                relation_name: "bit_source".into(),
+                relation_version: "v1".into(),
+                columns: vec![
+                    column(
+                        "column-17",
+                        "float",
+                        0,
+                        VelorixLogicalTypeV1::Float64,
+                        ArrowPhysicalTypeV1::Float64,
+                        RelationSemanticRoleV1::Value,
+                    ),
+                    column(
+                        "column-42",
+                        "id",
+                        1,
+                        VelorixLogicalTypeV1::UInt64,
+                        ArrowPhysicalTypeV1::UInt64,
+                        RelationSemanticRoleV1::Value,
+                    ),
+                    column(
+                        "hidden-weight",
+                        "weight",
+                        2,
+                        VelorixLogicalTypeV1::Int64,
+                        ArrowPhysicalTypeV1::Int64,
+                        RelationSemanticRoleV1::Weight,
+                    ),
+                ],
+                primary_key_column_ids: vec![],
+                weight_column_id: "hidden-weight".into(),
+                allowed_operations: vec![RelationOperationV1::Insert, RelationOperationV1::Delete],
+                event_time_column_id: None,
+            },
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap();
+        let physical = datafusion_schema_from_catalog(&catalog).unwrap();
+        let schema = Arc::new(physical.project(&[0, 1]).unwrap());
+        let source = SourceId {
+            relation_id: "bit-source".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: catalog.schema_fingerprint.to_string(),
+        };
+        let schedule = ArrowSchedule::new(
+            vec![Node {
+                id: "scan".into(),
+                schema,
+                op: NodeOp::Scan(source.clone()),
+            }],
+            "scan".into(),
+            1,
+        )
+        .unwrap();
+        let engine = ArrowDag {
+            schedule,
+            catalogs: vec![catalog.clone()],
+            plan_hash: "bit-plan".into(),
+            physical_hash: "bit-physical".into(),
+            limits: super::super::RuntimeResourceLimits::default(),
+        };
+        let nan = f64::from_bits(0x7ff8_0000_0000_0123);
+        let batch = |start: u64, values: Vec<f64>, weight: Vec<i64>| {
+            let count = values.len();
+            let rows = RecordBatch::try_new(
+                physical.clone(),
+                vec![
+                    Arc::new(Float64Array::from(values)),
+                    Arc::new(UInt64Array::from(vec![u64::MAX; count])),
+                    Arc::new(Int64Array::from(weight)),
+                ],
+            )
+            .unwrap();
+            RelationInputBatch::source_relation(
+                "bit-source".into(),
+                "v1".into(),
+                "bit-stream".into(),
+                0,
+                catalog.schema_fingerprint.to_string(),
+                start,
+                start + count as u64,
+                None,
+                vec![rows],
+            )
+        };
+        let initial = engine.initial_state().unwrap();
+        let PreparedEpoch::Candidate(candidate) = engine
+            .prepare_epoch(
+                &initial,
+                1,
+                &EpochIdempotencyKey::new("bits-1").unwrap(),
+                &[batch(0, vec![-0.0, 0.0, nan], vec![1, 1, 1])],
+            )
+            .unwrap()
+        else {
+            panic!("expected candidate")
+        };
+        let first = candidate.into_parts().0;
+        assert_eq!(first.sources[&source].len(), 3);
+        let restored = engine
+            .restore_state(&engine.encode_state(&first).unwrap())
+            .unwrap();
+        let rows = engine.output_bag(&restored).unwrap();
+        let bits: BTreeSet<_> = rows
+            .iter()
+            .map(|batch| {
+                assert_eq!(
+                    batch
+                        .rows
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<UInt64Array>()
+                        .unwrap()
+                        .value(0),
+                    u64::MAX
+                );
+                batch
+                    .rows
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .value(0)
+                    .to_bits()
+            })
+            .collect();
+        assert_eq!(
+            bits,
+            BTreeSet::from([(-0.0_f64).to_bits(), 0.0_f64.to_bits(), nan.to_bits()])
+        );
+        assert!(engine
+            .prepare_epoch(
+                &restored,
+                2,
+                &EpochIdempotencyKey::new("bits-2").unwrap(),
+                &[batch(3, vec![42.0], vec![-1])]
+            )
+            .is_err());
+        assert_eq!(restored.sources[&source].len(), 3);
+        assert_eq!(restored.input_frontiers()[0].committed_offset_exclusive, 3);
+        let PreparedEpoch::Candidate(candidate) = engine
+            .prepare_epoch(
+                &restored,
+                2,
+                &EpochIdempotencyKey::new("bits-2").unwrap(),
+                &[batch(3, vec![-0.0], vec![-1])],
+            )
+            .unwrap()
+        else {
+            panic!("expected candidate")
+        };
+        let second = candidate.into_parts().0;
+        assert_eq!(second.sources[&source].len(), 2);
+        assert_eq!(first.sources[&source].len(), 3);
+        let restored_second = engine
+            .restore_state(&engine.encode_state(&second).unwrap())
+            .unwrap();
+        assert_eq!(restored_second.sources[&source].len(), 2);
+    }
+
+    #[test]
+    fn core_scan_binds_column_ids_not_sql_names_and_hides_only_actual_weight() {
+        use velorix_core::relation::{
+            datafusion_schema_from_catalog, ArrowPhysicalTypeV1, RelationColumnV1,
+            RelationOperationV1, RelationSemanticRoleV1, VelorixLogicalTypeV1,
+            VelorixRelationSchemaV1, CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID,
+        };
+        use velorix_core::view_contract::{ColumnSchema, RelationSchema, SqlDataType};
+        use velorix_core::view_plan::generic_dag::plan_generic_dag;
+        let relation = VelorixRelationSchemaV1 {
+            relation_id: "physical_source".into(),
+            relation_name: "physical_source".into(),
+            relation_version: "v1".into(),
+            columns: vec![
+                RelationColumnV1 {
+                    column_id: "internal_first".into(),
+                    name: "sql_value".into(),
+                    logical_type: VelorixLogicalTypeV1::Int64,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+                    nullable: false,
+                    ordinal: 0,
+                    semantic_role: RelationSemanticRoleV1::Value,
+                },
+                RelationColumnV1 {
+                    column_id: "visible_other".into(),
+                    name: "weight".into(),
+                    logical_type: VelorixLogicalTypeV1::Int64,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+                    nullable: false,
+                    ordinal: 1,
+                    semantic_role: RelationSemanticRoleV1::Value,
+                },
+                RelationColumnV1 {
+                    column_id: "hidden_diff".into(),
+                    name: "actual_delta".into(),
+                    logical_type: VelorixLogicalTypeV1::Int64,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+                    nullable: false,
+                    ordinal: 2,
+                    semantic_role: RelationSemanticRoleV1::Weight,
+                },
+            ],
+            primary_key_column_ids: vec![],
+            weight_column_id: "hidden_diff".into(),
+            allowed_operations: vec![RelationOperationV1::Insert, RelationOperationV1::Delete],
+            event_time_column_id: None,
+        };
+        let catalog = VelorixRelationCatalogV1::from_relation_schema(
+            relation,
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap();
+        let output = RelationSchema {
+            relation_id: "out".into(),
+            relation_name: "out".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: "out-schema".into(),
+            columns: vec![
+                ColumnSchema {
+                    name: "x".into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "y".into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![],
+        };
+        let sql =
+            "SELECT d.x, d.y FROM (SELECT sql_value AS x, weight AS y FROM physical_source) d";
+        let plan = plan_generic_dag(sql, std::slice::from_ref(&catalog), &output).unwrap();
+        let logical = velorix_core::view_plan::generic_dag::lower_native_dag_to_logical_plan(
+            sql,
+            std::slice::from_ref(&catalog),
+            &output,
+        )
+        .unwrap();
+        assert!(ArrowSchedule::from_attested_logical_plan(
+            &logical,
+            std::slice::from_ref(&catalog),
+            &output,
+            16,
+        )
+        .is_ok());
+        let mut wrong_output = output.clone();
+        wrong_output.columns[0].nullable = true;
+        assert!(ArrowSchedule::from_attested_logical_plan(
+            &logical,
+            std::slice::from_ref(&catalog),
+            &wrong_output,
+            16,
+        )
+        .is_err());
+        let mut wrong_logical = logical.clone();
+        wrong_logical.view_sql = "SELECT 1".into();
+        assert!(ArrowSchedule::from_attested_logical_plan(
+            &wrong_logical,
+            std::slice::from_ref(&catalog),
+            &output,
+            16,
+        )
+        .is_err());
+        let graph =
+            ArrowSchedule::from_core_plan(&plan, sql, std::slice::from_ref(&catalog), &output, 16)
+                .unwrap();
+        let mut forged = plan.clone();
+        let scan = forged
+            .nodes
+            .iter_mut()
+            .find(|node| {
+                matches!(
+                    &node.kind,
+                    velorix_core::view_plan::generic_dag::GenericDagNodeKindV1::Scan { .. }
+                )
+            })
+            .unwrap();
+        let velorix_core::view_plan::generic_dag::GenericDagNodeKindV1::Scan {
+            source_column_ids,
+            ..
+        } = &mut scan.kind
+        else {
+            unreachable!()
+        };
+        source_column_ids[0] = "sql_value".into();
+        assert!(ArrowSchedule::from_core_plan(
+            &forged,
+            sql,
+            std::slice::from_ref(&catalog),
+            &output,
+            16
+        )
+        .is_err());
+        assert!(ArrowSchedule::from_core_plan(
+            &plan,
+            "SELECT 1",
+            std::slice::from_ref(&catalog),
+            &output,
+            16
+        )
+        .is_err());
+        let batch = RecordBatch::try_new(
+            datafusion_schema_from_catalog(&catalog).unwrap(),
+            vec![
+                Arc::new(Int64Array::from(vec![7, 7])),
+                Arc::new(Int64Array::from(vec![99, 99])),
+                Arc::new(Int64Array::from(vec![1, -1])),
+            ],
+        )
+        .unwrap();
+        let input = RelationInputBatch::source_relation(
+            "physical_source".into(),
+            "v1".into(),
+            "source-stream".into(),
+            0,
+            catalog.schema_fingerprint.to_string(),
+            0,
+            2,
+            None,
+            vec![batch],
+        );
+        let roots = stage_real_roots(std::slice::from_ref(&catalog), &[input], &[], &[]).unwrap();
+        let result = graph.stage(&roots.inputs).unwrap();
+        assert_eq!(result[0].rows.num_columns(), 2);
+        assert_eq!(result[0].rows.schema().field(0).name(), "x");
+        assert_eq!(result[0].rows.schema().field(1).name(), "y");
+        assert_eq!(
+            result[0]
+                .rows
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            99
+        );
+        assert_eq!(result[0].weights.value(1), -1);
+    }
+}
+
+// Bit-preserving cells used by the typed checkpoint envelope. Floating point is
+// represented as its integer bits because ArrowState rejects non-finite floats.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+enum StoredCell {
+    Null,
+    Bool(bool),
+    Signed(i64),
+    Unsigned(u64),
+    Float32(u32),
+    Float64(u64),
+    Decimal(i128),
+    Text(String),
+}
+
+fn store_cell(value: RuntimeScalarValue) -> StoredCell {
+    use RuntimeScalarValue as V;
+    match value {
+        V::Null(_) => StoredCell::Null,
+        V::Boolean(v) => StoredCell::Bool(v),
+        V::Int8(v) => StoredCell::Signed(v.into()),
+        V::Int16(v) => StoredCell::Signed(v.into()),
+        V::Int32(v) => StoredCell::Signed(v.into()),
+        V::Int64(v) => StoredCell::Signed(v),
+        V::UInt8(v) => StoredCell::Unsigned(v.into()),
+        V::UInt16(v) => StoredCell::Unsigned(v.into()),
+        V::UInt32(v) => StoredCell::Unsigned(v.into()),
+        V::UInt64(v) => StoredCell::Unsigned(v),
+        V::Float32(v) => StoredCell::Float32(v.to_bits()),
+        V::Float64(v) => StoredCell::Float64(v.to_bits()),
+        V::Decimal128 { unscaled, .. } => StoredCell::Decimal(unscaled),
+        V::Utf8(v) => StoredCell::Text(v),
+        V::Date32(v) => StoredCell::Signed(v.into()),
+        V::TimestampNanosecond(v) => StoredCell::Signed(v),
+    }
+}
+
+fn load_cell(
+    cell: &StoredCell,
+    field: &arrow::datatypes::Field,
+) -> Result<RuntimeScalarValue, String> {
+    use RuntimeScalarTypeV1 as T;
+    use RuntimeScalarValue as V;
+    let ty = scalar_type(field.data_type())?;
+    if matches!(cell, StoredCell::Null) {
+        return if field.is_nullable() {
+            Ok(V::Null(ty))
+        } else {
+            Err("null in non-null field".into())
+        };
+    }
+    Ok(match (cell, ty) {
+        (StoredCell::Bool(v), T::Boolean) => V::Boolean(*v),
+        (StoredCell::Signed(v), T::Int8) => V::Int8(i8::try_from(*v).map_err(|e| e.to_string())?),
+        (StoredCell::Signed(v), T::Int16) => {
+            V::Int16(i16::try_from(*v).map_err(|e| e.to_string())?)
+        }
+        (StoredCell::Signed(v), T::Int32) => {
+            V::Int32(i32::try_from(*v).map_err(|e| e.to_string())?)
+        }
+        (StoredCell::Signed(v), T::Int64) => V::Int64(*v),
+        (StoredCell::Unsigned(v), T::UInt8) => {
+            V::UInt8(u8::try_from(*v).map_err(|e| e.to_string())?)
+        }
+        (StoredCell::Unsigned(v), T::UInt16) => {
+            V::UInt16(u16::try_from(*v).map_err(|e| e.to_string())?)
+        }
+        (StoredCell::Unsigned(v), T::UInt32) => {
+            V::UInt32(u32::try_from(*v).map_err(|e| e.to_string())?)
+        }
+        (StoredCell::Unsigned(v), T::UInt64) => V::UInt64(*v),
+        (StoredCell::Float32(v), T::Float32) => V::Float32(f32::from_bits(*v)),
+        (StoredCell::Float64(v), T::Float64) => V::Float64(f64::from_bits(*v)),
+        (StoredCell::Decimal(v), T::Decimal128 { scale, .. }) => V::Decimal128 {
+            unscaled: *v,
+            scale,
+        },
+        (StoredCell::Text(v), T::Utf8) => V::Utf8(v.clone()),
+        (StoredCell::Signed(v), T::Date32) => {
+            V::Date32(i32::try_from(*v).map_err(|e| e.to_string())?)
+        }
+        (StoredCell::Signed(v), T::TimestampNanosecond) => V::TimestampNanosecond(*v),
+        _ => return Err("checkpoint cell type mismatch".into()),
+    })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+struct StoredRow {
+    cells: Vec<StoredCell>,
+    count: i64,
+}
+
+type RowBag = BTreeMap<Vec<u8>, StoredRow>;
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+struct GroupBag {
+    rows: RowBag,
+    extrema: Vec<BTreeMap<i64, i128>>,
+}
+type GroupState = BTreeMap<Vec<u8>, GroupBag>;
+
+fn row_batch(row: &StoredRow, schema: &SchemaRef) -> Result<RecordBatch, String> {
+    if row.cells.len() != schema.fields().len() || row.count <= 0 {
+        return Err("invalid checkpoint row".into());
+    }
+    let arrays = row
+        .cells
+        .iter()
+        .zip(schema.fields())
+        .map(|(cell, field)| scalar_array(&[load_cell(cell, field)?], field))
+        .collect::<Result<Vec<_>, String>>()?;
+    RecordBatch::try_new(schema.clone(), arrays).map_err(|e| e.to_string())
+}
+
+fn row_key(batch: &RecordBatch, row: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    for column in batch.columns() {
+        match store_cell(arrow_scalar(column.as_ref(), row)?) {
+            StoredCell::Null => out.push(0),
+            StoredCell::Bool(v) => {
+                out.push(1);
+                out.push(u8::from(v));
+            }
+            StoredCell::Signed(v) => {
+                out.push(2);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            StoredCell::Unsigned(v) => {
+                out.push(3);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            StoredCell::Float32(v) => {
+                out.push(4);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            StoredCell::Float64(v) => {
+                out.push(5);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            StoredCell::Decimal(v) => {
+                out.push(6);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            StoredCell::Text(v) => {
+                out.push(7);
+                out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                out.extend_from_slice(v.as_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn apply_bag(
+    bag: &mut RowBag,
+    batches: &[ChangeBatch],
+    limits: super::RuntimeResourceLimits,
+) -> Result<(), String> {
+    let mut pending = BTreeMap::<Vec<u8>, (i128, Vec<StoredCell>)>::new();
+    let mut rows = 0usize;
+    let mut bytes = 0usize;
+    for batch in batches {
+        ChangeBatch::new(batch.rows.clone(), batch.weights.clone())?;
+        rows = rows
+            .checked_add(batch.rows.num_rows())
+            .ok_or("row limit overflow")?;
+        for array in batch.rows.columns() {
+            bytes = bytes
+                .checked_add(array.get_array_memory_size())
+                .ok_or("byte limit overflow")?;
+        }
+        if rows > limits.max_expansion_rows || bytes > limits.max_expansion_bytes {
+            return Err("input expansion limit".into());
+        }
+        for index in 0..batch.rows.num_rows() {
+            let key = row_key(&batch.rows, index)?;
+            let cells = batch
+                .rows
+                .columns()
+                .iter()
+                .map(|a| arrow_scalar(a.as_ref(), index).map(store_cell))
+                .collect::<Result<Vec<_>, _>>()?;
+            let entry = pending.entry(key).or_insert((0, cells));
+            entry.0 = entry
+                .0
+                .checked_add(i128::from(batch.weights.value(index)))
+                .ok_or("weight overflow")?;
+        }
+    }
+    for (key, (delta, cells)) in pending {
+        let count = i128::from(bag.get(&key).map_or(0, |r| r.count))
+            .checked_add(delta)
+            .ok_or("weight overflow")?;
+        if count < 0 {
+            return Err("row retraction has no matching multiplicity".into());
+        }
+        if count == 0 {
+            bag.remove(&key);
+        } else {
+            bag.insert(
+                key,
+                StoredRow {
+                    cells,
+                    count: i64::try_from(count).map_err(|_| "weight overflow")?,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub(super) struct EngineState {
+    epoch: u64,
+    applied: BTreeMap<String, u64>,
+    sources: BTreeMap<SourceId, RowBag>,
+    counts: BTreeMap<String, i64>,
+    groups: BTreeMap<String, GroupState>,
+    output: RowBag,
+    frontiers: Vec<RelationFrontier>,
+    event_frontiers: Vec<InputEventTimeFrontier>,
+}
+
+impl EngineState {
+    pub(super) fn logical_epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub(super) fn input_frontiers(&self) -> &[RelationFrontier] {
+        &self.frontiers
+    }
+    pub(super) fn input_event_time_frontiers(&self) -> &[InputEventTimeFrontier] {
+        &self.event_frontiers
+    }
+}
+
+pub(super) struct EngineCandidate {
+    state: EngineState,
+    output: Vec<ChangeBatch>,
+}
+impl EngineCandidate {
+    pub(super) fn into_parts(self) -> (EngineState, Vec<ChangeBatch>) {
+        (self.state, self.output)
+    }
+}
+pub(super) enum PreparedEpoch {
+    Replay,
+    Candidate(EngineCandidate),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredState {
+    codec: String,
+    plan_hash: String,
+    physical_hash: String,
+    epoch: u64,
+    applied: BTreeMap<String, u64>,
+    sources: Vec<(SourceId, Vec<StoredRow>)>,
+    counts: BTreeMap<String, i64>,
+    groups: BTreeMap<String, GroupState>,
+    output: Vec<StoredRow>,
+    frontiers: Vec<RelationFrontier>,
+    event_frontiers: Vec<InputEventTimeFrontier>,
+}
+
+pub(super) struct ArrowDag {
+    schedule: ArrowSchedule,
+    catalogs: Vec<VelorixRelationCatalogV1>,
+    plan_hash: String,
+    physical_hash: String,
+    limits: super::RuntimeResourceLimits,
+}
+
+fn engine_error(
+    error: impl std::fmt::Display,
+) -> velorix_core::standing_program::StandingProgramRuntimeError {
+    velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+        reason: error.to_string(),
+    }
+}
+
+impl ArrowDag {
+    pub(super) fn from_attested_logical_plan(
+        logical: &velorix_core::view_plan::VelorixLogicalViewPlanV1,
+        catalogs: &[VelorixRelationCatalogV1],
+        output_schema: &velorix_core::view_contract::RelationSchema,
+        limits: super::RuntimeResourceLimits,
+    ) -> Result<Self, velorix_core::standing_program::StandingProgramRuntimeError> {
+        limits.validate()?;
+        if let velorix_core::view_plan::VelorixLogicalViewExecutionV1::NativeDag { plan, .. } =
+            &logical.execution
+        {
+            if plan.nodes.iter().any(|node| {
+                matches!(
+                    &node.kind,
+                    velorix_core::view_plan::generic_dag::GenericDagNodeKindV1::Values { .. }
+                )
+            }) {
+                limits.validate_checkpoint_value(logical)?;
+            }
+        }
+        let schedule = ArrowSchedule::from_attested_logical_plan(
+            logical,
+            catalogs,
+            output_schema,
+            limits.max_expansion_rows,
+        )
+        .map_err(engine_error)?;
+        let implementation = logical
+            .execution_implementation
+            .as_ref()
+            .ok_or_else(|| engine_error("missing implementation"))?;
+        if implementation.state_codec_id != velorix_core::view_plan::NATIVE_DAG_STATE_CODEC_V1 {
+            return Err(engine_error("native DAG codec mismatch"));
+        }
+        Ok(Self {
+            schedule,
+            catalogs: catalogs.to_vec(),
+            plan_hash: logical
+                .plan_hash
+                .clone()
+                .ok_or_else(|| engine_error("missing plan hash"))?,
+            physical_hash: implementation.physical_operator_dag_hash.clone(),
+            limits,
+        })
+    }
+
+    pub(super) fn initial_state(
+        &self,
+    ) -> Result<EngineState, velorix_core::standing_program::StandingProgramRuntimeError> {
+        let mut groups = BTreeMap::new();
+        let (delta, counts) = self
+            .schedule
+            .stage_counts_with_groups(&BTreeMap::new(), &BTreeMap::new(), &mut groups, self.limits)
+            .map_err(engine_error)?;
+        let mut output = RowBag::new();
+        apply_bag(&mut output, &delta, self.limits).map_err(engine_error)?;
+        let state = EngineState {
+            epoch: 0,
+            applied: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            counts,
+            groups,
+            output,
+            frontiers: Vec::new(),
+            event_frontiers: Vec::new(),
+        };
+        self.encode_state(&state)?;
+        Ok(state)
+    }
+
+    pub(super) fn prepare_epoch(
+        &self,
+        state: &EngineState,
+        epoch: u64,
+        key: &EpochIdempotencyKey,
+        inputs: &[RelationInputBatch],
+    ) -> Result<PreparedEpoch, velorix_core::standing_program::StandingProgramRuntimeError> {
+        use velorix_core::standing_program::StandingProgramRuntimeError as E;
+        if let Some(first) = state.applied.get(key.as_str()) {
+            return if *first == epoch {
+                Ok(PreparedEpoch::Replay)
+            } else {
+                Err(E::IdempotencyKeyConflict {
+                    idempotency_key: key.as_str().to_owned(),
+                    first_epoch: *first,
+                    attempted_epoch: epoch,
+                })
+            };
+        }
+        if epoch <= state.epoch {
+            return Err(E::NonMonotonicLogicalEpoch {
+                current: state.epoch,
+                attempted: epoch,
+            });
+        }
+        let roots = stage_real_roots(
+            &self.catalogs,
+            inputs,
+            &state.frontiers,
+            &state.event_frontiers,
+        )
+        .map_err(engine_error)?;
+        let mut work = BTreeMap::<String, usize>::new();
+        let mut total = 0usize;
+        for id in &self.schedule.order {
+            let count = match &self.schedule.nodes[id].op {
+                NodeOp::Values { rows } => {
+                    if state.epoch == 0 {
+                        rows.len()
+                    } else {
+                        0
+                    }
+                }
+                NodeOp::Scan(source) => roots
+                    .inputs
+                    .get(source)
+                    .into_iter()
+                    .flatten()
+                    .try_fold(0usize, |n, batch| n.checked_add(batch.rows.num_rows()))
+                    .ok_or_else(|| engine_error("work overflow"))?,
+                NodeOp::Project { input, .. }
+                | NodeOp::TypedFilter { input, .. }
+                | NodeOp::TypedProject { input, .. } => work[input],
+                NodeOp::UnionAll { left, right } => work[left]
+                    .checked_add(work[right])
+                    .ok_or_else(|| engine_error("work overflow"))?,
+                NodeOp::GlobalCount { .. } => 2,
+                NodeOp::GroupAggregate {
+                    input,
+                    group_ordinals,
+                    ..
+                } => work[input]
+                    .checked_mul(2)
+                    .ok_or_else(|| engine_error("work overflow"))?
+                    .max(usize::from(group_ordinals.is_empty())),
+            };
+            total = total
+                .checked_add(count)
+                .filter(|n| *n <= self.limits.max_expansion_rows)
+                .ok_or_else(|| engine_error("DAG work row limit"))?;
+            work.insert(id.clone(), count);
+        }
+        let mut next = state.clone();
+        for (source, batches) in &roots.inputs {
+            if !self.schedule.sources.contains_key(source) {
+                return Err(engine_error("unknown source"));
+            }
+            apply_bag(
+                next.sources.entry(source.clone()).or_default(),
+                batches,
+                self.limits,
+            )
+            .map_err(engine_error)?;
+        }
+        let (delta, counts) = self
+            .schedule
+            .stage_counts_with_values(
+                &roots.inputs,
+                &state.counts,
+                &mut next.groups,
+                self.limits,
+                state.epoch == 0,
+            )
+            .map_err(engine_error)?;
+        apply_bag(&mut next.output, &delta, self.limits).map_err(engine_error)?;
+        next.counts = counts;
+        next.epoch = epoch;
+        next.applied.insert(key.as_str().to_owned(), epoch);
+        super::checkpoint_common::retain_recent_applied_epochs(&mut next.applied);
+        next.frontiers = roots.frontiers;
+        next.event_frontiers = roots.event_frontiers;
+        self.encode_state(&next)?;
+        Ok(PreparedEpoch::Candidate(EngineCandidate {
+            state: next,
+            output: delta,
+        }))
+    }
+
+    pub(super) fn output_bag(
+        &self,
+        state: &EngineState,
+    ) -> Result<Vec<ChangeBatch>, velorix_core::standing_program::StandingProgramRuntimeError> {
+        let schema = &self.schedule.nodes[&self.schedule.output].schema;
+        let mut bytes = 0usize;
+        let mut result = Vec::new();
+        for row in state.output.values() {
+            let batch = row_batch(row, schema).map_err(engine_error)?;
+            for column in batch.columns() {
+                bytes = bytes
+                    .checked_add(column.get_array_memory_size())
+                    .filter(|n| *n <= self.limits.max_snapshot_bytes)
+                    .ok_or_else(|| engine_error("snapshot byte limit"))?;
+            }
+            result.push(
+                ChangeBatch::new(batch, Int64Array::from(vec![row.count])).map_err(engine_error)?,
+            );
+        }
+        Ok(result)
+    }
+
+    /// Extract checkpoint-bound output without reconstructing source state.
+    pub(super) fn checkpoint_output(
+        &self,
+        payload: &velorix_core::arrow_state::ArrowState,
+        checkpoint: &velorix_core::standing_program::RuntimeCheckpoint,
+    ) -> Result<Vec<ChangeBatch>, velorix_core::standing_program::StandingProgramRuntimeError> {
+        self.limits.validate_checkpoint(payload)?;
+        if ["sources", "counts", "applied", "groups"]
+            .iter()
+            .any(|name| !payload.has_non_null_field(name))
+        {
+            return Err(engine_error("missing native DAG checkpoint body"));
+        }
+        let field = |name| engine_error(format!("missing or invalid engine field {name}"));
+        let codec: String = payload
+            .field("codec")
+            .map_err(|_| field("codec"))?
+            .ok_or_else(|| field("codec"))?;
+        let plan: String = payload
+            .field("plan_hash")
+            .map_err(|_| field("plan_hash"))?
+            .ok_or_else(|| field("plan_hash"))?;
+        let physical: String = payload
+            .field("physical_hash")
+            .map_err(|_| field("physical_hash"))?
+            .ok_or_else(|| field("physical_hash"))?;
+        let epoch: u64 = payload
+            .field("epoch")
+            .map_err(|_| field("epoch"))?
+            .ok_or_else(|| field("epoch"))?;
+        let frontiers: Vec<RelationFrontier> = payload
+            .field("frontiers")
+            .map_err(|_| field("frontiers"))?
+            .ok_or_else(|| field("frontiers"))?;
+        let event_frontiers: Vec<InputEventTimeFrontier> = payload
+            .field("event_frontiers")
+            .map_err(|_| field("event_frontiers"))?
+            .ok_or_else(|| field("event_frontiers"))?;
+        if codec != velorix_core::view_plan::NATIVE_DAG_STATE_CODEC_V1
+            || plan != self.plan_hash
+            || physical != self.physical_hash
+            || epoch != checkpoint.logical_epoch
+            || frontiers != checkpoint.input_frontiers
+            || event_frontiers != checkpoint.input_event_time_frontiers
+        {
+            return Err(engine_error("native DAG checkpoint identity mismatch"));
+        }
+        let rows: Vec<StoredRow> = payload
+            .field_bounded("output", self.limits.max_snapshot_bytes)
+            .map_err(|_| field("output"))?
+            .ok_or_else(|| field("output"))?;
+        let schema = &self.schedule.nodes[&self.schedule.output].schema;
+        let mut output = BTreeMap::new();
+        let mut bytes = 0usize;
+        for row in rows {
+            let batch = row_batch(&row, schema).map_err(engine_error)?;
+            for column in batch.columns() {
+                bytes = bytes
+                    .checked_add(column.get_array_memory_size())
+                    .filter(|n| *n <= self.limits.max_snapshot_bytes)
+                    .ok_or_else(|| engine_error("snapshot byte limit"))?;
+            }
+            let key = row_key(&batch, 0).map_err(engine_error)?;
+            let change =
+                ChangeBatch::new(batch, Int64Array::from(vec![row.count])).map_err(engine_error)?;
+            if output.insert(key, change).is_some() {
+                return Err(engine_error("duplicate checkpoint output"));
+            }
+        }
+        Ok(output.into_values().collect())
+    }
+
+    pub(super) fn encode_state(
+        &self,
+        state: &EngineState,
+    ) -> Result<
+        velorix_core::arrow_state::ArrowState,
+        velorix_core::standing_program::StandingProgramRuntimeError,
+    > {
+        let body = StoredState {
+            codec: velorix_core::view_plan::NATIVE_DAG_STATE_CODEC_V1.to_owned(),
+            plan_hash: self.plan_hash.clone(),
+            physical_hash: self.physical_hash.clone(),
+            epoch: state.epoch,
+            applied: state.applied.clone(),
+            sources: state
+                .sources
+                .iter()
+                .map(|(source, bag)| (source.clone(), bag.values().cloned().collect()))
+                .collect(),
+            counts: state.counts.clone(),
+            groups: state.groups.clone(),
+            output: state.output.values().cloned().collect(),
+            frontiers: state.frontiers.clone(),
+            event_frontiers: state.event_frontiers.clone(),
+        };
+        self.limits.checkpoint_arrow(&body)
+    }
+
+    pub(super) fn restore_state(
+        &self,
+        payload: &velorix_core::arrow_state::ArrowState,
+    ) -> Result<EngineState, velorix_core::standing_program::StandingProgramRuntimeError> {
+        self.limits.validate_checkpoint(payload)?;
+        let body: StoredState =
+            velorix_core::arrow_state::from_state(payload).map_err(engine_error)?;
+        if body.codec != velorix_core::view_plan::NATIVE_DAG_STATE_CODEC_V1
+            || body.plan_hash != self.plan_hash
+            || body.physical_hash != self.physical_hash
+        {
+            return Err(engine_error("native DAG checkpoint identity mismatch"));
+        }
+        let mut sources = BTreeMap::new();
+        for (id, rows) in body.sources {
+            let schema = self
+                .schedule
+                .sources
+                .get(&id)
+                .ok_or_else(|| engine_error("checkpoint source mismatch"))?;
+            let mut bag = RowBag::new();
+            for row in rows {
+                let batch = row_batch(&row, schema).map_err(engine_error)?;
+                let key = row_key(&batch, 0).map_err(engine_error)?;
+                if bag.insert(key, row).is_some() {
+                    return Err(engine_error("duplicate checkpoint row"));
+                }
+            }
+            if sources.insert(id, bag).is_some() {
+                return Err(engine_error("duplicate checkpoint source"));
+            }
+        }
+        let schema = &self.schedule.nodes[&self.schedule.output].schema;
+        let mut output = RowBag::new();
+        for row in body.output {
+            let batch = row_batch(&row, schema).map_err(engine_error)?;
+            let key = row_key(&batch, 0).map_err(engine_error)?;
+            if output.insert(key, row).is_some() {
+                return Err(engine_error("duplicate checkpoint output"));
+            }
+        }
+        let mut applied_epochs = BTreeSet::new();
+        if body.applied.len() > 1024
+            || body.applied.iter().any(|(key, epoch)| {
+                key.trim().is_empty()
+                    || key.len() > EpochIdempotencyKey::MAX_BYTES
+                    || !applied_epochs.insert(*epoch)
+            })
+            || (body.epoch == 0
+                && (!body.applied.is_empty()
+                    || !body.frontiers.is_empty()
+                    || !body.event_frontiers.is_empty()
+                    || sources.values().any(|bag| !bag.is_empty())))
+            || (body.epoch > 0 && !applied_epochs.contains(&body.epoch))
+            || body
+                .applied
+                .values()
+                .any(|epoch| *epoch == 0 || *epoch > body.epoch)
+            || body.counts.iter().any(|(id, count)| {
+                *count < 0
+                    || !matches!(
+                        self.schedule.nodes.get(id).map(|n| &n.op),
+                        Some(NodeOp::GlobalCount { .. })
+                    )
+            })
+            || self.schedule.nodes.iter().any(|(id, node)| {
+                matches!(&node.op, NodeOp::GlobalCount { .. }) && !body.counts.contains_key(id)
+            })
+        {
+            return Err(engine_error("invalid checkpoint epoch or counts"));
+        }
+        let mut seen = BTreeSet::new();
+        for frontier in &body.frontiers {
+            if frontier.stream_id.trim().is_empty()
+                || !self.schedule.sources.keys().any(|s| {
+                    s.relation_id == frontier.relation_id
+                        && s.relation_version == frontier.relation_version
+                })
+                || !seen.insert((
+                    &frontier.relation_id,
+                    &frontier.relation_version,
+                    &frontier.stream_id,
+                    frontier.partition_id,
+                ))
+            {
+                return Err(engine_error("invalid checkpoint frontier"));
+            }
+        }
+        let mut seen_events = BTreeSet::new();
+        for frontier in &body.event_frontiers {
+            let valid_catalog = self.catalogs.iter().any(|catalog| {
+                catalog.relation_schema.relation_id == frontier.relation_id
+                    && catalog.relation_schema.relation_version == frontier.relation_version
+                    && catalog.schema_fingerprint.to_string() == frontier.schema_fingerprint
+                    && catalog.relation_schema.event_time_column_id.as_deref()
+                        == Some(frontier.event_time_column_id.as_str())
+            });
+            if !valid_catalog
+                || frontier.stream_id.trim().is_empty()
+                || frontier.watermark_ns > frontier.max_observed_event_time_ns
+                || !seen_events.insert((
+                    &frontier.relation_id,
+                    &frontier.relation_version,
+                    &frontier.schema_fingerprint,
+                    &frontier.stream_id,
+                    frontier.partition_id,
+                ))
+                || !body.frontiers.iter().any(|f| {
+                    f.relation_id == frontier.relation_id
+                        && f.relation_version == frontier.relation_version
+                        && f.stream_id == frontier.stream_id
+                        && f.partition_id == frontier.partition_id
+                })
+            {
+                return Err(engine_error("invalid checkpoint event frontier"));
+            }
+        }
+        for (source, bag) in &sources {
+            if !bag.is_empty()
+                && !body.frontiers.iter().any(|frontier| {
+                    frontier.relation_id == source.relation_id
+                        && frontier.relation_version == source.relation_version
+                })
+            {
+                return Err(engine_error("checkpoint source has no frontier"));
+            }
+        }
+        self.validate_restored_bags(
+            &sources,
+            &body.counts,
+            &body.groups,
+            &output,
+            body.epoch > 0,
+        )?;
+        Ok(EngineState {
+            epoch: body.epoch,
+            applied: body.applied,
+            sources,
+            counts: body.counts,
+            groups: body.groups,
+            output,
+            frontiers: body.frontiers,
+            event_frontiers: body.event_frontiers,
+        })
+    }
+
+    /// Reconstruct only at restart, one retained typed row at a time.
+    fn validate_restored_bags(
+        &self,
+        sources: &BTreeMap<SourceId, RowBag>,
+        counts: &BTreeMap<String, i64>,
+        groups: &BTreeMap<String, GroupState>,
+        output: &RowBag,
+        initialized: bool,
+    ) -> Result<(), velorix_core::standing_program::StandingProgramRuntimeError> {
+        let rebuilt = SnapshotReplay::new(self)
+            .run(sources, initialized)
+            .map_err(engine_error)?;
+        let equal_bag = |left: &RowBag, right: &RowBag| {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .all(|(key, row)| right.get(key).is_some_and(|other| row.count == other.count))
+        };
+        if rebuilt.counts != *counts
+            || rebuilt.groups != *groups
+            || !equal_bag(&rebuilt.output, output)
+            || rebuilt.sources.len() != sources.len()
+            || sources.iter().any(|(id, bag)| {
+                !rebuilt
+                    .sources
+                    .get(id)
+                    .is_some_and(|other| equal_bag(bag, other))
+            })
+        {
+            return Err(engine_error(
+                "checkpoint source, aggregate, or output mismatch",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_cell_tests {
+    use super::*;
+    use arrow::array::{Float64Array, UInt64Array};
+    use arrow::datatypes::{Field, Schema};
+
+    #[test]
+    fn values_preserve_null_and_typed_rows_under_budget() {
+        use velorix_core::view_plan::{ScalarLiteralV1, TypedExprKindV1, TypedExprNodeV1};
+        let literal = |result_type, nullable, value| TypedExprProgramV1 {
+            encoding_version: 1,
+            root: TypedExprNodeV1 {
+                result_type,
+                nullable,
+                kind: TypedExprKindV1::Literal { value },
+            },
+        };
+        let row = vec![
+            literal(
+                RuntimeScalarTypeV1::Int64,
+                true,
+                ScalarLiteralV1::Null {
+                    data_type: RuntimeScalarTypeV1::Int64,
+                },
+            ),
+            literal(
+                RuntimeScalarTypeV1::Utf8,
+                false,
+                ScalarLiteralV1::Utf8 { value: "ok".into() },
+            ),
+            literal(
+                RuntimeScalarTypeV1::Float64,
+                false,
+                ScalarLiteralV1::Float64 {
+                    canonical_bits: 1.5_f64.to_bits(),
+                },
+            ),
+        ];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, true),
+            Field::new("s", DataType::Utf8, false),
+            Field::new("f", DataType::Float64, false),
+        ]));
+        let node = Node {
+            id: "v".into(),
+            schema,
+            op: NodeOp::Values {
+                rows: vec![row.clone(), row.clone()],
+            },
+        };
+        let mut used = 0;
+        let mut bytes = 1024 * 1024;
+        let batch = values_batch(
+            &node,
+            &[row.clone(), row],
+            &mut used,
+            &mut bytes,
+            super::super::RuntimeResourceLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(batch.rows.num_rows(), 2);
+        assert_eq!(batch.rows.column(0).null_count(), 2);
+        assert_eq!((batch.weights.value(0), batch.weights.value(1)), (1, 1));
+        let mut used = 0;
+        let mut bytes = 1;
+        let NodeOp::Values { rows } = &node.op else {
+            unreachable!()
+        };
+        assert!(values_batch(
+            &node,
+            rows,
+            &mut used,
+            &mut bytes,
+            super::super::RuntimeResourceLimits::default()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn stored_rows_preserve_float_bits_and_unsigned_max() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("f", DataType::Float64, false),
+            Field::new("u", DataType::UInt64, false),
+        ]));
+        for bits in [0, (-0.0_f64).to_bits(), 0x7ff8_0000_0000_0042] {
+            let row = StoredRow {
+                cells: vec![StoredCell::Float64(bits), StoredCell::Unsigned(u64::MAX)],
+                count: 1,
+            };
+            let batch = row_batch(&row, &schema).unwrap();
+            assert_eq!(
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .value(0)
+                    .to_bits(),
+                bits
+            );
+            assert_eq!(
+                batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .value(0),
+                u64::MAX
+            );
+        }
+    }
+
+    #[test]
+    fn wrong_row_retraction_is_rejected() {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2]))]).unwrap();
+        let delta = ChangeBatch::new(batch, Int64Array::from(vec![1, -1])).unwrap();
+        assert!(apply_bag(
+            &mut RowBag::new(),
+            &[delta],
+            super::super::RuntimeResourceLimits::default()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn stored_cells_round_trip_through_arrow_state() {
+        let original = vec![StoredRow {
+            cells: vec![
+                StoredCell::Float64(0x7ff8_0000_0000_0042),
+                StoredCell::Unsigned(u64::MAX),
+            ],
+            count: 3,
+        }];
+        let state = velorix_core::arrow_state::ArrowState::from_serializable(&original).unwrap();
+        let restored: Vec<StoredRow> = velorix_core::arrow_state::from_state(&state).unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("f", DataType::Float64, false),
+            Field::new("u", DataType::UInt64, false),
+        ]));
+        let batch = row_batch(&restored[0], &schema).unwrap();
+        assert_eq!(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .value(0)
+                .to_bits(),
+            0x7ff8_0000_0000_0042
+        );
+        assert_eq!(
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+                .value(0),
+            u64::MAX
+        );
+        assert_eq!(restored[0].count, 3);
+    }
+}
+
+#[cfg(test)]
+mod restore_consistency_tests {
+    use super::*;
+    use arrow::datatypes::{Field, Schema};
+    use velorix_core::relation::{
+        datafusion_schema_from_catalog, ArrowPhysicalTypeV1, RelationColumnV1, RelationOperationV1,
+        RelationSemanticRoleV1, VelorixLogicalTypeV1, VelorixRelationSchemaV1,
+        CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID,
+    };
+    use velorix_core::view_plan::{
+        BuiltinScalarFunctionV1 as F, ScalarLiteralV1 as L, TypedExprKindV1 as K,
+        TypedExprNodeV1 as Expr,
+    };
+
+    fn literal(text: &str) -> Expr {
+        Expr {
+            result_type: RuntimeScalarTypeV1::Utf8,
+            nullable: false,
+            kind: K::Literal {
+                value: L::Utf8 { value: text.into() },
+            },
+        }
+    }
+
+    fn boolean(value: bool) -> Expr {
+        Expr {
+            result_type: RuntimeScalarTypeV1::Boolean,
+            nullable: false,
+            kind: K::Literal {
+                value: L::Boolean(value),
+            },
+        }
+    }
+
+    fn call(function: F, ty: RuntimeScalarTypeV1, args: Vec<Expr>) -> Expr {
+        Expr {
+            result_type: ty,
+            nullable: false,
+            kind: K::Call { function, args },
+        }
+    }
+
+    fn typed_engine(project: Expr, predicate: Expr) -> (ArrowDag, VelorixRelationCatalogV1) {
+        let (mut engine, catalog) = fixture();
+        let source = engine.schedule.sources.keys().next().unwrap().clone();
+        let input = engine.schedule.sources[&source].clone();
+        let output = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Utf8,
+            false,
+        )]));
+        let program = |root| TypedExprProgramV1 {
+            encoding_version: 1,
+            root,
+        };
+        engine.schedule = ArrowSchedule::new(
+            vec![
+                Node {
+                    id: "scan".into(),
+                    schema: input,
+                    op: NodeOp::Scan(source),
+                },
+                Node {
+                    id: "project".into(),
+                    schema: output.clone(),
+                    op: NodeOp::TypedProject {
+                        input: "scan".into(),
+                        programs: vec![program(project)],
+                        bindings: vec![],
+                    },
+                },
+                Node {
+                    id: "filter".into(),
+                    schema: output,
+                    op: NodeOp::TypedFilter {
+                        input: "project".into(),
+                        program: program(predicate),
+                        bindings: vec![],
+                    },
+                },
+            ],
+            "filter".into(),
+            3,
+        )
+        .unwrap();
+        (engine, catalog)
+    }
+
+    #[test]
+    fn typed_nested_concat_fails_before_false_filter_and_epoch_can_retry() {
+        let part = "x".repeat(300);
+        let pair = || {
+            call(
+                F::Concat,
+                RuntimeScalarTypeV1::Utf8,
+                vec![literal(&part), literal(&part)],
+            )
+        };
+        let expression = call(F::Concat, RuntimeScalarTypeV1::Utf8, vec![pair(), pair()]);
+        let (mut engine, catalog) = typed_engine(expression, boolean(false));
+        let state0 = engine.initial_state().unwrap();
+        let PreparedEpoch::Candidate(first) = engine
+            .prepare_epoch(
+                &state0,
+                1,
+                &EpochIdempotencyKey::new("first").unwrap(),
+                &[input(&catalog, 0, 1)],
+            )
+            .unwrap()
+        else {
+            panic!("candidate")
+        };
+        let state = first.into_parts().0;
+        let old_frontiers = state.frontiers.clone();
+        let old_sources = state.sources.clone();
+        let old_applied = state.applied.clone();
+        engine.limits.max_expansion_bytes = 2048;
+        let key = EpochIdempotencyKey::new("retry").unwrap();
+        let error = match engine.prepare_epoch(&state, 2, &key, &[input(&catalog, 1, 1)]) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("expected budget failure"),
+        };
+        assert!(
+            error.contains("typed expression string byte budget exceeded"),
+            "{error}"
+        );
+        assert_eq!(state.epoch, 1);
+        assert_eq!(state.frontiers, old_frontiers);
+        assert_eq!(
+            state.sources.keys().collect::<Vec<_>>(),
+            old_sources.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            state
+                .sources
+                .values()
+                .map(|b| b.values().map(|r| r.count).sum::<i64>())
+                .sum::<i64>(),
+            1
+        );
+        assert_eq!(state.applied, old_applied);
+        assert!(state.output.is_empty());
+        engine.limits.max_expansion_bytes = 64 * 1024;
+        let PreparedEpoch::Candidate(retry) = engine
+            .prepare_epoch(&state, 2, &key, &[input(&catalog, 1, 1)])
+            .unwrap()
+        else {
+            panic!("candidate")
+        };
+        let next = retry.into_parts().0;
+        assert_eq!(next.epoch, 2);
+        assert_eq!(next.frontiers[0].committed_offset_exclusive, 2);
+        assert!(next.output.is_empty());
+    }
+
+    #[test]
+    fn budgeted_typed_nodes_preserve_lazy_case_and_coalesce() {
+        let huge = "x".repeat(4096);
+        let project = call(
+            F::CoalesceUtf8,
+            RuntimeScalarTypeV1::Utf8,
+            vec![literal("ok"), literal(&huge)],
+        );
+        let unused = call(
+            F::IsNullScalar,
+            RuntimeScalarTypeV1::Boolean,
+            vec![literal(&huge)],
+        );
+        let predicate = call(
+            F::CaseBoolean,
+            RuntimeScalarTypeV1::Boolean,
+            vec![boolean(true), boolean(true), unused],
+        );
+        let (mut engine, catalog) = typed_engine(project, predicate);
+        engine.limits.max_expansion_bytes = 2048;
+        let state = engine.initial_state().unwrap();
+        let PreparedEpoch::Candidate(candidate) = engine
+            .prepare_epoch(
+                &state,
+                1,
+                &EpochIdempotencyKey::new("lazy").unwrap(),
+                &[input(&catalog, 0, 1)],
+            )
+            .unwrap()
+        else {
+            panic!("candidate")
+        };
+        let (state, delta) = candidate.into_parts();
+        assert_eq!(delta[0].rows.num_rows(), 1);
+        assert_eq!(state.frontiers[0].committed_offset_exclusive, 1);
+    }
+
+    #[test]
+    fn string_budget_is_shared_across_rows_before_false_filter() {
+        let (mut engine, catalog) = typed_engine(literal(&"x".repeat(20)), boolean(false));
+        engine.limits.max_expansion_bytes = 2048;
+        let state = engine.initial_state().unwrap();
+        let mut event = input(&catalog, 0, 1);
+        event.end_offset_exclusive = 60;
+        event.batches = vec![RecordBatch::try_new(
+            datafusion_schema_from_catalog(&catalog).unwrap(),
+            vec![
+                Arc::new(Int64Array::from(vec![7; 60])),
+                Arc::new(Int64Array::from(vec![1; 60])),
+            ],
+        )
+        .unwrap()];
+        let error = match engine.prepare_epoch(
+            &state,
+            1,
+            &EpochIdempotencyKey::new("many").unwrap(),
+            &[event],
+        ) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("expected cumulative budget failure"),
+        };
+        assert!(
+            error.contains("typed expression string byte budget exceeded"),
+            "{error}"
+        );
+        assert_eq!(state.epoch, 0);
+        assert!(state.frontiers.is_empty());
+    }
+
+    #[test]
+    fn json_typed_node_is_rejected_at_construction() {
+        let input = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let source = SourceId {
+            relation_id: "s".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: "f".into(),
+        };
+        let program = TypedExprProgramV1 {
+            encoding_version: 1,
+            root: call(
+                F::JsonValid,
+                RuntimeScalarTypeV1::Boolean,
+                vec![literal("{}")],
+            ),
+        };
+        program.validate().unwrap();
+        assert!(ArrowSchedule::new(
+            vec![
+                Node {
+                    id: "scan".into(),
+                    schema: input.clone(),
+                    op: NodeOp::Scan(source)
+                },
+                Node {
+                    id: "filter".into(),
+                    schema: input,
+                    op: NodeOp::TypedFilter {
+                        input: "scan".into(),
+                        program,
+                        bindings: vec![]
+                    }
+                }
+            ],
+            "filter".into(),
+            2
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn udf_typed_node_is_rejected_at_construction() {
+        let input = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let output = Arc::new(Schema::new(vec![Field::new(
+            "length",
+            DataType::Int64,
+            false,
+        )]));
+        let source = SourceId {
+            relation_id: "s".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: "f".into(),
+        };
+        let program = TypedExprProgramV1 {
+            encoding_version: 1,
+            root: Expr {
+                result_type: RuntimeScalarTypeV1::Int64,
+                nullable: false,
+                kind: K::UdfCall {
+                    identity: velorix_core::view_plan::builtin_udf_identity_for_name("vx_strlen")
+                        .unwrap(),
+                    args: vec![literal("x")],
+                },
+            },
+        };
+        program.validate().unwrap();
+        assert!(ArrowSchedule::new(
+            vec![
+                Node {
+                    id: "scan".into(),
+                    schema: input,
+                    op: NodeOp::Scan(source)
+                },
+                Node {
+                    id: "project".into(),
+                    schema: output,
+                    op: NodeOp::TypedProject {
+                        input: "scan".into(),
+                        programs: vec![program],
+                        bindings: vec![]
+                    }
+                },
+            ],
+            "project".into(),
+            2
+        )
+        .is_err());
+    }
+
+    fn fixture() -> (ArrowDag, VelorixRelationCatalogV1) {
+        let column = |id: &str, ordinal, role| RelationColumnV1 {
+            column_id: id.into(),
+            name: id.into(),
+            logical_type: VelorixLogicalTypeV1::Int64,
+            physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+            nullable: false,
+            ordinal,
+            semantic_role: role,
+        };
+        let catalog = VelorixRelationCatalogV1::from_relation_schema(
+            VelorixRelationSchemaV1 {
+                relation_id: "source".into(),
+                relation_name: "source".into(),
+                relation_version: "v1".into(),
+                columns: vec![
+                    column("v", 0, RelationSemanticRoleV1::Value),
+                    column("weight", 1, RelationSemanticRoleV1::Weight),
+                ],
+                primary_key_column_ids: vec![],
+                weight_column_id: "weight".into(),
+                allowed_operations: vec![RelationOperationV1::Insert, RelationOperationV1::Delete],
+                event_time_column_id: None,
+            },
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap();
+        let source = SourceId {
+            relation_id: "source".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: catalog.schema_fingerprint.to_string(),
+        };
+        let input = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let output = Arc::new(Schema::new(vec![Field::new(
+            "count",
+            DataType::Int64,
+            false,
+        )]));
+        let schedule = ArrowSchedule::new(
+            vec![
+                Node {
+                    id: "scan".into(),
+                    schema: input.clone(),
+                    op: NodeOp::Scan(source),
+                },
+                Node {
+                    id: "union".into(),
+                    schema: input,
+                    op: NodeOp::UnionAll {
+                        left: "scan".into(),
+                        right: "scan".into(),
+                    },
+                },
+                Node {
+                    id: "count".into(),
+                    schema: output,
+                    op: NodeOp::GlobalCount {
+                        input: "union".into(),
+                        count_column: None,
+                    },
+                },
+            ],
+            "count".into(),
+            3,
+        )
+        .unwrap();
+        (
+            ArrowDag {
+                schedule,
+                catalogs: vec![catalog.clone()],
+                plan_hash: "plan".into(),
+                physical_hash: "physical".into(),
+                limits: super::super::RuntimeResourceLimits::default(),
+            },
+            catalog,
+        )
+    }
+
+    #[test]
+    fn values_and_real_source_emit_once_restore_and_fail_atomically() {
+        use velorix_core::view_plan::{ScalarLiteralV1, TypedExprKindV1, TypedExprNodeV1};
+        let (mut engine, catalog) = fixture();
+        let source = SourceId {
+            relation_id: "source".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: catalog.schema_fingerprint.to_string(),
+        };
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let literal = TypedExprProgramV1 {
+            encoding_version: 1,
+            root: TypedExprNodeV1 {
+                result_type: RuntimeScalarTypeV1::Int64,
+                nullable: false,
+                kind: TypedExprKindV1::Literal {
+                    value: ScalarLiteralV1::Int64(7),
+                },
+            },
+        };
+        engine.schedule = ArrowSchedule::new(
+            vec![
+                Node {
+                    id: "scan".into(),
+                    schema: schema.clone(),
+                    op: NodeOp::Scan(source),
+                },
+                Node {
+                    id: "values".into(),
+                    schema: schema.clone(),
+                    op: NodeOp::Values {
+                        rows: vec![vec![literal.clone()], vec![literal]],
+                    },
+                },
+                Node {
+                    id: "union".into(),
+                    schema,
+                    op: NodeOp::UnionAll {
+                        left: "values".into(),
+                        right: "scan".into(),
+                    },
+                },
+            ],
+            "union".into(),
+            3,
+        )
+        .unwrap();
+        let initial = engine.initial_state().unwrap();
+        assert!(initial.output.is_empty());
+        let encoded = engine.encode_state(&initial).unwrap();
+        assert!(engine.restore_state(&encoded).unwrap().output.is_empty());
+        let old_limit = engine.limits.max_expansion_rows;
+        engine.limits.max_expansion_rows = 1;
+        assert!(engine
+            .prepare_epoch(
+                &initial,
+                1,
+                &EpochIdempotencyKey::new("first").unwrap(),
+                &[input(&catalog, 0, 1)]
+            )
+            .is_err());
+        assert_eq!(initial.epoch, 0);
+        engine.limits.max_expansion_rows = old_limit;
+        let PreparedEpoch::Candidate(candidate) = engine
+            .prepare_epoch(
+                &initial,
+                1,
+                &EpochIdempotencyKey::new("first").unwrap(),
+                &[input(&catalog, 0, 1)],
+            )
+            .unwrap()
+        else {
+            panic!("candidate")
+        };
+        let (first, _) = candidate.into_parts();
+        assert_eq!(first.output.values().map(|row| row.count).sum::<i64>(), 3);
+        let checkpoint = engine.encode_state(&first).unwrap();
+        let restored = engine.restore_state(&checkpoint).unwrap();
+        assert_eq!(
+            restored.output.values().map(|row| row.count).sum::<i64>(),
+            3
+        );
+        assert!(matches!(
+            engine
+                .prepare_epoch(
+                    &restored,
+                    1,
+                    &EpochIdempotencyKey::new("first").unwrap(),
+                    &[]
+                )
+                .unwrap(),
+            PreparedEpoch::Replay
+        ));
+        let PreparedEpoch::Candidate(candidate) = engine
+            .prepare_epoch(
+                &restored,
+                2,
+                &EpochIdempotencyKey::new("second").unwrap(),
+                &[input(&catalog, 1, 1)],
+            )
+            .unwrap()
+        else {
+            panic!("candidate")
+        };
+        let (next, _) = candidate.into_parts();
+        assert_eq!(next.output.values().map(|row| row.count).sum::<i64>(), 4);
+        let mut corrupt: StoredState =
+            velorix_core::arrow_state::from_state(&engine.encode_state(&next).unwrap()).unwrap();
+        corrupt.output[0].count += 1;
+        assert!(engine
+            .restore_state(&engine.limits.checkpoint_arrow(&corrupt).unwrap())
+            .is_err());
+    }
+
+    fn input(catalog: &VelorixRelationCatalogV1, start: u64, weight: i64) -> RelationInputBatch {
+        let batch = RecordBatch::try_new(
+            datafusion_schema_from_catalog(catalog).unwrap(),
+            vec![
+                Arc::new(Int64Array::from(vec![7])),
+                Arc::new(Int64Array::from(vec![weight])),
+            ],
+        )
+        .unwrap();
+        RelationInputBatch::source_relation(
+            "source".into(),
+            "v1".into(),
+            "stream".into(),
+            0,
+            catalog.schema_fingerprint.to_string(),
+            start,
+            start + 1,
+            None,
+            vec![batch],
+        )
+    }
+
+    fn insert(engine: &ArrowDag, catalog: &VelorixRelationCatalogV1) -> EngineState {
+        let state = engine.initial_state().unwrap();
+        let PreparedEpoch::Candidate(candidate) = engine
+            .prepare_epoch(
+                &state,
+                1,
+                &EpochIdempotencyKey::new("one").unwrap(),
+                &[input(catalog, 0, 1)],
+            )
+            .unwrap()
+        else {
+            panic!("expected candidate")
+        };
+        candidate.into_parts().0
+    }
+
+    fn mutated(
+        engine: &ArrowDag,
+        state: &EngineState,
+        mutate: impl FnOnce(&mut StoredState),
+    ) -> velorix_core::arrow_state::ArrowState {
+        let payload = engine.encode_state(state).unwrap();
+        let mut body: StoredState = velorix_core::arrow_state::from_state(&payload).unwrap();
+        mutate(&mut body);
+        engine.limits.checkpoint_arrow(&body).unwrap()
+    }
+
+    #[test]
+    fn rejects_source_only_corruption() {
+        let (engine, catalog) = fixture();
+        let state = insert(&engine, &catalog);
+        let payload = mutated(&engine, &state, |body| body.sources[0].1[0].count = 2);
+        assert!(engine.restore_state(&payload).is_err());
+    }
+
+    #[test]
+    fn rejects_count_only_corruption() {
+        let (engine, catalog) = fixture();
+        let state = insert(&engine, &catalog);
+        let payload = mutated(&engine, &state, |body| {
+            body.counts.insert("count".into(), 3);
+        });
+        assert!(engine.restore_state(&payload).is_err());
+    }
+
+    #[test]
+    fn rejects_output_only_corruption() {
+        let (engine, catalog) = fixture();
+        let state = insert(&engine, &catalog);
+        let payload = mutated(&engine, &state, |body| {
+            body.output[0].cells[0] = StoredCell::Signed(3)
+        });
+        assert!(engine.restore_state(&payload).is_err());
+    }
+
+    #[test]
+    fn epoch_zero_and_restored_self_union_retract() {
+        let (engine, catalog) = fixture();
+        let NodeOp::UnionAll { left, right } = &engine.schedule.nodes["union"].op else {
+            panic!("expected UNION")
+        };
+        assert_eq!(left, right, "both ports must share the same producer node");
+        assert!(matches!(&engine.schedule.nodes[left].op, NodeOp::Scan(_)));
+        assert_eq!(
+            engine
+                .schedule
+                .nodes
+                .values()
+                .filter(|node| matches!(&node.op, NodeOp::Scan(_)))
+                .count(),
+            1
+        );
+        let zero = engine.initial_state().unwrap();
+        let restored_zero = engine
+            .restore_state(&engine.encode_state(&zero).unwrap())
+            .unwrap();
+        assert_eq!(restored_zero.counts["count"], 0);
+        let rows = engine.output_bag(&restored_zero).unwrap();
+        assert_eq!(
+            rows[0]
+                .rows
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            0
+        );
+        let state = insert(&engine, &catalog);
+        assert_eq!(state.counts["count"], 2);
+        let restored = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        let PreparedEpoch::Candidate(candidate) = engine
+            .prepare_epoch(
+                &restored,
+                2,
+                &EpochIdempotencyKey::new("two").unwrap(),
+                &[input(&catalog, 1, -1)],
+            )
+            .unwrap()
+        else {
+            panic!("expected candidate")
+        };
+        let state = candidate.into_parts().0;
+        assert_eq!(state.counts["count"], 0);
+        assert_eq!(
+            engine.output_bag(&state).unwrap()[0]
+                .rows
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            0
+        );
+    }
+
+    #[test]
+    fn count_net_delta_accepts_intermediate_overflow_but_rejects_final_overflow() {
+        let (engine, _) = fixture();
+        let source = engine.schedule.sources.keys().next().unwrap().clone();
+        let schema = engine.schedule.sources[&source].clone();
+        let batch = |weights: Vec<i64>| {
+            let rows = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![7; weights.len()]))],
+            )
+            .unwrap();
+            BTreeMap::from([(
+                source.clone(),
+                vec![ChangeBatch::new(rows, Int64Array::from(weights)).unwrap()],
+            )])
+        };
+        let counts = BTreeMap::from([("count".into(), i64::MAX)]);
+        let (_, result) = engine
+            .schedule
+            .stage_counts(&batch(vec![1, -1]), &counts)
+            .unwrap();
+        assert_eq!(result["count"], i64::MAX);
+        assert!(engine
+            .schedule
+            .stage_counts(&batch(vec![1]), &counts)
+            .is_err());
+    }
+
+    #[test]
+    fn restores_many_small_epochs_under_the_same_per_epoch_row_limit() {
+        let (mut engine, catalog) = fixture();
+        engine.limits.max_expansion_rows = 8;
+        let mut state = engine.initial_state().unwrap();
+        for epoch in 1_u64..=4 {
+            let mut event = input(&catalog, epoch - 1, 1);
+            event.batches = vec![RecordBatch::try_new(
+                datafusion_schema_from_catalog(&catalog).unwrap(),
+                vec![
+                    Arc::new(Int64Array::from(vec![epoch as i64])),
+                    Arc::new(Int64Array::from(vec![1])),
+                ],
+            )
+            .unwrap()];
+            let key = EpochIdempotencyKey::new(format!("epoch-{epoch}")).unwrap();
+            let PreparedEpoch::Candidate(candidate) =
+                engine.prepare_epoch(&state, epoch, &key, &[event]).unwrap()
+            else {
+                panic!("expected candidate")
+            };
+            state = candidate.into_parts().0;
+        }
+        assert_eq!(state.counts["count"], 8);
+        let mut state = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_eq!(state.counts["count"], 8);
+        let mut event = input(&catalog, 4, 1);
+        event.batches = vec![RecordBatch::try_new(
+            datafusion_schema_from_catalog(&catalog).unwrap(),
+            vec![
+                Arc::new(Int64Array::from(vec![5])),
+                Arc::new(Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap()];
+        let PreparedEpoch::Candidate(candidate) = engine
+            .prepare_epoch(
+                &state,
+                5,
+                &EpochIdempotencyKey::new("epoch-5").unwrap(),
+                &[event],
+            )
+            .unwrap()
+        else {
+            panic!("expected candidate")
+        };
+        state = candidate.into_parts().0;
+        assert_eq!(state.counts["count"], 10);
+    }
+}
+
+#[cfg(test)]
+mod generic_aggregate_red_tests {
+    use super::*;
+    use arrow::array::{ArrayRef, Float64Array, Int64Array};
+    use velorix_core::relation::{
+        datafusion_schema_from_catalog, ArrowPhysicalTypeV1, RelationColumnV1, RelationOperationV1,
+        RelationSemanticRoleV1, VelorixLogicalTypeV1, VelorixRelationSchemaV1,
+        CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID,
+    };
+    use velorix_core::view_contract::RelationSchema;
+    use velorix_core::view_plan::generic_dag::{
+        infer_generic_dag_output_columns, lower_native_dag_to_logical_plan,
+    };
+
+    #[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
+    enum Cell {
+        Null,
+        Int(i64),
+        Float(u64),
+        Float32(u32),
+    }
+    fn f(value: f64) -> Cell {
+        Cell::Float(value.to_bits())
+    }
+    fn i(value: i64) -> Cell {
+        Cell::Int(value)
+    }
+
+    fn catalog(float: bool) -> VelorixRelationCatalogV1 {
+        let column = |id: &str,
+                      name: &str,
+                      ordinal,
+                      logical_type,
+                      physical_arrow_type,
+                      nullable,
+                      semantic_role| RelationColumnV1 {
+            column_id: id.into(),
+            name: name.into(),
+            ordinal,
+            logical_type,
+            physical_arrow_type,
+            nullable,
+            semantic_role,
+        };
+        let (logical, physical) = if float {
+            (VelorixLogicalTypeV1::Float64, ArrowPhysicalTypeV1::Float64)
+        } else {
+            (VelorixLogicalTypeV1::Int64, ArrowPhysicalTypeV1::Int64)
+        };
+        VelorixRelationCatalogV1::from_relation_schema(
+            VelorixRelationSchemaV1 {
+                relation_id: "aggregate-source".into(),
+                relation_name: "measurements".into(),
+                relation_version: "v1".into(),
+                columns: vec![
+                    column(
+                        "group-17",
+                        "g",
+                        0,
+                        VelorixLogicalTypeV1::Int64,
+                        ArrowPhysicalTypeV1::Int64,
+                        true,
+                        RelationSemanticRoleV1::Value,
+                    ),
+                    column(
+                        "value-42",
+                        "v",
+                        1,
+                        logical,
+                        physical,
+                        true,
+                        RelationSemanticRoleV1::Value,
+                    ),
+                    column(
+                        "hidden-weight",
+                        "weight",
+                        2,
+                        VelorixLogicalTypeV1::Int64,
+                        ArrowPhysicalTypeV1::Int64,
+                        false,
+                        RelationSemanticRoleV1::Weight,
+                    ),
+                ],
+                primary_key_column_ids: vec![],
+                weight_column_id: "hidden-weight".into(),
+                allowed_operations: vec![RelationOperationV1::Insert, RelationOperationV1::Delete],
+                event_time_column_id: None,
+            },
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .expect("catalog must be valid")
+    }
+
+    fn engine(sql: &str, catalog: &VelorixRelationCatalogV1) -> ArrowDag {
+        let catalogs = std::slice::from_ref(catalog);
+        let columns = infer_generic_dag_output_columns(sql, catalogs)
+            .expect("Core must infer the supported SQL");
+        let output = RelationSchema {
+            relation_id: "aggregate-output".into(),
+            relation_name: "aggregate_output".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: "aggregate-output-schema".into(),
+            columns,
+            primary_key: vec![],
+        };
+        let plan = lower_native_dag_to_logical_plan(sql, catalogs, &output)
+            .expect("Core must attest the supported SQL");
+        ArrowDag::from_attested_logical_plan(
+            &plan,
+            catalogs,
+            &output,
+            super::super::RuntimeResourceLimits::default(),
+        )
+        .unwrap_or_else(|error| {
+            panic!("native aggregate admission failed after Core attestation: {error}")
+        })
+    }
+
+    fn input_i64(
+        catalog: &VelorixRelationCatalogV1,
+        start: u64,
+        rows: &[(Option<i64>, Option<i64>, i64)],
+    ) -> RelationInputBatch {
+        let batch = RecordBatch::try_new(
+            datafusion_schema_from_catalog(catalog).unwrap(),
+            vec![
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap();
+        RelationInputBatch::source_relation(
+            "aggregate-source".into(),
+            "v1".into(),
+            "source-stream".into(),
+            0,
+            catalog.schema_fingerprint.to_string(),
+            start,
+            start + rows.len() as u64,
+            None,
+            vec![batch],
+        )
+    }
+
+    fn advance(
+        engine: &ArrowDag,
+        state: &EngineState,
+        epoch: u64,
+        input: RelationInputBatch,
+    ) -> EngineState {
+        let key = EpochIdempotencyKey::new(format!("epoch-{epoch}")).unwrap();
+        match engine
+            .prepare_epoch(state, epoch, &key, &[input])
+            .expect("valid epoch must succeed")
+        {
+            PreparedEpoch::Candidate(candidate) => candidate.into_parts().0,
+            PreparedEpoch::Replay => panic!("new epoch unexpectedly replayed"),
+        }
+    }
+
+    fn assert_output(engine: &ArrowDag, state: &EngineState, expected: Vec<(Vec<Cell>, i64)>) {
+        let mut actual = BTreeMap::<Vec<Cell>, i64>::new();
+        for batch in engine.output_bag(state).expect("output bag") {
+            for row in 0..batch.rows.num_rows() {
+                let cells = batch
+                    .rows
+                    .columns()
+                    .iter()
+                    .map(|column| {
+                        if column.is_null(row) {
+                            Cell::Null
+                        } else {
+                            match column.data_type() {
+                                DataType::Int64 => i(column
+                                    .as_any()
+                                    .downcast_ref::<Int64Array>()
+                                    .unwrap()
+                                    .value(row)),
+                                DataType::Float64 => f(column
+                                    .as_any()
+                                    .downcast_ref::<Float64Array>()
+                                    .unwrap()
+                                    .value(row)),
+                                DataType::Float32 => Cell::Float32(
+                                    column
+                                        .as_any()
+                                        .downcast_ref::<arrow::array::Float32Array>()
+                                        .unwrap()
+                                        .value(row)
+                                        .to_bits(),
+                                ),
+                                other => panic!("unexpected output type {other:?}"),
+                            }
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                *actual.entry(cells).or_default() += batch.weights.value(row);
+            }
+        }
+        assert_eq!(actual, expected.into_iter().collect::<BTreeMap<_, _>>());
+    }
+
+    #[test]
+    fn median_buffer_checks_initial_and_geometric_growth_before_reserving() {
+        let unit = std::mem::size_of::<(u64, i128)>();
+        let mut values = Vec::new();
+        let mut capacity = 0;
+        let mut bytes = 0;
+        let mut remaining = 12 * unit;
+        assert!(reserve_median_slot(
+            &mut values,
+            &mut capacity,
+            &mut bytes,
+            4 * unit - 1,
+            &mut remaining
+        )
+        .is_err());
+        assert_eq!((values.capacity(), capacity, bytes), (0, 0, 0));
+        reserve_median_slot(
+            &mut values,
+            &mut capacity,
+            &mut bytes,
+            4 * unit,
+            &mut remaining,
+        )
+        .unwrap();
+        assert_eq!((capacity, bytes), (4, 4 * unit));
+        for n in 0..4 {
+            reserve_median_slot(
+                &mut values,
+                &mut capacity,
+                &mut bytes,
+                4 * unit,
+                &mut remaining,
+            )
+            .unwrap();
+            values.push((n, 1));
+        }
+        let allocated = values.capacity();
+        assert!(reserve_median_slot(
+            &mut values,
+            &mut capacity,
+            &mut bytes,
+            8 * unit - 1,
+            &mut remaining
+        )
+        .is_err());
+        assert_eq!(
+            (values.len(), values.capacity(), capacity, bytes),
+            (4, allocated, 4, 4 * unit)
+        );
+        reserve_median_slot(
+            &mut values,
+            &mut capacity,
+            &mut bytes,
+            8 * unit,
+            &mut remaining,
+        )
+        .unwrap();
+        assert_eq!((capacity, bytes), (8, 8 * unit));
+        values.push((4, 1));
+        assert_eq!(values.len(), 5);
+        let mut other = Vec::new();
+        let mut other_capacity = 0;
+        assert!(reserve_median_slot(
+            &mut other,
+            &mut other_capacity,
+            &mut bytes,
+            12 * unit - 1,
+            &mut remaining
+        )
+        .is_err());
+        assert_eq!((other.capacity(), other_capacity, bytes), (0, 0, 8 * unit));
+        reserve_median_slot(
+            &mut other,
+            &mut other_capacity,
+            &mut bytes,
+            12 * unit,
+            &mut remaining,
+        )
+        .unwrap();
+        assert_eq!((other_capacity, bytes), (4, 12 * unit));
+        assert_eq!(remaining, 0);
+        let mut denied = Vec::new();
+        let mut denied_capacity = 0;
+        let mut charged = 0;
+        let mut insufficient = 4 * unit - 1;
+        assert!(reserve_median_slot(
+            &mut denied,
+            &mut denied_capacity,
+            &mut charged,
+            12 * unit,
+            &mut insufficient
+        )
+        .is_err());
+        assert_eq!(
+            (denied.capacity(), denied_capacity, charged, insufficient),
+            (0, 0, 0, 4 * unit - 1)
+        );
+    }
+
+    #[test]
+    fn float_median_weighted_even_and_signed_zero() {
+        let mut values = vec![
+            (u64::from((-0.0_f32).to_bits()), 1),
+            (u64::from(0.0_f32.to_bits()), 1),
+        ];
+        assert!(
+            matches!(float_median(&mut values, 2, RuntimeScalarTypeV1::Float32).unwrap(), RuntimeScalarValue::Float32(v) if v.to_bits() == 0.0_f32.to_bits())
+        );
+        let mut values = vec![
+            (2.0_f64.to_bits(), i128::from(i64::MAX)),
+            (4.0_f64.to_bits(), i128::from(i64::MAX)),
+        ];
+        assert!(
+            matches!(float_median(&mut values, i128::from(i64::MAX) * 2, RuntimeScalarTypeV1::Float64).unwrap(), RuntimeScalarValue::Float64(v) if v == 3.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn float_median_even_matches_datafusion_physical_width() {
+        let context = datafusion::prelude::SessionContext::new();
+        for (sql, ty) in [
+            ("SELECT MEDIAN(v) AS m FROM (VALUES (CAST(0.1 AS REAL)), (CAST(0.2 AS REAL))) AS t(v)", RuntimeScalarTypeV1::Float32),
+            ("SELECT MEDIAN(v) AS m FROM (VALUES (CAST(0.1 AS DOUBLE)), (CAST(0.2 AS DOUBLE))) AS t(v)", RuntimeScalarTypeV1::Float64),
+        ] {
+            let batches = context.sql(sql).await.unwrap().collect().await.unwrap();
+            let array = batches[0].column(0).as_ref();
+            match ty {
+                RuntimeScalarTypeV1::Float32 => {
+                    let mut values = vec![(u64::from(0.1_f32.to_bits()), 1), (u64::from(0.2_f32.to_bits()), 1)];
+                    let RuntimeScalarValue::Float32(actual) = float_median(&mut values, 2, ty).unwrap() else { panic!("Float32") };
+                    let expected = array.as_any().downcast_ref::<arrow::array::Float32Array>().unwrap().value(0);
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                }
+                RuntimeScalarTypeV1::Float64 => {
+                    let mut values = vec![(0.1_f64.to_bits(), 1), (0.2_f64.to_bits(), 1)];
+                    let RuntimeScalarValue::Float64(actual) = float_median(&mut values, 2, ty).unwrap() else { panic!("Float64") };
+                    let expected = array.as_any().downcast_ref::<Float64Array>().unwrap().value(0);
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn float_median_admission_retractions_restore_and_atomic_errors() {
+        use arrow::array::Float32Array;
+        for is32 in [true, false] {
+            let mut schema = catalog(true).relation_schema.clone();
+            schema.relation_name = "r".into();
+            if is32 {
+                schema.columns[1].logical_type = VelorixLogicalTypeV1::Float32;
+                schema.columns[1].physical_arrow_type = ArrowPhysicalTypeV1::Float32;
+            }
+            let catalog = VelorixRelationCatalogV1::from_relation_schema(
+                schema,
+                CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+            )
+            .unwrap();
+            let sql = "SELECT MEDIAN(v) AS m FROM r";
+            let columns =
+                infer_generic_dag_output_columns(sql, std::slice::from_ref(&catalog)).unwrap();
+            let expected_type = if is32 {
+                velorix_core::view_contract::SqlDataType::Float32
+            } else {
+                velorix_core::view_contract::SqlDataType::Float64
+            };
+            assert_eq!(columns[0].data_type, expected_type);
+            assert!(columns[0].nullable);
+            assert!(infer_generic_dag_output_columns(
+                "SELECT MEDIAN(DISTINCT v) FROM r",
+                std::slice::from_ref(&catalog)
+            )
+            .is_err());
+            assert!(infer_generic_dag_output_columns(
+                "SELECT MEDIAN(g) FROM r",
+                std::slice::from_ref(&catalog)
+            )
+            .is_err());
+            let engine = engine(sql, &catalog);
+            let batch = |start: u64, rows: &[(Option<f64>, i64)]| {
+                let values: ArrayRef = if is32 {
+                    Arc::new(Float32Array::from(
+                        rows.iter()
+                            .map(|r| r.0.map(|v| v as f32))
+                            .collect::<Vec<_>>(),
+                    ))
+                } else {
+                    Arc::new(Float64Array::from(
+                        rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                    ))
+                };
+                let batch = RecordBatch::try_new(
+                    datafusion_schema_from_catalog(&catalog).unwrap(),
+                    vec![
+                        Arc::new(Int64Array::from(vec![Some(1_i64); rows.len()])),
+                        values,
+                        Arc::new(Int64Array::from(
+                            rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                        )),
+                    ],
+                )
+                .unwrap();
+                RelationInputBatch::source_relation(
+                    catalog.relation_schema.relation_id.clone(),
+                    "v1".into(),
+                    "source-stream".into(),
+                    0,
+                    catalog.schema_fingerprint.to_string(),
+                    start,
+                    start + rows.len() as u64,
+                    None,
+                    vec![batch],
+                )
+            };
+            let output = |v: f64| {
+                if is32 {
+                    Cell::Float32((v as f32).to_bits())
+                } else {
+                    f(v)
+                }
+            };
+            let state = engine.initial_state().unwrap();
+            assert_output(&engine, &state, vec![(vec![Cell::Null], 1)]);
+            let state = advance(
+                &engine,
+                &state,
+                1,
+                batch(0, &[(Some(1.0), 2), (Some(4.0), 1), (None, 1)]),
+            );
+            assert_output(&engine, &state, vec![(vec![output(1.0)], 1)]);
+            let state = engine
+                .restore_state(&engine.encode_state(&state).unwrap())
+                .unwrap();
+            assert_output(&engine, &state, vec![(vec![output(1.0)], 1)]);
+            let state = advance(&engine, &state, 2, batch(3, &[(Some(1.0), -1)]));
+            assert_output(&engine, &state, vec![(vec![output(2.5)], 1)]);
+            let grouped = self::engine("SELECT g, MEDIAN(v) AS m FROM r GROUP BY g", &catalog);
+            let grouped_state = advance(
+                &grouped,
+                &grouped.initial_state().unwrap(),
+                1,
+                batch(0, &[(Some(1.0), 1), (Some(4.0), 1), (None, 1)]),
+            );
+            assert_output(&grouped, &grouped_state, vec![(vec![i(1), output(2.5)], 1)]);
+            let grouped_state = grouped
+                .restore_state(&grouped.encode_state(&grouped_state).unwrap())
+                .unwrap();
+            assert_output(&grouped, &grouped_state, vec![(vec![i(1), output(2.5)], 1)]);
+            let weighted = self::engine(sql, &catalog);
+            let weighted_state = advance(
+                &weighted,
+                &weighted.initial_state().unwrap(),
+                1,
+                batch(0, &[(Some(2.0), i64::MAX), (Some(4.0), i64::MAX)]),
+            );
+            assert_output(&weighted, &weighted_state, vec![(vec![output(3.0)], 1)]);
+            let restored = weighted
+                .restore_state(&weighted.encode_state(&weighted_state).unwrap())
+                .unwrap();
+            assert_output(&weighted, &restored, vec![(vec![output(3.0)], 1)]);
+
+            let mut limited = self::engine(sql, &catalog);
+            let entries = (0..100)
+                .map(|v| (Some(f64::from(v)), 1))
+                .collect::<Vec<_>>();
+            let limited_state = advance(
+                &limited,
+                &limited.initial_state().unwrap(),
+                1,
+                batch(0, &entries),
+            );
+            let before = limited.encode_state(&limited_state).unwrap();
+            let old_epoch = limited_state.logical_epoch();
+            let old_frontiers = limited_state.input_frontiers().to_vec();
+            limited.limits.max_expansion_bytes = 2048;
+            let key = EpochIdempotencyKey::new("budget").unwrap();
+            let error = match limited.prepare_epoch(
+                &limited_state,
+                2,
+                &key,
+                &[batch(100, &[(Some(100.0), 1)])],
+            ) {
+                Ok(_) => panic!("MEDIAN must reject work exceeding the byte budget"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains("DAG work byte limit"), "{error}");
+            assert_eq!(limited_state.logical_epoch(), old_epoch);
+            assert_eq!(limited_state.input_frontiers(), old_frontiers.as_slice());
+            assert_eq!(limited.encode_state(&limited_state).unwrap(), before);
+            let before = engine.encode_state(&state).unwrap();
+            for bad in [f64::NAN, f64::INFINITY] {
+                let key = EpochIdempotencyKey::new("bad").unwrap();
+                assert!(engine
+                    .prepare_epoch(&state, 3, &key, &[batch(4, &[(Some(bad), 1)])])
+                    .is_err());
+                assert_eq!(engine.encode_state(&state).unwrap(), before);
+            }
+            let huge = if is32 { f32::MAX as f64 } else { f64::MAX };
+            let state = advance(
+                &engine,
+                &engine.initial_state().unwrap(),
+                1,
+                batch(0, &[(Some(huge), 1)]),
+            );
+            let before = engine.encode_state(&state).unwrap();
+            let key = EpochIdempotencyKey::new("overflow").unwrap();
+            assert!(engine
+                .prepare_epoch(&state, 2, &key, &[batch(1, &[(Some(huge), 1)])])
+                .is_err());
+            assert_eq!(engine.encode_state(&state).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn percentile_weighted_retraction_restore_and_budget_are_atomic() {
+        let catalog = catalog(false);
+        let sql = "SELECT PERCENTILE_CONT(v, 0.75) AS p FROM measurements";
+        let mut engine = engine(sql, &catalog);
+        let batch = |start: u64, rows: &[(Option<i64>, i64)]| {
+            let batch = RecordBatch::try_new(
+                datafusion_schema_from_catalog(&catalog).unwrap(),
+                vec![
+                    Arc::new(Int64Array::from(vec![Some(1_i64); rows.len()])),
+                    Arc::new(Int64Array::from(
+                        rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(Int64Array::from(
+                        rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .unwrap();
+            RelationInputBatch::source_relation(
+                catalog.relation_schema.relation_id.clone(),
+                "v1".into(),
+                "source-stream".into(),
+                0,
+                catalog.schema_fingerprint.to_string(),
+                start,
+                start + rows.len() as u64,
+                None,
+                vec![batch],
+            )
+        };
+        let initial = engine.initial_state().unwrap();
+        assert_output(&engine, &initial, vec![(vec![Cell::Null], 1)]);
+        let state = advance(
+            &engine,
+            &initial,
+            1,
+            batch(0, &[(Some(1), 1), (Some(2), 1), (Some(3), 1), (None, 1)]),
+        );
+        assert_output(&engine, &state, vec![(vec![f(2.5)], 1)]);
+        let restored = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        let next = advance(
+            &engine,
+            &restored,
+            2,
+            batch(4, &[(Some(3), -1), (Some(4), 1)]),
+        );
+        assert_output(&engine, &next, vec![(vec![f(3.0)], 1)]);
+        let before = engine.encode_state(&next).unwrap();
+        assert!(engine
+            .prepare_epoch(
+                &next,
+                3,
+                &EpochIdempotencyKey::new("bad-retract").unwrap(),
+                &[batch(6, &[(Some(9), -1)])]
+            )
+            .is_err());
+        assert_eq!(engine.encode_state(&next).unwrap(), before);
+        engine.limits.max_expansion_bytes = super::super::exact_percentile::SCRATCH_BYTES - 1;
+        assert!(engine
+            .prepare_epoch(
+                &next,
+                3,
+                &EpochIdempotencyKey::new("budget").unwrap(),
+                &[batch(6, &[(Some(5), 1)])]
+            )
+            .is_err());
+        assert_eq!(engine.encode_state(&next).unwrap(), before);
+    }
+
+    #[test]
+    fn percentile_restore_charges_retained_capacity_and_scratch_together() {
+        let catalog = catalog(false);
+        let mut engine = engine(
+            "SELECT PERCENTILE_CONT(v, 0.75) AS p FROM measurements",
+            &catalog,
+        );
+        let state = advance(
+            &engine,
+            &engine.initial_state().unwrap(),
+            1,
+            input_i64(
+                &catalog,
+                0,
+                &[
+                    (Some(1), Some(1), 1),
+                    (Some(1), Some(2), 1),
+                    (Some(1), Some(3), 1),
+                    (Some(1), Some(4), 1),
+                    (Some(1), Some(5), 1),
+                ],
+            ),
+        );
+        let checkpoint = engine.encode_state(&state).unwrap();
+        let (node_id, node) = engine
+            .schedule
+            .nodes
+            .iter()
+            .find(|(_, node)| matches!(node.op, NodeOp::GroupAggregate { .. }))
+            .unwrap();
+        let NodeOp::GroupAggregate {
+            input,
+            group_ordinals,
+            aggregates,
+            outputs,
+            bindings,
+            ..
+        } = &node.op
+        else {
+            unreachable!()
+        };
+        let group = state.groups[node_id].values().next().unwrap();
+        assert_eq!(group.rows.len(), 5);
+        let plan = GroupPlan {
+            input_schema: &engine.schedule.nodes[input].schema,
+            output_schema: &node.schema,
+            group_ordinals,
+            aggregates,
+            outputs,
+            bindings,
+        };
+        let scratch = super::super::exact_percentile::SCRATCH_BYTES;
+        let capacity_bytes = 8 * std::mem::size_of::<(u64, i128)>();
+        let row_bytes = 8 + 2 * 16;
+        for (limit, succeeds) in [
+            (scratch + capacity_bytes + row_bytes - 1, false),
+            (scratch + capacity_bytes + row_bytes, true),
+        ] {
+            let mut limits = engine.limits;
+            limits.max_expansion_bytes = limit;
+            let mut used = 0;
+            let mut remaining = limit;
+            let result = integer_group_row(
+                &group.rows,
+                &plan,
+                &mut GroupBudget {
+                    total_rows: &mut used,
+                    remaining_bytes: &mut remaining,
+                    limits,
+                    snapshot: true,
+                },
+            );
+            assert_eq!(result.is_ok(), succeeds, "limit {limit}");
+        }
+        engine.limits.max_expansion_bytes = scratch + capacity_bytes + row_bytes - 1;
+        assert!(engine.restore_state(&checkpoint).is_err());
+        engine.limits.max_expansion_bytes = 64 * 1024;
+        let restored = engine.restore_state(&checkpoint).unwrap();
+        assert_output(&engine, &restored, vec![(vec![f(4.0)], 1)]);
+    }
+
+    #[test]
+    fn percentile_snapshot_output_shares_budget_with_retained_capacity() {
+        use arrow::datatypes::Schema;
+
+        let catalog = catalog(false);
+        let engine = engine(
+            "SELECT PERCENTILE_CONT(v, 0.75) AS p, COUNT(v) AS n FROM measurements",
+            &catalog,
+        );
+        let state = advance(
+            &engine,
+            &engine.initial_state().unwrap(),
+            1,
+            input_i64(
+                &catalog,
+                0,
+                &[
+                    (Some(1), Some(1), 1),
+                    (Some(1), Some(2), 1),
+                    (Some(1), Some(3), 1),
+                    (Some(1), Some(4), 1),
+                    (Some(1), Some(5), 1),
+                ],
+            ),
+        );
+        let (node_id, node) = engine
+            .schedule
+            .nodes
+            .iter()
+            .find(|(_, node)| matches!(node.op, NodeOp::GroupAggregate { .. }))
+            .unwrap();
+        let NodeOp::GroupAggregate {
+            input,
+            group_ordinals,
+            aggregates,
+            outputs,
+            bindings,
+            ..
+        } = &node.op
+        else {
+            unreachable!()
+        };
+        let group = state.groups[node_id].values().next().unwrap();
+        assert_eq!(group.rows.len(), 5);
+
+        // Repeat COUNT's output, not percentile's calculation, so output bytes exceed scratch.
+        let repeated = 1028;
+        let mut output_fields = vec![node.schema.field(0).clone()];
+        output_fields.extend(std::iter::repeat_n(node.schema.field(1).clone(), repeated));
+        let output_schema = Arc::new(Schema::new(output_fields));
+        let mut wide_outputs = vec![outputs[0].clone()];
+        wide_outputs.extend(std::iter::repeat_n(outputs[1].clone(), repeated));
+        let plan = GroupPlan {
+            input_schema: &engine.schedule.nodes[input].schema,
+            output_schema: &output_schema,
+            group_ordinals,
+            aggregates,
+            outputs: &wide_outputs,
+            bindings,
+        };
+        let capacity_bytes = 8 * std::mem::size_of::<(u64, i128)>();
+        let output_bytes = 8 + (1 + repeated) * 8;
+        let scratch = super::super::exact_percentile::SCRATCH_BYTES;
+        assert!(output_bytes > scratch + 8 + 2 * 16);
+        for (limit, succeeds) in [
+            (capacity_bytes + output_bytes - 1, false),
+            (capacity_bytes + output_bytes, true),
+        ] {
+            let mut limits = engine.limits;
+            limits.max_expansion_bytes = limit;
+            let mut used = 0;
+            let mut remaining = limit;
+            let result = integer_group_row(
+                &group.rows,
+                &plan,
+                &mut GroupBudget {
+                    total_rows: &mut used,
+                    remaining_bytes: &mut remaining,
+                    limits,
+                    snapshot: true,
+                },
+            );
+            assert_eq!(result.is_ok(), succeeds, "limit {limit}");
+            if let Ok((batch, _)) = result {
+                assert_eq!(batch.num_columns(), 1 + repeated);
+                let p = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                assert_eq!(p.value(0), 4.0);
+                let n = batch
+                    .column(repeated)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                assert_eq!(n.value(0), 5);
+                assert_eq!(remaining, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn global_int64_count_sum_min_max_avg_empty_null_and_last_copy_retractions() {
+        let catalog = catalog(false);
+        let engine = engine("SELECT COUNT(v) AS c, SUM(v) AS s, MIN(v) AS lo, MAX(v) AS hi, AVG(v) AS mean FROM measurements", &catalog);
+        let mut state = engine.initial_state().unwrap();
+        assert_output(
+            &engine,
+            &state,
+            vec![(
+                vec![i(0), Cell::Null, Cell::Null, Cell::Null, Cell::Null],
+                1,
+            )],
+        );
+        state = advance(
+            &engine,
+            &state,
+            1,
+            input_i64(
+                &catalog,
+                0,
+                &[
+                    (None, Some(2), 1),
+                    (None, Some(2), 1),
+                    (None, Some(8), 1),
+                    (None, None, 1),
+                ],
+            ),
+        );
+        assert_output(
+            &engine,
+            &state,
+            vec![(vec![i(3), i(12), i(2), i(8), f(4.0)], 1)],
+        );
+        state = advance(
+            &engine,
+            &state,
+            2,
+            input_i64(&catalog, 4, &[(None, Some(2), -1)]),
+        );
+        assert_output(
+            &engine,
+            &state,
+            vec![(vec![i(2), i(10), i(2), i(8), f(5.0)], 1)],
+        );
+        state = advance(
+            &engine,
+            &state,
+            3,
+            input_i64(&catalog, 5, &[(None, Some(2), -1)]),
+        );
+        assert_output(
+            &engine,
+            &state,
+            vec![(vec![i(1), i(8), i(8), i(8), f(8.0)], 1)],
+        );
+        state = advance(
+            &engine,
+            &state,
+            4,
+            input_i64(&catalog, 6, &[(None, Some(8), -1), (None, None, -1)]),
+        );
+        assert_output(
+            &engine,
+            &state,
+            vec![(
+                vec![i(0), Cell::Null, Cell::Null, Cell::Null, Cell::Null],
+                1,
+            )],
+        );
+    }
+
+    #[test]
+    fn grouped_mixed_projection_null_groups_duplicates_and_retractions() {
+        let catalog = catalog(false);
+        let engine = engine("SELECT SUM(v) AS total, g, COUNT(*) AS n, MAX(v) AS hi, MIN(v) AS lo, AVG(v) AS mean, COUNT(v) AS measured FROM measurements GROUP BY g", &catalog);
+        let state = engine.initial_state().unwrap();
+        assert_output(&engine, &state, vec![]);
+        let state = advance(
+            &engine,
+            &state,
+            1,
+            input_i64(
+                &catalog,
+                0,
+                &[
+                    (Some(1), Some(4), 1),
+                    (Some(1), Some(4), 1),
+                    (Some(1), Some(8), 1),
+                    (Some(1), Some(8), 1),
+                    (None, None, 1),
+                    (None, Some(2), 1),
+                ],
+            ),
+        );
+        assert_output(
+            &engine,
+            &state,
+            vec![
+                (vec![i(24), i(1), i(4), i(8), i(4), f(6.0), i(4)], 1),
+                (vec![i(2), Cell::Null, i(2), i(2), i(2), f(2.0), i(1)], 1),
+            ],
+        );
+        let state = advance(
+            &engine,
+            &state,
+            2,
+            input_i64(&catalog, 6, &[(Some(1), Some(4), -1), (None, Some(2), -1)]),
+        );
+        assert_output(
+            &engine,
+            &state,
+            vec![
+                (vec![i(20), i(1), i(3), i(8), i(4), f(20.0 / 3.0), i(3)], 1),
+                (
+                    vec![
+                        Cell::Null,
+                        Cell::Null,
+                        i(1),
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Null,
+                        i(0),
+                    ],
+                    1,
+                ),
+            ],
+        );
+        let state = advance(
+            &engine,
+            &state,
+            3,
+            input_i64(&catalog, 8, &[(Some(1), Some(8), -1)]),
+        );
+        assert_output(
+            &engine,
+            &state,
+            vec![
+                (vec![i(12), i(1), i(2), i(8), i(4), f(6.0), i(2)], 1),
+                (
+                    vec![
+                        Cell::Null,
+                        Cell::Null,
+                        i(1),
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Null,
+                        i(0),
+                    ],
+                    1,
+                ),
+            ],
+        );
+        let state = advance(
+            &engine,
+            &state,
+            4,
+            input_i64(&catalog, 9, &[(Some(1), Some(8), -1), (None, None, -1)]),
+        );
+        assert_output(
+            &engine,
+            &state,
+            vec![(vec![i(4), i(1), i(1), i(4), i(4), f(4.0), i(1)], 1)],
+        );
+    }
+
+    #[test]
+    fn three_groups_restore_replay_retract_and_reject_wrong_row() {
+        let catalog = catalog(false);
+        let engine = engine("SELECT g, COUNT(*) AS n, COUNT(v) AS measured, SUM(v) AS s, MIN(v) AS lo, MAX(v) AS hi, AVG(v) AS mean FROM measurements GROUP BY g", &catalog);
+        let first = input_i64(
+            &catalog,
+            0,
+            &[
+                (Some(1), Some(2), 1),
+                (Some(1), Some(2), 1),
+                (Some(2), Some(5), 1),
+                (None, None, 1),
+                (None, Some(8), 1),
+            ],
+        );
+        let state = advance(&engine, &engine.initial_state().unwrap(), 1, first.clone());
+        assert_output(
+            &engine,
+            &state,
+            vec![
+                (vec![i(1), i(2), i(2), i(4), i(2), i(2), f(2.0)], 1),
+                (vec![i(2), i(1), i(1), i(5), i(5), i(5), f(5.0)], 1),
+                (vec![Cell::Null, i(2), i(1), i(8), i(8), i(8), f(8.0)], 1),
+            ],
+        );
+        let state = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert!(matches!(
+            engine
+                .prepare_epoch(
+                    &state,
+                    1,
+                    &EpochIdempotencyKey::new("epoch-1").unwrap(),
+                    &[first]
+                )
+                .unwrap(),
+            PreparedEpoch::Replay
+        ));
+        assert!(engine
+            .prepare_epoch(
+                &state,
+                2,
+                &EpochIdempotencyKey::new("wrong").unwrap(),
+                &[input_i64(&catalog, 5, &[(Some(1), Some(99), -1)])]
+            )
+            .is_err());
+        assert_eq!(state.logical_epoch(), 1);
+        assert_eq!(state.input_frontiers()[0].committed_offset_exclusive, 5);
+        let state = advance(
+            &engine,
+            &state,
+            2,
+            input_i64(
+                &catalog,
+                5,
+                &[
+                    (Some(1), Some(2), -1),
+                    (Some(2), Some(5), -1),
+                    (None, Some(8), -1),
+                ],
+            ),
+        );
+        assert_output(
+            &engine,
+            &state,
+            vec![
+                (vec![i(1), i(1), i(1), i(2), i(2), i(2), f(2.0)], 1),
+                (
+                    vec![
+                        Cell::Null,
+                        i(1),
+                        i(0),
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Null,
+                    ],
+                    1,
+                ),
+            ],
+        );
+        let restored = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_output(
+            &engine,
+            &restored,
+            vec![
+                (vec![i(1), i(1), i(1), i(2), i(2), i(2), f(2.0)], 1),
+                (
+                    vec![
+                        Cell::Null,
+                        i(1),
+                        i(0),
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Null,
+                    ],
+                    1,
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn grouped_net_deltas_do_not_overflow_before_final_state() {
+        let catalog = catalog(false);
+        let engine = engine(
+            "SELECT g, COUNT(*) AS n, SUM(v) AS s FROM measurements GROUP BY g",
+            &catalog,
+        );
+        let state = advance(
+            &engine,
+            &engine.initial_state().unwrap(),
+            1,
+            input_i64(
+                &catalog,
+                0,
+                &[
+                    (Some(1), Some(i64::MAX), 1),
+                    (Some(1), Some(5), 1),
+                    (Some(1), Some(-10), 1),
+                ],
+            ),
+        );
+        assert_output(
+            &engine,
+            &state,
+            vec![(vec![i(1), i(3), i(i64::MAX - 5)], 1)],
+        );
+        let state = advance(
+            &engine,
+            &state,
+            2,
+            input_i64(
+                &catalog,
+                3,
+                &[(Some(1), Some(-10), -1), (Some(1), Some(-20), 1)],
+            ),
+        );
+        assert_output(
+            &engine,
+            &state,
+            vec![(vec![i(1), i(3), i(i64::MAX - 15)], 1)],
+        );
+        let state = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_output(
+            &engine,
+            &state,
+            vec![(vec![i(1), i(3), i(i64::MAX - 15)], 1)],
+        );
+    }
+
+    #[test]
+    fn grouped_sum_restore_allows_finally_in_range_replay() {
+        let catalog = catalog(false);
+        let engine = engine(
+            "SELECT g, SUM(v) AS s FROM measurements GROUP BY g",
+            &catalog,
+        );
+        let state = advance(
+            &engine,
+            &engine.initial_state().unwrap(),
+            1,
+            input_i64(
+                &catalog,
+                0,
+                &[
+                    (Some(1), Some(i64::MAX), 1),
+                    (Some(1), Some(1), 1),
+                    (Some(1), Some(-1), 1),
+                ],
+            ),
+        );
+        assert_output(&engine, &state, vec![(vec![i(1), i(i64::MAX)], 1)]);
+        let restored = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_output(&engine, &restored, vec![(vec![i(1), i(i64::MAX)], 1)]);
+    }
+
+    #[test]
+    fn grouped_count_balanced_duplicate_delta_at_max_weight() {
+        let catalog = catalog(false);
+        let engine = engine(
+            "SELECT g, COUNT(*) AS n FROM measurements GROUP BY g",
+            &catalog,
+        );
+        let state = advance(
+            &engine,
+            &engine.initial_state().unwrap(),
+            1,
+            input_i64(&catalog, 0, &[(Some(1), Some(0), i64::MAX)]),
+        );
+        assert_output(&engine, &state, vec![(vec![i(1), i(i64::MAX)], 1)]);
+        let state = advance(
+            &engine,
+            &state,
+            2,
+            input_i64(
+                &catalog,
+                1,
+                &[(Some(1), Some(0), 1), (Some(1), Some(0), -1)],
+            ),
+        );
+        assert_output(&engine, &state, vec![(vec![i(1), i(i64::MAX)], 1)]);
+    }
+
+    #[test]
+    fn same_source_union_fanout_feeds_mixed_aggregates() {
+        let catalog = catalog(false);
+        let engine = engine("SELECT COUNT(v) AS c, SUM(v) AS s, MIN(v) AS lo, MAX(v) AS hi, AVG(v) AS mean FROM (SELECT v FROM measurements UNION ALL SELECT v FROM measurements) u", &catalog);
+        let state = engine.initial_state().unwrap();
+        let state = advance(
+            &engine,
+            &state,
+            1,
+            input_i64(
+                &catalog,
+                0,
+                &[
+                    (Some(1), Some(3), 1),
+                    (Some(2), Some(7), 1),
+                    (None, None, 1),
+                ],
+            ),
+        );
+        assert_output(
+            &engine,
+            &state,
+            vec![(vec![i(4), i(20), i(3), i(7), f(5.0)], 1)],
+        );
+        let state = advance(
+            &engine,
+            &state,
+            2,
+            input_i64(&catalog, 3, &[(Some(1), Some(3), -1)]),
+        );
+        assert_output(
+            &engine,
+            &state,
+            vec![(vec![i(2), i(14), i(7), i(7), f(7.0)], 1)],
+        );
+    }
+
+    #[test]
+    fn corrupted_group_rows_and_extrema_are_rejected() {
+        let catalog = catalog(false);
+        let engine = engine("SELECT g, COUNT(*) AS n, SUM(v) AS s, MIN(v) AS lo, MAX(v) AS hi FROM measurements GROUP BY g", &catalog);
+        let state = advance(
+            &engine,
+            &engine.initial_state().unwrap(),
+            1,
+            input_i64(&catalog, 0, &[(Some(1), Some(2), 1), (Some(1), Some(4), 1)]),
+        );
+        let payload = engine.encode_state(&state).unwrap();
+        for corrupt_extrema in [false, true] {
+            let mut body: StoredState = velorix_core::arrow_state::from_state(&payload).unwrap();
+            let group = body
+                .groups
+                .values_mut()
+                .flat_map(|groups| groups.values_mut())
+                .find(|group| !group.rows.is_empty())
+                .unwrap();
+            if corrupt_extrema {
+                *group
+                    .extrema
+                    .iter_mut()
+                    .find_map(|values| values.values_mut().next())
+                    .unwrap() += 1;
+            } else {
+                group.rows.values_mut().next().unwrap().count += 1;
+            }
+            let corrupt = engine.limits.checkpoint_arrow(&body).unwrap();
+            assert!(engine.restore_state(&corrupt).is_err());
+        }
+    }
+
+    #[test]
+    fn snapshot_rejects_true_final_i64_sum_overflow() {
+        let catalog = catalog(false);
+        let engine = engine(
+            "SELECT g, SUM(v) AS s FROM measurements GROUP BY g",
+            &catalog,
+        );
+        let state = advance(
+            &engine,
+            &engine.initial_state().unwrap(),
+            1,
+            input_i64(
+                &catalog,
+                0,
+                &[(Some(1), Some(i64::MAX), 1), (Some(1), Some(-1), 1)],
+            ),
+        );
+        let mut body: StoredState =
+            velorix_core::arrow_state::from_state(&engine.encode_state(&state).unwrap()).unwrap();
+        let row = body.sources[0]
+            .1
+            .iter_mut()
+            .find(|row| matches!(&row.cells[1], StoredCell::Signed(-1)))
+            .unwrap();
+        row.cells[1] = StoredCell::Signed(1);
+        let corrupt = engine.limits.checkpoint_arrow(&body).unwrap();
+        let error = match engine.restore_state(&corrupt) {
+            Ok(_) => panic!("final SUM beyond i64 must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("sum overflow"));
+        assert_eq!(state.logical_epoch(), 1);
+        assert_output(&engine, &state, vec![(vec![i(1), i(i64::MAX - 1)], 1)]);
+    }
+
+    #[test]
+    fn null_only_weighted_cardinality_above_i64_restores_and_retracts() {
+        let catalog = catalog(false);
+        let engine = engine("SELECT COUNT(v) AS c, SUM(v) AS s, MIN(v) AS lo, MAX(v) AS hi, AVG(v) AS mean FROM measurements", &catalog);
+        let first = input_i64(
+            &catalog,
+            0,
+            &[(Some(1), None, i64::MAX), (Some(2), None, 1)],
+        );
+        let state = advance(&engine, &engine.initial_state().unwrap(), 1, first.clone());
+        let expected = || {
+            vec![(
+                vec![i(0), Cell::Null, Cell::Null, Cell::Null, Cell::Null],
+                1,
+            )]
+        };
+        assert_output(&engine, &state, expected());
+        let state = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert!(matches!(
+            engine
+                .prepare_epoch(
+                    &state,
+                    1,
+                    &EpochIdempotencyKey::new("epoch-1").unwrap(),
+                    &[first]
+                )
+                .unwrap(),
+            PreparedEpoch::Replay
+        ));
+        let state = advance(
+            &engine,
+            &state,
+            2,
+            input_i64(&catalog, 2, &[(Some(1), None, -i64::MAX)]),
+        );
+        assert_output(&engine, &state, expected());
+        let state = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_output(&engine, &state, expected());
+    }
+
+    #[test]
+    fn null_max_plus_one_nonnull_preserves_requested_aggregates() {
+        let catalog = catalog(false);
+        let engine = engine("SELECT COUNT(v) AS c, SUM(v) AS s, MIN(v) AS lo, MAX(v) AS hi, AVG(v) AS mean FROM measurements", &catalog);
+        let state = advance(
+            &engine,
+            &engine.initial_state().unwrap(),
+            1,
+            input_i64(
+                &catalog,
+                0,
+                &[(Some(1), None, i64::MAX), (Some(2), Some(7), 1)],
+            ),
+        );
+        let expected = || vec![(vec![i(1), i(7), i(7), i(7), f(7.0)], 1)];
+        assert_output(&engine, &state, expected());
+        let state = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        let state = advance(
+            &engine,
+            &state,
+            2,
+            input_i64(&catalog, 2, &[(Some(1), None, -i64::MAX)]),
+        );
+        assert_output(&engine, &state, expected());
+        let state = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_output(&engine, &state, expected());
+    }
+
+    #[test]
+    fn wide_nonnull_and_extrema_multiplicity_do_not_imply_count_output() {
+        let catalog = catalog(false);
+        let engine = engine(
+            "SELECT SUM(v) AS s, MIN(v) AS lo, MAX(v) AS hi, AVG(v) AS mean FROM measurements",
+            &catalog,
+        );
+        let state = advance(
+            &engine,
+            &engine.initial_state().unwrap(),
+            1,
+            input_i64(
+                &catalog,
+                0,
+                &[(Some(1), Some(0), i64::MAX), (Some(2), Some(0), 1)],
+            ),
+        );
+        let expected = || vec![(vec![i(0), i(0), i(0), f(0.0)], 1)];
+        assert_output(&engine, &state, expected());
+        let state = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_output(&engine, &state, expected());
+        let state = advance(
+            &engine,
+            &state,
+            2,
+            input_i64(&catalog, 2, &[(Some(1), Some(0), -i64::MAX)]),
+        );
+        assert_output(&engine, &state, expected());
+    }
+
+    #[test]
+    fn requested_count_and_sum_overflow_reject_without_changing_checkpoint() {
+        let catalog = catalog(false);
+        let cases = [
+            (
+                "SELECT COUNT(*) AS c FROM measurements",
+                vec![(Some(1), None, i64::MAX), (Some(2), None, 1)],
+                "count overflow",
+            ),
+            (
+                "SELECT COUNT(v) AS c FROM measurements",
+                vec![(Some(1), Some(7), i64::MAX), (Some(2), Some(7), 1)],
+                "count overflow",
+            ),
+            (
+                "SELECT SUM(v) AS s FROM measurements",
+                vec![(Some(1), Some(i64::MAX), 1), (Some(2), Some(1), 1)],
+                "sum overflow",
+            ),
+        ];
+        for (sql, rows, expected_error) in cases {
+            let engine = engine(sql, &catalog);
+            let state = engine.initial_state().unwrap();
+            let before = engine.encode_state(&state).unwrap();
+            let error = match engine.prepare_epoch(
+                &state,
+                1,
+                &EpochIdempotencyKey::new("overflow").unwrap(),
+                &[input_i64(&catalog, 0, &rows)],
+            ) {
+                Ok(_) => panic!("requested overflowing output must fail"),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains(expected_error),
+                "unexpected error: {error}"
+            );
+            assert_eq!(state.logical_epoch(), 0);
+            assert!(state.input_frontiers().is_empty());
+            assert_eq!(engine.encode_state(&state).unwrap(), before);
+            let expected = if sql.starts_with("SELECT SUM") {
+                Cell::Null
+            } else {
+                i(0)
+            };
+            assert_output(&engine, &state, vec![(vec![expected], 1)]);
+        }
+    }
+
+    #[test]
+    fn unsupported_float_sum_fails_closed_after_core_attestation() {
+        let catalog = catalog(true);
+        let sql = "SELECT SUM(v) AS s FROM measurements";
+        let catalogs = std::slice::from_ref(&catalog);
+        let columns = infer_generic_dag_output_columns(sql, catalogs).unwrap();
+        let output = RelationSchema {
+            relation_id: "aggregate-output".into(),
+            relation_name: "aggregate_output".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: "aggregate-output-schema".into(),
+            columns,
+            primary_key: vec![],
+        };
+        let plan = lower_native_dag_to_logical_plan(sql, catalogs, &output).unwrap();
+        let error = match ArrowDag::from_attested_logical_plan(
+            &plan,
+            catalogs,
+            &output,
+            super::super::RuntimeResourceLimits::default(),
+        ) {
+            Ok(_) => panic!("Float64 SUM must fail closed until implemented"),
+            Err(error) => error,
+        };
+        assert!(error
+            .to_string()
+            .contains("non-Int64 aggregate not implemented"));
+    }
+
+    #[test]
+    fn nested_sum_restore_finalizes_each_producer_before_consumers() {
+        let catalog = catalog(false);
+        let sql = "SELECT SUM(s) AS total FROM (SELECT g, SUM(v) AS s FROM measurements GROUP BY g) t WHERE s != 0";
+        let engine = engine(sql, &catalog);
+        let state = advance(
+            &engine,
+            &engine.initial_state().unwrap(),
+            1,
+            input_i64(
+                &catalog,
+                0,
+                &[
+                    (Some(1), Some(i64::MAX), 1),
+                    (Some(1), Some(1), 1),
+                    (Some(1), Some(-1), 1),
+                    (Some(2), Some(1), 1),
+                    (Some(3), Some(-1), 1),
+                ],
+            ),
+        );
+        assert_output(&engine, &state, vec![(vec![i(i64::MAX)], 1)]);
+        let restored = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_output(&engine, &restored, vec![(vec![i(i64::MAX)], 1)]);
+    }
+
+    #[test]
+    fn restore_shared_source_union_delivers_both_ports() {
+        let catalog = catalog(false);
+        let sql = "SELECT SUM(v) AS s FROM (SELECT v FROM measurements UNION ALL SELECT v FROM measurements) u";
+        let engine = engine(sql, &catalog);
+        let state = advance(
+            &engine,
+            &engine.initial_state().unwrap(),
+            1,
+            input_i64(&catalog, 0, &[(Some(1), Some(3), 1), (Some(2), Some(7), 1)]),
+        );
+        assert_output(&engine, &state, vec![(vec![i(20)], 1)]);
+        let restored = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_output(&engine, &restored, vec![(vec![i(20)], 1)]);
+    }
+
+    #[test]
+    fn restore_many_groups_uses_step_budget_not_history_budget() {
+        let catalog = catalog(false);
+        let mut engine = engine(
+            "SELECT g, SUM(v) AS s FROM measurements GROUP BY g",
+            &catalog,
+        );
+        engine.limits.max_expansion_rows = 32;
+        let mut state = engine.initial_state().unwrap();
+        for epoch in 1_u64..=12 {
+            state = advance(
+                &engine,
+                &state,
+                epoch,
+                input_i64(&catalog, epoch - 1, &[(Some(epoch as i64), Some(1), 1)]),
+            );
+        }
+        let restored = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_output(
+            &engine,
+            &restored,
+            (1..=12).map(|g| (vec![i(g), i(1)], 1)).collect(),
+        );
+    }
+
+    #[test]
+    fn nested_empty_global_aggregate_has_one_final_row() {
+        let catalog = catalog(false);
+        let engine = engine(
+            "SELECT SUM(c) AS total FROM (SELECT COUNT(v) AS c FROM measurements) t",
+            &catalog,
+        );
+        let state = engine.initial_state().unwrap();
+        assert_output(&engine, &state, vec![(vec![i(0)], 1)]);
+        let restored = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_output(&engine, &restored, vec![(vec![i(0)], 1)]);
+    }
+
+    #[test]
+    fn restore_replay_invalid_retraction_and_sum_overflow_are_atomic() {
+        let catalog = catalog(false);
+        let engine = engine("SELECT SUM(v) AS s FROM measurements", &catalog);
+        let first = input_i64(&catalog, 0, &[(None, Some(i64::MAX), 1)]);
+        let state = advance(&engine, &engine.initial_state().unwrap(), 1, first.clone());
+        let restored = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert!(matches!(
+            engine
+                .prepare_epoch(
+                    &restored,
+                    1,
+                    &EpochIdempotencyKey::new("epoch-1").unwrap(),
+                    &[first]
+                )
+                .unwrap(),
+            PreparedEpoch::Replay
+        ));
+        assert!(engine
+            .prepare_epoch(
+                &restored,
+                2,
+                &EpochIdempotencyKey::new("bad-retract").unwrap(),
+                &[input_i64(&catalog, 1, &[(None, Some(123), -1)])]
+            )
+            .is_err());
+        assert!(engine
+            .prepare_epoch(
+                &restored,
+                2,
+                &EpochIdempotencyKey::new("overflow").unwrap(),
+                &[input_i64(&catalog, 1, &[(None, Some(1), 1)])]
+            )
+            .is_err());
+        assert_eq!(restored.logical_epoch(), 1);
+        assert_eq!(restored.input_frontiers()[0].committed_offset_exclusive, 1);
+        assert_output(&engine, &restored, vec![(vec![i(i64::MAX)], 1)]);
+        let state = advance(
+            &engine,
+            &restored,
+            2,
+            input_i64(&catalog, 1, &[(None, Some(-1), 1)]),
+        );
+        assert_output(&engine, &state, vec![(vec![i(i64::MAX - 1)], 1)]);
+        let state = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_output(&engine, &state, vec![(vec![i(i64::MAX - 1)], 1)]);
+    }
+}
+
+struct GroupPlan<'a> {
+    input_schema: &'a SchemaRef,
+    output_schema: &'a SchemaRef,
+    group_ordinals: &'a [usize],
+    aggregates: &'a [velorix_core::view_plan::generic_dag::GenericDagAggregateV1],
+    outputs: &'a [velorix_core::view_plan::generic_dag::GenericDagAggregateOutputV1],
+    bindings: &'a [(String, usize)],
+}
+
+struct GroupBudget<'a> {
+    total_rows: &'a mut usize,
+    remaining_bytes: &'a mut usize,
+    limits: super::RuntimeResourceLimits,
+    snapshot: bool,
+}
+
+fn reserve_median_slot(
+    values: &mut Vec<(u64, i128)>,
+    requested_capacity: &mut usize,
+    requested_bytes: &mut usize,
+    limit: usize,
+    remaining_bytes: &mut usize,
+) -> Result<(), String> {
+    if values.len() < *requested_capacity {
+        return Ok(());
+    }
+    let next = if *requested_capacity == 0 {
+        4
+    } else {
+        requested_capacity
+            .checked_mul(2)
+            .ok_or("MEDIAN work byte limit")?
+    };
+    let delta = (next - *requested_capacity)
+        .checked_mul(std::mem::size_of::<(u64, i128)>())
+        .ok_or("MEDIAN work byte limit")?;
+    requested_bytes
+        .checked_add(delta)
+        .filter(|bytes| *bytes <= limit)
+        .ok_or("MEDIAN work byte limit")?;
+    remaining_bytes
+        .checked_sub(delta)
+        .ok_or("DAG work byte limit")?;
+    values
+        .try_reserve_exact(next - values.len())
+        .map_err(|error| format!("MEDIAN allocation failed: {error}"))?;
+    let actual_capacity = values.capacity();
+    let actual_delta = actual_capacity
+        .checked_sub(*requested_capacity)
+        .and_then(|slots| slots.checked_mul(std::mem::size_of::<(u64, i128)>()))
+        .ok_or("MEDIAN work byte limit")?;
+    let actual_bytes = requested_bytes
+        .checked_add(actual_delta)
+        .filter(|bytes| *bytes <= limit)
+        .ok_or("MEDIAN work byte limit")?;
+    let remaining = remaining_bytes
+        .checked_sub(actual_delta)
+        .ok_or("DAG work byte limit")?;
+    *requested_capacity = actual_capacity;
+    *requested_bytes = actual_bytes;
+    *remaining_bytes = remaining;
+    Ok(())
+}
+
+fn float_median(
+    values: &mut [(u64, i128)],
+    count: i128,
+    ty: RuntimeScalarTypeV1,
+) -> Result<RuntimeScalarValue, String> {
+    if count == 0 {
+        return Ok(RuntimeScalarValue::Null(ty));
+    }
+    values.sort_unstable_by(|a, b| match ty {
+        RuntimeScalarTypeV1::Float32 => {
+            f32::from_bits(a.0 as u32).total_cmp(&f32::from_bits(b.0 as u32))
+        }
+        RuntimeScalarTypeV1::Float64 => f64::from_bits(a.0).total_cmp(&f64::from_bits(b.0)),
+        _ => unreachable!("validated MEDIAN type"),
+    });
+    let left_rank = (count - 1) / 2;
+    let right_rank = count / 2;
+    let mut seen = 0_i128;
+    let mut left = None;
+    let mut right = None;
+    for &(bits, weight) in values.iter() {
+        seen = seen.checked_add(weight).ok_or("MEDIAN count overflow")?;
+        if left.is_none() && seen > left_rank {
+            left = Some(bits);
+        }
+        if seen > right_rank {
+            right = Some(bits);
+            break;
+        }
+    }
+    let left = left.ok_or("invalid MEDIAN state")?;
+    let right = right.ok_or("invalid MEDIAN state")?;
+    match ty {
+        RuntimeScalarTypeV1::Float32 => {
+            let value = if count % 2 == 1 {
+                f32::from_bits(right as u32)
+            } else {
+                (f32::from_bits(left as u32) + f32::from_bits(right as u32)) / 2.0
+            };
+            if !value.is_finite() {
+                return Err("non-finite MEDIAN result".into());
+            }
+            Ok(RuntimeScalarValue::Float32(value))
+        }
+        RuntimeScalarTypeV1::Float64 => {
+            let value = if count % 2 == 1 {
+                f64::from_bits(right)
+            } else {
+                (f64::from_bits(left) + f64::from_bits(right)) / 2.0
+            };
+            if !value.is_finite() {
+                return Err("non-finite MEDIAN result".into());
+            }
+            Ok(RuntimeScalarValue::Float64(value))
+        }
+        _ => Err("invalid MEDIAN type".into()),
+    }
+}
+
+fn integer_group_row(
+    bag: &RowBag,
+    plan: &GroupPlan<'_>,
+    budget: &mut GroupBudget<'_>,
+) -> Result<(RecordBatch, Vec<BTreeMap<i64, i128>>), String> {
+    use velorix_core::view_plan::generic_dag::{
+        GenericDagAggregateOutputV1 as O, GenericDagAggregateV1 as A,
+    };
+    let GroupPlan {
+        input_schema,
+        output_schema,
+        group_ordinals,
+        aggregates,
+        outputs,
+        bindings,
+    } = *plan;
+    let total_rows = &mut *budget.total_rows;
+    let remaining_bytes = &mut *budget.remaining_bytes;
+    let limits = budget.limits;
+    let mut total = 0_i128;
+    let mut nonnull = vec![0_i128; aggregates.len()];
+    let mut sums = vec![0_i128; aggregates.len()];
+    let mut mins = vec![None::<i64>; aggregates.len()];
+    let mut maxs = vec![None::<i64>; aggregates.len()];
+    let mut extrema = vec![BTreeMap::<i64, i128>::new(); aggregates.len()];
+    let mut medians = vec![Vec::<(u64, i128)>::new(); aggregates.len()];
+    let mut median_bytes = 0_usize;
+    let mut median_capacities = vec![0_usize; aggregates.len()];
+    let programs = aggregates
+        .iter()
+        .map(|agg| match agg {
+            A::Count { input: None } => Ok(None),
+            A::Count { input: Some(e) }
+            | A::Sum { input: e }
+            | A::Min { input: e }
+            | A::Max { input: e }
+            | A::Avg { input: e }
+            | A::Median { input: e }
+            | A::PercentileCont { input: e, .. } => CompiledTypedExpr::compile(&e.program)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut keys = Vec::new();
+    for row in bag.values() {
+        if budget.snapshot {
+            *total_rows = 0;
+            *remaining_bytes = limits
+                .max_expansion_bytes
+                .checked_sub(median_bytes)
+                .ok_or("DAG work byte limit")?;
+        }
+        let scan_bytes = row.cells.iter().try_fold(8usize, |n, cell| {
+            n.checked_add(match cell {
+                StoredCell::Text(v) => v.len(),
+                _ => 16,
+            })
+            .ok_or("group work overflow")
+        })?;
+        reserve_work(1, scan_bytes, total_rows, remaining_bytes, limits)?;
+        let batch = row_batch(row, input_schema)?;
+        if keys.is_empty() && !group_ordinals.is_empty() {
+            keys = group_ordinals
+                .iter()
+                .map(|column| arrow_scalar(batch.column(*column).as_ref(), 0))
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+        total = total
+            .checked_add(i128::from(row.count))
+            .ok_or("group count overflow")?;
+        for (index, aggregate) in aggregates.iter().enumerate() {
+            if let Some(program) = &programs[index] {
+                let value = program
+                    .evaluate_with_string_budget(
+                        &|id| arrow_scalar(bound_column(&batch, bindings, id)?, 0).ok(),
+                        &|id| column_string_size(bound_column(&batch, bindings, id)?, 0),
+                        remaining_bytes,
+                    )
+                    .map_err(|e| e.to_string())?;
+                if matches!(value, RuntimeScalarValue::Null(_)) {
+                    continue;
+                }
+                nonnull[index] = nonnull[index]
+                    .checked_add(i128::from(row.count))
+                    .ok_or("count overflow")?;
+                if matches!(aggregate, A::Median { .. } | A::PercentileCont { .. }) {
+                    let bits = if matches!(aggregate, A::PercentileCont { .. }) {
+                        super::exact_percentile::value_bits(value)?
+                    } else {
+                        match value {
+                            RuntimeScalarValue::Float32(v) if v.is_finite() => {
+                                u64::from(v.to_bits())
+                            }
+                            RuntimeScalarValue::Float64(v) if v.is_finite() => v.to_bits(),
+                            RuntimeScalarValue::Float32(_) | RuntimeScalarValue::Float64(_) => {
+                                return Err("non-finite MEDIAN input".into())
+                            }
+                            _ => return Err("invalid MEDIAN input type".into()),
+                        }
+                    };
+                    reserve_median_slot(
+                        &mut medians[index],
+                        &mut median_capacities[index],
+                        &mut median_bytes,
+                        limits.max_expansion_bytes,
+                        remaining_bytes,
+                    )?;
+                    medians[index].push((bits, i128::from(row.count)));
+                    continue;
+                }
+                if !matches!(aggregate, A::Count { .. }) {
+                    let RuntimeScalarValue::Int64(value) = value else {
+                        return Err("non-Int64 aggregate input".into());
+                    };
+                    if matches!(aggregate, A::Sum { .. } | A::Avg { .. }) {
+                        sums[index] = sums[index]
+                            .checked_add(
+                                i128::from(value)
+                                    .checked_mul(i128::from(row.count))
+                                    .ok_or("sum overflow")?,
+                            )
+                            .ok_or("sum overflow")?;
+                    }
+                    mins[index] = Some(mins[index].map_or(value, |old| old.min(value)));
+                    maxs[index] = Some(maxs[index].map_or(value, |old| old.max(value)));
+                    if matches!(aggregate, A::Min { .. } | A::Max { .. }) {
+                        let count = extrema[index].entry(value).or_default();
+                        *count = count
+                            .checked_add(i128::from(row.count))
+                            .ok_or("extrema multiplicity overflow")?;
+                    }
+                }
+            }
+        }
+    }
+    let mut values = Vec::new();
+    for output in outputs {
+        values.push(match output {
+            O::Group { index } => keys.get(*index).cloned().ok_or("invalid group output")?,
+            O::Aggregate { index } => {
+                let aggregate = aggregates.get(*index).ok_or("invalid aggregate output")?;
+                let count = nonnull[*index];
+                match aggregate {
+                    A::Count { input: None } => RuntimeScalarValue::Int64(
+                        i64::try_from(total).map_err(|_| "count overflow")?,
+                    ),
+                    A::Count { input: Some(_) } => RuntimeScalarValue::Int64(
+                        i64::try_from(count).map_err(|_| "count overflow")?,
+                    ),
+                    A::Sum { .. } if count == 0 => {
+                        RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64)
+                    }
+                    A::Sum { .. } => RuntimeScalarValue::Int64(
+                        i64::try_from(sums[*index]).map_err(|_| "sum overflow")?,
+                    ),
+                    A::Min { .. } => mins[*index]
+                        .map(RuntimeScalarValue::Int64)
+                        .unwrap_or(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64)),
+                    A::Max { .. } => maxs[*index]
+                        .map(RuntimeScalarValue::Int64)
+                        .unwrap_or(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64)),
+                    A::Avg { .. } if count == 0 => {
+                        RuntimeScalarValue::Null(RuntimeScalarTypeV1::Float64)
+                    }
+                    A::Avg { .. } => RuntimeScalarValue::Float64(
+                        super::exact_integer_avg::exact_integer_avg(sums[*index], count),
+                    ),
+                    A::Median { input } => {
+                        float_median(&mut medians[*index], count, input.program.root.result_type)?
+                    }
+                    A::PercentileCont {
+                        input,
+                        percentile_bits,
+                        descending,
+                    } => {
+                        reserve_work(
+                            0,
+                            super::exact_percentile::SCRATCH_BYTES,
+                            total_rows,
+                            remaining_bytes,
+                            limits,
+                        )?;
+                        super::exact_percentile::percentile(
+                            &mut medians[*index],
+                            count,
+                            input.program.root.result_type,
+                            *percentile_bits,
+                            *descending,
+                        )?
+                    }
+                }
+            }
+        });
+    }
+    let bytes = values.iter().try_fold(8usize, |n, v| {
+        n.checked_add(scalar_logical_bytes(v))
+            .ok_or("group output overflow")
+    })?;
+    if budget.snapshot {
+        *total_rows = 0;
+        *remaining_bytes = limits
+            .max_expansion_bytes
+            .checked_sub(median_bytes)
+            .ok_or("DAG work byte limit")?;
+    }
+    reserve_work(1, bytes, total_rows, remaining_bytes, limits)?;
+    let arrays = values
+        .iter()
+        .zip(output_schema.fields())
+        .map(|(value, field)| scalar_array(std::slice::from_ref(value), field))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((
+        RecordBatch::try_new(output_schema.clone(), arrays).map_err(|e| e.to_string())?,
+        extrema,
+    ))
+}
+
+fn stage_group_aggregate(
+    id: &str,
+    plan: &GroupPlan<'_>,
+    batches: &[ChangeBatch],
+    states: &mut BTreeMap<String, GroupState>,
+    budget: &mut GroupBudget<'_>,
+) -> Result<Vec<ChangeBatch>, String> {
+    let group_ordinals = plan.group_ordinals;
+    let existed = states.contains_key(id);
+    let groups = states.entry(id.to_owned()).or_default();
+    let mut changes = BTreeMap::<Vec<u8>, Vec<ChangeBatch>>::new();
+    for batch in batches {
+        let (rows, bytes) = batch_work(batch, None, None)?;
+        reserve_work(
+            rows,
+            bytes,
+            budget.total_rows,
+            budget.remaining_bytes,
+            budget.limits,
+        )?;
+        for row in 0..batch.rows.num_rows() {
+            let part = batch.rows.slice(row, 1);
+            let key = if group_ordinals.is_empty() {
+                Vec::new()
+            } else {
+                row_key(&part.project(group_ordinals).map_err(|e| e.to_string())?, 0)?
+            };
+            changes.entry(key).or_default().push(ChangeBatch::new(
+                part,
+                Int64Array::from(vec![batch.weights.value(row)]),
+            )?);
+        }
+    }
+    if group_ordinals.is_empty() {
+        changes.entry(Vec::new()).or_default();
+    }
+    let mut result = Vec::new();
+    for (key, input) in changes {
+        let old = groups.get(&key);
+        let old_row = if let Some(bag) = old {
+            let (row, extrema) = integer_group_row(&bag.rows, plan, budget)?;
+            if extrema != bag.extrema {
+                return Err("invalid stored extrema".into());
+            }
+            Some(row)
+        } else {
+            None
+        };
+        let mut bag = old.cloned().unwrap_or_default();
+        let mut pending = BTreeMap::<Vec<u8>, (i128, Vec<StoredCell>)>::new();
+        for change in &input {
+            let row_key = row_key(&change.rows, 0)?;
+            let cells = change
+                .rows
+                .columns()
+                .iter()
+                .map(|column| arrow_scalar(column.as_ref(), 0).map(store_cell))
+                .collect::<Result<Vec<_>, _>>()?;
+            let item = pending.entry(row_key).or_insert((0, cells));
+            item.0 = item
+                .0
+                .checked_add(i128::from(change.weights.value(0)))
+                .ok_or("group delta overflow")?;
+        }
+        for (row_key, (delta, cells)) in pending {
+            let current = i128::from(bag.rows.get(&row_key).map_or(0, |row| row.count));
+            let next = current
+                .checked_add(delta)
+                .ok_or("group multiplicity overflow")?;
+            if next < 0 {
+                return Err("group row retraction underflow".into());
+            }
+            if next == 0 {
+                bag.rows.remove(&row_key);
+            } else {
+                bag.rows.insert(
+                    row_key,
+                    StoredRow {
+                        cells,
+                        count: i64::try_from(next).map_err(|_| "group multiplicity overflow")?,
+                    },
+                );
+            }
+        }
+        let present = group_ordinals.is_empty() || !bag.rows.is_empty();
+        let new_row = if present {
+            let (row, extrema) = integer_group_row(&bag.rows, plan, budget)?;
+            bag.extrema = extrema;
+            Some(row)
+        } else {
+            None
+        };
+        let changed = match (&old_row, &new_row) {
+            (Some(a), Some(b)) => row_key(a, 0)? != row_key(b, 0)?,
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            if let Some(row) = old_row {
+                result.push(ChangeBatch::new(row, Int64Array::from(vec![-1]))?);
+            }
+            if let Some(row) = new_row {
+                result.push(ChangeBatch::new(row, Int64Array::from(vec![1]))?);
+            }
+        }
+        if present {
+            groups.insert(key, bag);
+        } else {
+            groups.remove(&key);
+        }
+    }
+    if !existed && group_ordinals.is_empty() && groups.is_empty() {
+        return Err("global group initialization failed".into());
+    }
+    Ok(result)
+}
+
+fn transform_batch(
+    node: &Node,
+    batch: &ChangeBatch,
+    budget: &mut GroupBudget<'_>,
+) -> Result<ChangeBatch, String> {
+    let limits = budget.limits;
+    let mut rows_used = *budget.total_rows;
+    let mut remaining = *budget.remaining_bytes;
+    let result = match &node.op {
+        NodeOp::Scan(_) | NodeOp::UnionAll { .. } => {
+            if matches!(&node.op, NodeOp::Scan(_))
+                && (batch.rows.schema().fields().len() != node.schema.fields().len()
+                    || batch
+                        .rows
+                        .schema()
+                        .fields()
+                        .iter()
+                        .zip(node.schema.fields())
+                        .any(|(a, b)| {
+                            a.data_type() != b.data_type() || a.is_nullable() != b.is_nullable()
+                        }))
+            {
+                return Err("source batch schema mismatch".into());
+            }
+            let (rows, bytes) = batch_work(batch, None, None)?;
+            reserve_work(rows, bytes, &mut rows_used, &mut remaining, limits)?;
+            ChangeBatch::new(
+                RecordBatch::try_new(node.schema.clone(), batch.rows.columns().to_vec())
+                    .map_err(|e| e.to_string())?,
+                batch.weights.clone(),
+            )
+        }
+        NodeOp::Project { columns, .. } => {
+            let (rows, bytes) = batch_work(batch, Some(columns), None)?;
+            reserve_work(rows, bytes, &mut rows_used, &mut remaining, limits)?;
+            ChangeBatch::new(
+                batch.rows.project(columns).map_err(|e| e.to_string())?,
+                batch.weights.clone(),
+            )
+        }
+        NodeOp::TypedFilter {
+            program, bindings, ..
+        } => {
+            let expr = CompiledTypedExpr::compile(program).map_err(|e| e.to_string())?;
+            let mut keep = Vec::with_capacity(batch.rows.num_rows());
+            for row in 0..batch.rows.num_rows() {
+                let value = expr
+                    .evaluate_with_string_budget(
+                        &|id| arrow_scalar(bound_column(&batch.rows, bindings, id)?, row).ok(),
+                        &|id| column_string_size(bound_column(&batch.rows, bindings, id)?, row),
+                        &mut remaining,
+                    )
+                    .map_err(|e| e.to_string())?;
+                keep.push(match value {
+                    RuntimeScalarValue::Boolean(v) => v,
+                    RuntimeScalarValue::Null(RuntimeScalarTypeV1::Boolean) => false,
+                    _ => return Err("typed filter produced non-Boolean value".into()),
+                });
+            }
+            let (rows, bytes) = batch_work(batch, None, Some(&keep))?;
+            reserve_work(rows, bytes, &mut rows_used, &mut remaining, limits)?;
+            filter_changes(batch, &BooleanArray::from(keep))
+        }
+        NodeOp::TypedProject {
+            programs, bindings, ..
+        } => {
+            let compiled = programs
+                .iter()
+                .map(|p| CompiledTypedExpr::compile(p).map_err(|e| e.to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let reserved = fixed_project_bytes(&node.schema, batch.rows.num_rows())?;
+            reserve_work(
+                batch.rows.num_rows(),
+                reserved,
+                &mut rows_used,
+                &mut remaining,
+                limits,
+            )?;
+            let mut columns = vec![Vec::with_capacity(batch.rows.num_rows()); programs.len()];
+            for row in 0..batch.rows.num_rows() {
+                for (index, expr) in compiled.iter().enumerate() {
+                    columns[index].push(
+                        expr.evaluate_with_string_budget(
+                            &|id| arrow_scalar(bound_column(&batch.rows, bindings, id)?, row).ok(),
+                            &|id| column_string_size(bound_column(&batch.rows, bindings, id)?, row),
+                            &mut remaining,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    );
+                }
+            }
+            let bytes = columns.iter().flatten().try_fold(
+                batch
+                    .rows
+                    .num_rows()
+                    .checked_mul(std::mem::size_of::<i64>())
+                    .ok_or("DAG work byte overflow")?,
+                |n, value| {
+                    n.checked_add(scalar_logical_bytes(value))
+                        .ok_or("DAG work byte overflow")
+                },
+            )?;
+            if bytes > reserved {
+                remaining = remaining
+                    .checked_sub(bytes - reserved)
+                    .ok_or("DAG work byte limit")?;
+            } else {
+                remaining = remaining
+                    .checked_add(reserved - bytes)
+                    .ok_or("DAG work byte overflow")?;
+            }
+            let arrays = columns
+                .iter()
+                .zip(node.schema.fields())
+                .map(|(values, field)| scalar_array(values, field))
+                .collect::<Result<Vec<_>, _>>()?;
+            ChangeBatch::new(
+                RecordBatch::try_new(node.schema.clone(), arrays).map_err(|e| e.to_string())?,
+                batch.weights.clone(),
+            )
+        }
+        _ => Err("snapshot aggregate requires completion".into()),
+    };
+    *budget.total_rows = rows_used;
+    *budget.remaining_bytes = remaining;
+    result
+}
+
+fn snapshot_transform(
+    node: &Node,
+    batch: &ChangeBatch,
+    limits: super::RuntimeResourceLimits,
+) -> Result<ChangeBatch, String> {
+    let mut used = 0;
+    let mut remaining = limits.max_expansion_bytes;
+    transform_batch(
+        node,
+        batch,
+        &mut GroupBudget {
+            total_rows: &mut used,
+            remaining_bytes: &mut remaining,
+            limits,
+            snapshot: true,
+        },
+    )
+}
+
+#[derive(Clone)]
+enum SnapshotEvent {
+    Batch {
+        node: String,
+        port: usize,
+        batch: ChangeBatch,
+    },
+    Complete {
+        node: String,
+        port: usize,
+    },
+    GroupNext {
+        node: String,
+        after: Option<Vec<u8>>,
+    },
+}
+
+fn snapshot_event_bytes(event: &SnapshotEvent) -> Result<usize, String> {
+    let (id, extra) = match event {
+        SnapshotEvent::Batch { node, batch, .. } => (node, batch_work(batch, None, None)?.1),
+        SnapshotEvent::Complete { node, .. } => (node, 0),
+        SnapshotEvent::GroupNext { node, after } => (node, after.as_ref().map_or(0, Vec::len)),
+    };
+    std::mem::size_of::<SnapshotEvent>()
+        .checked_add(id.len())
+        .and_then(|n| n.checked_add(extra))
+        .ok_or_else(|| "snapshot queue byte overflow".into())
+}
+
+struct SnapshotReplay<'a> {
+    engine: &'a ArrowDag,
+    edges: BTreeMap<String, Vec<(String, usize)>>,
+    complete: BTreeSet<(String, usize)>,
+    queue: std::collections::VecDeque<SnapshotEvent>,
+    queue_bytes: usize,
+    sources: BTreeMap<SourceId, RowBag>,
+    counts: BTreeMap<String, i64>,
+    wide_counts: BTreeMap<String, i128>,
+    groups: BTreeMap<String, GroupState>,
+    output: RowBag,
+}
+
+impl<'a> SnapshotReplay<'a> {
+    fn new(engine: &'a ArrowDag) -> Self {
+        let mut edges = BTreeMap::<String, Vec<(String, usize)>>::new();
+        let mut groups = BTreeMap::new();
+        let mut wide_counts = BTreeMap::new();
+        for (id, node) in &engine.schedule.nodes {
+            for (port, input) in node.op.inputs().into_iter().enumerate() {
+                edges
+                    .entry(input.to_owned())
+                    .or_default()
+                    .push((id.clone(), port));
+            }
+            match &node.op {
+                NodeOp::GroupAggregate { group_ordinals, .. } => {
+                    let mut state = GroupState::new();
+                    if group_ordinals.is_empty() {
+                        state.insert(Vec::new(), GroupBag::default());
+                    }
+                    groups.insert(id.clone(), state);
+                }
+                NodeOp::GlobalCount { .. } => {
+                    wide_counts.insert(id.clone(), 0);
+                }
+                _ => {}
+            }
+        }
+        Self {
+            engine,
+            edges,
+            complete: BTreeSet::new(),
+            queue: std::collections::VecDeque::new(),
+            queue_bytes: 0,
+            sources: BTreeMap::new(),
+            counts: BTreeMap::new(),
+            wide_counts,
+            groups,
+            output: RowBag::new(),
+        }
+    }
+
+    fn push(&mut self, event: SnapshotEvent) -> Result<(), String> {
+        let bytes = snapshot_event_bytes(&event)?;
+        self.queue_bytes = self
+            .queue_bytes
+            .checked_add(bytes)
+            .filter(|n| *n <= self.engine.limits.max_checkpoint_bytes)
+            .ok_or("snapshot queue byte limit")?;
+        self.queue.push_back(event);
+        Ok(())
+    }
+
+    fn emit(&mut self, id: &str, batch: &ChangeBatch) -> Result<(), String> {
+        if id == self.engine.schedule.output {
+            apply_bag(
+                &mut self.output,
+                std::slice::from_ref(batch),
+                self.engine.limits,
+            )?;
+            self.cap_state()?;
+        }
+        for (node, port) in self.edges.get(id).cloned().unwrap_or_default() {
+            self.push(SnapshotEvent::Batch {
+                node,
+                port,
+                batch: batch.clone(),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, id: &str) -> Result<(), String> {
+        for (node, port) in self.edges.get(id).cloned().unwrap_or_default() {
+            self.push(SnapshotEvent::Complete { node, port })?;
+        }
+        Ok(())
+    }
+
+    fn cap_state(&self) -> Result<(), String> {
+        self.engine
+            .limits
+            .validate_checkpoint_value(&(&self.groups, &self.counts, &self.output))
+            .map_err(|e| e.to_string())
+    }
+
+    fn run(
+        mut self,
+        sources: &BTreeMap<SourceId, RowBag>,
+        initialized: bool,
+    ) -> Result<Self, String> {
+        let values_nodes = self
+            .engine
+            .schedule
+            .order
+            .iter()
+            .filter(|id| matches!(&self.engine.schedule.nodes[*id].op, NodeOp::Values { .. }))
+            .cloned()
+            .collect::<Vec<_>>();
+        for id in values_nodes {
+            let node = &self.engine.schedule.nodes[&id];
+            if let NodeOp::Values { rows } = &node.op {
+                if initialized && !rows.is_empty() {
+                    let mut used = 0;
+                    let mut remaining = self.engine.limits.max_expansion_bytes;
+                    let batch =
+                        values_batch(node, rows, &mut used, &mut remaining, self.engine.limits)?;
+                    self.emit(&id, &batch)?;
+                    self.drain()?;
+                }
+            }
+            self.finish(&id)?;
+            self.drain()?;
+        }
+        for (source, bag) in sources {
+            let schema = self
+                .engine
+                .schedule
+                .sources
+                .get(source)
+                .ok_or("snapshot source mismatch")?
+                .clone();
+            self.sources.entry(source.clone()).or_default();
+            let scans = self.engine.schedule.order.iter().filter(|id| matches!(&self.engine.schedule.nodes[*id].op, NodeOp::Scan(s) if s == source)).cloned().collect::<Vec<_>>();
+            for (key, row) in bag {
+                if row.cells.len() != schema.fields().len() {
+                    return Err("snapshot source width mismatch".into());
+                }
+                let bytes = row.cells.iter().zip(schema.fields()).try_fold(
+                    8usize,
+                    |n, (cell, field)| {
+                        let value_bytes = match cell {
+                            StoredCell::Null => 0,
+                            StoredCell::Text(v) => v.len(),
+                            _ => fixed_scalar_bytes(scalar_type(field.data_type())?),
+                        };
+                        n.checked_add(value_bytes)
+                            .ok_or("snapshot source byte overflow".to_owned())
+                    },
+                )?;
+                let mut used = 0;
+                let mut remaining = self.engine.limits.max_expansion_bytes;
+                reserve_work(1, bytes, &mut used, &mut remaining, self.engine.limits)?;
+                let rows = row_batch(row, &schema)?;
+                if row_key(&rows, 0)? != *key {
+                    return Err("snapshot source key mismatch".into());
+                }
+                let change = ChangeBatch::new(rows, Int64Array::from(vec![row.count]))?;
+                apply_bag(
+                    self.sources
+                        .get_mut(source)
+                        .ok_or("missing snapshot source")?,
+                    std::slice::from_ref(&change),
+                    self.engine.limits,
+                )?;
+                for id in &scans {
+                    let output = snapshot_transform(
+                        &self.engine.schedule.nodes[id],
+                        &change,
+                        self.engine.limits,
+                    )?;
+                    self.emit(id, &output)?;
+                }
+                self.drain()?;
+            }
+        }
+        let scans = self
+            .engine
+            .schedule
+            .order
+            .iter()
+            .filter(|id| matches!(&self.engine.schedule.nodes[*id].op, NodeOp::Scan(_)))
+            .cloned()
+            .collect::<Vec<_>>();
+        for id in scans {
+            self.finish(&id)?;
+            self.drain()?;
+        }
+        if !self.queue.is_empty()
+            || self.engine.schedule.nodes.iter().any(|(id, node)| {
+                !matches!(&node.op, NodeOp::Scan(_) | NodeOp::Values { .. })
+                    && self.complete.iter().filter(|(n, _)| n == id).count()
+                        != node.op.inputs().len()
+            })
+        {
+            return Err("incomplete snapshot graph".into());
+        }
+        Ok(self)
+    }
+
+    fn drain(&mut self) -> Result<(), String> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        while let Some(event) = self.queue.pop_front() {
+            self.queue_bytes = self
+                .queue_bytes
+                .checked_sub(snapshot_event_bytes(&event)?)
+                .ok_or("snapshot queue accounting")?;
+            match event {
+                SnapshotEvent::Batch { node, port, batch } => {
+                    if self.complete.contains(&(node.clone(), port)) {
+                        return Err("batch after port completion".into());
+                    }
+                    let operator = self
+                        .engine
+                        .schedule
+                        .nodes
+                        .get(&node)
+                        .ok_or("unknown snapshot node")?
+                        .clone();
+                    if port >= operator.op.inputs().len() {
+                        return Err("invalid snapshot port".into());
+                    }
+                    match &operator.op {
+                        NodeOp::GroupAggregate { group_ordinals, .. } => {
+                            let mut used = 0;
+                            let mut remaining = self.engine.limits.max_expansion_bytes;
+                            let (rows, bytes) = batch_work(&batch, None, None)?;
+                            reserve_work(
+                                rows,
+                                bytes,
+                                &mut used,
+                                &mut remaining,
+                                self.engine.limits,
+                            )?;
+                            for row in 0..batch.rows.num_rows() {
+                                let part = batch.rows.slice(row, 1);
+                                let key = if group_ordinals.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    row_key(
+                                        &part.project(group_ordinals).map_err(|e| e.to_string())?,
+                                        0,
+                                    )?
+                                };
+                                let change = ChangeBatch::new(
+                                    part,
+                                    Int64Array::from(vec![batch.weights.value(row)]),
+                                )?;
+                                if change.weights.value(0) <= 0 {
+                                    return Err("snapshot input weight must be positive".into());
+                                }
+                                let groups = self
+                                    .groups
+                                    .get_mut(&node)
+                                    .ok_or("missing snapshot aggregate")?;
+                                apply_bag(
+                                    &mut groups.entry(key).or_default().rows,
+                                    std::slice::from_ref(&change),
+                                    self.engine.limits,
+                                )?;
+                            }
+                            self.cap_state()?;
+                        }
+                        NodeOp::GlobalCount { count_column, .. } => {
+                            let (rows, bytes) = batch_work(&batch, None, None)?;
+                            let mut used = 0;
+                            let mut remaining = self.engine.limits.max_expansion_bytes;
+                            reserve_work(
+                                rows,
+                                bytes,
+                                &mut used,
+                                &mut remaining,
+                                self.engine.limits,
+                            )?;
+                            let count = self
+                                .wide_counts
+                                .get_mut(&node)
+                                .ok_or("missing snapshot count")?;
+                            for row in 0..batch.rows.num_rows() {
+                                if batch.weights.value(row) <= 0 {
+                                    return Err("snapshot input weight must be positive".into());
+                                }
+                                if count_column
+                                    .is_none_or(|column| !batch.rows.column(column).is_null(row))
+                                {
+                                    *count = count
+                                        .checked_add(i128::from(batch.weights.value(row)))
+                                        .ok_or("snapshot count overflow")?;
+                                }
+                            }
+                        }
+                        NodeOp::Scan(_) | NodeOp::Values { .. } => {
+                            return Err("source cannot receive an input event".into())
+                        }
+                        _ => {
+                            let result = snapshot_transform(&operator, &batch, self.engine.limits)?;
+                            if result.rows.num_rows() != 0 {
+                                self.emit(&node, &result)?;
+                            }
+                        }
+                    }
+                }
+                SnapshotEvent::Complete { node, port } => {
+                    let operator = self
+                        .engine
+                        .schedule
+                        .nodes
+                        .get(&node)
+                        .ok_or("unknown snapshot node")?
+                        .clone();
+                    if port >= operator.op.inputs().len()
+                        || !self.complete.insert((node.clone(), port))
+                    {
+                        return Err("duplicate or invalid port completion".into());
+                    }
+                    if self.complete.iter().filter(|(id, _)| id == &node).count()
+                        != operator.op.inputs().len()
+                    {
+                        continue;
+                    }
+                    match &operator.op {
+                        NodeOp::GroupAggregate { .. } => {
+                            self.push(SnapshotEvent::GroupNext { node, after: None })?
+                        }
+                        NodeOp::GlobalCount { .. } => {
+                            let value = i64::try_from(
+                                *self
+                                    .wide_counts
+                                    .get(&node)
+                                    .ok_or("missing snapshot count")?,
+                            )
+                            .map_err(|_| "snapshot count overflow")?;
+                            self.counts.insert(node.clone(), value);
+                            let mut used = 0;
+                            let mut remaining = self.engine.limits.max_expansion_bytes;
+                            reserve_work(
+                                1,
+                                2 * std::mem::size_of::<i64>(),
+                                &mut used,
+                                &mut remaining,
+                                self.engine.limits,
+                            )?;
+                            let rows = RecordBatch::try_new(
+                                operator.schema.clone(),
+                                vec![Arc::new(Int64Array::from(vec![value]))],
+                            )
+                            .map_err(|e| e.to_string())?;
+                            self.emit(&node, &ChangeBatch::new(rows, Int64Array::from(vec![1]))?)?;
+                            self.finish(&node)?;
+                        }
+                        NodeOp::Scan(_) | NodeOp::Values { .. } => {
+                            return Err("source completion is external".into())
+                        }
+                        _ => self.finish(&node)?,
+                    }
+                }
+                SnapshotEvent::GroupNext { node, after } => {
+                    let operator = self
+                        .engine
+                        .schedule
+                        .nodes
+                        .get(&node)
+                        .ok_or("unknown snapshot aggregate")?
+                        .clone();
+                    let NodeOp::GroupAggregate {
+                        input,
+                        group_ordinals,
+                        aggregates,
+                        outputs,
+                        bindings,
+                        ..
+                    } = &operator.op
+                    else {
+                        return Err("not a snapshot aggregate".into());
+                    };
+                    let groups = self.groups.get(&node).ok_or("missing snapshot groups")?;
+                    let entry = match &after {
+                        Some(key) => groups.range((Excluded(key.clone()), Unbounded)).next(),
+                        None => groups.iter().next(),
+                    };
+                    if let Some((key, group)) = entry {
+                        let key = key.clone();
+                        let mut used = 0;
+                        let mut remaining = self.engine.limits.max_expansion_bytes;
+                        let plan = GroupPlan {
+                            input_schema: &self.engine.schedule.nodes[input].schema,
+                            output_schema: &operator.schema,
+                            group_ordinals,
+                            aggregates,
+                            outputs,
+                            bindings,
+                        };
+                        let (row, extrema) = integer_group_row(
+                            &group.rows,
+                            &plan,
+                            &mut GroupBudget {
+                                total_rows: &mut used,
+                                remaining_bytes: &mut remaining,
+                                limits: self.engine.limits,
+                                snapshot: true,
+                            },
+                        )?;
+                        self.groups
+                            .get_mut(&node)
+                            .and_then(|g| g.get_mut(&key))
+                            .ok_or("snapshot group vanished")?
+                            .extrema = extrema;
+                        self.cap_state()?;
+                        self.emit(&node, &ChangeBatch::new(row, Int64Array::from(vec![1]))?)?;
+                        self.push(SnapshotEvent::GroupNext {
+                            node,
+                            after: Some(key),
+                        })?;
+                    } else {
+                        self.finish(&node)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -224,6 +224,8 @@ pub struct IngestRangeReservation {
 #[serde(deny_unknown_fields)]
 pub struct StandingRuntimeCheckpointPointer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_input_cut: Option<velorix_core::standing_program::NoInputCutV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_input_bootstrap: Option<PublishedInputBootstrapProgressV1>,
     pub tenant_id: String,
     pub program_id: String,
@@ -2648,7 +2650,11 @@ impl MetaStore for InMemoryMetaStore {
         };
         if checkpoint.bootstrap_generation != control.bootstrap_generation
             || checkpoint.plan_hash != control.plan_hash
-            || !view_bootstrap::checkpoint_covers_source_cut(checkpoint, &control.bootstrap_cut)
+            || !view_bootstrap::checkpoint_covers_control(
+                checkpoint,
+                &control.bootstrap_cut,
+                &control,
+            )
         {
             return Ok(FixViewBootstrapActivationCutOutcome::Conflict);
         }
@@ -2717,7 +2723,11 @@ impl MetaStore for InMemoryMetaStore {
         if guard.standing_runtime_checkpoints.get(&key) != Some(&request.checkpoint)
             || request.checkpoint.bootstrap_generation != control.bootstrap_generation
             || request.checkpoint.plan_hash != control.plan_hash
-            || !view_bootstrap::checkpoint_covers_source_cut(&request.checkpoint, activation_cut)
+            || !view_bootstrap::checkpoint_covers_control(
+                &request.checkpoint,
+                activation_cut,
+                &control,
+            )
             || (!control.view_inputs.is_empty()
                 && !request
                     .checkpoint
@@ -2791,7 +2801,11 @@ impl MetaStore for InMemoryMetaStore {
         if guard.standing_runtime_checkpoints.get(&key) != Some(&bootstrap.checkpoint)
             || bootstrap.checkpoint.bootstrap_generation != control.bootstrap_generation
             || bootstrap.checkpoint.plan_hash != control.plan_hash
-            || !view_bootstrap::checkpoint_covers_source_cut(&bootstrap.checkpoint, activation_cut)
+            || !view_bootstrap::checkpoint_covers_control(
+                &bootstrap.checkpoint,
+                activation_cut,
+                &control,
+            )
             || (!control.view_inputs.is_empty()
                 && !bootstrap
                     .checkpoint
@@ -2928,6 +2942,27 @@ impl MetaStore for InMemoryMetaStore {
             self.evaluation_time_ms()?,
         )?;
         let current = guard.standing_runtime_checkpoints.get(&key);
+
+        if let Some(control) = guard.view_bootstraps.get(&key) {
+            let source_free =
+                control.bootstrap_cut.relations.is_empty() && control.view_inputs.is_empty();
+            if source_free {
+                if !request
+                    .candidate
+                    .no_input_cut
+                    .as_ref()
+                    .is_some_and(|proof| {
+                        view_bootstrap::no_input_proof_matches(proof, &request.candidate, control)
+                    })
+                {
+                    return Ok(PublishStandingRuntimeCheckpointOutcome::Conflict);
+                }
+            } else if request.candidate.no_input_cut.is_some() {
+                return Ok(PublishStandingRuntimeCheckpointOutcome::Conflict);
+            }
+        } else if request.candidate.no_input_cut.is_some() {
+            return Ok(PublishStandingRuntimeCheckpointOutcome::Conflict);
+        }
 
         if current == Some(&request.candidate) {
             return Ok(PublishStandingRuntimeCheckpointOutcome::Duplicate);
@@ -3189,14 +3224,15 @@ impl MetaStore for InMemoryMetaStore {
     ) -> Result<ReserveIngestRangeOutcome, MetaStoreError> {
         request.validate()?;
         let mut guard = self.inner.write().await;
-        if validate_current_relation_partition_authority(
-            guard
-                .relation_partition_authorities
-                .get(&request.authority.key),
-            &request.authority,
-            guard.partition_authority_now_unix_ms,
-        )
-        .is_err()
+        if request.reservation.writer_epoch != request.authority.owner_epoch
+            || validate_current_relation_partition_authority(
+                guard
+                    .relation_partition_authorities
+                    .get(&request.authority.key),
+                &request.authority,
+                guard.partition_authority_now_unix_ms,
+            )
+            .is_err()
         {
             return Ok(ReserveIngestRangeOutcome::Conflict);
         }
@@ -3225,6 +3261,63 @@ impl MetaStore for InMemoryMetaStore {
             } else {
                 ReserveIngestRangeOutcome::Conflict
             });
+        }
+        // A current, fenced owner may take over an identical reservation
+        // left uncommitted by an older owner. A committed reservation is
+        // immutable and is handled as a duplicate by the publisher instead.
+        if let Some(existing) = guard
+            .relation_batch_keys
+            .get(&request.reservation.batch_key)
+            .cloned()
+        {
+            let mut previous_epoch_request = request.reservation.clone();
+            previous_epoch_request.writer_epoch = existing.writer_epoch;
+            let published = guard
+                .relation_reservation_publications
+                .contains_key(&existing)
+                || guard
+                    .relation_authoritative_ingest_publications
+                    .values()
+                    .any(|publication| publication.reservation == existing);
+            let other_overlap = guard
+                .relation_ingest_reservations
+                .get(&relation_key)
+                .is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| entry != &existing && entry.overlaps(&request.reservation))
+                });
+            if existing == previous_epoch_request
+                && existing.writer_epoch < request.reservation.writer_epoch
+                && guard.relation_authority_reservation_keys.get(&existing)
+                    == Some(&request.authority.key)
+                && !legacy_conflict
+                && !other_overlap
+                && !guard
+                    .legacy_batch_keys
+                    .contains_key(&request.reservation.batch_key)
+                && !published
+            {
+                let entries = guard
+                    .relation_ingest_reservations
+                    .get_mut(&relation_key)
+                    .ok_or(MetaStoreError::UnsupportedCapability(
+                        "missing_relation_reservation",
+                    ))?;
+                let entry = entries.iter_mut().find(|entry| **entry == existing).ok_or(
+                    MetaStoreError::UnsupportedCapability("missing_relation_reservation"),
+                )?;
+                *entry = request.reservation.clone();
+                guard.relation_batch_keys.insert(
+                    request.reservation.batch_key.clone(),
+                    request.reservation.clone(),
+                );
+                guard.relation_authority_reservation_keys.remove(&existing);
+                guard
+                    .relation_authority_reservation_keys
+                    .insert(request.reservation, request.authority.key);
+                return Ok(ReserveIngestRangeOutcome::Reserved);
+            }
         }
         let relation_overlap = guard
             .relation_ingest_reservations
@@ -3274,14 +3367,15 @@ impl MetaStore for InMemoryMetaStore {
             object_key: request.object_key.clone(),
             object_digest: request.object_digest.clone(),
         };
-        if validate_current_relation_partition_authority(
-            guard
-                .relation_partition_authorities
-                .get(&request.authority.key),
-            &request.authority,
-            guard.partition_authority_now_unix_ms,
-        )
-        .is_err()
+        if request.reservation.writer_epoch != request.authority.owner_epoch
+            || validate_current_relation_partition_authority(
+                guard
+                    .relation_partition_authorities
+                    .get(&request.authority.key),
+                &request.authority,
+                guard.partition_authority_now_unix_ms,
+            )
+            .is_err()
         {
             return Ok(PublishIngestReservationOutcome::InvalidAuthority);
         }
@@ -4031,6 +4125,26 @@ impl PublishPartitionCheckpointPointerRequest {
 
 impl StandingRuntimeCheckpointPointer {
     fn validate(&self) -> Result<(), MetaStoreError> {
+        if let Some(proof) = &self.no_input_cut {
+            proof
+                .validate()
+                .map_err(|error| MetaStoreError::Serialization(error.to_string()))?;
+            if self.input_coverage.is_some()
+                || self.published_input_bootstrap.is_some()
+                || !self.coverage_hash.is_empty()
+                || proof.tenant_id != self.tenant_id
+                || proof.program_id != self.program_id
+                || proof.view_id != self.view_id
+                || proof.view_generation != self.bootstrap_generation
+                || proof.plan_hash != self.plan_hash
+                || proof.logical_epoch != self.logical_epoch
+                || proof.checkpoint_content_hash != self.content_hash
+            {
+                return Err(MetaStoreError::Serialization(
+                    "no-input checkpoint proof mismatch".into(),
+                ));
+            }
+        }
         if let Some(progress) = &self.published_input_bootstrap {
             progress.validate()?;
             if !progress.is_complete() && self.input_coverage.is_some() {
@@ -4094,6 +4208,7 @@ impl StandingRuntimeCheckpointPointer {
             None => {
                 if !self.coverage_hash.is_empty()
                     || (self.published_input_bootstrap.is_none()
+                        && self.no_input_cut.is_none()
                         && ((self.bootstrap_generation == 0) != self.plan_hash.is_empty()
                             || (self.bootstrap_generation != 0
                                 && self.previous_checkpoint_key.is_empty())))
@@ -6333,6 +6448,14 @@ fn standing_runtime_checkpoint_pointer_from_proto(
         )
     };
     Ok(StandingRuntimeCheckpointPointer {
+        no_input_cut: if pointer.no_input_cut_json.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::from_slice(&pointer.no_input_cut_json)
+                    .map_err(|error| MetaStoreError::Serialization(error.to_string()))?,
+            )
+        },
         published_input_bootstrap: if pointer.published_input_bootstrap_json.is_empty() {
             None
         } else {
@@ -6362,6 +6485,12 @@ fn standing_runtime_checkpoint_pointer_to_proto(
     pointer: StandingRuntimeCheckpointPointer,
 ) -> proto::StandingRuntimeCheckpointPointer {
     proto::StandingRuntimeCheckpointPointer {
+        no_input_cut_json: pointer
+            .no_input_cut
+            .map(|proof| {
+                serde_json::to_vec(&proof).expect("no-input proof contains JSON-safe fields")
+            })
+            .unwrap_or_default(),
         published_input_bootstrap_json: pointer
             .published_input_bootstrap
             .map(|progress| {

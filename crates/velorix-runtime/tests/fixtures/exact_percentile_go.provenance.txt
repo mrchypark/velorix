@@ -1,0 +1,9 @@
+Oracle: independent Go continuous-percentile exact rational fixture, supplied by the generating session.
+Go version: go1.27.4 darwin/arm64.
+Generator: SplitMix64 seed 229; 23 directed cases followed by 200 generated cases.
+Fixture SHA-256: d727d42cd6ba080c0e9ec03df75f8581b44d2cf88a726e7d6dd946c03c790517.
+The CSV contains one header and 223 data rows, in the original order.
+Wrapper: scripts/exact-percentile-oracle SHA-256 b4e579340fc467442744d90d9ddf92d91eac5fb683bc643d82a673497c27355f.
+Generator source: scripts/exact-percentile-oracle-src/main.go SHA-256 c0fbf1394fe6f999b5e215777e7d49db49dfe83bfb7aa3b579afb277c7425859.
+Generator tests: scripts/exact-percentile-oracle-src/main_test.go SHA-256 a0d45285af2d284e3489736e0e983b37a33d9428e29ed31b84554088d6cb6f65.
+Go module: scripts/exact-percentile-oracle-src/go.mod SHA-256 8479311a6d3101398b5e6ae0d6ab1c390b288792d50ccf4672d74e4c92262063.

@@ -3246,7 +3246,7 @@ checks["product ingress apply helper creates no-PVC Kubernetes ingress"] = (
 )
 
 required_rust_builder = (
-    "FROM rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922 AS builder"
+    "FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS builder"
 )
 required_dockerfiles = (
     "Dockerfile.api",
@@ -3968,7 +3968,7 @@ checks["SQL admission corpus rejects unsupported views without metadata or runti
     and "corpus_hop_window" in api
     and "corpus_session_window" in api
     and "corpus_rollup" in api
-    and "corpus_union_all" in api
+    and "corpus_mixed_union_all_distinct" in api
     and "corpus_cross_join" in api
     and "corpus_non_equi_join" in api
     and "corpus_three_table_join" in api

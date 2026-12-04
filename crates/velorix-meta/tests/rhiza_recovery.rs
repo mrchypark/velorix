@@ -331,6 +331,7 @@ fn checkpoint_pointer(epoch: u64, hash_char: char) -> StandingRuntimeCheckpointP
         .expect("checkpoint object key")
         .to_string();
     StandingRuntimeCheckpointPointer {
+        no_input_cut: None,
         tenant_id: TENANT.into(),
         program_id: PROGRAM.into(),
         view_id: VIEW.into(),

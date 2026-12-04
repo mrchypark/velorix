@@ -1,0 +1,156 @@
+name: SQL corpus inventory
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: '1'
+
+jobs:
+  official-inventory:
+    name: Official corpus inventory (not certification)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust 1.100.1
+        uses: ./.github/actions/install-build-rust
+
+      - name: Cache cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download and verify pinned DataFusion source
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/datafusion-7d3835c71f30cbd3c3ae4041732267f1f453097a.tar.gz"
+          source_dir="$GITHUB_WORKSPACE/target/datafusion-slt-55.1.0/pinned"
+          mkdir -p "$GITHUB_WORKSPACE/target/datafusion-slt-55.1.0"
+          curl -fL --retry 3 \
+            https://codeload.github.com/apache/datafusion/tar.gz/7d3835c71f30cbd3c3ae4041732267f1f453097a \
+            -o "$archive"
+          echo '834617ffbc71fe94e6e8a19df377ec11afffc5f8457b31b6918ea554b34d2c3a  '"$archive" | sha256sum --check --status
+          rm -rf "$source_dir"
+          mkdir -p "$source_dir"
+          tar -xzf "$archive" -C "$source_dir" --strip-components=1
+
+      - name: Fetch and verify pinned SLT fixtures
+        shell: bash
+        env:
+          VELORIX_SLT_FIXTURE_ROOT: ${{ runner.temp }}/velorix-datafusion-slt-fixtures-${{ github.run_id }}-${{ github.run_attempt }}
+        run: sh scripts/fetch-datafusion-slt-fixtures.sh "$VELORIX_SLT_FIXTURE_ROOT"
+
+      - name: Strict native CSV runtime conformance
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target
+          CARGO_TERM_COLOR: never
+          VELORIX_SLT_FIXTURE_ROOT: ${{ runner.temp }}/velorix-datafusion-slt-fixtures-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          for probe in \
+            runner::pinned_csv_preserves_types_and_matches_native_projection \
+            runner::pinned_core_csv_preserves_types_and_matches_native_projection \
+            runner::inventory_runner::scoped_pinned_external_and_mixed_inputs_use_verified_batches; do
+            probe_log="$RUNNER_TEMP/strict-csv-probe-${probe//::/-}-${{ github.run_id }}-${{ github.run_attempt }}.log"
+            cargo test --locked -p velorix-runtime --test datafusion_slt_inventory \
+              "$probe" -- --ignored --exact --nocapture 2>&1 | tee "$probe_log"
+            awk '/^test result:/ { summary = $0 } END { exit (summary !~ /^test result: ok[.] 1 passed; 0 failed; 0 ignored; /) }' "$probe_log"
+          done
+
+      - name: Run the exact official corpus inventory
+        id: inventory
+        shell: bash
+        env:
+          # Upstream DataFusion SLT requires RUST_MIN_STACK=30485760 bytes.
+          RUST_MIN_STACK: '30485760'
+          VELORIX_SLT_REPORT: ${{ runner.temp }}/official-corpus-${{ github.run_id }}-${{ github.run_attempt }}.jsonl
+          CARGO_TARGET_DIR: target
+          VELORIX_SLT_FIXTURE_ROOT: ${{ runner.temp }}/velorix-datafusion-slt-fixtures-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set +e
+          cargo test --locked -p velorix-runtime --test datafusion_slt_inventory \
+            runner::inventory_runner::official_suite_inventory -- --ignored --exact --nocapture
+          cargo_status=$?
+          set -e
+
+          report="$VELORIX_SLT_REPORT"
+          report_status=0
+          if [[ ! -s "$report" ]]; then
+            echo "Missing or empty inventory report: $report" >&2
+            report_status=1
+          elif ! jq -s -e '
+            map(select(.kind == "summary")) as $summaries |
+            map(select(.kind == "file")) as $files |
+            map(select(.kind == "query")) as $queries |
+            (($summaries | length) == 1) and
+            (($files | length) == 504) and
+            (all($files[]; .parse == "ok")) and
+            (($files | map(.counts.queries // 0) | add) == 15173) and
+            (($queries | length) == 15173) and
+            ($summaries[0].counts.root_files == 504) and
+            ($summaries[0].counts.parse_success == 504) and
+            ($summaries[0].counts.parse_failed == 0) and
+            ($summaries[0].counts.queries == 15173) and
+            (($summaries[0].counts.oracle_error_policy_difference // 0) == 9) and
+            (($summaries[0].counts.oracle_numeric_policy_difference // 0) == 1) and
+            (($summaries[0].counts.oracle_order_policy_difference // 0) == 8) and
+            (($queries | map(select(.outcome == "oracle_error_policy_difference")) |
+              map({root, line, kind: (.detail | fromjson | .kind)}) |
+              sort_by(.root, .line)) == [
+                {root: "datetime/arith_interval_double.slt", line: 9, kind: "oracle_rejects_interval_scalar_arithmetic"},
+                {root: "datetime/arith_interval_double.slt", line: 13, kind: "oracle_rejects_interval_scalar_arithmetic"},
+                {root: "datetime/arith_interval_double.slt", line: 17, kind: "oracle_rejects_interval_scalar_arithmetic"},
+                {root: "datetime/arith_interval_double.slt", line: 21, kind: "oracle_rejects_interval_scalar_arithmetic"},
+                {root: "datetime/arith_interval_double.slt", line: 25, kind: "oracle_rejects_interval_scalar_arithmetic"},
+                {root: "datetime/arith_interval_double.slt", line: 36, kind: "oracle_rejects_interval_scalar_arithmetic"},
+                {root: "options.slt", line: 255, kind: "oracle_rejects_wider_decimal_literal"},
+                {root: "options.slt", line: 258, kind: "oracle_rejects_wider_decimal_literal"},
+                {root: "options.slt", line: 272, kind: "oracle_rejects_wider_decimal_literal"}
+              ]) and
+            (($queries | map(select(
+              .outcome == "oracle_numeric_policy_difference" and
+              .root == "aggregate.slt" and
+              .line == 4478 and
+              (.expected | contains("21.99999")) and
+              (.sql | ascii_downcase | contains("percentile_cont(0.3)"))
+            )) | length) == 1) and
+            (($queries | map(select(
+              .outcome == "oracle_order_policy_difference" and
+              .root == "aggregates_topk.slt" and
+              (.line == 59 or .line == 67 or .line == 75 or .line == 160 or
+               .line == 168 or .line == 176 or .line == 183 or .line == 190) and
+              (.detail | startswith("POLICY_DIFFERENCE:"))
+            )) | length) == 8) and
+            (all($queries[]; (.outcome as $outcome | ["passed", "isolated_pass", "admission_rejected", "adapter_blocked", "skipped_condition", "oracle_error_policy_difference", "oracle_numeric_policy_difference", "oracle_order_policy_difference"] | index($outcome)) != null)) and
+            (($queries | map(.outcome) | group_by(.) | map({key: .[0], value: length}) | from_entries) as $outcomes |
+              all(["passed", "isolated_pass", "admission_rejected", "adapter_blocked", "skipped_condition", "oracle_error_policy_difference", "oracle_numeric_policy_difference", "oracle_order_policy_difference"][];
+                ($outcomes[.] // 0) == ($summaries[0].counts[.] // 0))) and
+            (($summaries[0].counts.failed // 0) == 0) and
+            (($summaries[0].counts.not_run // 0) == 0)
+          ' "$report"; then
+            echo "Inventory report summary or outcomes failed validation: $report" >&2
+            report_status=1
+          fi
+
+          if (( cargo_status != 0 )); then
+            exit "$cargo_status"
+          fi
+          exit "$report_status"
+
+      - name: Retain raw inventory JSONL
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: sql-corpus-inventory-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/official-corpus-${{ github.run_id }}-${{ github.run_attempt }}.jsonl
+            ${{ runner.temp }}/strict-csv-probe-*-${{ github.run_id }}-${{ github.run_attempt }}.log
+          if-no-files-found: warn

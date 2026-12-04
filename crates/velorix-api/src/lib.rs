@@ -694,37 +694,8 @@ struct StandingRuntimeApplyResult {
 #[derive(Clone, Debug)]
 struct MaterializedViewRuntimeFactory;
 
-impl StandingProgramRuntimeFactory for MaterializedViewRuntimeFactory {
-    fn create_with_resource_limits(
-        &self,
-        identity: &StandingProgramIdentity,
-        catalogs: &[VelorixRelationCatalogV1],
-        logical_plan: &VelorixLogicalViewPlanV1,
-        _spec: &StandingViewSpec,
-        input_schemas: &[RelationSchema],
-        output_schemas: &[RelationSchema],
-        limits: velorix_runtime::materialized_view_runtime::RuntimeResourceLimits,
-    ) -> Result<Box<dyn StandingProgramRuntime + Send>, String> {
-        velorix_runtime::materialized_view_runtime::create_standing_runtime_with_logical_plan_and_catalogs_with_limits(
-            identity, catalogs, logical_plan.clone(), input_schemas, output_schemas, limits,
-        )
-    }
-
-    fn restore_with_resource_limits(
-        &self,
-        checkpoint: RuntimeCheckpoint,
-        _catalogs: &[VelorixRelationCatalogV1],
-        _spec: &StandingViewSpec,
-        _input_schemas: &[RelationSchema],
-        _output_schemas: &[RelationSchema],
-        limits: velorix_runtime::materialized_view_runtime::RuntimeResourceLimits,
-    ) -> Result<Box<dyn StandingProgramRuntime + Send>, String> {
-        velorix_runtime::materialized_view_runtime::restore_standing_runtime_with_limits(
-            checkpoint, limits,
-        )
-    }
-
-    fn output_schemas_for_view_request(
+impl MaterializedViewRuntimeFactory {
+    fn specialized_output_schemas_for_view_request(
         &self,
         view_id: &str,
         sql: &str,
@@ -790,7 +761,7 @@ impl StandingProgramRuntimeFactory for MaterializedViewRuntimeFactory {
         aggregate_output_schema(view_id, catalog, &plan).map(|schema| Some(vec![schema]))
     }
 
-    fn output_schemas_for_view_request_with_catalogs(
+    fn specialized_output_schemas_for_view_request_with_catalogs(
         &self,
         view_id: &str,
         sql: &str,
@@ -810,6 +781,14 @@ impl StandingProgramRuntimeFactory for MaterializedViewRuntimeFactory {
                     use velorix_core::view_plan::RuntimeScalarTypeV1;
                     let data_type = match program.root.result_type {
                         RuntimeScalarTypeV1::Boolean => SqlDataType::Bool,
+                        RuntimeScalarTypeV1::Int8 => SqlDataType::Int8,
+                        RuntimeScalarTypeV1::Int16 => SqlDataType::Int16,
+                        RuntimeScalarTypeV1::Int32 => SqlDataType::Int32,
+                        RuntimeScalarTypeV1::UInt8 => SqlDataType::UInt8,
+                        RuntimeScalarTypeV1::UInt16 => SqlDataType::UInt16,
+                        RuntimeScalarTypeV1::UInt32 => SqlDataType::UInt32,
+                        RuntimeScalarTypeV1::UInt64 => SqlDataType::UInt64,
+                        RuntimeScalarTypeV1::Float32 => SqlDataType::Float32,
                         RuntimeScalarTypeV1::Int64 => SqlDataType::Int64,
                         RuntimeScalarTypeV1::Float64 => SqlDataType::Float64,
                         RuntimeScalarTypeV1::Utf8 => SqlDataType::Utf8,
@@ -948,7 +927,7 @@ impl StandingProgramRuntimeFactory for MaterializedViewRuntimeFactory {
                     .map(|schema| Some(vec![schema]));
             }
         }
-        if catalogs.len() == 2 {
+        if catalogs.len() != 1 {
             return Ok(None);
         }
         let Some(catalog) = catalogs.first() else {
@@ -958,7 +937,79 @@ impl StandingProgramRuntimeFactory for MaterializedViewRuntimeFactory {
             return recursive_fixpoint_output_schema(view_id, catalog, &plan)
                 .map(|schema| Some(vec![schema]));
         }
-        self.output_schemas_for_view_request(view_id, sql, catalog, input_schema_fingerprint)
+        self.specialized_output_schemas_for_view_request(
+            view_id,
+            sql,
+            catalog,
+            input_schema_fingerprint,
+        )
+    }
+}
+
+impl StandingProgramRuntimeFactory for MaterializedViewRuntimeFactory {
+    fn create_with_resource_limits(
+        &self,
+        identity: &StandingProgramIdentity,
+        catalogs: &[VelorixRelationCatalogV1],
+        logical_plan: &VelorixLogicalViewPlanV1,
+        _spec: &StandingViewSpec,
+        input_schemas: &[RelationSchema],
+        output_schemas: &[RelationSchema],
+        limits: velorix_runtime::materialized_view_runtime::RuntimeResourceLimits,
+    ) -> Result<Box<dyn StandingProgramRuntime + Send>, String> {
+        velorix_runtime::materialized_view_runtime::create_standing_runtime_with_logical_plan_and_catalogs_with_limits(
+            identity, catalogs, logical_plan.clone(), input_schemas, output_schemas, limits,
+        )
+    }
+
+    fn restore_with_resource_limits(
+        &self,
+        checkpoint: RuntimeCheckpoint,
+        _catalogs: &[VelorixRelationCatalogV1],
+        _spec: &StandingViewSpec,
+        _input_schemas: &[RelationSchema],
+        _output_schemas: &[RelationSchema],
+        limits: velorix_runtime::materialized_view_runtime::RuntimeResourceLimits,
+    ) -> Result<Box<dyn StandingProgramRuntime + Send>, String> {
+        velorix_runtime::materialized_view_runtime::restore_standing_runtime_with_limits(
+            checkpoint, limits,
+        )
+    }
+
+    fn output_schemas_for_view_request(
+        &self,
+        view_id: &str,
+        sql: &str,
+        catalog: &VelorixRelationCatalogV1,
+        input_schema_fingerprint: &str,
+    ) -> Result<Option<Vec<RelationSchema>>, ApiError> {
+        match self.specialized_output_schemas_for_view_request(
+            view_id,
+            sql,
+            catalog,
+            input_schema_fingerprint,
+        )? {
+            Some(schemas) => Ok(Some(schemas)),
+            None => infer_generic_dag_output_schema(view_id, sql, std::slice::from_ref(catalog)),
+        }
+    }
+
+    fn output_schemas_for_view_request_with_catalogs(
+        &self,
+        view_id: &str,
+        sql: &str,
+        catalogs: &[VelorixRelationCatalogV1],
+        input_schema_fingerprint: &str,
+    ) -> Result<Option<Vec<RelationSchema>>, ApiError> {
+        match self.specialized_output_schemas_for_view_request_with_catalogs(
+            view_id,
+            sql,
+            catalogs,
+            input_schema_fingerprint,
+        )? {
+            Some(schemas) => Ok(Some(schemas)),
+            None => infer_generic_dag_output_schema(view_id, sql, catalogs),
+        }
     }
 
     fn create(
@@ -2987,8 +3038,10 @@ struct ViewResponse {
     url_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_relation_id: Option<String>,
-    input_relation_id: String,
-    input_relation_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_relation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_relation_version: Option<String>,
     spec_hash: String,
     source_kind: SqlSourceKind,
     execution_mode: MaterializedViewExecutionMode,
@@ -4731,7 +4784,7 @@ fn validate_request_field_contract(
     }
     match field.r#type.as_str() {
         "string" | "int64" | "integer" | "float64" | "number" | "bool" | "boolean" | "json"
-        | "array" => {}
+        | "uint64" | "array" => {}
         other => {
             return Err(unsupported_request_field_type_error(
                 &field.field_name,
@@ -4977,7 +5030,7 @@ fn validate_filter_contract(name: &str, filter: &str) -> Result<(), ApiError> {
             for (arg, raw) in parse_filter_args(filter)? {
                 match arg.as_str() {
                     "min" | "max" | "greater" | "less" => {
-                        raw.parse::<i64>().map_err(|_| {
+                        raw.parse::<i128>().map_err(|_| {
                             ApiError::bad_request(format!(
                                 "parameter `{name}` has invalid is_integer argument `{arg}`"
                             ))
@@ -4995,11 +5048,14 @@ fn validate_filter_contract(name: &str, filter: &str) -> Result<(), ApiError> {
             for (arg, raw) in parse_filter_args(filter)? {
                 match arg.as_str() {
                     "min" | "max" | "greater" | "less" => {
-                        raw.parse::<f64>().map_err(|_| {
-                            ApiError::bad_request(format!(
-                                "parameter `{name}` has invalid is_number argument `{arg}`"
-                            ))
-                        })?;
+                        raw.parse::<f64>()
+                            .ok()
+                            .filter(|value| value.is_finite())
+                            .ok_or_else(|| {
+                                ApiError::bad_request(format!(
+                                    "parameter `{name}` has invalid is_number argument `{arg}`"
+                                ))
+                            })?;
                     }
                     _ => {
                         return Err(ApiError::bad_request(format!(
@@ -5085,6 +5141,11 @@ fn validate_request_field_type(
         "int64" | "integer" => value
             .as_i64()
             .or_else(|| value.as_str().and_then(|value| value.parse::<i64>().ok()))
+            .map(|_| ())
+            .ok_or_else(|| parameter_filter_error(name, "is_integer")),
+        "uint64" => value
+            .as_u64()
+            .or_else(|| value.as_str().and_then(|value| value.parse::<u64>().ok()))
             .map(|_| ())
             .ok_or_else(|| parameter_filter_error(name, "is_integer")),
         "float64" | "number" => value
@@ -5412,6 +5473,7 @@ fn array_bind_value_elements(value: &QueryBindValue) -> Option<Vec<QueryBindValu
         QueryBindValue::Utf8(_)
         | QueryBindValue::Json(_)
         | QueryBindValue::Int64(_)
+        | QueryBindValue::UInt64(_)
         | QueryBindValue::Float64(_)
         | QueryBindValue::Boolean(_)
         | QueryBindValue::Date(_)
@@ -5650,11 +5712,17 @@ fn caller_sql_parameter_bind_value(
         .iter()
         .any(|filter| filter_name(filter) == "is_integer")
     {
-        let value = value
+        if let Some(value) = value
             .as_i64()
             .or_else(|| value.as_str().and_then(|value| value.parse::<i64>().ok()))
+        {
+            return Ok(Some(QueryBindValue::Int64(value)));
+        }
+        let value = value
+            .as_u64()
+            .or_else(|| value.as_str().and_then(|value| value.parse::<u64>().ok()))
             .ok_or_else(|| parameter_filter_error(name, "is_integer"))?;
-        return Ok(Some(QueryBindValue::Int64(value)));
+        return Ok(Some(QueryBindValue::UInt64(value)));
     }
     if filters
         .iter()
@@ -5692,10 +5760,11 @@ fn inferred_bind_value_for_json_value(
             if let Some(value) = number.as_i64() {
                 Ok(Some(QueryBindValue::Int64(value)))
             } else if let Some(value) = number.as_u64() {
-                i64::try_from(value)
-                    .map(QueryBindValue::Int64)
-                    .map(Some)
-                    .map_err(|_| parameter_filter_error(name, "is_integer"))
+                Ok(Some(if let Ok(value) = i64::try_from(value) {
+                    QueryBindValue::Int64(value)
+                } else {
+                    QueryBindValue::UInt64(value)
+                }))
             } else if let Some(value) = number.as_f64().filter(|value| value.is_finite()) {
                 Ok(Some(QueryBindValue::Float64(value)))
             } else {
@@ -5715,6 +5784,7 @@ fn query_bind_value_to_sql_literal(value: &QueryBindValue) -> Result<String, Api
         QueryBindValue::Utf8(value) => Ok(format!("'{}'", value.replace('\'', "''"))),
         QueryBindValue::Json(value) => Ok(format!("'{}'", value.replace('\'', "''"))),
         QueryBindValue::Int64(value) => Ok(value.to_string()),
+        QueryBindValue::UInt64(value) => Ok(value.to_string()),
         QueryBindValue::Float64(value) if value.is_finite() => Ok(value.to_string()),
         QueryBindValue::Float64(_) => Err(ApiError::bad_request(
             "non-finite float query parameter cannot be rendered as SQL",
@@ -5851,6 +5921,7 @@ fn dummy_bind_value_for_field(
     match field.r#type.as_str() {
         "string" => Ok(QueryBindValue::Utf8("validation".to_string())),
         "int64" | "integer" => Ok(QueryBindValue::Int64(1_000_000)),
+        "uint64" => Ok(QueryBindValue::UInt64(1_000_000)),
         "float64" | "number" => Ok(QueryBindValue::Float64(1_000_000.0)),
         "bool" | "boolean" => Ok(QueryBindValue::Boolean(true)),
         "json" => Ok(QueryBindValue::Json("null".to_string())),
@@ -5941,17 +6012,39 @@ fn apply_template_filter(name: &str, value: &Value, filter: &str) -> Result<(), 
             .as_str()
             .map(|_| ())
             .ok_or_else(|| parameter_filter_error(name, "is_string")),
-        "is_integer" => value
-            .as_i64()
-            .or_else(|| value.as_str().and_then(|value| value.parse::<i64>().ok()))
-            .ok_or_else(|| parameter_filter_error(name, "is_integer"))
-            .and_then(|value| validate_integer_filter_args(name, value, filter)),
-        "is_number" => value
-            .as_f64()
-            .or_else(|| value.as_str().and_then(|value| value.parse::<f64>().ok()))
-            .filter(|value| value.is_finite())
-            .ok_or_else(|| parameter_filter_error(name, "is_number"))
-            .and_then(|value| validate_number_filter_args(name, value, filter)),
+        "is_integer" => {
+            let value = value
+                .as_i64()
+                .map(i128::from)
+                .or_else(|| value.as_u64().map(i128::from))
+                .or_else(|| {
+                    value
+                        .as_str()
+                        .and_then(|value| value.parse::<i128>().ok())
+                        .filter(|value| {
+                            *value >= i128::from(i64::MIN) && *value <= i128::from(u64::MAX)
+                        })
+                })
+                .ok_or_else(|| parameter_filter_error(name, "is_integer"))?;
+            validate_integer_filter_args(name, value, filter, "is_integer")
+        }
+        "is_number" => {
+            let integer = value
+                .as_i64()
+                .map(i128::from)
+                .or_else(|| value.as_u64().map(i128::from))
+                .or_else(|| value.as_str().and_then(|value| value.parse::<i128>().ok()));
+            if let Some(integer) = integer {
+                validate_integer_filter_args(name, integer, filter, "is_number")
+            } else {
+                let number = value
+                    .as_f64()
+                    .or_else(|| value.as_str().and_then(|value| value.parse::<f64>().ok()))
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| parameter_filter_error(name, "is_number"))?;
+                validate_number_filter_args(name, number, filter)
+            }
+        }
         "is_boolean" => value
             .as_bool()
             .or_else(|| value.as_str().and_then(parse_bool))
@@ -5992,23 +6085,32 @@ fn validator_filter_name(validator: &str) -> String {
     }
 }
 
-fn validate_integer_filter_args(name: &str, value: i64, filter: &str) -> Result<(), ApiError> {
+fn validate_integer_filter_args(
+    name: &str,
+    value: i128,
+    filter: &str,
+    kind: &str,
+) -> Result<(), ApiError> {
     let args = parse_filter_args(filter)?;
     for (arg, raw) in args {
-        let limit = raw.parse::<i64>().map_err(|_| {
+        let ordering = if kind == "is_number" {
+            compare_integer_to_number_literal(value, &raw)
+        } else {
+            raw.parse::<i128>().ok().map(|limit| value.cmp(&limit))
+        }.ok_or_else(|| {
             ApiError::bad_request(format!(
-                "parameter `{name}` has invalid is_integer argument `{arg}`"
+                "parameter `{name}` has invalid or unsupported {kind} argument `{arg}` for an integer value"
             ))
         })?;
         match arg.as_str() {
-            "min" if value < limit => return Err(parameter_filter_error(name, "is_integer")),
-            "max" if value > limit => return Err(parameter_filter_error(name, "is_integer")),
-            "greater" if value <= limit => return Err(parameter_filter_error(name, "is_integer")),
-            "less" if value >= limit => return Err(parameter_filter_error(name, "is_integer")),
+            "min" if ordering.is_lt() => return Err(parameter_filter_error(name, kind)),
+            "max" if ordering.is_gt() => return Err(parameter_filter_error(name, kind)),
+            "greater" if !ordering.is_gt() => return Err(parameter_filter_error(name, kind)),
+            "less" if !ordering.is_lt() => return Err(parameter_filter_error(name, kind)),
             "min" | "max" | "greater" | "less" => {}
             _ => {
                 return Err(ApiError::bad_request(format!(
-                    "parameter `{name}` uses unsupported is_integer argument `{arg}`"
+                    "parameter `{name}` uses unsupported {kind} argument `{arg}`"
                 )));
             }
         }
@@ -6016,14 +6118,76 @@ fn validate_integer_filter_args(name: &str, value: i64, filter: &str) -> Result<
     Ok(())
 }
 
+fn compare_integer_to_number_literal(value: i128, raw: &str) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+
+    raw.parse::<f64>().ok().filter(|limit| limit.is_finite())?;
+    let negative = raw.starts_with('-');
+    let unsigned = raw
+        .strip_prefix('-')
+        .or_else(|| raw.strip_prefix('+'))
+        .unwrap_or(raw);
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let exponent = exponent.parse::<i128>().unwrap_or_else(|_| {
+        if exponent.starts_with('-') {
+            i128::MIN
+        } else {
+            i128::MAX
+        }
+    });
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{integer}{fraction}");
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some(value.cmp(&0));
+    }
+    if value == 0 {
+        return Some(if negative {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        });
+    }
+    if (value < 0) != negative {
+        return Some(if negative {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        });
+    }
+    let integer_digits = value.unsigned_abs().to_string();
+    let decimal_places = (integer.len() as i128)
+        .saturating_sub((digits.len() - trimmed.len()) as i128)
+        .saturating_add(exponent);
+    let mut ordering = (integer_digits.len() as i128).cmp(&decimal_places);
+    if ordering == Ordering::Equal {
+        ordering = integer_digits
+            .bytes()
+            .chain(std::iter::repeat(b'0'))
+            .zip(trimmed.bytes().chain(std::iter::repeat(b'0')))
+            .take(integer_digits.len().max(trimmed.len()))
+            .find_map(|(left, right)| (left != right).then(|| left.cmp(&right)))
+            .unwrap_or(Ordering::Equal);
+    }
+    Some(if negative {
+        ordering.reverse()
+    } else {
+        ordering
+    })
+}
+
 fn validate_number_filter_args(name: &str, value: f64, filter: &str) -> Result<(), ApiError> {
     let args = parse_filter_args(filter)?;
     for (arg, raw) in args {
-        let limit = raw.parse::<f64>().map_err(|_| {
-            ApiError::bad_request(format!(
-                "parameter `{name}` has invalid is_number argument `{arg}`"
-            ))
-        })?;
+        let limit = raw
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "parameter `{name}` has invalid is_number argument `{arg}`"
+                ))
+            })?;
         match arg.as_str() {
             "min" if value < limit => return Err(parameter_filter_error(name, "is_number")),
             "max" if value > limit => return Err(parameter_filter_error(name, "is_number")),
@@ -6357,6 +6521,11 @@ fn bind_value_for_request_field(
             .or_else(|| value.as_str().and_then(|value| value.parse::<i64>().ok()))
             .map(QueryBindValue::Int64)
             .ok_or_else(|| parameter_filter_error(name, "is_integer")),
+        "uint64" => value
+            .as_u64()
+            .or_else(|| value.as_str().and_then(|value| value.parse::<u64>().ok()))
+            .map(QueryBindValue::UInt64)
+            .ok_or_else(|| parameter_filter_error(name, "is_integer")),
         "float64" | "number" => value
             .as_f64()
             .or_else(|| value.as_str().and_then(|value| value.parse::<f64>().ok()))
@@ -6601,10 +6770,7 @@ fn view_response(
     outcome: Option<&str>,
     experimental_advanced_view_features: bool,
 ) -> Result<ViewResponse, ApiError> {
-    let input = spec
-        .input_relations
-        .first()
-        .ok_or_else(|| ApiError::bad_request("view has no input relation"))?;
+    let input = spec.input_relations.first();
     let api = api.unwrap_or_else(|| MaterializedViewApiMetadata {
         response_formats: vec!["json".to_string()],
         ..MaterializedViewApiMetadata::default()
@@ -6618,8 +6784,8 @@ fn view_response(
         view_id: spec.view_id.clone(),
         url_path: api.url_path.clone(),
         output_relation_id: api.output_relation_id.clone(),
-        input_relation_id: input.relation_id.clone(),
-        input_relation_version: input.relation_version.clone(),
+        input_relation_id: input.map(|input| input.relation_id.clone()),
+        input_relation_version: input.map(|input| input.relation_version.clone()),
         spec_hash,
         source_kind: spec.source_kind.clone(),
         execution_mode,
@@ -6743,22 +6909,35 @@ fn view_spec_from_request(
     request: &CreateViewRequest,
     catalogs: &[VelorixRelationCatalogV1],
 ) -> Result<StandingViewSpec, ApiError> {
+    velorix_core::view_plan::validate_join_aggregate_bookkeeping_aliases(&request.sql)
+        .map_err(ApiError::bad_request)?;
     let input_relations = catalogs
         .iter()
         .map(|catalog| catalog_input_relation_schema(catalog).map_err(ApiError::bad_request))
         .collect::<Result<Vec<_>, _>>()?;
-    let input = input_relations
-        .first()
-        .ok_or_else(|| ApiError::bad_request("view has no input relation"))?;
     validate_create_view_sql_source_contract(request)?;
     let source_kind = resolved_sql_source_kind_for_create_view(request);
-    let output_relations = if source_kind == SqlSourceKind::StandingView {
+    let output_relations = if source_kind == SqlSourceKind::StandingView && catalogs.is_empty() {
+        let columns = match velorix_core::view_plan::validate_supported_constant_sql(&request.sql) {
+            Ok(plan) => plan.output_columns,
+            Err(_) => velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns(
+                &request.sql,
+                catalogs,
+            )
+            .map_err(ApiError::bad_request)?,
+        };
+        Ok(vec![bag_stage_output_schema(&request.view_id, columns)?])
+    } else if source_kind == SqlSourceKind::StandingView {
         state
             .materialized_runtime_output_schemas_for_view_request(
                 request.view_id.as_str(),
                 request.sql.as_str(),
                 catalogs,
-                input.schema_fingerprint.as_str(),
+                input_relations
+                    .first()
+                    .expect("catalogs imply an input")
+                    .schema_fingerprint
+                    .as_str(),
             )?
             .ok_or_else(|| {
                 ApiError::bad_request(format!(
@@ -6857,7 +7036,7 @@ fn aggregate_output_schema(
     for aggregate in &aggregate_outputs {
         columns.push(ColumnSchema {
             name: aggregate.output_column_id.clone(),
-            data_type: single_key_aggregate_output_type(catalog, aggregate)?,
+            data_type: single_key_aggregate_output_type(catalog, aggregate, true)?,
             nullable: aggregate_output_is_nullable(&aggregate.function),
         });
     }
@@ -6886,6 +7065,14 @@ fn projection_expression_output_type(
             use velorix_core::view_plan::RuntimeScalarTypeV1;
             let ty = match program.root.result_type {
                 RuntimeScalarTypeV1::Boolean => SqlDataType::Bool,
+                RuntimeScalarTypeV1::Int8 => SqlDataType::Int8,
+                RuntimeScalarTypeV1::Int16 => SqlDataType::Int16,
+                RuntimeScalarTypeV1::Int32 => SqlDataType::Int32,
+                RuntimeScalarTypeV1::UInt8 => SqlDataType::UInt8,
+                RuntimeScalarTypeV1::UInt16 => SqlDataType::UInt16,
+                RuntimeScalarTypeV1::UInt32 => SqlDataType::UInt32,
+                RuntimeScalarTypeV1::UInt64 => SqlDataType::UInt64,
+                RuntimeScalarTypeV1::Float32 => SqlDataType::Float32,
                 RuntimeScalarTypeV1::Int64 => SqlDataType::Int64,
                 RuntimeScalarTypeV1::Float64 => SqlDataType::Float64,
                 RuntimeScalarTypeV1::Utf8 => SqlDataType::Utf8,
@@ -6943,6 +7130,18 @@ fn projection_expression_output_type(
             let (_, else_nullable) = projection_expression_output_type(catalog, else_expr)?;
             Ok((SqlDataType::Int64, then_nullable || else_nullable))
         }
+    }
+}
+
+fn infer_generic_dag_output_schema(
+    view_id: &str,
+    sql: &str,
+    catalogs: &[VelorixRelationCatalogV1],
+) -> Result<Option<Vec<RelationSchema>>, ApiError> {
+    match velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns(sql, catalogs) {
+        Ok(columns) => bag_stage_output_schema(view_id, columns).map(|schema| Some(vec![schema])),
+        Err(ViewPlanError::UnsupportedShape { .. }) => Ok(None),
+        Err(error) => Err(ApiError::bad_request(error)),
     }
 }
 
@@ -7075,6 +7274,14 @@ fn filter_project_output_schema(
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
         let data_type = match projection.program.root.result_type {
             RuntimeScalarTypeV1::Boolean => SqlDataType::Bool,
+            RuntimeScalarTypeV1::Int8 => SqlDataType::Int8,
+            RuntimeScalarTypeV1::Int16 => SqlDataType::Int16,
+            RuntimeScalarTypeV1::Int32 => SqlDataType::Int32,
+            RuntimeScalarTypeV1::UInt8 => SqlDataType::UInt8,
+            RuntimeScalarTypeV1::UInt16 => SqlDataType::UInt16,
+            RuntimeScalarTypeV1::UInt32 => SqlDataType::UInt32,
+            RuntimeScalarTypeV1::UInt64 => SqlDataType::UInt64,
+            RuntimeScalarTypeV1::Float32 => SqlDataType::Float32,
             RuntimeScalarTypeV1::Int64 => SqlDataType::Int64,
             RuntimeScalarTypeV1::Float64 => SqlDataType::Float64,
             RuntimeScalarTypeV1::Utf8 => SqlDataType::Utf8,
@@ -7127,18 +7334,35 @@ fn analytic_row_number_output_schema(
     } else {
         plan.output_key_column_id.clone()
     };
-    let columns = vec![
-        ColumnSchema {
-            name: output_key_name.clone(),
-            data_type: sql_type_from_catalog_column(key_column)?,
-            nullable: false,
-        },
-        ColumnSchema {
-            name: plan.output_row_number_column_id.clone(),
-            data_type: SqlDataType::Int64,
-            nullable: false,
-        },
-    ];
+    let columns = plan
+        .output_columns
+        .iter()
+        .map(|name| {
+            if name == &plan.output_row_number_column_id {
+                return Ok(ColumnSchema {
+                    name: name.clone(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                });
+            }
+            let projection = plan
+                .projection
+                .iter()
+                .find(|item| &item.output_column_id == name)
+                .ok_or_else(|| ApiError::bad_request("analytic projection is missing"))?;
+            let source = catalog
+                .relation_schema
+                .columns
+                .iter()
+                .find(|column| column.column_id == projection.input_column_id)
+                .ok_or_else(|| ApiError::bad_request("analytic projection source is missing"))?;
+            Ok(ColumnSchema {
+                name: name.clone(),
+                data_type: sql_type_from_catalog_column(source)?,
+                nullable: source.nullable,
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
     let primary_key = vec![output_key_name];
     let schema_fingerprint =
         materialized_output_schema_fingerprint(view_id, "v1", &columns, &primary_key)?;
@@ -7179,24 +7403,26 @@ fn tumbling_window_output_schema(
             data_type: SqlDataType::Int64,
             nullable: false,
         },
-        ColumnSchema {
+    ];
+    let mut primary_key = vec![output_key_name, plan.window_start_output_column_id.clone()];
+    if !plan.window_end_output_column_id.is_empty() {
+        columns.push(ColumnSchema {
             name: plan.window_end_output_column_id.clone(),
             data_type: SqlDataType::Int64,
             nullable: false,
-        },
-    ];
+        });
+        primary_key.push(plan.window_end_output_column_id.clone());
+    }
     for aggregate in &plan.aggregate_outputs {
         columns.push(ColumnSchema {
             name: aggregate.output_column_id.clone(),
-            data_type: single_key_aggregate_output_type(catalog, aggregate)?,
-            nullable: false,
+            data_type: single_key_aggregate_output_type(catalog, aggregate, false)?,
+            nullable:
+                velorix_runtime::materialized_view_runtime::window_aggregate_output_is_nullable(
+                    plan, aggregate, catalog,
+                ),
         });
     }
-    let primary_key = vec![
-        output_key_name,
-        plan.window_start_output_column_id.clone(),
-        plan.window_end_output_column_id.clone(),
-    ];
     let schema_fingerprint =
         materialized_output_schema_fingerprint(view_id, "v1", &columns, &primary_key)?;
     Ok(RelationSchema {
@@ -7500,16 +7726,21 @@ fn join_sum_count_output_schema(
         columns.push(ColumnSchema {
             name: output_key_name.clone(),
             data_type: sql_type_from_catalog_column(key_column)?,
-            nullable: false,
+            nullable: key_column.nullable,
         });
         primary_key.push(output_key_name);
     }
     for aggregate in aggregate_outputs {
         let data_type = join_aggregate_output_type(left_catalog, right_catalog, plan, &aggregate)?;
         columns.push(ColumnSchema {
+            nullable: velorix_runtime::materialized_view_runtime::join_aggregate_output_is_nullable(
+                plan,
+                &aggregate,
+                left_catalog,
+                right_catalog,
+            ),
             name: aggregate.output_column_id,
             data_type,
-            nullable: false,
         });
     }
     let schema_fingerprint =
@@ -7573,8 +7804,13 @@ fn join_aggregate_output_type(
                 join_value_aggregate_column(left_catalog, right_catalog, plan, aggregate, "avg")?;
             match &column.physical_arrow_type {
                 ArrowPhysicalTypeV1::Int64 => Ok(SqlDataType::Float64),
+                ty if !supported_join_view_plan_is_singleton(plan)
+                    && is_additional_integer_avg_type(ty) =>
+                {
+                    Ok(SqlDataType::Float64)
+                }
                 _ => Err(ApiError::bad_request(format!(
-                    "join aggregate avg column `{}` must be Int64",
+                    "join aggregate avg column `{}` has unsupported input type",
                     column.name
                 ))),
             }
@@ -7717,9 +7953,23 @@ fn generic_single_key_sum_count_sum_type_for_column(
     }
 }
 
+fn is_additional_integer_avg_type(ty: &ArrowPhysicalTypeV1) -> bool {
+    matches!(
+        ty,
+        ArrowPhysicalTypeV1::Int8
+            | ArrowPhysicalTypeV1::Int16
+            | ArrowPhysicalTypeV1::Int32
+            | ArrowPhysicalTypeV1::UInt8
+            | ArrowPhysicalTypeV1::UInt16
+            | ArrowPhysicalTypeV1::UInt32
+            | ArrowPhysicalTypeV1::UInt64
+    )
+}
+
 fn single_key_aggregate_output_type(
     catalog: &VelorixRelationCatalogV1,
     aggregate: &SupportedAggregateOutput,
+    allow_additional_integer_avg: bool,
 ) -> Result<SqlDataType, ApiError> {
     match aggregate.function {
         LogicalPlanAggregateFunctionV1::Sum | LogicalPlanAggregateFunctionV1::ArgMax { .. } => {
@@ -7750,8 +8000,11 @@ fn single_key_aggregate_output_type(
                 ArrowPhysicalTypeV1::Int64 | ArrowPhysicalTypeV1::Float64 => {
                     Ok(SqlDataType::Float64)
                 }
+                ty if allow_additional_integer_avg && is_additional_integer_avg_type(ty) => {
+                    Ok(SqlDataType::Float64)
+                }
                 _ => Err(ApiError::bad_request(format!(
-                    "single-key materialized runtime avg column `{}` must be Int64 or Float64",
+                    "single-key materialized runtime avg column `{}` has unsupported input type",
                     value.name
                 ))),
             }

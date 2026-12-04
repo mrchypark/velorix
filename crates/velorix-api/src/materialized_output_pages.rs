@@ -1,5 +1,6 @@
 //! Materialized output pages. These are output-read proofs, not restore proofs.
 use super::*;
+use arrow::compute::{SortColumn, SortOptions};
 use velorix_core::delta::encode_kv_ordered;
 use velorix_core::query::{PageComparison, PagePredicate, PageScalar};
 
@@ -150,11 +151,14 @@ fn invalid() -> ApiError {
     ))
 }
 
-/// The two families whose runtime restore path yields a materialized delta
+/// Families whose runtime restore path yields a materialized delta
 /// directly. The `set_ops` checkpoint binds its output under `output`, not
 /// `published_output`, so the generic rule below cannot see it.
 fn native_restore_family(family: &str) -> bool {
-    matches!(family, "generic_set_ops_v1" | "typed_join_project_v1")
+    matches!(
+        family,
+        "generic_set_ops_v1" | "typed_join_project_v1" | "native_dag_v1"
+    )
 }
 
 /// The families whose published output is a BAG. The runtime extracts the bag
@@ -164,7 +168,11 @@ fn native_restore_family(family: &str) -> bool {
 fn bag_publication_family(family: &str) -> bool {
     matches!(
         family,
-        "generic_set_ops_v1" | "typed_join_project_v1" | "ordered_window" | "single_key_sum_count"
+        "generic_set_ops_v1"
+            | "typed_join_project_v1"
+            | "native_dag_v1"
+            | "ordered_window"
+            | "single_key_sum_count"
     )
 }
 
@@ -1212,12 +1220,13 @@ fn scalar(value: &Value, data_type: &SqlDataType) -> Option<PageScalar> {
         | SqlDataType::UInt8
         | SqlDataType::UInt16
         | SqlDataType::UInt32 => value.as_i64().map(PageScalar::Int),
+        SqlDataType::UInt64 => value.as_u64().map(PageScalar::UInt),
         SqlDataType::Float64 => value
             .as_f64()
             .filter(|n| n.is_finite())
             .map(PageScalar::Float),
         SqlDataType::Timestamp { timezone: None } => value.as_i64().map(PageScalar::Timestamp),
-        // shortcut: timezone, decimals, UInt64 and Float32 bounds remain unknown until exact SQL coercions are verified.
+        // shortcut: timezone, decimals and Float32 bounds remain unknown until exact SQL coercions are verified.
         _ => None,
     }
 }
@@ -1227,6 +1236,7 @@ fn compare(a: &PageScalar, b: &PageScalar) -> Option<std::cmp::Ordering> {
         (PageScalar::Utf8(a), PageScalar::Utf8(b)) => a.partial_cmp(b),
         (PageScalar::Bool(a), PageScalar::Bool(b)) => a.partial_cmp(b),
         (PageScalar::Int(a), PageScalar::Int(b)) => a.partial_cmp(b),
+        (PageScalar::UInt(a), PageScalar::UInt(b)) => a.partial_cmp(b),
         (PageScalar::Timestamp(a), PageScalar::Timestamp(b)) => a.partial_cmp(b),
         (PageScalar::Float(a), PageScalar::Float(b)) if a.is_finite() && b.is_finite() => {
             a.partial_cmp(b)
@@ -1586,6 +1596,11 @@ pub(super) fn validate_manifest(
                     let valid_type = matches!(
                         (&c.data_type, min, max),
                         (SqlDataType::Utf8, PageScalar::Utf8(_), PageScalar::Utf8(_))
+                            | (
+                                SqlDataType::UInt64,
+                                PageScalar::UInt(_),
+                                PageScalar::UInt(_)
+                            )
                             | (SqlDataType::Bool, PageScalar::Bool(_), PageScalar::Bool(_))
                             | (
                                 SqlDataType::Float64,
@@ -1861,6 +1876,20 @@ pub(super) fn validate_checkpoint_binding(
     Ok(())
 }
 
+fn validate_query_family(
+    family: &str,
+    index: &PageIndex,
+    manifest: &StandingRuntimeOutputManifestRecord,
+    checkpoint: &RuntimeCheckpoint,
+) -> Result<(), ApiError> {
+    if index.family.as_deref() != Some(family)
+        && (family == "native_dag_v1" || validate_checkpoint_binding(manifest, checkpoint).is_err())
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// Readers pick the family explicitly only for the two legacy families. Every
 /// other execution defers to the same checkpoint-bound extraction rule used for
 /// publication; the manifest is validated against that checkpoint before any
@@ -1871,6 +1900,7 @@ fn materialized_bag_family(active: &ActiveMaterializedView) -> Option<&'static s
         | VelorixLogicalViewExecutionV1::Series { .. }
         | VelorixLogicalViewExecutionV1::UnionAll { .. } => Some("generic_set_ops_v1"),
         VelorixLogicalViewExecutionV1::TypedJoinProject { .. } => Some("typed_join_project_v1"),
+        VelorixLogicalViewExecutionV1::NativeDag { .. } => Some("native_dag_v1"),
         _ => Some(GENERIC_FAMILY),
     }
 }
@@ -1892,6 +1922,97 @@ struct PageToken {
     offset: usize,
 }
 
+struct TopKReadOrder {
+    order_column_id: String,
+    descending: bool,
+    tie_breaker_column_ids: Vec<String>,
+}
+
+fn top_k_read_order(
+    active: &ActiveMaterializedView,
+    output_id: &str,
+    schema: &RelationSchema,
+) -> Result<Option<TopKReadOrder>, ApiError> {
+    let Some(plan) = active
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.logical_plan.as_ref())
+    else {
+        return Ok(None);
+    };
+    let mut top_k = plan.nodes.iter().filter_map(|node| match node {
+        velorix_core::view_plan::VelorixLogicalViewPlanNodeV1::TopK {
+            order_by,
+            descending,
+            ..
+        } if order_by.relation_id == output_id => Some((order_by.column_id.clone(), *descending)),
+        _ => None,
+    });
+    let Some((order_column_id, descending)) = top_k.next() else {
+        return Ok(None);
+    };
+    if top_k.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(Some(TopKReadOrder {
+        order_column_id,
+        descending,
+        tie_breaker_column_ids: schema.primary_key.clone(),
+    }))
+}
+
+fn top_k_sort_column_index(
+    schema: &arrow::datatypes::Schema,
+    name: &str,
+) -> Result<usize, ApiError> {
+    let mut matches = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| field.name() == name)
+        .map(|(index, _)| index);
+    let index = matches.next().ok_or_else(invalid)?;
+    if matches.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(index)
+}
+
+fn sort_top_k_batches(
+    batches: &[RecordBatch],
+    read_order: &TopKReadOrder,
+) -> Result<RecordBatch, ApiError> {
+    let schema = batches.first().ok_or_else(invalid)?.schema();
+    let batch = arrow::compute::concat_batches(&schema, batches).map_err(ApiError::bad_request)?;
+    let mut sort_columns = Vec::with_capacity(1 + read_order.tie_breaker_column_ids.len());
+    for (column_id, descending) in
+        std::iter::once((read_order.order_column_id.as_str(), read_order.descending)).chain(
+            read_order
+                .tie_breaker_column_ids
+                .iter()
+                .filter(|column_id| column_id.as_str() != read_order.order_column_id)
+                .map(|column_id| (column_id.as_str(), false)),
+        )
+    {
+        let index = top_k_sort_column_index(batch.schema().as_ref(), column_id)?;
+        sort_columns.push(SortColumn {
+            values: batch.column(index).clone(),
+            options: Some(SortOptions {
+                descending,
+                nulls_first: descending,
+            }),
+        });
+    }
+    let indices =
+        arrow::compute::lexsort_to_indices(&sort_columns, None).map_err(ApiError::bad_request)?;
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| arrow::compute::take(column, &indices, None).map_err(ApiError::bad_request))
+        .collect::<Result<Vec<_>, _>>()?;
+    RecordBatch::try_new(batch.schema(), columns).map_err(ApiError::bad_request)
+}
+
 pub(super) async fn query_with_policy(
     state: &ApiState,
     active: &ActiveMaterializedView,
@@ -1909,7 +2030,8 @@ pub(super) async fn query_with_policy(
         .iter()
         .find(|schema| schema.relation_id == output_id)
         .ok_or_else(invalid)?;
-    let query = query_bound_selected_policy(
+    let read_order = top_k_read_order(active, output_id, schema)?;
+    let query = query_bound_selected_policy_with_order(
         state,
         &active.spec.view_id,
         identity,
@@ -1918,6 +2040,7 @@ pub(super) async fn query_with_policy(
         schema,
         request,
         None,
+        read_order.as_ref(),
         policy,
     );
     match policy.execution_timeout_ms {
@@ -1946,7 +2069,8 @@ pub(super) async fn query_filtered(
         .iter()
         .find(|s| s.relation_id == output_id)
         .ok_or_else(invalid)?;
-    let query = query_bound_selected(
+    let read_order = top_k_read_order(active, output_id, schema)?;
+    let query = query_bound_selected_policy_with_order(
         state,
         &active.spec.view_id,
         identity,
@@ -1955,6 +2079,8 @@ pub(super) async fn query_filtered(
         schema,
         request,
         Some((predicate, policy)),
+        read_order.as_ref(),
+        policy,
     );
     match policy.execution_timeout_ms {
         Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), query)
@@ -1982,6 +2108,7 @@ async fn query_bound(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn query_bound_selected(
     state: &ApiState,
@@ -2033,6 +2160,7 @@ pub(super) async fn query_filtered_record(
         .find(|schema| schema.relation_id == output_id)
         .ok_or_else(invalid)?;
     let pointer = standing_runtime_checkpoint_pointer_from_record(record);
+    let read_order = top_k_read_order(active, output_id, schema)?;
     let query = query_bound_selected_policy_at_pointer(
         state,
         &active.spec.view_id,
@@ -2049,6 +2177,7 @@ pub(super) async fn query_filtered_record(
         policy,
         Some(pointer),
         row_range.map(|(offset, _)| offset),
+        read_order.as_ref(),
     );
     match policy.execution_timeout_ms {
         Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), query)
@@ -2060,6 +2189,7 @@ pub(super) async fn query_filtered_record(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn query_bound_selected_policy(
     state: &ApiState,
@@ -2072,8 +2202,28 @@ async fn query_bound_selected_policy(
     filter: Option<(&PagePredicate, QueryPolicy)>,
     policy: QueryPolicy,
 ) -> Result<Option<MaterializedViewPage>, ApiError> {
+    query_bound_selected_policy_with_order(
+        state, view_id, identity, output_id, family, schema, request, filter, None, policy,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn query_bound_selected_policy_with_order(
+    state: &ApiState,
+    view_id: &str,
+    identity: &StandingProgramIdentity,
+    output_id: &str,
+    family: &str,
+    schema: &RelationSchema,
+    request: SnapshotPageRequest,
+    filter: Option<(&PagePredicate, QueryPolicy)>,
+    read_order: Option<&TopKReadOrder>,
+    policy: QueryPolicy,
+) -> Result<Option<MaterializedViewPage>, ApiError> {
     query_bound_selected_policy_at_pointer(
         state, view_id, identity, output_id, family, schema, request, filter, policy, None, None,
+        read_order,
     )
     .await
 }
@@ -2091,6 +2241,7 @@ async fn query_bound_selected_policy_at_pointer(
     policy: QueryPolicy,
     captured_pointer: Option<StandingRuntimeCheckpointPointer>,
     selected_row_offset: Option<usize>,
+    read_order: Option<&TopKReadOrder>,
 ) -> Result<Option<MaterializedViewPage>, ApiError> {
     let pinned = captured_pointer.is_some();
     let mut discovery_requests = 0;
@@ -2326,11 +2477,7 @@ async fn query_bound_selected_policy_at_pointer(
     if index.schema != *schema {
         return Err(invalid());
     }
-    if index.family.as_deref() != Some(family)
-        && validate_checkpoint_binding(&manifest, &record.checkpoint).is_err()
-    {
-        return Err(invalid());
-    }
+    validate_query_family(family, &index, &manifest, &record.checkpoint)?;
     // Eligible SQL needs a complete bounded snapshot even when legacy statistics are absent.
     if filter.is_some() && request.page_token.is_some() {
         return Err(ApiError::bad_request(
@@ -2365,7 +2512,7 @@ async fn query_bound_selected_policy_at_pointer(
     {
         return Err(invalid());
     }
-    let offset = match (selected_row_offset, request.page_token) {
+    let output_offset = match (selected_row_offset, request.page_token) {
         (Some(offset), None) => offset,
         (Some(_), Some(_)) => return Err(invalid()),
         (None, None) => 0,
@@ -2384,7 +2531,7 @@ async fn query_bound_selected_policy_at_pointer(
             token.offset
         }
     };
-    if offset > selected_count {
+    if output_offset > selected_count {
         return Err(invalid());
     }
     let canonical_batch = if is_bag_codec(&manifest.output_encoding) {
@@ -2392,13 +2539,18 @@ async fn query_bound_selected_policy_at_pointer(
     } else {
         velorix_runtime::materialized_view_runtime::materialized_canonical_output_batch
     };
-    let end = offset
+    let output_end = output_offset
         .saturating_add(if filter.is_some() {
             selected_count
         } else {
             request.max_rows.unwrap_or(selected_count)
         })
         .min(selected_count);
+    let (offset, end) = if read_order.is_some() {
+        (0, selected_count)
+    } else {
+        (output_offset, output_end)
+    };
     let mut batches = Vec::new();
     let mut start = 0usize;
     let mut scan_bytes = metadata_bytes;
@@ -2555,6 +2707,29 @@ async fn query_bound_selected_policy_at_pointer(
         batches
             .push(canonical_batch(schema, &DeltaBatch::default()).map_err(ApiError::bad_request)?);
     }
+    if let Some(read_order) = read_order {
+        let sorted = sort_top_k_batches(&batches, read_order)?;
+        retained_bytes = retained_bytes
+            .checked_add(sorted.get_array_memory_size() as u64)
+            .ok_or_else(invalid)?;
+        if policy
+            .memory_limit_bytes
+            .is_some_and(|max| retained_bytes > max)
+        {
+            return Err(ApiError::bad_request(
+                "native top-k ordering exceeds query memory budget",
+            ));
+        }
+        if filter.is_none() || selected_row_offset.is_some() {
+            let take = request
+                .max_rows
+                .unwrap_or(selected_count)
+                .min(selected_count - output_offset);
+            batches = vec![sorted.slice(output_offset, take)];
+        } else {
+            batches = vec![sorted];
+        }
+    }
     // The descriptor and selected pages describe one exact head, never a mixture.
     if !pinned {
         if let Some(meta) = &state.meta_store {
@@ -2586,7 +2761,7 @@ async fn query_bound_selected_policy_at_pointer(
             }
         }
     }
-    let next_page_token = if end < selected_count {
+    let next_page_token = if output_end < selected_count {
         Some(
             serde_json::to_string(&PageToken {
                 codec: manifest.output_encoding.clone(),
@@ -2596,7 +2771,7 @@ async fn query_bound_selected_policy_at_pointer(
                 schema: schema.schema_fingerprint.clone(),
                 root: manifest.output_content_hash,
                 epoch: pointer.logical_epoch,
-                offset: end,
+                offset: output_end,
             })
             .map_err(ApiError::internal)?,
         )
@@ -3094,6 +3269,214 @@ pub(crate) mod tests {
         .is_err());
     }
 
+    #[tokio::test]
+    async fn uint64_max_survives_page_index_roundtrip_and_selects_only_its_page() {
+        let (mut checkpoint, mut schema) = fixture();
+        schema.columns[1].data_type = SqlDataType::UInt64;
+        let state = json!({
+            "runtime_kind": "generic_set_ops_v1",
+            "output_schema": schema.clone(),
+        });
+        let payload = velorix_core::arrow_state::to_state(&state).unwrap();
+        checkpoint.state_root.content_hash = stable_bytes_hash(payload.as_bytes());
+        checkpoint.state_payload.as_mut().unwrap().payload = payload;
+        assert_eq!(checkpoint_output_schema(&checkpoint).unwrap(), schema);
+
+        let output = DeltaBatch::from_records([
+            DeltaRecord::new(
+                DeltaKey::from_json(json!("a")),
+                DeltaValue::from_json(json!({"power":u64::MAX - 1})),
+                PAGE_ROWS as i64,
+            ),
+            DeltaRecord::new(
+                DeltaKey::from_json(json!("z")),
+                DeltaValue::from_json(json!({"power":u64::MAX})),
+                1,
+            ),
+        ]);
+        let (mut api, checkpoint, schema, publication, _) =
+            install_checkpoint(checkpoint, schema, output).await;
+
+        assert_eq!(schema.columns[1].data_type, SqlDataType::UInt64);
+        assert_eq!(publication.page_records.len(), 2);
+        assert_eq!(
+            velorix_core::query::materialized_page_predicate(
+                "SELECT * FROM purchases_by_user WHERE power = 42",
+                &schema,
+                &[],
+            ),
+            Some(PagePredicate::Compare {
+                column: "power".into(),
+                op: PageComparison::Eq,
+                value: PageScalar::UInt(42),
+            })
+        );
+        for (sql, binds, expected) in [
+            (
+                "SELECT * FROM purchases_by_user WHERE power = 18446744073709551615",
+                vec![],
+                u64::MAX,
+            ),
+            (
+                "SELECT * FROM purchases_by_user WHERE power = 18446744073709551614",
+                vec![],
+                u64::MAX - 1,
+            ),
+            (
+                "SELECT * FROM purchases_by_user WHERE power = $1",
+                vec![QueryBindValue::UInt64(u64::MAX)],
+                u64::MAX,
+            ),
+        ] {
+            let predicate = velorix_core::query::materialized_page_predicate(sql, &schema, &binds)
+                .expect("UInt64 filter parses");
+            assert_eq!(
+                predicate,
+                PagePredicate::Compare {
+                    column: "power".into(),
+                    op: PageComparison::Eq,
+                    value: PageScalar::UInt(expected),
+                }
+            );
+        }
+        for sql in [
+            "SELECT * FROM purchases_by_user WHERE power = 18446744073709551616",
+            "SELECT * FROM purchases_by_user WHERE power = -18446744073709551616",
+            "SELECT * FROM purchases_by_user WHERE power = 18446744073709551615.0",
+            "SELECT * FROM purchases_by_user WHERE power = 18446744073709551615e0",
+        ] {
+            assert_eq!(
+                velorix_core::query::materialized_page_predicate(sql, &schema, &[]),
+                Some(PagePredicate::Unknown),
+                "out-of-range or non-integer UInt64 literal must fail closed: {sql}"
+            );
+        }
+        let mut signed_schema = schema.clone();
+        signed_schema.columns[1].data_type = SqlDataType::Int64;
+        assert_eq!(
+            velorix_core::query::materialized_page_predicate(
+                "SELECT * FROM purchases_by_user WHERE power = -1",
+                &signed_schema,
+                &[],
+            ),
+            Some(PagePredicate::Compare {
+                column: "power".into(),
+                op: PageComparison::Eq,
+                value: PageScalar::Int(-1),
+            })
+        );
+        let mut float_schema = schema.clone();
+        float_schema.columns[1].data_type = SqlDataType::Float64;
+        assert_eq!(
+            velorix_core::query::materialized_page_predicate(
+                "SELECT * FROM purchases_by_user WHERE power = 1e0",
+                &float_schema,
+                &[],
+            ),
+            Some(PagePredicate::Compare {
+                column: "power".into(),
+                op: PageComparison::Eq,
+                value: PageScalar::Float(1.0),
+            })
+        );
+        let index: PageIndex =
+            serde_json::from_value(publication.manifest_record.published_output.clone()).unwrap();
+        let stats = index
+            .page_stats
+            .as_ref()
+            .expect("published page statistics");
+        assert_eq!(stats[0][1].min, Some(PageScalar::UInt(u64::MAX - 1)));
+        assert_eq!(stats[0][1].max, Some(PageScalar::UInt(u64::MAX - 1)));
+        assert_eq!(stats[1][1].min, Some(PageScalar::UInt(u64::MAX)));
+        assert_eq!(stats[1][1].max, Some(PageScalar::UInt(u64::MAX)));
+
+        let (_, first_page) = &publication.page_records[0];
+        let decoded = decode_page(
+            &encode_page(first_page).unwrap(),
+            &first_page.output_encoding,
+        )
+        .unwrap();
+        let decoded_rows: PageRows =
+            serde_json::from_value(decoded.published_output.clone()).unwrap();
+        assert_eq!(
+            decoded_rows.rows.records()[0].value.as_json()["power"],
+            json!(u64::MAX - 1)
+        );
+
+        let counts = crate::tests::ObjectStoreAccessCounts::default();
+        api.store = Arc::new(crate::tests::CountingObjectStore::new(
+            api.store.clone(),
+            counts.clone(),
+        ));
+        for (sql, binds, expected) in [
+            (
+                "SELECT * FROM purchases_by_user WHERE power = 18446744073709551615",
+                vec![],
+                u64::MAX,
+            ),
+            (
+                "SELECT * FROM purchases_by_user WHERE power = 18446744073709551614",
+                vec![],
+                u64::MAX - 1,
+            ),
+            (
+                "SELECT * FROM purchases_by_user WHERE power = $1",
+                vec![QueryBindValue::UInt64(u64::MAX)],
+                u64::MAX,
+            ),
+        ] {
+            let predicate =
+                velorix_core::query::materialized_page_predicate(sql, &schema, &binds).unwrap();
+            counts.clear();
+            let page = query_bound_selected(
+                &api,
+                "purchases_by_user",
+                &checkpoint.identity,
+                "purchases_by_user",
+                "generic_set_ops_v1",
+                &schema,
+                SnapshotPageRequest::default(),
+                Some((&predicate, QueryPolicy::default())),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let output = page
+                .batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<arrow::array::UInt64Array>()
+                        .expect("UInt64 output column")
+                        .values()
+                        .iter()
+                        .copied()
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                output.len(),
+                if expected == u64::MAX - 1 {
+                    PAGE_ROWS
+                } else {
+                    1
+                }
+            );
+            assert!(output.iter().all(|value| *value == expected));
+            assert_eq!(
+                counts
+                    .get_paths()
+                    .iter()
+                    .filter(|path| path.starts_with("v1/standing-runtime-output-pages/"))
+                    .count(),
+                1,
+                "only the exact UInt64 page should be decoded for {sql}"
+            );
+        }
+    }
+
     pub(crate) async fn public_native_fixture() -> (ApiState, ActiveMaterializedView) {
         public_native_fixture_with_codec(true).await
     }
@@ -3451,6 +3834,111 @@ pub(crate) mod tests {
         checkpoint.state_root.content_hash = stable_bytes_hash(payload.as_bytes());
         checkpoint.state_payload.as_mut().unwrap().payload = payload;
         (checkpoint, schema)
+    }
+
+    #[test]
+    fn native_dag_checkpoint_publishes_bound_bag_pages_and_rejects_forgery() {
+        use velorix_core::standing_program::{BuiltinRuntimeIdentity, NativeCodePolicy};
+        use velorix_core::view_plan::generic_dag::{
+            infer_generic_dag_output_columns, lower_native_dag_to_logical_plan,
+        };
+        let catalog = crate::example_fixtures::default_scores_relation_catalog().unwrap();
+        let catalogs = [catalog];
+        let sql = "SELECT COUNT(*) AS n FROM (SELECT score FROM scores UNION ALL SELECT score FROM scores)";
+        let schema = RelationSchema {
+            relation_id: "result".into(),
+            relation_name: "result".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: stable_bytes_hash(b"native-dag-pages-test"),
+            columns: infer_generic_dag_output_columns(sql, &catalogs).unwrap(),
+            primary_key: Vec::new(),
+        };
+        let logical = lower_native_dag_to_logical_plan(sql, &catalogs, &schema).unwrap();
+        let input =
+            velorix_core::view_contract::catalog_input_relation_schema(&catalogs[0]).unwrap();
+        let identity = StandingProgramIdentity {
+            tenant_id: "tenant".into(),
+            program_id: "program".into(),
+            view_ids: vec!["result".into()],
+            sql_hash: stable_bytes_hash(sql.as_bytes()),
+            input_catalog_hash: catalogs[0].schema_fingerprint.to_string(),
+            output_schema_hash: stable_bytes_hash(&serde_json::to_vec(&[&schema]).unwrap()),
+            planner_identity: "velorix-logical-view-planner".into(),
+            builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+                name: velorix_runtime::materialized_view_runtime::CRATE_NAME.into(),
+                version: "test".into(),
+            }],
+            runtime_capabilities: vec!["materialized-view-runtime-v1".into()],
+            runtime_compatibility: "velorix-materialized-view-runtime-v1".into(),
+            checkpoint_codec_identity: "velorix-materialized-view-state-v1".into(),
+            native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+        };
+        let runtime = velorix_runtime::materialized_view_runtime::create_standing_runtime_with_logical_plan_and_catalogs(
+            &identity, &catalogs, logical, &[input], std::slice::from_ref(&schema),
+        ).unwrap();
+        let checkpoint = runtime.checkpoint().unwrap();
+        assert!(supports_checkpoint(&checkpoint));
+        let output = velorix_runtime::materialized_view_runtime::bag_checkpoint_published_output(
+            &checkpoint,
+        )
+        .unwrap()
+        .expect("real NativeDag output");
+        let publication = crate::checkpoint_publication::standing_runtime_output_manifest_record_for_checkpoint_with_limits(
+            &checkpoint, "result", &key(&checkpoint),
+            velorix_runtime::materialized_view_runtime::RuntimeResourceLimits::default(), true,
+        ).unwrap().expect("bound materialized output");
+        assert_eq!(publication.manifest_record.output_encoding, BAG_CODEC);
+        assert_eq!(
+            publication.manifest_record.published_output["family"],
+            json!("native_dag_v1")
+        );
+        validate_checkpoint_binding(&publication.manifest_record, &checkpoint).unwrap();
+        let (page_key, page) = &publication.page_records[0];
+        validate_page(page_key, page).unwrap();
+        let decoded = decode_page(&encode_page(page).unwrap(), BAG_CODEC).unwrap();
+        let rows = validate_page_binding(&publication.manifest_record, &decoded).unwrap();
+        assert_eq!(rows.net_rows().unwrap(), output.net_rows().unwrap());
+        let batch = velorix_runtime::materialized_view_runtime::materialized_bag_canonical_batch(
+            &schema, &rows,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::record_batches_to_json_rows(&[batch]).unwrap(),
+            vec![json!({"n":0})]
+        );
+        let mut forged = checkpoint.clone();
+        let mut wrong_schema = schema.clone();
+        wrong_schema.relation_version = "wrong".into();
+        let payload = velorix_core::arrow_state::to_state(
+            &json!({"runtime_kind":"native_dag_v1", "output_schema":wrong_schema}),
+        )
+        .unwrap();
+        forged.state_root.content_hash = stable_bytes_hash(payload.as_bytes());
+        forged.state_payload.as_mut().unwrap().payload = payload;
+        assert!(
+            velorix_runtime::materialized_view_runtime::bag_checkpoint_published_output(&forged)
+                .is_err()
+        );
+        assert!(validate_checkpoint_binding(&publication.manifest_record, &forged).is_err());
+        let mut index: PageIndex =
+            serde_json::from_value(publication.manifest_record.published_output.clone()).unwrap();
+        let mut header_only = checkpoint.clone();
+        header_only.state_payload = None;
+        validate_query_family(
+            "native_dag_v1",
+            &index,
+            &publication.manifest_record,
+            &header_only,
+        )
+        .unwrap();
+        index.family = Some("generic_set_ops_v1".into());
+        assert!(validate_query_family(
+            "native_dag_v1",
+            &index,
+            &publication.manifest_record,
+            &header_only
+        )
+        .is_err());
     }
 
     #[test]

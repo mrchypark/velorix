@@ -20,10 +20,62 @@ pub(super) async fn fresh_complete_demand_preflight(
     request: &DemandRequest,
     snapshot: &view_dependencies::ActiveViewReadSnapshot,
 ) -> Result<Option<DemandOutcome>, ApiError> {
+    completed_published_preflight(
+        state,
+        active,
+        request.scope.as_ref().map(|scope| scope.predicate.as_str()),
+        snapshot,
+        None,
+        true,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn completed_published_preflight(
+    state: &ApiState,
+    active: &ActiveMaterializedView,
+    scope_sql: Option<&str>,
+    snapshot: &view_dependencies::ActiveViewReadSnapshot,
+    pinned_record: Option<&StandingRuntimeCheckpointRecord>,
+    fresh_heads: bool,
+    require_full_scope: bool,
+) -> Result<Option<DemandOutcome>, ApiError> {
+    if !fresh_heads && (pinned_record.is_none() || !require_full_scope) {
+        return Err(ApiError::bad_request("pinned published proof required"));
+    }
     let Some(identity) = active_standing_runtime_identity(active) else {
         return Ok(None);
     };
-    let previous = if let Some(meta) = &state.meta_store {
+    let source_free =
+        view_dependencies::source_free_published_closure_in_views(active, snapshot.views());
+    if require_full_scope && !source_free {
+        return Ok(None);
+    }
+    let source_free_control = if source_free {
+        let meta = state
+            .meta_store
+            .as_ref()
+            .ok_or_else(|| ApiError::service_unavailable("published views require metadata"))?;
+        let control = meta
+            .read_view_bootstrap(
+                &identity.tenant_id,
+                &identity.program_id,
+                &active.spec.view_id,
+            )
+            .await
+            .map_err(meta_error_to_api)?
+            .ok_or_else(|| ApiError::bad_request("published bootstrap control missing"))?;
+        if control.lifecycle != ViewBootstrapLifecycleV1::Active {
+            return Ok(None);
+        }
+        Some(control)
+    } else {
+        None
+    };
+    let previous = if let Some(record) = pinned_record {
+        Some(Arc::new(record.clone()))
+    } else if let Some(meta) = &state.meta_store {
         let consumer_head_stage = DemandQueryStageTimer::new("consumer_head_meta_rpc");
         let Some(pointer) = meta
             .read_standing_runtime_checkpoint(
@@ -72,6 +124,9 @@ pub(super) async fn fresh_complete_demand_preflight(
     let Some(progress) = previous.demand_materialization.as_ref() else {
         return Ok(None);
     };
+    if source_free && !progress.full_complete {
+        return Ok(None);
+    }
     let checkpoint_validation_stage =
         DemandQueryStageTimer::new("demand_checkpoint_state_validation");
     progress.validate_checkpoint(&previous.checkpoint)?;
@@ -84,6 +139,9 @@ pub(super) async fn fresh_complete_demand_preflight(
         || progress.output_schema_hash != identity.output_schema_hash
     {
         return Ok(None);
+    }
+    if let Some(control) = &source_free_control {
+        validate_source_free_completed_control(control, active, &previous, &published)?;
     }
 
     let _lineage_stage = DemandQueryStageTimer::new("producer_lineage_freshness");
@@ -103,7 +161,25 @@ pub(super) async fn fresh_complete_demand_preflight(
     }
 
     let mut heads = BTreeMap::new();
+    let pinned_inputs = if fresh_heads {
+        None
+    } else {
+        Some(view_dependencies::consumer_direct_view_inputs(
+            active, &previous,
+        )?)
+    };
     for input in ordered_inputs {
+        if !fresh_heads {
+            let Some(applied) = pinned_inputs.as_ref().and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item.cursor.input_edge == input.edge.edge_id)
+            }) else {
+                return Ok(None);
+            };
+            heads.insert(input.edge.edge_id.clone(), applied.cursor.clone());
+            continue;
+        }
         let producer_active_stage =
             DemandQueryStageTimer::new("producer_active_request_snapshot_lookup");
         let producer_active = snapshot
@@ -225,11 +301,12 @@ pub(super) async fn fresh_complete_demand_preflight(
     drop(_lineage_stage);
     let _coverage_stage = DemandQueryStageTimer::new("demand_coverage_scope_validation");
     let cut_hash = stable_bytes_hash(&serde_json::to_vec(&heads).map_err(ApiError::internal)?);
-    let scope_hash = demand_materialization::scope_hash(
-        request.scope.as_ref().map(|scope| scope.predicate.as_str()),
-    )?;
+    let requested_scope = demand_materialization::scope_hash(scope_sql)?;
+    let full_scope = demand_materialization::scope_hash(None)?;
     if !progress.certificates.iter().any(|certificate| {
-        certificate.scope_hash == scope_hash && certificate.captured_cut_hash == cut_hash
+        certificate.captured_cut_hash == cut_hash
+            && ((!require_full_scope && certificate.scope_hash == requested_scope)
+                || (source_free && progress.full_complete && certificate.scope_hash == full_scope))
     }) {
         return Ok(None);
     }
@@ -240,7 +317,10 @@ pub(super) async fn fresh_complete_demand_preflight(
     if !bootstrap.is_complete() {
         return Ok(None);
     }
-    let applied_inputs = view_dependencies::consumer_direct_view_inputs(active, &previous)?;
+    let applied_inputs = match pinned_inputs {
+        Some(inputs) => inputs,
+        None => view_dependencies::consumer_direct_view_inputs(active, &previous)?,
+    };
     if applied_inputs.len() != heads.len()
         || applied_inputs
             .iter()
@@ -279,6 +359,221 @@ pub(super) async fn fresh_complete_demand_preflight(
         remaining_rows: 0,
         dependency_mode: "full_closure".into(),
     }))
+}
+
+pub(crate) fn validate_source_free_completed_control(
+    control: &ViewBootstrapControlV1,
+    active: &ActiveMaterializedView,
+    record: &StandingRuntimeCheckpointRecord,
+    published: &PublishedRelationBindingV1,
+) -> Result<(), ApiError> {
+    let identity = active_standing_runtime_identity(active)
+        .ok_or_else(|| ApiError::bad_request("published runtime identity missing"))?;
+    let bootstrap = record
+        .published_input_bootstrap
+        .as_ref()
+        .ok_or_else(|| ApiError::bad_request("published bootstrap proof missing"))?;
+    let coverage = record
+        .checkpoint
+        .input_coverage
+        .as_ref()
+        .ok_or_else(|| ApiError::bad_request("published coverage missing"))?;
+    let active_pointer = control
+        .active_checkpoint
+        .as_ref()
+        .ok_or_else(|| ApiError::bad_request("active bootstrap checkpoint missing"))?;
+    let runtime = active
+        .runtime
+        .as_ref()
+        .ok_or_else(|| ApiError::bad_request("published runtime missing"))?;
+    let plan = runtime
+        .logical_plan
+        .as_ref()
+        .ok_or_else(|| ApiError::bad_request("published logical plan missing"))?;
+    let [output] = active.spec.output_relations.as_slice() else {
+        return Err(ApiError::bad_request("published output schema mismatch"));
+    };
+    if !view_dependencies::published_inputs_bijective(
+        &active.spec.input_relations,
+        &runtime.input_bindings,
+    ) || runtime.published_relations.as_slice() != std::slice::from_ref(published)
+        || &published.relation != output
+        || plan.plan_hash.as_deref() != Some(control.plan_hash.as_str())
+        || plan.plan_hash.as_deref() != Some(published.producer_plan_hash.as_str())
+        || view_spec_hash(&active.spec).map_err(ApiError::bad_request)? != active.spec_hash
+    {
+        return Err(ApiError::bad_request(
+            "published logical plan binding mismatch",
+        ));
+    }
+    let control_spec: StandingViewSpec =
+        serde_json::from_slice(&control.view_spec_json).map_err(ApiError::bad_request)?;
+    if control_spec != active.spec {
+        return Err(ApiError::bad_request(
+            "published bootstrap specification mismatch",
+        ));
+    }
+    let catalogs = runtime
+        .input_bindings
+        .iter()
+        .map(|binding| match binding {
+            StandingInputBindingV1::PublishedView {
+                published_relation, ..
+            } => catalog_from_published_relation_binding(published_relation)
+                .map_err(ApiError::bad_request),
+            _ => Err(ApiError::bad_request(
+                "published runtime input binding mismatch",
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if catalogs
+        .iter()
+        .zip(&runtime.input_bindings)
+        .any(|(catalog, binding)| {
+            let StandingInputBindingV1::PublishedView {
+                published_relation, ..
+            } = binding
+            else {
+                return true;
+            };
+            catalog_input_relation_schema(catalog)
+                .map_or(true, |schema| schema != published_relation.relation)
+        })
+    {
+        return Err(ApiError::bad_request(
+            "published normalized input schema mismatch",
+        ));
+    }
+    let canonical = view_admission::lower_materialized_view_runtime_sql_to_logical_plan(
+        &active.spec.sql,
+        &catalogs,
+        output,
+    )?;
+    if &canonical != plan || velorix_core::view_plan::validate_logical_view_plan(plan).is_err() {
+        return Err(ApiError::bad_request(
+            "published logical plan differs from its SQL and schemas",
+        ));
+    }
+    record
+        .checkpoint
+        .validate_identity(identity)
+        .map_err(ApiError::bad_request)?;
+    if !bootstrap.is_complete()
+        || control.tenant_id != identity.tenant_id
+        || control.program_id != identity.program_id
+        || control.view_id != active.spec.view_id
+        || control.bootstrap_generation != published.producer_view_generation
+        || control.plan_hash != published.producer_plan_hash
+        || bootstrap.bootstrap_generation != control.bootstrap_generation
+        || bootstrap.plan_hash != control.plan_hash
+        || coverage.view_generation != control.bootstrap_generation
+        || coverage.plan_hash != control.plan_hash
+        || !coverage.relations.is_empty()
+        || record
+            .checkpoint
+            .causal_cut
+            .as_ref()
+            .is_none_or(|cut| cut.no_input.is_some() || cut.direct_view_cursors.is_empty())
+        || active_pointer.tenant_id != identity.tenant_id
+        || active_pointer.program_id != identity.program_id
+        || active_pointer.view_id != active.spec.view_id
+        || active_pointer.bootstrap_generation != control.bootstrap_generation
+        || active_pointer.plan_hash != control.plan_hash
+        || control.view_inputs.len() != bootstrap.inputs.len()
+        || runtime.input_bindings.len() != bootstrap.inputs.len()
+    {
+        return Err(ApiError::bad_request(
+            "published bootstrap control identity mismatch",
+        ));
+    }
+    let mut edges = BTreeSet::new();
+    for binding in &runtime.input_bindings {
+        let StandingInputBindingV1::PublishedView {
+            edge_id,
+            producer_tenant_id,
+            producer_program_id,
+            published_relation,
+            bootstrap_cursor,
+            ..
+        } = binding
+        else {
+            return Err(ApiError::bad_request(
+                "published bootstrap binding mismatch",
+            ));
+        };
+        if !edges.insert(edge_id) {
+            return Err(ApiError::bad_request("duplicate published bootstrap edge"));
+        }
+        let edge = control
+            .view_inputs
+            .iter()
+            .find(|edge| edge.edge_id == *edge_id)
+            .ok_or_else(|| ApiError::bad_request("published control edge missing"))?;
+        let saved = bootstrap
+            .inputs
+            .iter()
+            .find(|input| input.input_edge == *edge_id)
+            .ok_or_else(|| ApiError::bad_request("published bootstrap edge missing"))?;
+        let cursor = &saved.captured_cursor;
+        if edge.producer_program_id != *producer_program_id
+            || edge.producer_view_id != published_relation.producer_view_id
+            || edge.producer_generation != published_relation.producer_view_generation
+            || edge.producer_plan_hash != published_relation.producer_plan_hash
+            || edge.input_relation_id != published_relation.relation.relation_id
+            || edge.input_relation_version != published_relation.relation.relation_version
+            || edge.output_stream_id != published_relation.output_stream_id
+            || edge.output_schema_hash != published_relation.output_schema_hash
+            || edge.key_descriptor_hash != published_relation.key_descriptor_hash
+            || edge.delta_codec_identity != published_relation.delta_codec_identity
+            || edge.frontier_kind != published_relation.frontier_kind
+            || saved.output_schema_hash != published_relation.output_schema_hash
+            || cursor.producer_tenant_id != *producer_tenant_id
+            || cursor.producer_program_id != *producer_program_id
+            || cursor.producer_view_id != edge.producer_view_id
+            || cursor.producer_generation != edge.producer_generation
+            || cursor.output_stream != edge.output_stream_id
+            || cursor.input_edge != *edge_id
+            || edge
+                .bootstrap_cursor
+                .as_ref()
+                .is_some_and(|declared| declared != cursor)
+            || bootstrap_cursor
+                .as_ref()
+                .is_some_and(|declared| declared != cursor)
+        {
+            return Err(ApiError::bad_request(
+                "published bootstrap edge identity mismatch",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn validate_active_source_free_control(
+    state: &ApiState,
+    active: &ActiveMaterializedView,
+    record: &StandingRuntimeCheckpointRecord,
+    published: &PublishedRelationBindingV1,
+) -> Result<(), ApiError> {
+    let identity = active_standing_runtime_identity(active)
+        .ok_or_else(|| ApiError::bad_request("published runtime identity missing"))?;
+    let meta = state
+        .meta_store
+        .as_ref()
+        .ok_or_else(|| ApiError::service_unavailable("published views require metadata"))?;
+    let control = meta
+        .read_view_bootstrap(
+            &identity.tenant_id,
+            &identity.program_id,
+            &active.spec.view_id,
+        )
+        .await
+        .map_err(meta_error_to_api)?
+        .ok_or_else(|| ApiError::bad_request("published bootstrap control missing"))?;
+    if control.lifecycle != ViewBootstrapLifecycleV1::Active {
+        return Err(ApiError::bad_request("published bootstrap is not active"));
+    }
+    validate_source_free_completed_control(&control, active, record, published)
 }
 
 async fn flush_positive_baseline_group(
@@ -438,15 +733,47 @@ pub(super) async fn materialize_published_demand(
     let cut_hash = stable_bytes_hash(&serde_json::to_vec(&heads).map_err(ApiError::internal)?);
     let scope_sql = request.scope.as_ref().map(|scope| scope.predicate.as_str());
     let requested_scope = scope_hash(scope_sql)?;
-    if progress.certificates.iter().any(|certificate| {
-        certificate.scope_hash == requested_scope && certificate.captured_cut_hash == cut_hash
-    }) && keyed.iter().all(|(key, _)| {
-        covered.contains(key)
-            || progress
-                .artifacts
-                .get(key)
-                .is_some_and(|entry| entry.artifact_hash == *key && entry.applied.is_complete())
-    }) {
+    let source_free = view_dependencies::is_source_free_published_closure(state, active).await?;
+    let sealed_baseline = if source_free {
+        if let Some(record) = previous.as_ref().filter(|record| {
+            progress.full_complete
+                && record
+                    .published_input_bootstrap
+                    .as_ref()
+                    .is_some_and(|bootstrap| bootstrap.is_complete())
+        }) {
+            let applied = view_dependencies::consumer_direct_view_inputs(active, record)?;
+            applied.len() == heads.len()
+                && applied
+                    .iter()
+                    .all(|input| heads.get(&input.cursor.input_edge) == Some(&input.cursor))
+        } else {
+            false
+        }
+    } else {
+        true
+    };
+    if sealed_baseline
+        && progress.certificates.iter().any(|certificate| {
+            certificate.scope_hash == requested_scope && certificate.captured_cut_hash == cut_hash
+        })
+        && keyed.iter().all(|(key, _)| {
+            covered.contains(key)
+                || progress
+                    .artifacts
+                    .get(key)
+                    .is_some_and(|entry| entry.artifact_hash == *key && entry.applied.is_complete())
+        })
+    {
+        drop(guard);
+        if source_free {
+            lease.ensure_owned()?;
+            activate_authoritative_view_bootstrap(state, identity, &active.spec.view_id).await?;
+            let record = previous
+                .as_ref()
+                .ok_or_else(|| ApiError::bad_request("published checkpoint missing"))?;
+            validate_active_source_free_control(state, active, record, &published).await?;
+        }
         return Ok(DemandOutcome {
             checkpoint_epoch: previous
                 .as_ref()
@@ -810,6 +1137,18 @@ pub(super) async fn materialize_published_demand(
         .map(|record| record.checkpoint.logical_epoch);
     }
     drop(guard);
+    if complete && source_free {
+        lease.ensure_owned()?;
+        activate_authoritative_view_bootstrap(state, identity, &active.spec.view_id).await?;
+        let record = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+            state,
+            identity,
+            &active.spec.view_id,
+        )
+        .await?
+        .ok_or_else(|| ApiError::bad_request("published checkpoint missing"))?;
+        validate_active_source_free_control(state, active, &record, &published).await?;
+    }
     Ok(DemandOutcome {
         checkpoint_epoch,
         work_units: units,

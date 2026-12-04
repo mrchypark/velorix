@@ -14,7 +14,8 @@ use velorix_core::{
     },
     view_contract::{ColumnSchema, RelationSchema, SqlDataType},
     view_plan::{
-        logical_view_plan_hash, lower_join_chain_to_binary_dag,
+        infer_single_key_sum_count_output_schema, logical_view_plan_hash,
+        lower_join_chain_to_binary_dag, lower_published_single_key_sum_count_sql,
         lower_supported_filter_project_sql_to_logical_plan,
         lower_supported_join_view_sql_to_logical_plan,
         lower_supported_latest_by_key_sql_to_logical_plan,
@@ -31,22 +32,133 @@ use velorix_core::{
         validate_supported_view_sql, AggregateOutputPredicateExpr, BuiltinScalarFunctionV1,
         JoinPredicateExpr, LogicalPlanAggregateFunctionV1, LogicalPlanBinaryJoinStepV1,
         LogicalPlanColumnRef, LogicalPlanCompositeJoinEqualityV1, LogicalPlanJoinKeyPairV1,
-        LogicalPlanLatestByKeyFunctionV1, LogicalPlanStateKindV1, PredicateOp, RowPredicateExpr,
-        RuntimeScalarTypeV1, ScalarLiteralV1, SupportedAggregateInputRelationSide,
-        SupportedAggregateOutputIdentity, SupportedAnalyticWindowFunction,
-        SupportedCompositeJoinEqualityV1, SupportedEventTimeWindowKind, SupportedJoinKeyDomainV1,
-        SupportedJoinKeyPairV1, SupportedJoinKind, SupportedProjectionExpr,
-        SupportedSemiAntiJoinKindV1, TypedExprKindV1, TypedExprNodeV1, TypedExprProgramV1,
-        VelorixLogicalViewExecutionV1, VelorixLogicalViewPlanNodeV1, VelorixLogicalViewPlanV1,
-        ViewPlanError, COMPOSITE_PK_POSITIONAL_JSON_ARRAY_JOIN_KEY_CODEC_V1,
-        INCREMENTAL_BAG_SEMANTICS_VERSION_V1, INCREMENTAL_KEY_SEMANTICS_VERSION_V1,
-        LEFT_JOIN_INPUT_INSTANCE_ID_V1, LOGICAL_VIEW_PLAN_HASH_PREFIX,
-        LOGICAL_VIEW_PLAN_VERSION_V1, LOGICAL_VIEW_PLAN_VERSION_V2,
+        LogicalPlanLatestByKeyFunctionV1, LogicalPlanStateKindV1, PlannerRelationInput,
+        PredicateOp, RowPredicateExpr, RuntimeScalarTypeV1, ScalarLiteralV1,
+        SupportedAggregateInputRelationSide, SupportedAggregateOutputIdentity,
+        SupportedAnalyticWindowFunction, SupportedCompositeJoinEqualityV1,
+        SupportedEventTimeWindowKind, SupportedJoinKeyDomainV1, SupportedJoinKeyPairV1,
+        SupportedJoinKind, SupportedProjectionExpr, SupportedSemiAntiJoinKindV1, TypedExprKindV1,
+        TypedExprNodeV1, TypedExprProgramV1, VelorixLogicalViewExecutionV1,
+        VelorixLogicalViewPlanNodeV1, VelorixLogicalViewPlanV1, ViewPlanError,
+        COMPOSITE_PK_POSITIONAL_JSON_ARRAY_JOIN_KEY_CODEC_V1, INCREMENTAL_BAG_SEMANTICS_VERSION_V1,
+        INCREMENTAL_KEY_SEMANTICS_VERSION_V1, LEFT_JOIN_INPUT_INSTANCE_ID_V1,
+        LOGICAL_VIEW_PLAN_HASH_PREFIX, LOGICAL_VIEW_PLAN_VERSION_V1, LOGICAL_VIEW_PLAN_VERSION_V2,
         NON_PRIMARY_NON_NULL_SCALAR_JOIN_KEY_CODEC_V1, RIGHT_JOIN_INPUT_INSTANCE_ID_V1,
         SELF_JOIN_ATOMIC_FANOUT_PROTOCOL_V1, THREE_INPUT_LEGACY_SQL_ENCOUNTER_JOIN_ORDER_V1,
         THREE_INPUT_ROOT_FIXED_RIGHT_RELATION_ID_JOIN_ORDER_V1,
     },
 };
+
+#[test]
+fn single_catalog_dispatch_preserves_candidate_diagnostics() {
+    let mut catalog = scores_catalog();
+    catalog.incremental_adapter.adapter_id = CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into();
+    catalog.relation_schema.primary_key_column_ids.clear();
+    catalog.relation_schema.columns[0].semantic_role = RelationSemanticRoleV1::Metadata;
+    refresh_catalog_fingerprint(&mut catalog);
+    let output = scores_projection_output_schema();
+    // These use an explicit test schema, not the original corpus execution schema.
+    for sql in [
+        "select distinct -score as col2 from scores group by score",
+        "select * from scores where score < '5'",
+        "select sum(2+1), sum(3) from scores",
+        "select score, count() as cnt from scores group by score having count() > 1",
+    ] {
+        let aggregate =
+            lower_supported_view_sql_to_logical_plan(sql, &catalog, &output).unwrap_err();
+        let filter = validate_supported_filter_project_sql(sql, &catalog).unwrap_err();
+        let (
+            ViewPlanError::UnsupportedShape { reason: aggregate },
+            ViewPlanError::UnsupportedShape { reason: filter },
+        ) = (aggregate, filter)
+        else {
+            panic!("expected unsupported candidates for {sql}");
+        };
+        let error =
+            lower_supported_sql_to_logical_plan(sql, std::slice::from_ref(&catalog), &output)
+                .unwrap_err();
+        let ViewPlanError::UnsupportedShape { reason } = error else {
+            panic!("expected unsupported dispatch for {sql}");
+        };
+        assert!(
+            reason.contains(&format!("aggregate: {aggregate}")),
+            "{sql}: {reason}"
+        );
+        assert!(
+            reason.contains(&format!("filter_project: {filter}")),
+            "{sql}: {reason}"
+        );
+        for name in [
+            "join: ",
+            "latest_by_key: ",
+            "tumbling_window: ",
+            "analytic_row_number: ",
+            "analytic_window_frame: ",
+            "typed_map: ",
+        ] {
+            assert!(reason.contains(name), "{sql}: {reason}");
+        }
+    }
+}
+
+#[test]
+fn single_catalog_dispatch_preserves_success_and_error_paths() {
+    let catalog = scores_catalog();
+    let output = scores_projection_output_schema();
+    let sql = "select user_id, score from scores where score > 0";
+    let direct =
+        lower_supported_filter_project_sql_to_logical_plan(sql, &catalog, &output).unwrap();
+    let generic =
+        lower_supported_sql_to_logical_plan(sql, std::slice::from_ref(&catalog), &output).unwrap();
+    assert_eq!(
+        logical_view_plan_hash(&generic).unwrap(),
+        logical_view_plan_hash(&direct).unwrap()
+    );
+
+    let sql = "select distinct score from scores where score > 0";
+    let output = scores_distinct_score_output_schema();
+    let direct =
+        lower_supported_filter_project_sql_to_logical_plan(sql, &catalog, &output).unwrap();
+    let generic =
+        lower_supported_sql_to_logical_plan(sql, std::slice::from_ref(&catalog), &output).unwrap();
+    assert_eq!(
+        logical_view_plan_hash(&generic).unwrap(),
+        logical_view_plan_hash(&direct).unwrap()
+    );
+
+    assert!(matches!(
+        lower_supported_sql_to_logical_plan("select (", std::slice::from_ref(&catalog), &output),
+        Err(ViewPlanError::Parse(_))
+    ));
+    let mut invalid_catalog = catalog.clone();
+    invalid_catalog.schema_version = 0;
+    assert!(matches!(
+        lower_supported_sql_to_logical_plan(
+            "select user_id, score from scores",
+            &[invalid_catalog],
+            &output
+        ),
+        Err(ViewPlanError::Relation(_))
+    ));
+
+    let sql = "select user_id, score from scores where score > 0";
+    let mut bag_output = scores_projection_output_schema();
+    bag_output.primary_key.clear();
+    assert!(validate_supported_filter_project_sql(sql, &catalog).is_ok());
+    assert!(matches!(
+        lower_supported_filter_project_sql_to_logical_plan(sql, &catalog, &bag_output),
+        Err(ViewPlanError::UnsupportedShape { .. })
+    ));
+    let generic =
+        lower_supported_sql_to_logical_plan(sql, std::slice::from_ref(&catalog), &bag_output)
+            .unwrap();
+    let VelorixLogicalViewExecutionV1::TypedMap { plan } = &generic.execution else {
+        panic!("keyless output must use the typed-map runtime");
+    };
+    assert_eq!(plan.output_columns, bag_output.columns);
+    assert_eq!(generic.output_relation.relation_id, bag_output.relation_id);
+    validate_logical_view_plan(&generic).unwrap();
+}
 
 #[test]
 fn keyless_count_star_needs_no_numeric_payload_and_sum_has_singleton_identity() {
@@ -130,6 +242,131 @@ fn keyless_count_star_needs_no_numeric_payload_and_sum_has_singleton_identity() 
         VelorixLogicalViewPlanNodeV1::Aggregate { group_keys, .. } if group_keys.is_empty()
     )));
     validate_logical_view_plan(&logical).unwrap();
+}
+
+#[test]
+fn keyless_global_nullable_sum_addition_uses_public_output_names() {
+    let mut catalog = scores_catalog();
+    catalog.incremental_adapter.adapter_id = CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into();
+    catalog.relation_schema.primary_key_column_ids.clear();
+    catalog.relation_schema.columns[1].column_id = "score_internal".into();
+    catalog.relation_schema.columns[1].nullable = true;
+    refresh_catalog_fingerprint(&mut catalog);
+    let mut output = scores_projection_output_schema();
+    output.primary_key.clear();
+    output.columns = vec![ColumnSchema {
+        name: "total".into(),
+        data_type: SqlDataType::Int64,
+        nullable: true,
+    }];
+    let sql = "select sum(score + 1) as total from scores";
+    let plan = lower_supported_view_sql_to_logical_plan(sql, &catalog, &output).unwrap();
+    assert!(
+        matches!(&plan.execution, VelorixLogicalViewExecutionV1::SingleKeySumCount { plan } if plan.aggregate_output_identity == Some(SupportedAggregateOutputIdentity::Singleton) && plan.aggregate_outputs[0].input_expression.is_some())
+    );
+    let mut keyed_output = output.clone();
+    keyed_output.primary_key = vec!["total".into()];
+    assert!(lower_supported_view_sql_to_logical_plan(sql, &catalog, &keyed_output).is_err());
+    for (sql, name, expression) in [
+        ("select sum(score + 1) from scores", "sum", true),
+        ("select sum(score + 1) as total from scores", "total", true),
+        ("select sum(score) from scores", "sum", false),
+    ] {
+        let supported = validate_supported_view_sql(sql, &catalog)
+            .unwrap_or_else(|error| panic!("aggregate admission failed for {sql:?}: {error}"));
+        assert_eq!(
+            supported.aggregate_outputs[0].input_column_id.as_deref(),
+            Some("score_internal")
+        );
+        assert_eq!(
+            supported.aggregate_outputs[0].input_expression.is_some(),
+            expression
+        );
+        let columns = velorix_core::view_plan::supported_singleton_aggregate_output_columns(
+            &supported, &catalog,
+        )
+        .unwrap_or_else(|error| panic!("public aggregate schema failed for {sql:?}: {error}"));
+        assert_eq!(
+            columns,
+            vec![ColumnSchema {
+                name: name.into(),
+                data_type: SqlDataType::Int64,
+                nullable: true
+            }]
+        );
+        let mut inferred = output.clone();
+        inferred.columns = columns;
+        let aggregate = lower_supported_view_sql_to_logical_plan(sql, &catalog, &inferred)
+            .unwrap_or_else(|error| panic!("aggregate lowering failed for {sql:?}: {error}"));
+        assert!(aggregate.nodes.iter().any(|node| matches!(
+            node,
+            VelorixLogicalViewPlanNodeV1::Aggregate { accumulators, .. }
+                if accumulators.iter().any(|accumulator| accumulator.input.as_ref()
+                    .is_some_and(|input| input.column_id == "score_internal"))
+        )));
+        let generic = lower_supported_sql_to_logical_plan(
+            sql, std::slice::from_ref(&catalog), &inferred,
+        ).unwrap_or_else(|error| panic!("generic lowering failed after aggregate admission/schema/lowering succeeded for {sql:?}: {error}"));
+        assert_eq!(generic.output_relation, aggregate.output_relation);
+    }
+    assert!(
+        validate_supported_view_sql("select sum(2 + 1) as total from scores", &catalog).is_err()
+    );
+    assert!(validate_supported_view_sql("select sum(score - 1) from scores", &catalog).is_err());
+}
+
+#[test]
+fn global_multi_aggregate_admission_and_schema() {
+    let mut catalog = scores_with_adjustment_catalog();
+    catalog.incremental_adapter.adapter_id = CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into();
+    catalog.relation_schema.columns[2].logical_type = VelorixLogicalTypeV1::Float64;
+    catalog.relation_schema.columns[2].physical_arrow_type = ArrowPhysicalTypeV1::Float64;
+    catalog.relation_schema.columns[1].nullable = true;
+    refresh_catalog_fingerprint(&mut catalog);
+    let sql = "select sum(score) as total, count(*) as samples, avg(user_id_adjustment) as mean from scores";
+    let plan = validate_supported_view_sql(sql, &catalog).unwrap();
+    let columns =
+        velorix_core::view_plan::supported_singleton_aggregate_output_columns(&plan, &catalog)
+            .unwrap();
+    assert_eq!(
+        columns
+            .iter()
+            .map(|c| (&c.data_type, c.nullable))
+            .collect::<Vec<_>>(),
+        vec![
+            (&SqlDataType::Int64, true),
+            (&SqlDataType::Int64, false),
+            (&SqlDataType::Float64, true)
+        ]
+    );
+    let mut output = scores_projection_output_schema();
+    output.primary_key.clear();
+    output.columns = columns;
+    lower_supported_view_sql_to_logical_plan(sql, &catalog, &output).unwrap();
+    let with_expression = validate_supported_view_sql(
+        "select sum(score) as total, sum(score + 1) as n from scores",
+        &catalog,
+    )
+    .unwrap();
+    assert_eq!(with_expression.aggregate_outputs.len(), 2);
+    assert!(with_expression.aggregate_outputs[0]
+        .input_expression
+        .is_none());
+    assert!(with_expression.aggregate_outputs[1]
+        .input_expression
+        .is_some());
+    for invalid in [
+        "select sum(score) as total, count(score) as n from scores",
+        "select sum(score) as total, sum(score - 1) as n from scores",
+        "select sum(score) as total, count(*) filter (where score > 0) as n from scores",
+        "select sum(score) as total, count(*) as n from scores having count(*) > 0",
+        "select sum(score) as total, min(user_id) as n from scores",
+    ] {
+        assert!(
+            validate_supported_view_sql(invalid, &catalog).is_err(),
+            "{invalid}"
+        );
+    }
 }
 
 #[test]
@@ -264,6 +501,234 @@ fn typed_join_projection_requires_bag_schema_and_outer_nullability() {
     assert!(
         lower_supported_typed_join_project_sql_to_logical_plan(sql, &catalogs, &output).is_err()
     );
+}
+
+#[test]
+fn typed_join_admits_matching_float_keys_without_widening_or_null_restrictions() {
+    use velorix_core::view_plan::{
+        lower_supported_typed_join_project_sql_to_logical_plan,
+        validate_supported_typed_join_project_sql,
+    };
+
+    let catalogs_for = |left_type: (VelorixLogicalTypeV1, ArrowPhysicalTypeV1),
+                        right_type: (VelorixLogicalTypeV1, ArrowPhysicalTypeV1),
+                        nullable: bool| {
+        let mut left = scores_catalog();
+        let mut right = accounts_catalog();
+        for (catalog, (logical, physical)) in [(&mut left, left_type), (&mut right, right_type)] {
+            catalog.incremental_adapter.adapter_id = CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into();
+            let column = &mut catalog.relation_schema.columns[1];
+            column.logical_type = logical;
+            column.physical_arrow_type = physical;
+            column.nullable = nullable;
+            refresh_catalog_fingerprint(catalog);
+        }
+        vec![left, right]
+    };
+    for (logical, physical, data_type) in [
+        (
+            VelorixLogicalTypeV1::Float32,
+            ArrowPhysicalTypeV1::Float32,
+            SqlDataType::Float32,
+        ),
+        (
+            VelorixLogicalTypeV1::Float64,
+            ArrowPhysicalTypeV1::Float64,
+            SqlDataType::Float64,
+        ),
+    ] {
+        for nullable in [false, true] {
+            let catalogs = catalogs_for(
+                (logical.clone(), physical.clone()),
+                (logical.clone(), physical.clone()),
+                nullable,
+            );
+            for (join, kind) in [
+                ("INNER JOIN", SupportedJoinKind::Inner),
+                ("LEFT JOIN", SupportedJoinKind::Left),
+                ("FULL OUTER JOIN", SupportedJoinKind::Full),
+            ] {
+                let sql = format!("SELECT s.score AS left_value, a.limit AS right_value FROM scores s {join} accounts a ON s.score = a.limit");
+                let supported = validate_supported_typed_join_project_sql(&sql, &catalogs)
+                    .unwrap_or_else(|error| panic!("{sql}: {error}"));
+                assert_eq!(supported.join_kind, kind);
+                assert_eq!(supported.key_pairs.len(), 1);
+                assert_eq!(supported.key_pairs[0].left_column_id, "score");
+                assert_eq!(supported.key_pairs[0].right_column_id, "limit");
+
+                let mut output = scores_projection_output_schema();
+                output.primary_key.clear();
+                output.columns = vec![
+                    ColumnSchema {
+                        name: "left_value".into(),
+                        data_type: data_type.clone(),
+                        nullable: nullable || kind == SupportedJoinKind::Full,
+                    },
+                    ColumnSchema {
+                        name: "right_value".into(),
+                        data_type: data_type.clone(),
+                        nullable: nullable || kind != SupportedJoinKind::Inner,
+                    },
+                ];
+                let direct = lower_supported_typed_join_project_sql_to_logical_plan(
+                    &sql, &catalogs, &output,
+                )
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+                validate_logical_view_plan(&direct).expect("typed float join DAG");
+                let dispatch = lower_supported_sql_to_logical_plan(&sql, &catalogs, &output)
+                    .expect("generic admission selects typed float join");
+                assert_eq!(dispatch, direct);
+            }
+            let composite = "SELECT s.score AS left_value, a.limit AS right_value FROM scores s JOIN accounts a ON s.score = a.limit AND s.user_id = a.account_id";
+            let plan = validate_supported_typed_join_project_sql(composite, &catalogs)
+                .expect("mixed float and UTF8 composite key");
+            assert_eq!(plan.key_pairs.len(), 2);
+            let mut output = scores_projection_output_schema();
+            output.primary_key.clear();
+            output.columns = vec![
+                ColumnSchema {
+                    name: "left_value".into(),
+                    data_type: data_type.clone(),
+                    nullable,
+                },
+                ColumnSchema {
+                    name: "right_value".into(),
+                    data_type: data_type.clone(),
+                    nullable,
+                },
+            ];
+            let logical = lower_supported_typed_join_project_sql_to_logical_plan(
+                composite, &catalogs, &output,
+            )
+            .expect("composite float equality DAG");
+            validate_logical_view_plan(&logical).expect("composite typed join contract");
+            let weight_error = validate_supported_typed_join_project_sql(
+                "SELECT s.score FROM scores s JOIN accounts a ON s.delta = a.delta",
+                &catalogs,
+            )
+            .expect_err("weight columns remain invalid equality keys");
+            assert!(
+                weight_error
+                    .to_string()
+                    .contains("qualified column must reference a registered relation column"),
+                "{weight_error}"
+            );
+        }
+    }
+
+    for (left, right) in [
+        (
+            (VelorixLogicalTypeV1::Float32, ArrowPhysicalTypeV1::Float32),
+            (VelorixLogicalTypeV1::Float64, ArrowPhysicalTypeV1::Float64),
+        ),
+        (
+            (VelorixLogicalTypeV1::Float64, ArrowPhysicalTypeV1::Float64),
+            (VelorixLogicalTypeV1::Int64, ArrowPhysicalTypeV1::Int64),
+        ),
+        (
+            (VelorixLogicalTypeV1::Float32, ArrowPhysicalTypeV1::Float32),
+            (VelorixLogicalTypeV1::Utf8, ArrowPhysicalTypeV1::Utf8),
+        ),
+    ] {
+        let catalogs = catalogs_for(left, right, true);
+        let error = validate_supported_typed_join_project_sql(
+            "SELECT s.score FROM scores s JOIN accounts a ON s.score = a.limit",
+            &catalogs,
+        )
+        .expect_err("different physical key types must be rejected");
+        assert!(
+            error.to_string().contains("matching scalar types"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn typed_join_projects_narrow_and_unsigned_scalars_without_enabling_arithmetic() {
+    use velorix_core::view_plan::{
+        lower_supported_typed_join_project_sql_to_logical_plan,
+        validate_supported_typed_join_project_sql,
+    };
+    for (logical, physical, sql_type) in [
+        (
+            VelorixLogicalTypeV1::Int8,
+            ArrowPhysicalTypeV1::Int8,
+            SqlDataType::Int8,
+        ),
+        (
+            VelorixLogicalTypeV1::Int16,
+            ArrowPhysicalTypeV1::Int16,
+            SqlDataType::Int16,
+        ),
+        (
+            VelorixLogicalTypeV1::Int32,
+            ArrowPhysicalTypeV1::Int32,
+            SqlDataType::Int32,
+        ),
+        (
+            VelorixLogicalTypeV1::UInt8,
+            ArrowPhysicalTypeV1::UInt8,
+            SqlDataType::UInt8,
+        ),
+        (
+            VelorixLogicalTypeV1::UInt16,
+            ArrowPhysicalTypeV1::UInt16,
+            SqlDataType::UInt16,
+        ),
+        (
+            VelorixLogicalTypeV1::UInt32,
+            ArrowPhysicalTypeV1::UInt32,
+            SqlDataType::UInt32,
+        ),
+        (
+            VelorixLogicalTypeV1::UInt64,
+            ArrowPhysicalTypeV1::UInt64,
+            SqlDataType::UInt64,
+        ),
+        (
+            VelorixLogicalTypeV1::Float32,
+            ArrowPhysicalTypeV1::Float32,
+            SqlDataType::Float32,
+        ),
+    ] {
+        let mut scores = scores_catalog();
+        scores.relation_schema.columns[1].logical_type = logical;
+        scores.relation_schema.columns[1].physical_arrow_type = physical;
+        refresh_catalog_fingerprint(&mut scores);
+        let catalogs = vec![scores, accounts_catalog()];
+        let sql = "select s.score from scores s join accounts a on s.user_id = a.account_id";
+        let mut output = scores_projection_output_schema();
+        output.primary_key.clear();
+        output.columns = vec![ColumnSchema {
+            name: "score".into(),
+            data_type: sql_type,
+            nullable: false,
+        }];
+        lower_supported_typed_join_project_sql_to_logical_plan(sql, &catalogs, &output)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let comparison = "select s.score from scores s join accounts a on s.user_id = a.account_id where s.score = s.score";
+        assert!(validate_supported_typed_join_project_sql(comparison, &catalogs).is_ok());
+        let arithmetic = "select s.score + s.score as total from scores s join accounts a on s.user_id = a.account_id";
+        if output.columns[0].data_type == SqlDataType::Int32 {
+            let plan = validate_supported_typed_join_project_sql(arithmetic, &catalogs).unwrap();
+            assert_eq!(
+                plan.projection[0]
+                    .expression
+                    .as_ref()
+                    .unwrap()
+                    .root
+                    .result_type,
+                velorix_core::view_plan::RuntimeScalarTypeV1::Int32
+            );
+            output.columns[0].name = "total".into();
+            lower_supported_typed_join_project_sql_to_logical_plan(arithmetic, &catalogs, &output)
+                .unwrap();
+        } else {
+            assert!(validate_supported_typed_join_project_sql(arithmetic, &catalogs).is_err());
+        }
+        let weight = "select s.delta from scores s join accounts a on s.user_id = a.account_id";
+        assert!(validate_supported_typed_join_project_sql(weight, &catalogs).is_err());
+    }
 }
 
 #[test]
@@ -572,6 +1037,143 @@ fn single_key_sum_count_sql_lowers_to_hashed_logical_view_plan() {
 }
 
 #[test]
+fn grouped_aggregate_output_alias_collision_is_case_insensitive() {
+    let catalog = scores_with_category_catalog();
+    let error = validate_supported_view_sql(
+        "select user_id as customer_id, sum(score) as CUSTOMER_ID from scores group by user_id",
+        &catalog,
+    )
+    .unwrap_err();
+
+    assert!(matches!(
+        error,
+        ViewPlanError::UnsupportedShape { reason } if reason.contains("must be unique")
+    ));
+}
+
+#[test]
+fn published_aggregate_aliases_cannot_shadow_group_key_case_insensitively() {
+    let input_relation = RelationSchema {
+        relation_id: "published_scores".to_string(),
+        relation_name: "published_scores".to_string(),
+        relation_version: "v1".to_string(),
+        schema_fingerprint: format!("sha256:{}", "1".repeat(64)),
+        columns: vec![
+            ColumnSchema {
+                name: "user_id".to_string(),
+                data_type: SqlDataType::Utf8,
+                nullable: false,
+            },
+            ColumnSchema {
+                name: "amount".to_string(),
+                data_type: SqlDataType::Int64,
+                nullable: false,
+            },
+        ],
+        primary_key: vec!["user_id".to_string()],
+    };
+    let input = PlannerRelationInput::from_published_binding(
+        input_relation,
+        "published-delta-v1".to_string(),
+        "epoch-v1".to_string(),
+    );
+    let valid_sql =
+        "select user_id as customer_key, sum(amount) as total from published_scores group by user_id";
+    let valid_output =
+        infer_single_key_sum_count_output_schema(valid_sql, &input, "scores_by_user").unwrap();
+    assert_eq!(valid_output.primary_key, vec!["customer_key"]);
+    assert_eq!(valid_output.columns[0].name, "customer_key");
+    lower_published_single_key_sum_count_sql(
+        valid_sql,
+        &input,
+        &valid_output,
+        "published-delta-v1",
+        "epoch-v1",
+    )
+    .unwrap();
+
+    let duplicate_aggregate_aliases = "select user_id, sum(amount) as total, count(*) as TOTAL from published_scores group by user_id";
+    assert!(infer_single_key_sum_count_output_schema(
+        duplicate_aggregate_aliases,
+        &input,
+        "scores_by_user",
+    )
+    .is_err());
+
+    let sql = "select user_id as customer_key, sum(amount) as CUSTOMER_KEY from published_scores group by user_id";
+    let inferred = infer_single_key_sum_count_output_schema(sql, &input, "scores_by_user");
+    assert!(inferred.is_err());
+
+    let output_schema = RelationSchema {
+        relation_id: "scores_by_user_output".to_string(),
+        relation_name: "scores_by_user_output".to_string(),
+        relation_version: "v1".to_string(),
+        schema_fingerprint: format!("sha256:{}", "2".repeat(64)),
+        columns: vec![
+            ColumnSchema {
+                name: "customer_key".to_string(),
+                data_type: SqlDataType::Utf8,
+                nullable: false,
+            },
+            ColumnSchema {
+                name: "CUSTOMER_KEY".to_string(),
+                data_type: SqlDataType::Int64,
+                nullable: true,
+            },
+        ],
+        primary_key: vec!["customer_key".to_string()],
+    };
+    let lowered = lower_published_single_key_sum_count_sql(
+        sql,
+        &input,
+        &output_schema,
+        "published-delta-v1",
+        "epoch-v1",
+    );
+    assert!(matches!(
+        lowered,
+        Err(ViewPlanError::UnsupportedShape { reason })
+            if reason.contains("output aliases must be unique")
+    ));
+
+    let qualified_sql = "select p.user_id as customer_key, sum(p.amount) as total from published_scores p group by p.user_id";
+    let qualified_output =
+        infer_single_key_sum_count_output_schema(qualified_sql, &input, "scores_by_user").unwrap();
+    lower_published_single_key_sum_count_sql(
+        qualified_sql,
+        &input,
+        &qualified_output,
+        "published-delta-v1",
+        "epoch-v1",
+    )
+    .unwrap();
+
+    for (sql, expected_reason) in [
+        ("select user_id as customer_key, sum(amount) as total from published_scores where amount > 0 group by user_id", "WHERE"),
+        ("select distinct user_id as customer_key, sum(amount) as total from published_scores group by user_id", "DISTINCT"),
+        ("select user_id as customer_key, sum(distinct amount) as total from published_scores group by user_id", "DISTINCT"),
+        ("select user_id as customer_key, sum(amount) filter (where amount > 0) as total from published_scores group by user_id", "FILTER"),
+        ("select user_id as customer_key, sum(amount) as total from wrong_source group by user_id", "FROM relation does not match"),
+        ("select wrong.user_id as customer_key, sum(amount) as total from published_scores p group by p.user_id", "first projection must reference"),
+        ("select p.user_id as customer_key, sum(amount) as total from published_scores p group by wrong.user_id", "group key must reference"),
+        ("select p.user_id as customer_key, sum(wrong.amount) as total from published_scores p group by p.user_id", "SUM argument must reference"),
+        ("select p.user_id as customer_key, count(wrong.amount) as total from published_scores p group by p.user_id", "COUNT argument must reference"),
+    ] {
+        let result = lower_published_single_key_sum_count_sql(
+            sql,
+            &input,
+            &qualified_output,
+            "published-delta-v1",
+            "epoch-v1",
+        );
+        assert!(
+            matches!(&result, Err(ViewPlanError::UnsupportedShape { reason }) if reason.contains(expected_reason)),
+            "unexpected result for {sql}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn aggregate_sql_admits_composite_columns_and_deterministic_scalar_group_keys() {
     let catalog = scores_with_category_catalog();
 
@@ -742,10 +1344,29 @@ fn global_count_lowers_with_explicit_singleton_output_identity() {
         validate_logical_view_plan(&logical).unwrap();
     }
 
+    let multi = validate_supported_view_sql(
+        "select sum(score) as total, count(*) as count from scores",
+        &catalog,
+    )
+    .unwrap();
+    assert_eq!(
+        multi.aggregate_output_identity,
+        Some(SupportedAggregateOutputIdentity::Singleton)
+    );
+    assert_eq!(multi.aggregate_outputs.len(), 2);
+
+    let expression =
+        validate_supported_view_sql("select sum(score + 1) as total from scores", &catalog)
+            .unwrap();
+    assert_eq!(
+        expression.aggregate_output_identity,
+        Some(SupportedAggregateOutputIdentity::Singleton)
+    );
+    assert!(expression.aggregate_outputs[0].input_expression.is_some());
+
     for sql in [
         "select count(*) as count from scores group by grouping sets (())",
-        "select sum(score + 1) as total from scores",
-        "select sum(score) as total, count(*) as count from scores",
+        "select sum(score - 1) as total from scores",
         "select sum(score) filter (where score > 0) as total from scores",
     ] {
         let result = validate_supported_view_sql(sql, &catalog);
@@ -1851,6 +2472,62 @@ fn filter_project_sql_accepts_identity_cte_source_filters() {
 }
 
 #[test]
+fn anonymous_derived_inputs_keep_their_own_scope() {
+    let catalog = scores_catalog();
+    let catalogs = std::slice::from_ref(&catalog);
+    let mut bag = scores_projection_output_schema();
+    bag.primary_key.clear();
+    for sql in [
+        "select user_id, score from (select user_id, score from scores)",
+        "select d.user_id, d.score from (select user_id, score from scores) d",
+        "select \"d\".user_id, \"d\".score from (select user_id, score from scores) as \"d\"",
+        "select user_id, score from (select user_id, score from (select user_id, score from scores))",
+    ] {
+        let plan = lower_supported_sql_to_logical_plan(sql, catalogs, &bag)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(plan.view_sql, sql);
+        assert!(matches!(&plan.execution, VelorixLogicalViewExecutionV1::TypedMap { .. }));
+        validate_logical_view_plan(&plan).unwrap();
+    }
+    for sql in [
+        "select scores.user_id, scores.score from (select user_id, score from scores)",
+        "select scan_0.user_id, scan_0.score from (select user_id, score from scores)",
+        "select missing.user_id, missing.score from (select user_id, score from scores)",
+        "select user_id, score from (select user_id, user_id, score from scores)",
+        "select wrong.user_id, wrong.score from (select user_id, score from scores) d",
+        "select scores.* from (select user_id, score from scores)",
+    ] {
+        assert!(
+            lower_supported_sql_to_logical_plan(sql, catalogs, &bag).is_err(),
+            "{sql}"
+        );
+    }
+    let sql = "select user_id, score from (select user_id, score from scores)";
+    let mut wrong_schema = bag.clone();
+    wrong_schema.columns[1].data_type = SqlDataType::Utf8;
+    assert!(lower_supported_sql_to_logical_plan(sql, catalogs, &wrong_schema).is_err());
+    let output = scores_output_schema();
+    let sql = "select user_id, sum(score) as sum, count(*) as count from (select * from scores src where src.score > 0) where user_id <> 'bob' group by user_id";
+    let plan = lower_supported_sql_to_logical_plan(sql, catalogs, &output).unwrap();
+    assert_eq!(plan.view_sql, sql);
+    assert!(matches!(
+        &plan.execution,
+        VelorixLogicalViewExecutionV1::SingleKeySumCount { .. }
+    ));
+    validate_logical_view_plan(&plan).unwrap();
+    for sql in [
+        "select scores.user_id, sum(score) as sum, count(*) as count from (select * from scores) group by scores.user_id",
+        "select scan_0.user_id, sum(score) as sum, count(*) as count from (select * from scores) group by scan_0.user_id",
+        "select user_id, sum(score) as sum, count(*) as count from (select user_id, user_id, score from scores) group by user_id",
+        "select user_id, sum(score) as sum, count(*) as count from (select * from scores) group by user_id having sum(scores.score) > 0",
+        "select user_id, sum(score) as sum, count(*) as count from (select * from scores) group by user_id order by scores.user_id",
+        "select scores.*, sum(score) as sum, count(*) as count from (select * from scores) group by user_id",
+    ] {
+        assert!(lower_supported_sql_to_logical_plan(sql, catalogs, &output).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn filter_project_sql_accepts_derived_table_source_filters() {
     let catalog = scores_catalog();
     let output_schema = scores_projection_output_schema();
@@ -2258,6 +2935,35 @@ fn single_key_aggregate_sql_accepts_filtered_count_distinct_with_mixed_filters()
     assert!(supported.aggregate_filter_exprs.contains_key("sum"));
     assert!(supported.aggregate_filter_exprs.contains_key("count"));
     validate_logical_view_plan(&plan).unwrap();
+}
+
+#[test]
+fn single_key_mixed_filters_preserve_nullable_count_column_and_count_star() {
+    let mut catalog = scores_catalog();
+    catalog.relation_schema.columns[1].nullable = true;
+    catalog.schema_fingerprint =
+        SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+    catalog.incremental_relation.schema_fingerprint = catalog.schema_fingerprint.clone();
+    let sql = "select user_id, avg(score) filter (where score > 0) as mean, count(score) filter (where score > 10) as n, count(*) as all_rows from scores where score > -5 group by user_id";
+    let plan = validate_supported_view_sql(sql, &catalog).unwrap();
+    assert!(plan.predicate_expr.is_some());
+    assert_eq!(plan.aggregate_filter_exprs.len(), 2);
+    assert!(plan.aggregate_filter_exprs.contains_key("mean"));
+    assert!(plan.aggregate_filter_exprs.contains_key("n"));
+    let count = plan
+        .aggregate_outputs
+        .iter()
+        .find(|output| output.output_column_id == "n")
+        .unwrap();
+    assert_eq!(count.function, LogicalPlanAggregateFunctionV1::Count);
+    assert_eq!(count.input_column_id.as_deref(), Some("score"));
+    let count_star = plan
+        .aggregate_outputs
+        .iter()
+        .find(|output| output.output_column_id == "all_rows")
+        .unwrap();
+    assert_eq!(count_star.function, LogicalPlanAggregateFunctionV1::Count);
+    assert!(count_star.input_column_id.is_none());
 }
 
 #[test]
@@ -3221,12 +3927,13 @@ fn composite_primary_key_inner_join_lowers_every_key_component() {
     assert_eq!(plan_json["execution"], reordered_json["execution"]);
     assert_eq!(plan_json["nodes"], reordered_json["nodes"]);
 
-    let error = validate_supported_join_view_sql(
+    let partial = validate_supported_join_view_sql(
         "select a.account_tenant_id as tenant_id, sum(s.score) as sum, count(*) as count from scores s join accounts a on s.tenant_id = a.account_tenant_id group by a.account_tenant_id",
         &[scores.clone(), accounts.clone()],
     )
-    .unwrap_err();
-    assert!(error.to_string().contains("partial primary-key equality"));
+    .unwrap();
+    assert_eq!(partial.left_join_key_column_id, "tenant_id");
+    assert_eq!(partial.right_join_key_column_id, "account_tenant_id");
 
     let mut incompatible_accounts = accounts;
     let tenant = incompatible_accounts
@@ -3246,6 +3953,42 @@ fn composite_primary_key_inner_join_lowers_every_key_component() {
     let error =
         validate_supported_join_view_sql(sql, &[scores, incompatible_accounts]).unwrap_err();
     assert!(error.to_string().contains("identical physical Arrow types"));
+}
+
+#[test]
+fn join_payload_group_accepts_float_and_decimal_sum_at_admission() {
+    let accounts = generic_adapter_catalog(accounts_catalog());
+    let sql = "select a.tier as bucket, sum(s.score) as sum from scores s join accounts a on s.user_id = a.account_id group by a.tier";
+    let scores = generic_adapter_catalog(scores_catalog());
+    assert!(validate_supported_join_view_sql(sql, &[scores.clone(), accounts.clone()]).is_ok());
+    for (logical, physical) in [
+        (VelorixLogicalTypeV1::Float64, ArrowPhysicalTypeV1::Float64),
+        (
+            VelorixLogicalTypeV1::Decimal {
+                precision: 18,
+                scale: 2,
+            },
+            ArrowPhysicalTypeV1::Decimal128 {
+                precision: 18,
+                scale: 2,
+            },
+        ),
+    ] {
+        let mut input = scores.clone();
+        let column = input
+            .relation_schema
+            .columns
+            .iter_mut()
+            .find(|column| column.column_id == "score")
+            .unwrap();
+        column.logical_type = logical;
+        column.physical_arrow_type = physical;
+        let fingerprint = SchemaFingerprintV1::for_relation_schema(&input.relation_schema).unwrap();
+        input.schema_fingerprint = fingerprint.clone();
+        input.incremental_relation.schema_fingerprint = fingerprint;
+        let result = validate_supported_join_view_sql(sql, &[input, accounts.clone()]);
+        assert!(result.is_ok(), "{result:?}");
+    }
 }
 
 #[test]
@@ -4924,7 +5667,8 @@ fn two_input_join_sql_lowers_left_where_to_pre_join_filter() {
 fn two_input_join_sql_accepts_shared_aggregate_filter() {
     let scores = scores_catalog();
     let accounts = accounts_catalog();
-    let output_schema = join_output_schema();
+    let mut output_schema = join_output_schema();
+    output_schema.columns[1].nullable = true;
     let catalogs = [scores, accounts];
 
     let plan = lower_supported_join_view_sql_to_logical_plan(
@@ -4938,15 +5682,91 @@ fn two_input_join_sql_accepts_shared_aggregate_filter() {
     else {
         panic!("expected join runtime execution");
     };
-    let predicate = supported
-        .predicate
-        .as_ref()
-        .expect("JOIN aggregate FILTER should lower to a runtime predicate");
-    assert_eq!(predicate.relation_id, "scores");
-    assert_eq!(predicate.predicate.column_id, "score");
-    assert_eq!(predicate.predicate.op, PredicateOp::Gt);
-    assert_eq!(predicate.predicate.literal, json!(5));
+    assert!(supported.predicate_expr.is_none());
+    assert_eq!(supported.aggregate_filter_exprs.len(), 2);
+    for name in ["sum", "count"] {
+        let leaves = supported.aggregate_filter_exprs[name].leaf_predicates();
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].relation_id, "scores");
+        assert_eq!(leaves[0].predicate.column_id, "score");
+        assert_eq!(leaves[0].predicate.op, PredicateOp::Gt);
+        assert_eq!(leaves[0].predicate.literal, json!(5));
+    }
     validate_logical_view_plan(&plan).unwrap();
+}
+
+#[test]
+fn join_aggregate_bookkeeping_aliases_are_rejected_at_admission() {
+    let catalogs = [scores_catalog(), accounts_catalog()];
+    for join in ["join", "left join"] {
+        for alias in [
+            "__velorix_left_join_group_row_count_v1",
+            "__VELORIX_LEFT_JOIN_GROUP_ROW_COUNT_V1",
+            "__velorix_sum_qualifying_count_v1:total",
+            "__velorix_single_key_sum_qualifying_count_v1:total",
+        ] {
+            let sql = format!("select s.user_id, avg(s.score) filter (where s.score > 0) as \"{alias}\" from scores s {join} accounts a on s.user_id = a.account_id group by s.user_id");
+            let error = validate_supported_join_view_sql(&sql, &catalogs).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("reserved for runtime bookkeeping"),
+                "{error}"
+            );
+        }
+    }
+    for alias in ["mean", "__velorix_join_0_0", "__velorix_count_one"] {
+        let sql = format!("select s.user_id, avg(s.score) as \"{alias}\" from scores s join accounts a on s.user_id = a.account_id group by s.user_id");
+        validate_supported_join_view_sql(&sql, &catalogs).unwrap();
+    }
+}
+
+#[test]
+fn single_and_join_avg_filter_stays_after_where() {
+    let single = validate_supported_view_sql(
+        "select user_id, avg(score) filter (where score > 10) as mean from scores where score < 0 group by user_id",
+        &scores_catalog(),
+    ).unwrap();
+    assert_eq!(
+        single.predicate_expr.as_ref().unwrap().leaf_predicates()[0].op,
+        PredicateOp::Lt
+    );
+    assert_eq!(
+        single.aggregate_filter_exprs["mean"].leaf_predicates()[0].op,
+        PredicateOp::Gt
+    );
+
+    let catalogs = [scores_catalog(), accounts_catalog()];
+    let join = validate_supported_join_view_sql(
+        "select a.account_id, avg(s.score) filter (where s.score > 10) as mean from scores s join accounts a on s.user_id = a.account_id where s.score < 0 group by a.account_id",
+        &catalogs,
+    ).unwrap();
+    assert_eq!(
+        join.predicate_expr.as_ref().unwrap().leaf_predicates()[0]
+            .predicate
+            .op,
+        PredicateOp::Lt
+    );
+    assert_eq!(
+        join.aggregate_filter_exprs["mean"].leaf_predicates()[0]
+            .predicate
+            .op,
+        PredicateOp::Gt
+    );
+
+    let right_filter = validate_supported_join_view_sql(
+        "select a.account_id, avg(s.score) filter (where a.limit > 10) as mean from scores s join accounts a on s.user_id = a.account_id group by a.account_id",
+        &catalogs,
+    ).unwrap();
+    assert!(right_filter.predicate_expr.is_none());
+    assert!(right_filter
+        .right_value_column_ids
+        .iter()
+        .any(|id| id == "limit"));
+    assert_eq!(
+        right_filter.aggregate_filter_exprs["mean"].leaf_predicates()[0].relation_id,
+        "accounts"
+    );
 }
 
 #[test]
@@ -7209,6 +8029,128 @@ fn single_key_aggregate_sql_lowers_min_max_with_multiset_state_requirement() {
 }
 
 #[test]
+fn grouped_integer_avg_accepts_all_widths_and_keeps_sum_closed() {
+    let widths = [
+        (VelorixLogicalTypeV1::Int8, ArrowPhysicalTypeV1::Int8),
+        (VelorixLogicalTypeV1::Int16, ArrowPhysicalTypeV1::Int16),
+        (VelorixLogicalTypeV1::Int32, ArrowPhysicalTypeV1::Int32),
+        (VelorixLogicalTypeV1::Int64, ArrowPhysicalTypeV1::Int64),
+        (VelorixLogicalTypeV1::UInt8, ArrowPhysicalTypeV1::UInt8),
+        (VelorixLogicalTypeV1::UInt16, ArrowPhysicalTypeV1::UInt16),
+        (VelorixLogicalTypeV1::UInt32, ArrowPhysicalTypeV1::UInt32),
+        (VelorixLogicalTypeV1::UInt64, ArrowPhysicalTypeV1::UInt64),
+    ];
+    for (logical, physical) in widths {
+        for nullable in [false, true] {
+            let mut catalog = purchases_catalog_without_value_role();
+            let column = &mut catalog.relation_schema.columns[1];
+            column.logical_type = logical.clone();
+            column.physical_arrow_type = physical.clone();
+            column.nullable = nullable;
+            let fingerprint =
+                SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+            catalog.schema_fingerprint = fingerprint.clone();
+            catalog.incremental_relation.schema_fingerprint = fingerprint;
+            let sql = "select user_id, avg(amount) filter (where user_id = 'alice') as average, count(*) as events from purchases group by user_id";
+            let mut output = purchases_avg_output_schema();
+            output.columns.remove(1);
+            output.columns.swap(1, 2);
+            output.columns[1].nullable = true;
+            let plan = lower_supported_view_sql_to_logical_plan(sql, &catalog, &output).unwrap();
+            let VelorixLogicalViewExecutionV1::SingleKeySumCount { plan: supported } =
+                &plan.execution
+            else {
+                panic!("expected grouped aggregate")
+            };
+            assert!(supported.aggregate_filter_exprs.contains_key("average"));
+            assert_eq!(output.columns[1].data_type, SqlDataType::Float64);
+            validate_logical_view_plan(&plan).unwrap();
+            if physical != ArrowPhysicalTypeV1::Int64 {
+                assert!(validate_supported_view_sql(
+                    "select user_id, sum(amount) as total from purchases group by user_id",
+                    &catalog
+                )
+                .is_err());
+                assert!(validate_supported_view_sql(
+                    "select avg(amount) as average from purchases",
+                    &catalog
+                )
+                .is_err());
+            }
+        }
+    }
+    for (logical, physical) in [
+        (VelorixLogicalTypeV1::Bool, ArrowPhysicalTypeV1::Boolean),
+        (VelorixLogicalTypeV1::Utf8, ArrowPhysicalTypeV1::Utf8),
+    ] {
+        let mut catalog = purchases_catalog_without_value_role();
+        catalog.relation_schema.columns[1].logical_type = logical;
+        catalog.relation_schema.columns[1].physical_arrow_type = physical;
+        let fingerprint =
+            SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+        catalog.schema_fingerprint = fingerprint.clone();
+        catalog.incremental_relation.schema_fingerprint = fingerprint;
+        assert!(validate_supported_view_sql(
+            "select user_id, avg(amount) as average from purchases group by user_id",
+            &catalog
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn join_integer_avg_accepts_all_widths_and_keeps_sum_closed() {
+    let widths = [
+        (VelorixLogicalTypeV1::Int8, ArrowPhysicalTypeV1::Int8),
+        (VelorixLogicalTypeV1::Int16, ArrowPhysicalTypeV1::Int16),
+        (VelorixLogicalTypeV1::Int32, ArrowPhysicalTypeV1::Int32),
+        (VelorixLogicalTypeV1::Int64, ArrowPhysicalTypeV1::Int64),
+        (VelorixLogicalTypeV1::UInt8, ArrowPhysicalTypeV1::UInt8),
+        (VelorixLogicalTypeV1::UInt16, ArrowPhysicalTypeV1::UInt16),
+        (VelorixLogicalTypeV1::UInt32, ArrowPhysicalTypeV1::UInt32),
+        (VelorixLogicalTypeV1::UInt64, ArrowPhysicalTypeV1::UInt64),
+    ];
+    for (logical, physical) in widths {
+        let mut accounts = accounts_catalog();
+        accounts.relation_schema.columns[1].logical_type = logical;
+        accounts.relation_schema.columns[1].physical_arrow_type = physical.clone();
+        let fingerprint =
+            SchemaFingerprintV1::for_relation_schema(&accounts.relation_schema).unwrap();
+        accounts.schema_fingerprint = fingerprint.clone();
+        accounts.incremental_relation.schema_fingerprint = fingerprint;
+        let catalogs = [scores_catalog(), accounts];
+        let sql = "select a.account_id, sum(s.score) as sum, count(*) as count, avg(a.limit) filter (where s.score > 0) as avg_limit from scores s join accounts a on s.user_id = a.account_id group by a.account_id";
+        let mut output = join_decimal_avg_output_schema();
+        output.columns[3].nullable = true;
+        let plan = lower_supported_join_view_sql_to_logical_plan(sql, &catalogs, &output).unwrap();
+        let VelorixLogicalViewExecutionV1::TwoInputJoinSumCount { plan: supported } =
+            &plan.execution
+        else {
+            panic!("expected join aggregate")
+        };
+        assert!(supported.aggregate_filter_exprs.contains_key("avg_limit"));
+        assert_eq!(output.columns[3].data_type, SqlDataType::Float64);
+        validate_logical_view_plan(&plan).unwrap();
+        if physical != ArrowPhysicalTypeV1::Int64 {
+            assert!(validate_supported_join_view_sql("select a.account_id, sum(s.score) as sum, count(*) as count, sum(a.limit) as total from scores s join accounts a on s.user_id = a.account_id group by a.account_id", &catalogs).is_err());
+        }
+    }
+    for (logical, physical) in [
+        (VelorixLogicalTypeV1::Bool, ArrowPhysicalTypeV1::Boolean),
+        (VelorixLogicalTypeV1::Utf8, ArrowPhysicalTypeV1::Utf8),
+    ] {
+        let mut accounts = accounts_catalog();
+        accounts.relation_schema.columns[1].logical_type = logical;
+        accounts.relation_schema.columns[1].physical_arrow_type = physical;
+        let fingerprint =
+            SchemaFingerprintV1::for_relation_schema(&accounts.relation_schema).unwrap();
+        accounts.schema_fingerprint = fingerprint.clone();
+        accounts.incremental_relation.schema_fingerprint = fingerprint;
+        assert!(validate_supported_join_view_sql("select a.account_id, sum(s.score) as sum, count(*) as count, avg(a.limit) as average from scores s join accounts a on s.user_id = a.account_id group by a.account_id", &[scores_catalog(), accounts]).is_err());
+    }
+}
+
+#[test]
 fn single_key_aggregate_sql_accepts_decimal_avg_as_float64_output() {
     let mut catalog = purchases_catalog_without_value_role();
     let amount = catalog
@@ -7458,9 +8400,57 @@ fn tumbling_event_time_aggregate_sql_lowers_to_hashed_logical_view_plan() {
 }
 
 #[test]
-fn tumbling_event_time_aggregate_sql_accepts_matching_aggregate_filter_predicates() {
+fn tumbling_event_time_aggregate_accepts_descriptor_and_bare_event_time_arguments() {
     let catalog = purchases_event_time_catalog();
     let output_schema = purchases_window_output_schema();
+    let bare_sql = "select user_id, window_start, window_end, sum(amount) as total_amount, count(*) as event_count from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end";
+    let descriptor_sql = "select user_id, window_start, window_end, sum(amount) as total_amount, count(*) as event_count from tumble(purchases, DESCRIPTOR(event_time), interval '60 seconds') group by user_id, window_start, window_end";
+    let bare =
+        lower_supported_tumbling_window_sql_to_logical_plan(bare_sql, &catalog, &output_schema)
+            .unwrap();
+    let descriptor = lower_supported_tumbling_window_sql_to_logical_plan(
+        descriptor_sql,
+        &catalog,
+        &output_schema,
+    )
+    .unwrap();
+    let VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { plan: bare } = bare.execution
+    else {
+        panic!("expected event-time aggregate plan");
+    };
+    let VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { plan: descriptor } =
+        descriptor.execution
+    else {
+        panic!("expected event-time aggregate plan");
+    };
+    assert_eq!(bare, descriptor);
+    assert_eq!(descriptor.event_time_column_id, "event_time");
+}
+
+#[test]
+fn tumbling_event_time_aggregate_accepts_window_start_without_window_end() {
+    let catalog = purchases_event_time_catalog();
+    let mut output_schema = purchases_window_output_schema();
+    output_schema.columns.remove(2);
+    output_schema.columns.remove(3);
+    output_schema.primary_key.pop();
+    output_schema.schema_fingerprint = format!("sha256:{}", "a".repeat(64));
+    let sql = "SELECT user_id, window_start, SUM(amount) AS total_amount FROM TUMBLE(purchases, DESCRIPTOR(event_time), INTERVAL '2' MINUTE) GROUP BY user_id, window_start";
+
+    let plan =
+        lower_supported_tumbling_window_sql_to_logical_plan(sql, &catalog, &output_schema).unwrap();
+    let VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { plan } = plan.execution else {
+        panic!("expected event-time aggregate plan");
+    };
+    assert!(plan.window_end_output_column_id.is_empty());
+    assert_eq!(plan.window_size_ns, 120_000_000_000);
+}
+
+#[test]
+fn tumbling_event_time_aggregate_sql_accepts_matching_aggregate_filter_predicates() {
+    let catalog = purchases_event_time_catalog();
+    let mut output_schema = purchases_window_output_schema();
+    output_schema.columns[3].nullable = true;
     let sql = "select user_id, window_start, window_end, sum(amount) filter (where amount > 5) as total_amount, count(*) filter (where amount > 5) as event_count from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end";
 
     let plan =
@@ -7471,15 +8461,41 @@ fn tumbling_event_time_aggregate_sql_accepts_matching_aggregate_filter_predicate
     else {
         panic!("expected tumbling event-time aggregate execution");
     };
-    let leaves = supported
-        .predicate_expr
-        .as_ref()
-        .expect("aggregate FILTER should lower to window input predicate")
-        .leaf_predicates();
-    assert_eq!(leaves.len(), 1);
-    assert_eq!(leaves[0].column_id, "amount");
-    assert_eq!(leaves[0].op, PredicateOp::Gt);
+    assert!(supported.predicate_expr.is_none());
+    assert_eq!(supported.aggregate_filter_exprs.len(), 2);
+    for name in ["total_amount", "event_count"] {
+        let leaves = supported.aggregate_filter_exprs[name].leaf_predicates();
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].column_id, "amount");
+        assert_eq!(leaves[0].op, PredicateOp::Gt);
+    }
     validate_logical_view_plan(&plan).unwrap();
+}
+
+#[test]
+fn window_shared_filters_stay_after_where_for_all_window_kinds() {
+    let catalog = purchases_event_time_catalog();
+    for window in [
+        "TUMBLE(purchases, event_time, INTERVAL '60 seconds')",
+        "HOP(purchases, event_time, INTERVAL '30 seconds', INTERVAL '60 seconds')",
+        "SESSION(purchases, event_time, INTERVAL '30 seconds')",
+    ] {
+        let sql = format!("select user_id, window_start, window_end, sum(amount) filter (where amount > 10) as total_amount, count(*) filter (where amount > 10) as event_count from {window} where amount < 0 group by user_id, window_start, window_end");
+        let plan = validate_supported_tumbling_window_sql(&sql, &catalog).unwrap();
+        assert_eq!(
+            plan.predicate_expr.as_ref().unwrap().leaf_predicates()[0].op,
+            PredicateOp::Lt,
+            "{window}"
+        );
+        assert_eq!(plan.aggregate_filter_exprs.len(), 2, "{window}");
+        for name in ["total_amount", "event_count"] {
+            assert_eq!(
+                plan.aggregate_filter_exprs[name].leaf_predicates()[0].op,
+                PredicateOp::Gt,
+                "{window}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -7569,6 +8585,28 @@ fn tumbling_event_time_aggregate_sql_accepts_inner_source_alias_filters() {
             |predicate| predicate.column_id == "user_id" && predicate.op == PredicateOp::NotEq
         ));
         validate_logical_view_plan(&plan).unwrap();
+    }
+}
+
+#[test]
+fn tumbling_aggregate_aliases_cannot_shadow_group_or_window_outputs() {
+    let catalog = purchases_event_time_catalog();
+    let output_schema = purchases_window_output_schema();
+    for sql in [
+        "select user_id as bucket, window_start as BUCKET, window_end, sum(amount) as total_amount from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end",
+        "select user_id, window_start, window_end as boundary, sum(amount) as BOUNDARY from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end",
+        "select user_id, window_start as boundary, window_end, sum(amount) as BOUNDARY from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end",
+        "select user_id, window_start, window_end, sum(amount) as total, count(*) as TOTAL from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end",
+    ] {
+        assert!(
+            lower_supported_tumbling_window_sql_to_logical_plan(
+                sql,
+                &catalog,
+                &output_schema,
+            )
+            .is_err(),
+            "unexpectedly accepted alias collision: {sql}"
+        );
     }
 }
 
@@ -7697,6 +8735,79 @@ fn tumbling_event_time_aggregate_sql_accepts_sum_arithmetic_expression() {
     assert_eq!(total.input_column_id.as_deref(), Some("amount"));
     assert!(total.input_expression.is_some());
     validate_logical_view_plan(&plan).unwrap();
+}
+
+#[test]
+fn window_sum_nullable_int64_expression_admission_is_scoped_and_checks_extrema() {
+    let mut catalog = purchases_event_time_catalog();
+    catalog
+        .relation_schema
+        .columns
+        .iter_mut()
+        .find(|column| column.column_id == "amount")
+        .unwrap()
+        .nullable = true;
+    refresh_catalog_fingerprint(&mut catalog);
+    for source in [
+        "tumble(purchases, event_time, interval '60 seconds')",
+        "hop(purchases, event_time, interval '30 seconds', interval '60 seconds')",
+        "session(purchases, event_time, interval '60 seconds')",
+    ] {
+        for expression in [
+            "amount + 1",
+            "abs(amount)",
+            "coalesce(amount, 0)",
+            "case when amount is null then amount + 1 else coalesce(amount, 0) end",
+            "greatest(coalesce(amount, 0), 1)",
+            "abs(least(coalesce(amount, 0), 1))",
+        ] {
+            let sql = format!("select user_id, window_start, window_end, sum({expression}) as total, count(*) as n from {source} group by user_id, window_start, window_end");
+            let plan = validate_supported_tumbling_window_sql(&sql, &catalog)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert!(
+                plan.aggregate_outputs[0].input_expression.is_some(),
+                "{sql}"
+            );
+        }
+        for expression in [
+            "greatest(amount + 1, 0)",
+            "abs(least(amount + 1, 0))",
+            "case when amount is null then greatest(amount + 1, 0) else 1 end",
+            "greatest(case when amount is null then amount + 1 else 1 end, 0)",
+            "cast(amount as double)",
+        ] {
+            let sql = format!("select user_id, window_start, window_end, sum({expression}) as total, count(*) as n from {source} group by user_id, window_start, window_end");
+            assert!(
+                validate_supported_tumbling_window_sql(&sql, &catalog).is_err(),
+                "{sql}"
+            );
+        }
+        let sql = format!("select user_id, window_start, window_end, avg(amount + 1) as mean, count(*) as n from {source} group by user_id, window_start, window_end");
+        assert!(validate_supported_tumbling_window_sql(&sql, &catalog).is_err());
+    }
+    assert!(validate_supported_view_sql(
+        "select user_id, sum(amount + 1) as total from purchases group by user_id",
+        &catalog
+    )
+    .is_err());
+    let projection = validate_supported_filter_project_sql(
+        "select user_id, amount + 1 as adjusted from purchases",
+        &catalog,
+    )
+    .unwrap();
+    assert!(projection.value_columns.is_empty());
+    assert_eq!(projection.typed_value_columns.len(), 1);
+    let typed = &projection.typed_value_columns[0];
+    assert_eq!(typed.output_column_id, "adjusted");
+    assert_eq!(typed.program.root.result_type, RuntimeScalarTypeV1::Int64);
+    assert!(typed.program.root.nullable);
+    assert!(matches!(
+        &typed.program.root.kind,
+        TypedExprKindV1::Call {
+            function: BuiltinScalarFunctionV1::AddInt64,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -9261,14 +10372,15 @@ fn filter_project_sql_accepts_computed_int64_projection() {
 #[test]
 fn filter_project_sql_accepts_scalar_expression_predicate() {
     let catalog = scores_catalog();
-    let output_schema = scores_output_schema();
+    let sql = "select user_id, score from scores where abs(score) > 10";
+    assert!(matches!(
+        lower_supported_filter_project_sql_to_logical_plan(sql, &catalog, &scores_output_schema()),
+        Err(ViewPlanError::UnsupportedShape { .. })
+    ));
+    let output_schema = scores_projection_output_schema();
 
-    let plan = lower_supported_filter_project_sql_to_logical_plan(
-        "select user_id, score from scores where abs(score) > 10",
-        &catalog,
-        &output_schema,
-    )
-    .unwrap();
+    let plan =
+        lower_supported_filter_project_sql_to_logical_plan(sql, &catalog, &output_schema).unwrap();
 
     let VelorixLogicalViewExecutionV1::FilterProject { plan: supported } = &plan.execution else {
         panic!("expected filter/project runtime execution");
@@ -9948,6 +11060,51 @@ fn two_input_join_sql_rejects_having_count_distinct_left_non_value() {
     .unwrap_err();
 
     assert!(matches!(error, ViewPlanError::UnsupportedShape { .. }));
+}
+
+#[test]
+fn left_join_groups_preserved_payload_and_aggregates_nullable_right_values() {
+    let mut scores = generic_adapter_catalog(scores_with_category_catalog());
+    scores
+        .relation_schema
+        .columns
+        .iter_mut()
+        .find(|column| column.column_id == "category")
+        .unwrap()
+        .nullable = true;
+    refresh_catalog_fingerprint(&mut scores);
+    let mut accounts = generic_adapter_catalog(accounts_catalog());
+    accounts
+        .relation_schema
+        .columns
+        .iter_mut()
+        .find(|column| column.column_id == "limit")
+        .unwrap()
+        .nullable = true;
+    refresh_catalog_fingerprint(&mut accounts);
+    let catalogs = [scores, accounts];
+    let sql = "select s.category, sum(a.limit + 1) as total, count(*) as rows, count(a.limit) as matched from scores s left join accounts a on s.user_id = a.account_id where s.category = 'x' group by s.category";
+    let plan = validate_supported_join_view_sql(sql, &catalogs).unwrap();
+    assert_eq!(plan.left_join_key_column_id, "user_id");
+    assert_eq!(plan.group_key_column_id, "category");
+    assert_eq!(plan.sum_value_column_id, "category");
+    assert_eq!(
+        plan.aggregate_outputs[0].input_relation_side,
+        Some(SupportedAggregateInputRelationSide::Right)
+    );
+    assert!(plan.aggregate_outputs[0].input_expression.is_some());
+    let key_group = validate_supported_join_view_sql(
+        "select s.user_id, sum(a.limit) as total from scores s left join accounts a on s.user_id = a.account_id group by s.user_id",
+        &catalogs,
+    )
+    .unwrap();
+    assert_eq!(key_group.sum_value_column_id, "user_id");
+    assert!(validate_supported_join_view_sql(
+        "select s.category, sum(s.score) as total from scores s left join accounts a on s.user_id = a.account_id group by s.category", &catalogs,
+    ).is_err());
+    assert!(validate_supported_join_view_sql(
+        "select a.limit, count(*) as total from scores s left join accounts a on s.user_id = a.account_id group by a.limit", &catalogs,
+    ).is_err());
 }
 
 #[test]
@@ -11303,6 +12460,136 @@ fn scores_catalog() -> VelorixRelationCatalogV1 {
     }
 }
 
+#[test]
+fn typed_numeric_column_projection_preserves_physical_types() {
+    use velorix_core::view_plan::{validate_supported_typed_map_sql, RuntimeScalarTypeV1};
+    for (logical, physical, scalar, sql_type) in [
+        (
+            VelorixLogicalTypeV1::Int8,
+            ArrowPhysicalTypeV1::Int8,
+            RuntimeScalarTypeV1::Int8,
+            SqlDataType::Int8,
+        ),
+        (
+            VelorixLogicalTypeV1::Int16,
+            ArrowPhysicalTypeV1::Int16,
+            RuntimeScalarTypeV1::Int16,
+            SqlDataType::Int16,
+        ),
+        (
+            VelorixLogicalTypeV1::Int32,
+            ArrowPhysicalTypeV1::Int32,
+            RuntimeScalarTypeV1::Int32,
+            SqlDataType::Int32,
+        ),
+        (
+            VelorixLogicalTypeV1::UInt8,
+            ArrowPhysicalTypeV1::UInt8,
+            RuntimeScalarTypeV1::UInt8,
+            SqlDataType::UInt8,
+        ),
+        (
+            VelorixLogicalTypeV1::UInt16,
+            ArrowPhysicalTypeV1::UInt16,
+            RuntimeScalarTypeV1::UInt16,
+            SqlDataType::UInt16,
+        ),
+        (
+            VelorixLogicalTypeV1::UInt32,
+            ArrowPhysicalTypeV1::UInt32,
+            RuntimeScalarTypeV1::UInt32,
+            SqlDataType::UInt32,
+        ),
+        (
+            VelorixLogicalTypeV1::UInt64,
+            ArrowPhysicalTypeV1::UInt64,
+            RuntimeScalarTypeV1::UInt64,
+            SqlDataType::UInt64,
+        ),
+        (
+            VelorixLogicalTypeV1::Float32,
+            ArrowPhysicalTypeV1::Float32,
+            RuntimeScalarTypeV1::Float32,
+            SqlDataType::Float32,
+        ),
+    ] {
+        let mut catalog = scores_catalog();
+        let column = &mut catalog.relation_schema.columns[1];
+        column.logical_type = logical;
+        column.physical_arrow_type = physical;
+        column.nullable = true;
+        column.column_id = "internal_score".into();
+        refresh_catalog_fingerprint(&mut catalog);
+        let plan = validate_supported_typed_map_sql("SELECT score AS renamed, score IS NULL AS missing, COALESCE(score, score) AS same FROM scores", &catalog).unwrap();
+        assert_eq!(plan.projection[0].root.result_type, scalar);
+        assert_eq!(plan.output_columns[0].data_type, sql_type);
+        assert!(plan.output_columns[0].nullable);
+        assert_eq!(plan.projection[2].root.result_type, scalar);
+        let projected =
+            validate_supported_typed_map_sql("SELECT score AS projected FROM scores", &catalog)
+                .expect("matching catalog metadata must admit a direct narrow-type projection");
+        assert_eq!(projected.input_schema.columns[1].data_type, sql_type);
+        assert_eq!(projected.output_columns[0].data_type, sql_type);
+        assert_eq!(projected.projection[0].root.result_type, scalar);
+
+        for op in ["+", "-", "*", "/", "%"] {
+            for (left, right, left_type, right_type) in [
+                ("score", "score", scalar, scalar),
+                ("score", "1", scalar, RuntimeScalarTypeV1::Int64),
+                ("1", "score", RuntimeScalarTypeV1::Int64, scalar),
+            ] {
+                let sql = format!("SELECT {left} {op} {right} AS invalid FROM scores");
+                if scalar == RuntimeScalarTypeV1::Int32 {
+                    let plan = validate_supported_typed_map_sql(&sql, &catalog)
+                        .expect("Int32 arithmetic must be admitted");
+                    let expected = if left_type == RuntimeScalarTypeV1::Int32
+                        && right_type == RuntimeScalarTypeV1::Int32
+                    {
+                        RuntimeScalarTypeV1::Int32
+                    } else {
+                        RuntimeScalarTypeV1::Int64
+                    };
+                    assert_eq!(plan.projection[0].root.result_type, expected, "{sql}");
+                    continue;
+                }
+                let rejected = validate_supported_typed_map_sql(&sql, &catalog)
+                    .expect_err("narrow-type arithmetic must fail closed during SQL admission");
+                match rejected {
+                    ViewPlanError::UnsupportedShape { reason } => {
+                        assert_eq!(
+                            reason,
+                            format!("typed scalar arithmetic `{op}` does not support operand types {left_type:?} and {right_type:?}"),
+                            "arithmetic must be rejected by scalar type checking, not bad metadata: {sql}"
+                        );
+                    }
+                    other => panic!("unexpected admission error for narrow arithmetic: {other}"),
+                }
+            }
+        }
+    }
+    for (logical, physical, scalar) in [
+        (
+            VelorixLogicalTypeV1::Int64,
+            ArrowPhysicalTypeV1::Int64,
+            RuntimeScalarTypeV1::Int64,
+        ),
+        (
+            VelorixLogicalTypeV1::Float64,
+            ArrowPhysicalTypeV1::Float64,
+            RuntimeScalarTypeV1::Float64,
+        ),
+    ] {
+        let mut catalog = scores_catalog();
+        catalog.relation_schema.columns[1].logical_type = logical;
+        catalog.relation_schema.columns[1].physical_arrow_type = physical;
+        refresh_catalog_fingerprint(&mut catalog);
+        let plan =
+            validate_supported_typed_map_sql("SELECT score + score AS sum FROM scores", &catalog)
+                .expect("existing Int64 and Float64 addition must remain admitted");
+        assert_eq!(plan.projection[0].root.result_type, scalar);
+    }
+}
+
 fn interval_catalog(relation_id: &str) -> VelorixRelationCatalogV1 {
     let mut catalog = scores_catalog();
     catalog.relation_schema.relation_id = relation_id.to_string();
@@ -11775,6 +13062,85 @@ fn self_join_count_output_schema() -> RelationSchema {
     }
 }
 
+#[test]
+fn select_all_matches_default_bag_admission_across_generic_shapes() {
+    fn assert_same_execution(
+        all_sql: &str,
+        default_sql: &str,
+        catalogs: &[VelorixRelationCatalogV1],
+        output: &RelationSchema,
+    ) {
+        let all = lower_supported_sql_to_logical_plan(all_sql, catalogs, output).unwrap();
+        let default = lower_supported_sql_to_logical_plan(default_sql, catalogs, output).unwrap();
+        assert_eq!(all.execution, default.execution);
+        assert_eq!(all.nodes, default.nodes);
+        assert_ne!(
+            all.view_sql, default.view_sql,
+            "the submitted SQL is retained"
+        );
+    }
+
+    let mut keyless = generic_adapter_catalog(scores_catalog());
+    keyless.relation_schema.primary_key_column_ids.clear();
+    keyless.relation_schema.columns[0].semantic_role = RelationSemanticRoleV1::Metadata;
+    refresh_catalog_fingerprint(&mut keyless);
+    let mut scalar_output = scores_projection_output_schema();
+    scalar_output.primary_key.clear();
+    scalar_output.columns = vec![ColumnSchema {
+        name: "next_score".into(),
+        data_type: SqlDataType::Int64,
+        nullable: false,
+    }];
+    assert_same_execution(
+        "select all score + 1 as next_score from scores",
+        "select score + 1 as next_score from scores",
+        std::slice::from_ref(&keyless),
+        &scalar_output,
+    );
+    assert!(matches!(
+        lower_supported_sql_to_logical_plan(
+            "select distinct score + 1 as next_score from scores",
+            std::slice::from_ref(&keyless),
+            &scalar_output,
+        ),
+        Err(ViewPlanError::UnsupportedShape { .. })
+    ));
+
+    let mut grouped_output = scores_count_output_schema();
+    grouped_output.columns[0].name = "score".into();
+    grouped_output.columns[0].data_type = SqlDataType::Int64;
+    grouped_output.primary_key = vec!["score".into()];
+    assert_same_execution(
+        "select all score, count(*) as count from scores group by score",
+        "select score, count(*) as count from scores group by score",
+        std::slice::from_ref(&keyless),
+        &grouped_output,
+    );
+
+    let keyed = scores_catalog();
+    assert_same_execution(
+        "select all user_id, score from scores where score > 0",
+        "select user_id, score from scores where score > 0",
+        std::slice::from_ref(&keyed),
+        &scores_projection_output_schema(),
+    );
+    assert_same_execution(
+        "select all user_id, sum(score) as sum, count(*) as count from scores group by user_id",
+        "select user_id, sum(score) as sum, count(*) as count from scores group by user_id",
+        std::slice::from_ref(&keyed),
+        &scores_output_schema(),
+    );
+
+    assert!(matches!(
+        lower_supported_sql_to_logical_plan(
+            "select distinct on (score) user_id, score from scores where score > 0",
+            std::slice::from_ref(&keyed),
+            &scores_projection_output_schema(),
+        ),
+        Err(ViewPlanError::UnsupportedShape { .. })
+    ));
+}
+
 fn item_status_catalog() -> VelorixRelationCatalogV1 {
     let relation_schema = VelorixRelationSchemaV1 {
         relation_id: "item_status".to_string(),
@@ -11985,7 +13351,7 @@ fn typed_json_and_float_admission_roundtrips_and_rejects_invalid_paths() {
         RuntimeScalarTypeV1::Float64
     );
     assert!(plan.typed_value_columns[1].program.root.nullable);
-    assert!(!plan.typed_value_columns[2].program.root.nullable);
+    assert!(plan.typed_value_columns[2].program.root.nullable);
     assert!(!plan.typed_value_columns[3].program.root.nullable);
     let restored: SupportedFilterProjectPlan =
         serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
@@ -12062,11 +13428,17 @@ fn multi_argument_scalar_signatures_fail_closed_during_public_admission() {
         // TRIM accepts at most one optional string character set.
         "select user_id, trim(user_id, score) as value from scores",
         "select user_id, trim(user_id, '-', '.') as value from scores",
-        // COALESCE and IF remain deliberately narrow Int64 legacy forms.
+        "select user_id, ltrim(user_id, score) as value from scores",
+        "select user_id, rtrim(user_id, score) as value from scores",
+        "select user_id, ltrim(user_id, '-', '.') as value from scores",
+        "select user_id, rtrim(user_id, '-', '.') as value from scores",
+        "select user_id, trim(leading score from user_id) as value from scores",
+        "select user_id, trim(trailing score from user_id) as value from scores",
+        // Reject invalid COALESCE and IF signatures.
         "select user_id, coalesce(score) as value from scores",
         "select user_id, coalesce(user_id, 0) as value from scores",
         "select user_id, coalesce(score, 'fallback') as value from scores",
-        "select user_id, coalesce(score, 0, 1) as value from scores",
+        "select user_id, coalesce(score, 0, 1, 2, 3, 4, 5, 6, 7) as value from scores",
         "select user_id, coalesce(score, 9223372036854775808) as value from scores",
         "select user_id, if(user_id, score, 0) as value from scores",
         "select user_id, if(score > 0, user_id, 0) as value from scores",
@@ -12087,6 +13459,29 @@ fn multi_argument_scalar_signatures_fail_closed_during_public_admission() {
             "malformed multi-argument scalar expression was admitted: {sql}"
         );
     }
+
+    let sql = "select user_id, coalesce(score, 0, 1) as value from scores";
+    let plan = validate_supported_filter_project_sql(sql, &catalog).unwrap();
+    let program = &plan.typed_value_columns[0].program;
+    assert_eq!(
+        program.root.result_type,
+        velorix_core::view_plan::RuntimeScalarTypeV1::Int64
+    );
+    assert!(
+        matches!(&program.root.kind, velorix_core::view_plan::TypedExprKindV1::Call {
+        function: velorix_core::view_plan::BuiltinScalarFunctionV1::CoalesceInt64, args
+    } if args.len() == 3)
+    );
+    program.validate().unwrap();
+    let mut nullable = scores_catalog();
+    nullable.relation_schema.columns[1].nullable = true;
+    refresh_catalog_fingerprint(&mut nullable);
+    let plan = validate_supported_filter_project_sql(sql, &nullable).unwrap();
+    let program = &plan.typed_value_columns[0].program;
+    assert!(!program.root.nullable);
+    assert!(
+        matches!(&program.root.kind, velorix_core::view_plan::TypedExprKindV1::Call { args, .. } if args[0].nullable)
+    );
 
     // CONCAT is variadic but bounded; test every position, including the
     // upper bound, rather than trusting the first bad argument alone.
@@ -12159,6 +13554,86 @@ fn multi_argument_scalar_signatures_fail_closed_during_public_admission() {
 }
 
 #[test]
+fn greatest_least_preserve_integral_types_promote_mixed_inputs_and_remain_nullable() {
+    use velorix_core::view_plan::{
+        validate_supported_filter_project_sql, BuiltinScalarFunctionV1, RuntimeScalarTypeV1,
+        ScalarLiteralV1, TypedExprKindV1,
+    };
+
+    let mut catalog = scores_catalog();
+    catalog.relation_schema.columns[1].logical_type = VelorixLogicalTypeV1::Int32;
+    catalog.relation_schema.columns[1].physical_arrow_type = ArrowPhysicalTypeV1::Int32;
+    refresh_catalog_fingerprint(&mut catalog);
+
+    for (name, int32_function, int64_function) in [
+        (
+            "greatest",
+            BuiltinScalarFunctionV1::GreatestInt32,
+            BuiltinScalarFunctionV1::GreatestInt64,
+        ),
+        (
+            "least",
+            BuiltinScalarFunctionV1::LeastInt32,
+            BuiltinScalarFunctionV1::LeastInt64,
+        ),
+    ] {
+        let plan = validate_supported_filter_project_sql(
+            &format!("select user_id, {name}(score, score) as value from scores"),
+            &catalog,
+        )
+        .unwrap();
+        let root = &plan.typed_value_columns[0].program.root;
+        assert_eq!(root.result_type, RuntimeScalarTypeV1::Int32);
+        assert!(root.nullable);
+        assert!(matches!(
+            root.kind,
+            TypedExprKindV1::Call { function, .. } if function == int32_function
+        ));
+
+        let plan = validate_supported_filter_project_sql(
+            &format!("select user_id, {name}(score, 1) as value from scores"),
+            &catalog,
+        )
+        .unwrap();
+        let root = &plan.typed_value_columns[0].program.root;
+        assert_eq!(root.result_type, RuntimeScalarTypeV1::Int64);
+        assert!(root.nullable);
+        assert!(matches!(
+            root.kind,
+            TypedExprKindV1::Call { function, .. } if function == int64_function
+        ));
+
+        let plan = validate_supported_filter_project_sql(
+            &format!("select user_id, {name}(score, NULL) as value from scores"),
+            &catalog,
+        )
+        .unwrap();
+        let root = &plan.typed_value_columns[0].program.root;
+        assert_eq!(root.result_type, RuntimeScalarTypeV1::Int32);
+        assert!(root.nullable);
+        assert!(matches!(
+            &root.kind,
+            TypedExprKindV1::Call { args, .. }
+                if matches!(
+                    args[1].kind,
+                    TypedExprKindV1::Literal {
+                        value: ScalarLiteralV1::Null { data_type: RuntimeScalarTypeV1::Int32 }
+                    }
+                )
+        ));
+
+        let plan = validate_supported_filter_project_sql(
+            &format!("select user_id, {name}(score * 1.0, 1) as value from scores"),
+            &catalog,
+        )
+        .unwrap();
+        let root = &plan.typed_value_columns[0].program.root;
+        assert_eq!(root.result_type, RuntimeScalarTypeV1::Float64);
+        assert!(root.nullable);
+    }
+}
+
+#[test]
 fn substring_ast_forms_and_supported_trim_forms_are_admitted_without_sql_rewriting() {
     let catalog = scores_catalog();
     for sql in [
@@ -12167,6 +13642,13 @@ fn substring_ast_forms_and_supported_trim_forms_are_admitted_without_sql_rewriti
         "select user_id, substring(user_id, 2, 2) as value from scores",
         "select user_id, trim(user_id) as value from scores",
         "select user_id, trim(user_id, '-') as value from scores",
+        "select user_id, ltrim(user_id) as value from scores",
+        "select user_id, ltrim(user_id, '-') as value from scores",
+        "select user_id, rtrim(user_id) as value from scores",
+        "select user_id, rtrim(user_id, '-') as value from scores",
+        "select user_id, trim(leading '-' from user_id) as value from scores",
+        "select user_id, trim(trailing '-' from user_id) as value from scores",
+        "select user_id, trim(both '-' from user_id) as value from scores",
         "select user_id, concat(user_id, 'trim(both from user_id)') as value from scores",
         "select user_id, upper(user_id) as \"trim(both from marker\" from scores",
         "select user_id, trim(user_id) as value from scores -- trim(both from user_id)\n",
@@ -12177,14 +13659,44 @@ fn substring_ast_forms_and_supported_trim_forms_are_admitted_without_sql_rewriti
             "supported normalized form was rejected: {sql}: {result:?}"
         );
     }
-    for sql in [
-        "select user_id, ltrim(user_id) as value from scores",
-        "select user_id, rtrim(user_id) as value from scores",
-        "select user_id, trim(both from user_id) as value from scores",
+    for (sql, expected) in [
+        (
+            "select user_id, ltrim(user_id) as value from scores",
+            BuiltinScalarFunctionV1::LTrim,
+        ),
+        (
+            "select user_id, rtrim(user_id) as value from scores",
+            BuiltinScalarFunctionV1::RTrim,
+        ),
+        (
+            "select user_id, trim(leading '-' from user_id) as value from scores",
+            BuiltinScalarFunctionV1::LTrim,
+        ),
+        (
+            "select user_id, trim(trailing '-' from user_id) as value from scores",
+            BuiltinScalarFunctionV1::RTrim,
+        ),
+        (
+            "select user_id, trim(both '-' from user_id) as value from scores",
+            BuiltinScalarFunctionV1::Trim,
+        ),
     ] {
+        let plan = validate_supported_filter_project_sql(sql, &catalog).unwrap();
         assert!(
-            validate_supported_filter_project_sql(sql, &catalog).is_err(),
-            "unsupported trim form was admitted: {sql}"
+            matches!(
+                &plan.typed_value_columns[0].program.root.kind,
+                TypedExprKindV1::Call { function, .. } if *function == expected
+            ),
+            "wrong trim direction for {sql}"
+        );
+        let restored: velorix_core::view_plan::SupportedFilterProjectPlan =
+            serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+        assert!(
+            matches!(
+                &restored.typed_value_columns[0].program.root.kind,
+                TypedExprKindV1::Call { function, .. } if *function == expected
+            ),
+            "trim direction was not preserved across persisted plan restore for {sql}"
         );
     }
 }
@@ -12761,4 +14273,821 @@ fn metric_float_approx_quantile_per_output_filter_admission() {
     let sql = "select user_id, approx_quantile(score, 0.5) filter (where user_id = 'eligible') as eligible_rate, approx_quantile(score, 0.5) as full_rate from scores group by user_id";
     let plan = validate_supported_view_sql(sql, &catalog).unwrap();
     assert_eq!(plan.aggregate_filter_exprs.len(), 1);
+}
+
+#[test]
+fn boolean_truth_predicates_lower_to_nonnullable_three_valued_results() {
+    use velorix_core::view_plan::validate_supported_typed_map_sql;
+
+    fn eval_lowered_for_test(node: &TypedExprNodeV1, input: Option<bool>) -> Option<bool> {
+        match &node.kind {
+            TypedExprKindV1::Column { .. } => input,
+            TypedExprKindV1::Literal {
+                value: ScalarLiteralV1::Boolean(value),
+            } => Some(*value),
+            TypedExprKindV1::Literal {
+                value: ScalarLiteralV1::Null { .. },
+            } => None,
+            TypedExprKindV1::Call {
+                function: BuiltinScalarFunctionV1::NotBoolean,
+                args,
+            } => eval_lowered_for_test(&args[0], input).map(|v| !v),
+            TypedExprKindV1::Call {
+                function: BuiltinScalarFunctionV1::IsNullScalar,
+                args,
+            } => Some(eval_lowered_for_test(&args[0], input).is_none()),
+            TypedExprKindV1::Call {
+                function: BuiltinScalarFunctionV1::CoalesceBoolean,
+                args,
+            } => args
+                .iter()
+                .find_map(|arg| eval_lowered_for_test(arg, input)),
+            other => panic!("unexpected truth predicate node: {other:?}"),
+        }
+    }
+
+    let cases = [
+        ("IS TRUE", [true, false, false]),
+        ("IS FALSE", [false, true, false]),
+        ("IS NOT TRUE", [false, true, true]),
+        ("IS NOT FALSE", [true, false, true]),
+        ("IS UNKNOWN", [false, false, true]),
+        ("IS NOT UNKNOWN", [true, true, false]),
+    ];
+    for nullable in [false, true] {
+        let mut catalog = scores_catalog();
+        let column = &mut catalog.relation_schema.columns[1];
+        column.logical_type = VelorixLogicalTypeV1::Bool;
+        column.physical_arrow_type = ArrowPhysicalTypeV1::Boolean;
+        column.nullable = nullable;
+        refresh_catalog_fingerprint(&mut catalog);
+        for (predicate, expected) in cases {
+            let sql = format!("SELECT score {predicate} AS result FROM scores");
+            let plan = validate_supported_typed_map_sql(&sql, &catalog).unwrap();
+            assert_eq!(
+                plan.projection[0].root.result_type,
+                RuntimeScalarTypeV1::Boolean
+            );
+            assert!(!plan.projection[0].root.nullable);
+            assert!(!plan.output_columns[0].nullable);
+            let program: TypedExprProgramV1 =
+                serde_json::from_slice(&serde_json::to_vec(&plan.projection[0]).unwrap()).unwrap();
+            program.validate().unwrap();
+            for (input, result) in [Some(true), Some(false), None].into_iter().zip(expected) {
+                if input.is_some() || nullable {
+                    assert_eq!(
+                        eval_lowered_for_test(&program.root, input),
+                        Some(result),
+                        "{sql} {input:?}"
+                    );
+                }
+            }
+            for operand in ["NULL", "(NULL)", "((NULL))"] {
+                let null_sql = format!("SELECT {operand} {predicate} AS result FROM scores");
+                let null_plan = validate_supported_typed_map_sql(&null_sql, &catalog).unwrap();
+                assert_eq!(
+                    eval_lowered_for_test(&null_plan.projection[0].root, None),
+                    Some(expected[2]),
+                    "{null_sql}"
+                );
+                assert!(!null_plan.projection[0].root.nullable);
+            }
+            let cast_sql = format!("SELECT CAST(NULL AS BIGINT) {predicate} AS result FROM scores");
+            assert!(
+                validate_supported_typed_map_sql(&cast_sql, &catalog).is_err(),
+                "{cast_sql}"
+            );
+        }
+    }
+    let catalog = scores_catalog();
+    for (predicate, _) in cases {
+        let sql = format!("SELECT score {predicate} AS result FROM scores");
+        let err = validate_supported_typed_map_sql(&sql, &catalog).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Boolean truth predicate requires a Boolean operand"),
+            "{sql}: {err}"
+        );
+    }
+}
+
+#[test]
+fn filter_project_key_contract_routes_bag_output_to_typed_map() {
+    let mut catalog = scores_catalog();
+    catalog.incremental_adapter.adapter_id = CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into();
+    let sql = "select user_id, score from scores where score > 0";
+    let keyed = scores_projection_output_schema();
+    let direct = lower_supported_filter_project_sql_to_logical_plan(sql, &catalog, &keyed)
+        .expect("matching keyed output admits filter/project");
+    let routed = lower_supported_sql_to_logical_plan(sql, std::slice::from_ref(&catalog), &keyed)
+        .expect("common planner admits matching keyed output");
+    assert!(matches!(
+        &routed.execution,
+        VelorixLogicalViewExecutionV1::FilterProject { .. }
+    ));
+    assert_eq!(routed, direct);
+    let mut bag = keyed.clone();
+    bag.primary_key.clear();
+    assert!(matches!(
+        lower_supported_filter_project_sql_to_logical_plan(sql, &catalog, &bag),
+        Err(ViewPlanError::UnsupportedShape { .. })
+    ));
+    let routed = lower_supported_sql_to_logical_plan(sql, std::slice::from_ref(&catalog), &bag)
+        .expect("keyless bag must use native typed map");
+    assert!(matches!(
+        &routed.execution,
+        VelorixLogicalViewExecutionV1::TypedMap { .. }
+    ));
+    validate_logical_view_plan(&routed).expect("typed-map DAG remains valid");
+    let mut bad = keyed.clone();
+    bad.columns[0].data_type = SqlDataType::Int64;
+    assert!(
+        lower_supported_sql_to_logical_plan(sql, std::slice::from_ref(&catalog), &bad).is_err()
+    );
+    bad = keyed;
+    bad.columns[0].nullable = true;
+    assert!(lower_supported_sql_to_logical_plan(sql, &[catalog], &bad).is_err());
+}
+
+#[test]
+fn generic_dag_binds_anonymous_union_aggregate_and_rejects_forgery() {
+    use velorix_core::view_plan::generic_dag::{
+        infer_generic_dag_output_columns, lower_native_dag_to_logical_plan, plan_generic_dag,
+        validate_generic_dag_binding, validate_native_dag_runtime_binding, GenericDagNodeKindV1,
+    };
+    let mut catalog = scores_catalog();
+    catalog.relation_schema.relation_id = "t".into();
+    catalog.relation_schema.relation_name = "t".into();
+    catalog.datafusion_registration.name = "t".into();
+    catalog.incremental_relation.relation_id = "t".into();
+    catalog.relation_schema.columns[1].column_id = "a".into();
+    catalog.relation_schema.columns[1].name = "a".into();
+    refresh_catalog_fingerprint(&mut catalog);
+    let catalogs = [catalog];
+    let mut output = scores_output_schema();
+    output.columns = vec![ColumnSchema {
+        name: "COUNT(*)".into(),
+        data_type: SqlDataType::Int64,
+        nullable: false,
+    }];
+    output.primary_key.clear();
+    let sql = "SELECT COUNT(*) FROM (\n    SELECT a from t\n    UNION ALL\n    SELECT a from t\n)";
+    let plan = plan_generic_dag(sql, &catalogs, &output).unwrap();
+    assert_eq!(
+        infer_generic_dag_output_columns(sql, &catalogs).unwrap(),
+        output.columns
+    );
+    let logical = lower_native_dag_to_logical_plan(sql, &catalogs, &output).unwrap();
+    validate_logical_view_plan(&logical).unwrap();
+    validate_native_dag_runtime_binding(&logical, &catalogs, &output).unwrap();
+    assert!(matches!(
+        &logical.execution,
+        VelorixLogicalViewExecutionV1::NativeDag { .. }
+    ));
+    assert_eq!(logical.input_relations.len(), 1);
+    assert_eq!(logical.view_sql, sql);
+    assert_eq!(
+        logical
+            .execution_implementation
+            .as_ref()
+            .unwrap()
+            .state_codec_id,
+        velorix_core::view_plan::NATIVE_DAG_STATE_CODEC_V1
+    );
+    assert_eq!(
+        logical
+            .execution_implementation
+            .as_ref()
+            .unwrap()
+            .input_fanout_protocol_id
+            .as_deref(),
+        Some(velorix_core::view_plan::NATIVE_DAG_INPUT_FANOUT_PROTOCOL_V1)
+    );
+    assert_eq!(
+        logical.operator_dag_contract.operators.len(),
+        logical.nodes.len()
+    );
+    assert_eq!(
+        logical.operator_dag_contract.edges.len() + 1,
+        logical.nodes.len()
+    );
+    let mut wrong_output = output.clone();
+    wrong_output.schema_fingerprint.push_str("-wrong");
+    assert!(validate_native_dag_runtime_binding(&logical, &catalogs, &wrong_output).is_err());
+    let mut forged_logical = logical.clone();
+    let generic = forged_logical
+        .nodes
+        .iter_mut()
+        .find_map(|node| match node {
+            VelorixLogicalViewPlanNodeV1::GenericOperator { inputs, .. } if !inputs.is_empty() => {
+                Some(inputs)
+            }
+            _ => None,
+        })
+        .unwrap();
+    generic[0].fields[0].data_type = SqlDataType::Float64;
+    forged_logical.plan_hash = Some(logical_view_plan_hash(&forged_logical).unwrap());
+    assert!(validate_logical_view_plan(&forged_logical).is_err());
+    assert_eq!(plan.view_sql, sql);
+    assert_eq!(plan.input_relations.len(), 1);
+    assert_eq!(plan.input_relations[0].relation_id, "t");
+    assert_eq!(
+        plan.nodes
+            .iter()
+            .filter(|n| matches!(&n.kind, GenericDagNodeKindV1::Scan { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(
+        plan.nodes
+            .iter()
+            .filter(|n| matches!(&n.kind, GenericDagNodeKindV1::UnionAll { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        plan.nodes
+            .iter()
+            .filter(|n| matches!(&n.kind, GenericDagNodeKindV1::Aggregate { .. }))
+            .count(),
+        1
+    );
+    validate_generic_dag_binding(&plan, sql, &catalogs, &output).unwrap();
+    let mut bad_header = plan.clone();
+    bad_header.schema_version = 0;
+    let error =
+        validate_generic_dag_binding(&bad_header, "SELECT (", &catalogs, &output).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported generic DAG schema version"),
+        "{error}"
+    );
+    let mut bad_outer = logical.clone();
+    bad_outer.plan_version = 0;
+    bad_outer.view_sql = "SELECT (".into();
+    let error = validate_logical_view_plan(&bad_outer).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported logical view plan version"),
+        "{error}"
+    );
+    let mut bad_runtime = logical.clone();
+    bad_runtime.view_sql = "SELECT (".into();
+    let mut wrong_output = output.clone();
+    wrong_output.schema_fingerprint.push_str("-wrong");
+    let error =
+        validate_native_dag_runtime_binding(&bad_runtime, &catalogs, &wrong_output).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("runtime inputs or output differ"),
+        "{error}"
+    );
+    let mut forged = plan.clone();
+    let union = forged
+        .nodes
+        .iter_mut()
+        .find(|n| matches!(&n.kind, GenericDagNodeKindV1::UnionAll { .. }))
+        .unwrap();
+    let GenericDagNodeKindV1::UnionAll { inputs } = &mut union.kind else {
+        unreachable!()
+    };
+    inputs[0] = "other".into();
+    assert!(validate_generic_dag_binding(&forged, sql, &catalogs, &output).is_err());
+    let mut forged = plan.clone();
+    forged.input_relations[0].schema_fingerprint = "forged".into();
+    assert!(validate_generic_dag_binding(&forged, sql, &catalogs, &output).is_err());
+    let mut forged = plan.clone();
+    forged.nodes[0].fields[0].data_type = SqlDataType::Float64;
+    assert!(validate_generic_dag_binding(&forged, sql, &catalogs, &output).is_err());
+    assert!(
+        validate_generic_dag_binding(&plan, "SELECT COUNT(*) FROM t", &catalogs, &output).is_err()
+    );
+
+    let mut projection = output.clone();
+    projection.columns = vec![ColumnSchema {
+        name: "a".into(),
+        data_type: SqlDataType::Int64,
+        nullable: false,
+    }];
+    for valid in [
+        "SELECT a FROM (SELECT a FROM (SELECT a FROM t))",
+        "SELECT d.a FROM (SELECT a FROM (SELECT a FROM t)) d WHERE d.a > 0",
+        "SELECT \"d\".a FROM (SELECT a FROM t) AS \"d\"",
+        "SELECT \"d\".a FROM (SELECT a FROM t) D",
+        "SELECT \"D\".a FROM (SELECT a FROM t) AS \"D\"",
+        "SELECT \"a\" FROM \"t\"",
+        "SELECT A FROM T",
+    ] {
+        let plan = plan_generic_dag(valid, &catalogs, &projection)
+            .unwrap_or_else(|error| panic!("{valid}: {error}"));
+        validate_generic_dag_binding(&plan, valid, &catalogs, &projection).unwrap();
+    }
+    let mut grouped = output.clone();
+    grouped.columns = vec![
+        ColumnSchema {
+            name: "a".into(),
+            data_type: SqlDataType::Int64,
+            nullable: false,
+        },
+        ColumnSchema {
+            name: "n".into(),
+            data_type: SqlDataType::Int64,
+            nullable: false,
+        },
+    ];
+    let grouped_sql =
+        "SELECT a, COUNT(*) AS n FROM (SELECT a FROM t UNION ALL SELECT a FROM t) GROUP BY a";
+    let grouped_plan = plan_generic_dag(grouped_sql, &catalogs, &grouped).unwrap();
+    validate_generic_dag_binding(&grouped_plan, grouped_sql, &catalogs, &grouped).unwrap();
+    for invalid in [
+        "SELECT t.a FROM (SELECT a FROM t)",
+        "SELECT node_0.a FROM (SELECT a FROM t)",
+        "SELECT missing.a FROM (SELECT a FROM t) d",
+        "SELECT a FROM (SELECT a, a FROM t)",
+        "SELECT a FROM (SELECT a FROM t UNION SELECT a FROM t)",
+        "SELECT \"D\".a FROM (SELECT a FROM t) D",
+        "SELECT D.a FROM (SELECT a FROM t) AS \"D\"",
+        "SELECT a FROM \"T\"",
+        "SELECT \"A\" FROM t",
+    ] {
+        assert!(
+            plan_generic_dag(invalid, &catalogs, &projection).is_err(),
+            "{invalid}"
+        );
+    }
+    let mut named = projection.clone();
+    named.columns[0].name = "k".into();
+    assert!(plan_generic_dag("SELECT a AS K FROM t", &catalogs, &named).is_ok());
+    assert!(plan_generic_dag("SELECT a AS \"K\" FROM t", &catalogs, &named).is_err());
+    named.columns[0].name = "K".into();
+    assert!(plan_generic_dag("SELECT a AS \"K\" FROM t", &catalogs, &named).is_ok());
+}
+
+#[test]
+fn generic_dag_values_source_binds_alias_bag_null_and_source_free() {
+    use velorix_core::view_plan::generic_dag::{
+        generic_dag_is_source_free, infer_generic_dag_output_columns,
+        lower_native_dag_to_logical_plan, validate_generic_dag_binding, GenericDagNodeKindV1,
+    };
+    let sql = "SELECT COUNT(t.x) AS n FROM (VALUES (1, 'a'), (1, 'a'), (NULL, 'b')) AS t(x, y)";
+    let mut output = scores_output_schema();
+    output.primary_key.clear();
+    output.columns = infer_generic_dag_output_columns(sql, &[]).unwrap();
+    let logical = lower_native_dag_to_logical_plan(sql, &[], &output).unwrap();
+    validate_logical_view_plan(&logical).unwrap();
+    let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &logical.execution else {
+        panic!("expected native DAG");
+    };
+    assert!(generic_dag_is_source_free(plan));
+    validate_generic_dag_binding(plan, sql, &[], &output).unwrap();
+    let values = plan
+        .nodes
+        .iter()
+        .find_map(|node| match &node.kind {
+            GenericDagNodeKindV1::Values { rows } => Some((node, rows)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(values.1.len(), 3);
+    assert_eq!(values.1[0], values.1[1]);
+    assert!(values.0.fields[0].nullable);
+    assert!(!values.0.fields[1].nullable);
+    let mut forged = logical.clone();
+    if let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &mut forged.execution {
+        let node = plan
+            .nodes
+            .iter_mut()
+            .find(|node| matches!(&node.kind, GenericDagNodeKindV1::Values { .. }))
+            .unwrap();
+        let GenericDagNodeKindV1::Values { rows } = &mut node.kind else {
+            unreachable!()
+        };
+        rows.pop();
+    }
+    assert!(validate_logical_view_plan(&forged).is_err());
+}
+
+#[test]
+fn generic_dag_source_free_aggregate_uses_one_implicit_row() {
+    use velorix_core::view_plan::generic_dag::{
+        generic_dag_is_source_free, infer_generic_dag_output_columns,
+        lower_native_dag_to_logical_plan, validate_generic_dag_binding, GenericDagNodeKindV1,
+    };
+    let sql = "SELECT count(1 + 1) AS n, sum(2) AS total";
+    assert!(velorix_core::view_plan::validate_supported_constant_sql(sql).is_err());
+    let mut output = scores_output_schema();
+    output.primary_key.clear();
+    output.columns = infer_generic_dag_output_columns(sql, &[]).unwrap();
+    assert_eq!(
+        output
+            .columns
+            .iter()
+            .map(|column| (column.name.as_str(), &column.data_type, column.nullable))
+            .collect::<Vec<_>>(),
+        vec![
+            ("n", &SqlDataType::Int64, false),
+            ("total", &SqlDataType::Int64, true),
+        ]
+    );
+    let logical = lower_native_dag_to_logical_plan(sql, &[], &output).unwrap();
+    validate_logical_view_plan(&logical).unwrap();
+    let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &logical.execution else {
+        panic!("expected native DAG");
+    };
+    assert!(generic_dag_is_source_free(plan));
+    validate_generic_dag_binding(plan, sql, &[], &output).unwrap();
+    let source = plan
+        .nodes
+        .iter()
+        .find_map(|node| match &node.kind {
+            GenericDagNodeKindV1::Values { rows } => Some(rows),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(source.len(), 1);
+    assert_eq!(source[0].len(), 1);
+    assert!(infer_generic_dag_output_columns("SELECT count(random())", &[]).is_err());
+    assert!(infer_generic_dag_output_columns("SELECT NULL", &[]).is_err());
+
+    let derived_sql = "SELECT v.n FROM (SELECT 1 AS n UNION ALL SELECT 2) AS v";
+    let mut derived_output = scores_output_schema();
+    derived_output.primary_key.clear();
+    derived_output.columns = infer_generic_dag_output_columns(derived_sql, &[]).unwrap();
+    let derived = lower_native_dag_to_logical_plan(derived_sql, &[], &derived_output).unwrap();
+    validate_logical_view_plan(&derived).unwrap();
+    let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &derived.execution else {
+        panic!("expected source-free derived native DAG");
+    };
+    assert!(generic_dag_is_source_free(plan));
+    validate_generic_dag_binding(plan, derived_sql, &[], &derived_output).unwrap();
+
+    let quoted_sql = "SELECT v.\"X\" FROM (SELECT 1 AS \"X\") AS v";
+    let mut quoted_output = scores_output_schema();
+    quoted_output.primary_key.clear();
+    quoted_output.columns = infer_generic_dag_output_columns(quoted_sql, &[]).unwrap();
+    let quoted = lower_native_dag_to_logical_plan(quoted_sql, &[], &quoted_output).unwrap();
+    validate_logical_view_plan(&quoted).unwrap();
+    assert!(
+        infer_generic_dag_output_columns("SELECT v.x FROM (SELECT 1 AS \"X\") AS v", &[]).is_err()
+    );
+}
+
+#[test]
+fn generic_dag_values_rejects_bad_bindings_types_and_budget() {
+    use velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns;
+    let columns = infer_generic_dag_output_columns(
+        "SELECT v.\"X\" FROM (VALUES (CAST(1 AS BIGINT)), (CAST(NULL AS BIGINT))) AS v(\"X\")",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(columns[0].name, "X");
+    assert_eq!(columns[0].data_type, SqlDataType::Int64);
+    assert!(columns[0].nullable);
+    for sql in [
+        "SELECT t.x FROM (VALUES (1, 2)) t(x)",
+        "SELECT t.x FROM (VALUES (1, 2)) t(x, x)",
+        "SELECT t.x FROM (VALUES (1), (1, 2)) t(x)",
+        "SELECT t.x FROM (VALUES (NULL), (NULL)) t(x)",
+        "SELECT t.x FROM (VALUES (1), ('a')) t(x)",
+        "SELECT t.x FROM (VALUES (missing)) t(x)",
+        "SELECT t.x FROM (VALUES (random())) t(x)",
+        "SELECT missing.x FROM (VALUES (1)) t(x)",
+        "SELECT v.\"X\" FROM (VALUES (1)) v(x)",
+    ] {
+        assert!(infer_generic_dag_output_columns(sql, &[]).is_err(), "{sql}");
+    }
+    let rows = std::iter::repeat_n("(1)", velorix_core::view_contract::MAX_SQL_TYPE_NODES + 1)
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!("SELECT COUNT(*) FROM (VALUES {rows}) t(x)");
+    assert!(infer_generic_dag_output_columns(&sql, &[]).is_err());
+}
+
+#[test]
+fn generic_dag_rejects_interval_literals_with_conflicting_fields() {
+    use velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns;
+    for sql in [
+        "SELECT interval '5 day' hour",
+        "SELECT interval '5 day 1' hour",
+    ] {
+        assert!(infer_generic_dag_output_columns(sql, &[]).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn generic_dag_values_mixed_with_registered_relation_fails_closed() {
+    use velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns;
+    let mut catalog = scores_catalog();
+    catalog.relation_schema.relation_id = "t".into();
+    catalog.relation_schema.relation_name = "t".into();
+    catalog.datafusion_registration.name = "t".into();
+    catalog.incremental_relation.relation_id = "t".into();
+    catalog.relation_schema.columns[1].column_id = "a".into();
+    catalog.relation_schema.columns[1].name = "a".into();
+    refresh_catalog_fingerprint(&mut catalog);
+    let sql = "SELECT a FROM t UNION ALL SELECT v.x AS a FROM (VALUES (1), (1)) v(x)";
+    let error = infer_generic_dag_output_columns(sql, &[catalog]).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("mixed registered relations and VALUES"));
+}
+
+#[test]
+fn generic_dag_values_constant_expression_capability_matches_runtime() {
+    use velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns;
+    use velorix_core::view_plan::validate_supported_constant_sql;
+
+    // The existing standalone constant planner retains its own expression support.
+    for sql in [
+        "VALUES (vx_sign(1))",
+        "VALUES (json_valid('{}'))",
+        "VALUES (json_extract_string('{}', '$.a'))",
+        "VALUES (CASE WHEN json_valid('{}') THEN 1.0 ELSE 0.0 END)",
+        "VALUES (CASE WHEN true THEN CAST(2.0 AS DOUBLE) ELSE CAST(3.0 AS DOUBLE) END)",
+    ] {
+        assert!(validate_supported_constant_sql(sql).is_ok(), "{sql}");
+    }
+    for (sql, reason) in [
+        ("SELECT SUM(x) FROM (VALUES (vx_sign(1))) t(x)", "UDF"),
+        ("SELECT x FROM (VALUES (vx_sign(vx_sign(1)))) t(x)", "UDF"),
+        ("SELECT x FROM (VALUES (json_valid('{}'))) t(x)", "JSON"),
+        (
+            "SELECT x FROM (VALUES (json_extract_string('{}', '$.a'))) t(x)",
+            "JSON",
+        ),
+        (
+            "SELECT x FROM (VALUES (CASE WHEN json_valid('{}') THEN 1 ELSE 0 END)) t(x)",
+            "expression is outside the typed scalar contract",
+        ),
+        (
+            "SELECT x FROM (VALUES (CASE WHEN json_valid('{}') THEN 1.0 ELSE 0.0 END)) t(x)",
+            "JSON",
+        ),
+        (
+            "SELECT x FROM (VALUES (CASE WHEN true THEN CAST(2 AS DOUBLE) ELSE CAST(3 AS DOUBLE) END)) t(x)",
+            "expression is outside the typed scalar contract",
+        ),
+    ] {
+        let error = infer_generic_dag_output_columns(sql, &[]).unwrap_err();
+        assert!(error.to_string().contains(reason), "{sql}: {error}");
+    }
+    for sql in [
+        "SELECT SUM(x) FROM (VALUES (1 + 2), (3)) t(x)",
+        "SELECT x FROM (VALUES (CASE WHEN true THEN CAST(2.0 AS DOUBLE) ELSE CAST(3.0 AS DOUBLE) END)) t(x)",
+        "SELECT x FROM (VALUES (CAST(1 AS BIGINT))) t(x)",
+    ] {
+        infer_generic_dag_output_columns(sql, &[])
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+}
+
+#[test]
+fn generic_dag_values_negative_int64_literals_bind_exactly() {
+    use velorix_core::view_plan::generic_dag::{
+        infer_generic_dag_output_columns, plan_generic_dag, validate_generic_dag_binding,
+        GenericDagNodeKindV1,
+    };
+    use velorix_core::view_plan::{ScalarLiteralV1, TypedExprKindV1};
+    let sql =
+        "SELECT AVG(v) AS mean FROM (VALUES (9007199254740992), (1), (-9007199254740992)) AS x(v)";
+    let mut output = scores_output_schema();
+    output.primary_key.clear();
+    output.columns = infer_generic_dag_output_columns(sql, &[]).unwrap();
+    let plan = plan_generic_dag(sql, &[], &output).unwrap();
+    validate_generic_dag_binding(&plan, sql, &[], &output).unwrap();
+    let rows = plan
+        .nodes
+        .iter()
+        .find_map(|node| match &node.kind {
+            GenericDagNodeKindV1::Values { rows } => Some(rows),
+            _ => None,
+        })
+        .unwrap();
+    assert!(matches!(
+        &rows[2][0].root.kind,
+        TypedExprKindV1::Literal {
+            value: ScalarLiteralV1::Int64(-9007199254740992)
+        }
+    ));
+    assert!(infer_generic_dag_output_columns(
+        "SELECT AVG(v) FROM (VALUES (-9223372036854775808), (1)) x(v)",
+        &[]
+    )
+    .is_ok());
+    assert!(infer_generic_dag_output_columns(
+        "SELECT AVG(v) FROM (VALUES (-9223372036854775809)) x(v)",
+        &[]
+    )
+    .is_err());
+}
+
+#[test]
+fn source_free_negative_float_literals_fold_sign_without_runtime_arithmetic() {
+    use velorix_core::view_plan::{
+        validate_supported_constant_sql, RuntimeScalarTypeV1, ScalarLiteralV1, TypedExprKindV1,
+    };
+
+    for (sql, expected) in [
+        ("SELECT -1.79e309 AS value", f64::NEG_INFINITY),
+        ("SELECT -2.22e-309 AS value", -2.22e-309_f64),
+        ("SELECT -1e-400 AS value", -0.0_f64),
+    ] {
+        let plan = validate_supported_constant_sql(sql).unwrap();
+        let program = &plan.rows[0][0];
+        assert_eq!(program.root.result_type, RuntimeScalarTypeV1::Float64);
+        let literal = match &program.root.kind {
+            TypedExprKindV1::Literal { value } => value,
+            other => panic!("negative float literal was not folded: {other:?}"),
+        };
+        let ScalarLiteralV1::Float64 { canonical_bits } = literal else {
+            panic!("negative float literal did not remain Float64: {sql}");
+        };
+        assert_eq!(
+            f64::from_bits(*canonical_bits).to_bits(),
+            expected.to_bits(),
+            "{sql}"
+        );
+        program.validate().unwrap();
+    }
+}
+
+#[test]
+fn generic_dag_percentile_original_values_forms_bind_and_reject_forgery() {
+    use velorix_core::view_plan::generic_dag::{
+        infer_generic_dag_output_columns, plan_generic_dag, validate_generic_dag_binding,
+        GenericDagAggregateV1, GenericDagNodeKindV1,
+    };
+    let cases = [
+        ("select quantile_cont(col0, 0.75 order by col0) from values (1, 3), (2, 2), (3, 1) t(col0, col1);", false),
+        ("select quantile_cont(col0, 0.75 order by col0 desc) from values (1, 3), (2, 2), (3, 1) t(col0, col1);", true),
+        ("select quantile_cont(0.75 order by col0) from values (1, 3), (2, 2), (3, 1) t(col0, col1);", false),
+        ("select quantile_cont(0.75 order by col0 desc) from values (1, 3), (2, 2), (3, 1) t(col0, col1);", true),
+        ("select quantile_cont(0.75) within group (order by col0) from values (1), (2), (3) t(col0);", false),
+    ];
+    for (sql, expected_desc) in cases {
+        let mut output = scores_output_schema();
+        output.primary_key.clear();
+        output.columns = infer_generic_dag_output_columns(sql, &[]).unwrap();
+        assert_eq!(output.columns[0].data_type, SqlDataType::Float64);
+        assert!(output.columns[0].nullable);
+        let plan = plan_generic_dag(sql, &[], &output).unwrap();
+        validate_generic_dag_binding(&plan, sql, &[], &output).unwrap();
+        let mut bad = plan.clone();
+        let aggregate = bad
+            .nodes
+            .iter_mut()
+            .find_map(|node| match &mut node.kind {
+                GenericDagNodeKindV1::Aggregate { aggregates, .. } => aggregates.first_mut(),
+                _ => None,
+            })
+            .unwrap();
+        let GenericDagAggregateV1::PercentileCont {
+            percentile_bits,
+            descending,
+            ..
+        } = aggregate
+        else {
+            panic!("expected percentile")
+        };
+        assert_eq!(*percentile_bits, 0.75_f64.to_bits());
+        assert_eq!(*descending, expected_desc);
+        *percentile_bits = 0.5_f64.to_bits();
+        assert!(validate_generic_dag_binding(&bad, sql, &[], &output).is_err());
+        let mut bad = plan.clone();
+        let aggregate = bad
+            .nodes
+            .iter_mut()
+            .find_map(|node| match &mut node.kind {
+                GenericDagNodeKindV1::Aggregate { aggregates, .. } => aggregates.first_mut(),
+                _ => None,
+            })
+            .unwrap();
+        let GenericDagAggregateV1::PercentileCont { descending, .. } = aggregate else {
+            unreachable!()
+        };
+        *descending = !*descending;
+        assert!(validate_generic_dag_binding(&bad, sql, &[], &output).is_err());
+        let mut wrong = output.clone();
+        wrong.columns[0].data_type = SqlDataType::Int64;
+        assert!(plan_generic_dag(sql, &[], &wrong).is_err());
+    }
+}
+
+#[test]
+fn generic_dag_percentile_type_matrix_group_where_and_fail_closed() {
+    use velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns;
+    assert!(infer_generic_dag_output_columns(
+        "SELECT quantile_cont(t.x, 0.5) FROM (VALUES (1)) t(x)",
+        &[]
+    )
+    .is_ok());
+    for (logical, physical, expected) in [
+        (
+            VelorixLogicalTypeV1::Int8,
+            ArrowPhysicalTypeV1::Int8,
+            SqlDataType::Float64,
+        ),
+        (
+            VelorixLogicalTypeV1::Int16,
+            ArrowPhysicalTypeV1::Int16,
+            SqlDataType::Float64,
+        ),
+        (
+            VelorixLogicalTypeV1::Int32,
+            ArrowPhysicalTypeV1::Int32,
+            SqlDataType::Float64,
+        ),
+        (
+            VelorixLogicalTypeV1::Int64,
+            ArrowPhysicalTypeV1::Int64,
+            SqlDataType::Float64,
+        ),
+        (
+            VelorixLogicalTypeV1::UInt8,
+            ArrowPhysicalTypeV1::UInt8,
+            SqlDataType::Float64,
+        ),
+        (
+            VelorixLogicalTypeV1::UInt16,
+            ArrowPhysicalTypeV1::UInt16,
+            SqlDataType::Float64,
+        ),
+        (
+            VelorixLogicalTypeV1::UInt32,
+            ArrowPhysicalTypeV1::UInt32,
+            SqlDataType::Float64,
+        ),
+        (
+            VelorixLogicalTypeV1::UInt64,
+            ArrowPhysicalTypeV1::UInt64,
+            SqlDataType::Float64,
+        ),
+        (
+            VelorixLogicalTypeV1::Float32,
+            ArrowPhysicalTypeV1::Float32,
+            SqlDataType::Float32,
+        ),
+        (
+            VelorixLogicalTypeV1::Float64,
+            ArrowPhysicalTypeV1::Float64,
+            SqlDataType::Float64,
+        ),
+    ] {
+        let mut catalog = scores_catalog();
+        catalog.relation_schema.columns[1].logical_type = logical;
+        catalog.relation_schema.columns[1].physical_arrow_type = physical;
+        catalog.relation_schema.columns[1].nullable = true;
+        refresh_catalog_fingerprint(&mut catalog);
+        for sql in ["SELECT percentile_cont(score, 0) AS p FROM scores", "SELECT quantile_cont(1 ORDER BY score DESC) AS p FROM scores", "SELECT user_id, percentile_cont(score, 0.5) AS p FROM scores WHERE user_id = 'a' GROUP BY user_id"] {
+            let columns = infer_generic_dag_output_columns(sql, &[catalog.clone()]).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            let output = columns.last().unwrap();
+            assert_eq!(output.data_type, expected, "{sql}");
+            assert!(output.nullable);
+        }
+    }
+    for sql in [
+        "SELECT quantile_cont(x, -0.1) FROM (VALUES (1)) t(x)",
+        "SELECT quantile_cont(x, 1.01) FROM (VALUES (1)) t(x)",
+        "SELECT quantile_cont(x, 1e999) FROM (VALUES (1)) t(x)",
+        "SELECT quantile_cont(x, x) FROM (VALUES (1)) t(x)",
+        "SELECT quantile_cont(x, 0.5 ORDER BY y) FROM (VALUES (1, 2)) t(x, y)",
+        "SELECT quantile_cont(0.5 ORDER BY x, y) FROM (VALUES (1, 2)) t(x, y)",
+        "SELECT quantile_cont(DISTINCT x, 0.5) FROM (VALUES (1)) t(x)",
+        "SELECT quantile_cont(x, 0.5) FILTER (WHERE x > 0) FROM (VALUES (1)) t(x)",
+        "SELECT quantile_cont(x, 0.5) OVER () FROM (VALUES (1)) t(x)",
+        "SELECT quantile_cont(x, 0.5) FROM (VALUES ('a')) t(x)",
+        "SELECT quantile_cont(x, 0.5) FROM (VALUES (true)) t(x)",
+        "SELECT percentile_cont(+(1.01)) WITHIN GROUP (ORDER BY x NULLS FIRST) FROM (VALUES (1)) t(x)",
+        "SELECT percentile_cont(x, 1 / 3) FROM (VALUES (1)) t(x)",
+        "SELECT percentile_cont(x, CAST(0.5 AS DOUBLE)) FROM (VALUES (1)) t(x)",
+    ] {
+        assert!(infer_generic_dag_output_columns(sql, &[]).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn generic_dag_percentile_null_order_and_nested_literal_binding() {
+    use velorix_core::view_plan::generic_dag::{
+        infer_generic_dag_output_columns, plan_generic_dag, GenericDagAggregateV1,
+        GenericDagNodeKindV1,
+    };
+    for (sql, expected_desc) in [
+        ("SELECT percentile_cont(+((0.5))) WITHIN GROUP (ORDER BY x NULLS FIRST) FROM (VALUES (1), (NULL)) t(x)", false),
+        ("SELECT quantile_cont(x, +((0.5)) ORDER BY x DESC NULLS LAST) FROM (VALUES (1), (NULL)) t(x)", true),
+    ] {
+        let mut output = scores_output_schema();
+        output.primary_key.clear();
+        output.columns = infer_generic_dag_output_columns(sql, &[]).unwrap();
+        let plan = plan_generic_dag(sql, &[], &output).unwrap();
+        let aggregate = plan.nodes.iter().find_map(|node| match &node.kind {
+            GenericDagNodeKindV1::Aggregate { aggregates, .. } => aggregates.first(),
+            _ => None,
+        }).unwrap();
+        let GenericDagAggregateV1::PercentileCont { percentile_bits, descending, .. } = aggregate else { panic!("expected percentile") };
+        assert_eq!(*percentile_bits, 0.5_f64.to_bits());
+        assert_eq!(*descending, expected_desc);
+    }
 }

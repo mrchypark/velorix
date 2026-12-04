@@ -96,7 +96,15 @@ impl BuiltinUdfIdentityV1 {
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeScalarTypeV1 {
     Boolean,
+    Int8,
+    Int16,
+    Int32,
     Int64,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    Float32,
     Float64,
     Decimal128 { precision: u8, scale: i8 },
     Utf8,
@@ -108,7 +116,15 @@ impl RuntimeScalarTypeV1 {
     pub fn canonical_tag(&self) -> &'static str {
         match self {
             RuntimeScalarTypeV1::Boolean => "boolean",
+            RuntimeScalarTypeV1::Int8 => "int8",
+            RuntimeScalarTypeV1::Int16 => "int16",
+            RuntimeScalarTypeV1::Int32 => "int32",
             RuntimeScalarTypeV1::Int64 => "int64",
+            RuntimeScalarTypeV1::UInt8 => "uint8",
+            RuntimeScalarTypeV1::UInt16 => "uint16",
+            RuntimeScalarTypeV1::UInt32 => "uint32",
+            RuntimeScalarTypeV1::UInt64 => "uint64",
+            RuntimeScalarTypeV1::Float32 => "float32",
             RuntimeScalarTypeV1::Float64 => "float64",
             RuntimeScalarTypeV1::Decimal128 { .. } => "decimal128",
             RuntimeScalarTypeV1::Utf8 => "utf8",
@@ -183,6 +199,7 @@ pub enum BuiltinScalarFunctionV1 {
     SubtractFloat64,
     MultiplyFloat64,
     DivideFloat64,
+    ModuloFloat64,
     /// Temporal difference in days (Int64). Returns (ts1 - ts2) / 86_400_000_000_000
     /// where ts values are nanoseconds. Avoids month-length complexity.
     AgeDays,
@@ -191,6 +208,7 @@ pub enum BuiltinScalarFunctionV1 {
     TryCastFloat64,
     CoalesceFloat64,
     NullIfFloat64,
+    NullIfUtf8,
     TimeBucketNanoseconds,
     CaseFloat64,
     CaseTimestampNanosecond,
@@ -215,6 +233,15 @@ pub enum BuiltinScalarFunctionV1 {
     ScaleIntervalNanoseconds,
     TimestampToMicrosecondPrecision,
     CaseBoolean,
+    Int32ToInt64,
+    AddInt32,
+    SubtractInt32,
+    MultiplyInt32,
+    DivideInt32,
+    ModuloInt32,
+    MultiplyInt64,
+    DivideInt64,
+    ModuloInt64,
     Int64ToUtf8,
     NullIfInt64,
     CoalesceInt64,
@@ -222,6 +249,16 @@ pub enum BuiltinScalarFunctionV1 {
     CoalesceTimestampNanosecond,
     CoalesceBoolean,
     CoalesceDate32,
+    CoalesceScalar,
+    AddInt64,
+    GreatestInt32,
+    LeastInt32,
+    GreatestInt64,
+    LeastInt64,
+    #[serde(rename = "ltrim")]
+    LTrim,
+    #[serde(rename = "rtrim")]
+    RTrim,
 }
 
 impl TypedExprProgramV1 {
@@ -246,88 +283,105 @@ impl TypedExprProgramV1 {
 }
 
 pub fn validate_typed_expr_node(node: &TypedExprNodeV1) -> Result<(), TypedExprError> {
-    match &node.kind {
-        TypedExprKindV1::Column { column_id } => {
-            if column_id.trim().is_empty() {
-                return Err(TypedExprError::Invalid(
-                    "typed expression column id must be non-empty".to_string(),
-                ));
+    let mut pending = Vec::new();
+    let mut current = Some(node);
+    while let Some(node) = current {
+        match &node.kind {
+            TypedExprKindV1::Column { column_id } => {
+                if column_id.trim().is_empty() {
+                    return Err(TypedExprError::Invalid(
+                        "typed expression column id must be non-empty".to_string(),
+                    ));
+                }
             }
-        }
-        TypedExprKindV1::Literal { value } => {
-            validate_literal_type(value, node.result_type)?;
-        }
-        TypedExprKindV1::Call { function, args } => {
-            validate_call_arity(*function, args)?;
-            validate_call_argument_types(*function, args)?;
-            let expected_result = builtin_call_result_type(*function);
-            if node.result_type != expected_result {
-                return Err(TypedExprError::Invalid(format!(
+            TypedExprKindV1::Literal { value } => {
+                validate_literal_type(value, node.result_type)?;
+            }
+            TypedExprKindV1::Call { function, args } => {
+                validate_call_arity(*function, args)?;
+                validate_call_argument_types(*function, args)?;
+                let expected_result = builtin_call_result_type(*function, args);
+                if node.result_type != expected_result {
+                    return Err(TypedExprError::Invalid(format!(
                     "function {function:?} result type mismatch: expected {expected_result:?}, got {:?}",
                     node.result_type
                 )));
-            }
-            let expected_nullable = match function {
-                BuiltinScalarFunctionV1::JsonExtractString
-                | BuiltinScalarFunctionV1::TryCastFloat64
-                | BuiltinScalarFunctionV1::TryCastBoolean
-                | BuiltinScalarFunctionV1::NullIfFloat64
-                | BuiltinScalarFunctionV1::NullIfInt64 => Some(true),
-                BuiltinScalarFunctionV1::CoalesceFloat64
-                | BuiltinScalarFunctionV1::CoalesceUtf8
-                | BuiltinScalarFunctionV1::CoalesceTimestampNanosecond
-                | BuiltinScalarFunctionV1::CoalesceBoolean
-                | BuiltinScalarFunctionV1::CoalesceDate32
-                | BuiltinScalarFunctionV1::CoalesceInt64 => {
-                    Some(args.iter().all(|arg| arg.nullable))
                 }
-                BuiltinScalarFunctionV1::JsonValid
-                | BuiltinScalarFunctionV1::TimeBucketNanoseconds => {
-                    Some(args.iter().any(|arg| arg.nullable))
-                }
-                _ => None,
-            };
-            if expected_nullable.is_some_and(|nullable| nullable != node.nullable) {
-                return Err(TypedExprError::Invalid(format!(
-                    "function {function:?} result nullability mismatch"
-                )));
-            }
-            for arg in args {
-                validate_typed_expr_node(arg)?;
-            }
-        }
-        TypedExprKindV1::UdfCall { identity, args } => {
-            let Some((arity, argument_types, result_type)) = builtin_udf_spec(identity) else {
-                return Err(TypedExprError::Invalid(format!(
-                    "unknown builtin UDF identity `{}`",
-                    identity.canonical_key()
-                )));
-            };
-            if args.len() != arity {
-                return Err(TypedExprError::Invalid(format!(
-                    "builtin UDF `{}` expects {arity} arguments, got {}",
-                    identity.name,
-                    args.len()
-                )));
-            }
-            for (argument, expected) in args.iter().zip(argument_types.iter()) {
-                if argument.result_type != *expected {
+                let expected_nullable = match function {
+                    BuiltinScalarFunctionV1::JsonExtractString
+                    | BuiltinScalarFunctionV1::TryCastFloat64
+                    | BuiltinScalarFunctionV1::TryCastBoolean
+                    | BuiltinScalarFunctionV1::NullIfFloat64
+                    | BuiltinScalarFunctionV1::NullIfInt64
+                    | BuiltinScalarFunctionV1::NullIfUtf8 => Some(true),
+                    BuiltinScalarFunctionV1::GreatestInt32
+                    | BuiltinScalarFunctionV1::LeastInt32
+                    | BuiltinScalarFunctionV1::GreatestInt64
+                    | BuiltinScalarFunctionV1::LeastInt64 => Some(true),
+                    BuiltinScalarFunctionV1::CoalesceFloat64
+                    | BuiltinScalarFunctionV1::CoalesceUtf8
+                    | BuiltinScalarFunctionV1::CoalesceTimestampNanosecond
+                    | BuiltinScalarFunctionV1::CoalesceBoolean
+                    | BuiltinScalarFunctionV1::CoalesceDate32
+                    | BuiltinScalarFunctionV1::CoalesceScalar
+                    | BuiltinScalarFunctionV1::CoalesceInt64 => {
+                        Some(args.iter().all(|arg| arg.nullable))
+                    }
+                    BuiltinScalarFunctionV1::JsonValid
+                    | BuiltinScalarFunctionV1::TimeBucketNanoseconds => {
+                        Some(args.iter().any(|arg| arg.nullable))
+                    }
+                    _ => None,
+                };
+                if expected_nullable.is_some_and(|nullable| nullable != node.nullable) {
                     return Err(TypedExprError::Invalid(format!(
-                        "builtin UDF `{}` argument type mismatch: expected {:?}, got {:?}",
-                        identity.name, expected, argument.result_type
+                        "function {function:?} result nullability mismatch"
                     )));
                 }
+                pending.push(args.iter());
             }
-            if node.result_type != result_type {
-                return Err(TypedExprError::Invalid(format!(
-                    "builtin UDF `{}` result type mismatch",
-                    identity.name
-                )));
-            }
-            for arg in args {
-                validate_typed_expr_node(arg)?;
+            TypedExprKindV1::UdfCall { identity, args } => {
+                let Some((arity, argument_types, result_type)) = builtin_udf_spec(identity) else {
+                    return Err(TypedExprError::Invalid(format!(
+                        "unknown builtin UDF identity `{}`",
+                        identity.canonical_key()
+                    )));
+                };
+                if args.len() != arity {
+                    return Err(TypedExprError::Invalid(format!(
+                        "builtin UDF `{}` expects {arity} arguments, got {}",
+                        identity.name,
+                        args.len()
+                    )));
+                }
+                for (argument, expected) in args.iter().zip(argument_types.iter()) {
+                    if argument.result_type != *expected {
+                        return Err(TypedExprError::Invalid(format!(
+                            "builtin UDF `{}` argument type mismatch: expected {:?}, got {:?}",
+                            identity.name, expected, argument.result_type
+                        )));
+                    }
+                }
+                if node.result_type != result_type {
+                    return Err(TypedExprError::Invalid(format!(
+                        "builtin UDF `{}` result type mismatch",
+                        identity.name
+                    )));
+                }
+                pending.push(args.iter());
             }
         }
+        current = loop {
+            match pending.last_mut() {
+                Some(args) => match args.next() {
+                    Some(next) => break Some(next),
+                    None => {
+                        pending.pop();
+                    }
+                },
+                None => break None,
+            }
+        };
     }
     Ok(())
 }
@@ -430,9 +484,13 @@ fn validate_literal_type(
     Ok(())
 }
 
-fn builtin_call_result_type(function: BuiltinScalarFunctionV1) -> RuntimeScalarTypeV1 {
+fn builtin_call_result_type(
+    function: BuiltinScalarFunctionV1,
+    args: &[TypedExprNodeV1],
+) -> RuntimeScalarTypeV1 {
     use RuntimeScalarTypeV1::*;
     match function {
+        BuiltinScalarFunctionV1::CoalesceScalar => args[0].result_type,
         BuiltinScalarFunctionV1::CoalesceUtf8 => Utf8,
         BuiltinScalarFunctionV1::CoalesceTimestampNanosecond => TimestampNanosecond,
         BuiltinScalarFunctionV1::CoalesceBoolean => Boolean,
@@ -444,8 +502,19 @@ fn builtin_call_result_type(function: BuiltinScalarFunctionV1) -> RuntimeScalarT
         | BuiltinScalarFunctionV1::Substring
         | BuiltinScalarFunctionV1::Upper
         | BuiltinScalarFunctionV1::Lower
-        | BuiltinScalarFunctionV1::Trim => Utf8,
-        BuiltinScalarFunctionV1::Length => Int64,
+        | BuiltinScalarFunctionV1::Trim
+        | BuiltinScalarFunctionV1::LTrim
+        | BuiltinScalarFunctionV1::RTrim
+        | BuiltinScalarFunctionV1::NullIfUtf8 => Utf8,
+        BuiltinScalarFunctionV1::Length
+        | BuiltinScalarFunctionV1::AddInt32
+        | BuiltinScalarFunctionV1::SubtractInt32
+        | BuiltinScalarFunctionV1::MultiplyInt32
+        | BuiltinScalarFunctionV1::DivideInt32
+        | BuiltinScalarFunctionV1::ModuloInt32
+        | BuiltinScalarFunctionV1::GreatestInt32
+        | BuiltinScalarFunctionV1::LeastInt32 => Int32,
+        BuiltinScalarFunctionV1::Int32ToInt64 => Int64,
         BuiltinScalarFunctionV1::ExtractYear
         | BuiltinScalarFunctionV1::ExtractMonth
         | BuiltinScalarFunctionV1::ExtractDay
@@ -479,12 +548,19 @@ fn builtin_call_result_type(function: BuiltinScalarFunctionV1) -> RuntimeScalarT
         | BuiltinScalarFunctionV1::AddFloat64
         | BuiltinScalarFunctionV1::SubtractFloat64
         | BuiltinScalarFunctionV1::MultiplyFloat64
-        | BuiltinScalarFunctionV1::DivideFloat64 => Float64,
+        | BuiltinScalarFunctionV1::DivideFloat64
+        | BuiltinScalarFunctionV1::ModuloFloat64 => Float64,
         BuiltinScalarFunctionV1::AgeDays
         | BuiltinScalarFunctionV1::NullIfInt64
         | BuiltinScalarFunctionV1::CoalesceInt64
         | BuiltinScalarFunctionV1::SubtractInt64
-        | BuiltinScalarFunctionV1::ScaleIntervalNanoseconds => Int64,
+        | BuiltinScalarFunctionV1::MultiplyInt64
+        | BuiltinScalarFunctionV1::DivideInt64
+        | BuiltinScalarFunctionV1::ModuloInt64
+        | BuiltinScalarFunctionV1::AddInt64
+        | BuiltinScalarFunctionV1::ScaleIntervalNanoseconds
+        | BuiltinScalarFunctionV1::GreatestInt64
+        | BuiltinScalarFunctionV1::LeastInt64 => Int64,
         BuiltinScalarFunctionV1::JsonValid
         | BuiltinScalarFunctionV1::TryCastBoolean
         | BuiltinScalarFunctionV1::CaseBoolean
@@ -501,134 +577,178 @@ fn builtin_call_result_type(function: BuiltinScalarFunctionV1) -> RuntimeScalarT
     }
 }
 
+pub(super) fn allowed_call_argument_types(
+    function: BuiltinScalarFunctionV1,
+    idx: usize,
+    args: &[TypedExprNodeV1],
+) -> &'static [RuntimeScalarTypeV1] {
+    use RuntimeScalarTypeV1::*;
+    match function {
+        BuiltinScalarFunctionV1::Int32ToInt64
+        | BuiltinScalarFunctionV1::AddInt32
+        | BuiltinScalarFunctionV1::SubtractInt32
+        | BuiltinScalarFunctionV1::MultiplyInt32
+        | BuiltinScalarFunctionV1::DivideInt32
+        | BuiltinScalarFunctionV1::ModuloInt32 => &[Int32],
+        BuiltinScalarFunctionV1::GreatestInt32 | BuiltinScalarFunctionV1::LeastInt32 => &[Int32],
+        BuiltinScalarFunctionV1::GreatestInt64 | BuiltinScalarFunctionV1::LeastInt64 => &[Int64],
+        BuiltinScalarFunctionV1::Int64ToUtf8 => &[Int32, Int64],
+        BuiltinScalarFunctionV1::CaseBoolean => &[Boolean],
+        BuiltinScalarFunctionV1::TryCastBoolean => &[Utf8, Boolean, Int64, Float64],
+        BuiltinScalarFunctionV1::TimestampFromEpochSeconds => &[Int64, Float64],
+        BuiltinScalarFunctionV1::TimestampToMicrosecondPrecision => &[TimestampNanosecond],
+        BuiltinScalarFunctionV1::ScaleIntervalNanoseconds => {
+            if idx == 0 {
+                &[Int64]
+            } else {
+                &[Int64, Float64]
+            }
+        }
+        BuiltinScalarFunctionV1::CaseFloat64 => {
+            if idx < args.len() - 1 && idx.is_multiple_of(2) {
+                &[Boolean]
+            } else {
+                &[Float64, Int64]
+            }
+        }
+        BuiltinScalarFunctionV1::CaseTimestampNanosecond => {
+            if idx < args.len() - 1 && idx.is_multiple_of(2) {
+                &[Boolean]
+            } else {
+                &[TimestampNanosecond]
+            }
+        }
+        BuiltinScalarFunctionV1::LessScalar
+        | BuiltinScalarFunctionV1::LessEqualScalar
+        | BuiltinScalarFunctionV1::GreaterScalar
+        | BuiltinScalarFunctionV1::GreaterEqualScalar
+        | BuiltinScalarFunctionV1::EqualScalar
+        | BuiltinScalarFunctionV1::NotEqualScalar => &[
+            Boolean,
+            Utf8,
+            Int8,
+            Int16,
+            Int32,
+            Int64,
+            UInt8,
+            UInt16,
+            UInt32,
+            UInt64,
+            Float32,
+            Float64,
+            TimestampNanosecond,
+        ],
+        BuiltinScalarFunctionV1::AndBoolean
+        | BuiltinScalarFunctionV1::OrBoolean
+        | BuiltinScalarFunctionV1::NotBoolean => &[Boolean],
+        BuiltinScalarFunctionV1::IsNullScalar => &[
+            Boolean,
+            Int8,
+            Int16,
+            Int32,
+            Int64,
+            UInt8,
+            UInt16,
+            UInt32,
+            UInt64,
+            Float32,
+            Float64,
+            Utf8,
+            TimestampNanosecond,
+            Date32,
+        ],
+        BuiltinScalarFunctionV1::CoalesceScalar => {
+            &[Int8, Int16, Int32, UInt8, UInt16, UInt32, UInt64, Float32]
+        }
+        BuiltinScalarFunctionV1::SubtractInt64 => &[Int64, TimestampNanosecond],
+        BuiltinScalarFunctionV1::AddInt64
+        | BuiltinScalarFunctionV1::MultiplyInt64
+        | BuiltinScalarFunctionV1::DivideInt64
+        | BuiltinScalarFunctionV1::ModuloInt64 => &[Int64],
+        BuiltinScalarFunctionV1::EpochSeconds
+        | BuiltinScalarFunctionV1::GreatestTimestampNanosecond
+        | BuiltinScalarFunctionV1::LeastTimestampNanosecond => &[TimestampNanosecond],
+        BuiltinScalarFunctionV1::FormatTime => {
+            if idx == 0 {
+                &[TimestampNanosecond]
+            } else {
+                &[Utf8]
+            }
+        }
+        BuiltinScalarFunctionV1::TimeBucketNanoseconds => match idx {
+            0 => &[Int64],
+            1 => &[TimestampNanosecond],
+            _ => &[Utf8],
+        },
+        BuiltinScalarFunctionV1::JsonValid | BuiltinScalarFunctionV1::JsonExtractString => &[Utf8],
+        BuiltinScalarFunctionV1::NullIfInt64 | BuiltinScalarFunctionV1::CoalesceInt64 => &[Int64],
+        BuiltinScalarFunctionV1::CoalesceUtf8 | BuiltinScalarFunctionV1::NullIfUtf8 => &[Utf8],
+        BuiltinScalarFunctionV1::CoalesceTimestampNanosecond => &[TimestampNanosecond],
+        BuiltinScalarFunctionV1::CoalesceBoolean => &[Boolean],
+        BuiltinScalarFunctionV1::CoalesceDate32 => &[Date32],
+        BuiltinScalarFunctionV1::TryCastFloat64 => &[Utf8, Int64, Float64],
+        BuiltinScalarFunctionV1::CoalesceFloat64 | BuiltinScalarFunctionV1::NullIfFloat64 => {
+            &[Float64, Int64]
+        }
+        BuiltinScalarFunctionV1::RoundFloat64 if idx == 1 => &[Int64],
+        BuiltinScalarFunctionV1::Concat
+        | BuiltinScalarFunctionV1::Trim
+        | BuiltinScalarFunctionV1::LTrim
+        | BuiltinScalarFunctionV1::RTrim => &[Utf8],
+        BuiltinScalarFunctionV1::Substring => match idx {
+            0 => &[Utf8],
+            _ => &[Int64],
+        },
+        BuiltinScalarFunctionV1::Upper
+        | BuiltinScalarFunctionV1::Lower
+        | BuiltinScalarFunctionV1::Length => &[Utf8],
+        BuiltinScalarFunctionV1::ExtractYear
+        | BuiltinScalarFunctionV1::ExtractMonth
+        | BuiltinScalarFunctionV1::ExtractDay
+        | BuiltinScalarFunctionV1::ExtractHour
+        | BuiltinScalarFunctionV1::ExtractMinute
+        | BuiltinScalarFunctionV1::ExtractSecond
+        | BuiltinScalarFunctionV1::DateTruncDay
+        | BuiltinScalarFunctionV1::DateTruncHour
+        | BuiltinScalarFunctionV1::DateTruncMinute
+        | BuiltinScalarFunctionV1::DateTruncSecond => {
+            if args.len() == 1 || idx == 1 {
+                &[TimestampNanosecond]
+            } else {
+                &[Utf8]
+            }
+        }
+        BuiltinScalarFunctionV1::TimestampAddNanoseconds
+        | BuiltinScalarFunctionV1::TimestampSubtractNanoseconds => match idx {
+            0 => &[TimestampNanosecond],
+            _ => &[Int64],
+        },
+        BuiltinScalarFunctionV1::DateAddDays => match idx {
+            0 => &[Date32],
+            _ => &[Int64],
+        },
+        BuiltinScalarFunctionV1::AbsFloat64
+        | BuiltinScalarFunctionV1::CeilFloat64
+        | BuiltinScalarFunctionV1::FloorFloat64
+        | BuiltinScalarFunctionV1::RoundFloat64
+        | BuiltinScalarFunctionV1::GreatestFloat64
+        | BuiltinScalarFunctionV1::LeastFloat64 => &[Float64, Int64],
+        BuiltinScalarFunctionV1::AddFloat64
+        | BuiltinScalarFunctionV1::SubtractFloat64
+        | BuiltinScalarFunctionV1::MultiplyFloat64
+        | BuiltinScalarFunctionV1::DivideFloat64
+        | BuiltinScalarFunctionV1::ModuloFloat64 => &[Float64, Int64],
+        BuiltinScalarFunctionV1::AgeDays => &[Int64, TimestampNanosecond],
+    }
+}
+
 fn validate_call_argument_types(
     function: BuiltinScalarFunctionV1,
     args: &[TypedExprNodeV1],
 ) -> Result<(), TypedExprError> {
     use RuntimeScalarTypeV1::*;
-
-    let allowed_at = |idx: usize| -> &[RuntimeScalarTypeV1] {
-        match function {
-            BuiltinScalarFunctionV1::Int64ToUtf8 => &[Int64],
-            BuiltinScalarFunctionV1::CaseBoolean => &[Boolean],
-            BuiltinScalarFunctionV1::TryCastBoolean => &[Utf8, Boolean, Int64, Float64],
-            BuiltinScalarFunctionV1::TimestampFromEpochSeconds => &[Int64, Float64],
-            BuiltinScalarFunctionV1::TimestampToMicrosecondPrecision => &[TimestampNanosecond],
-            BuiltinScalarFunctionV1::ScaleIntervalNanoseconds => {
-                if idx == 0 {
-                    &[Int64]
-                } else {
-                    &[Int64, Float64]
-                }
-            }
-            BuiltinScalarFunctionV1::CaseFloat64 => {
-                if idx < args.len() - 1 && idx.is_multiple_of(2) {
-                    &[Boolean]
-                } else {
-                    &[Float64, Int64]
-                }
-            }
-            BuiltinScalarFunctionV1::CaseTimestampNanosecond => {
-                if idx < args.len() - 1 && idx.is_multiple_of(2) {
-                    &[Boolean]
-                } else {
-                    &[TimestampNanosecond]
-                }
-            }
-            BuiltinScalarFunctionV1::LessScalar
-            | BuiltinScalarFunctionV1::LessEqualScalar
-            | BuiltinScalarFunctionV1::GreaterScalar
-            | BuiltinScalarFunctionV1::GreaterEqualScalar
-            | BuiltinScalarFunctionV1::EqualScalar
-            | BuiltinScalarFunctionV1::NotEqualScalar => {
-                &[Boolean, Utf8, Int64, Float64, TimestampNanosecond]
-            }
-            BuiltinScalarFunctionV1::AndBoolean
-            | BuiltinScalarFunctionV1::OrBoolean
-            | BuiltinScalarFunctionV1::NotBoolean => &[Boolean],
-            BuiltinScalarFunctionV1::IsNullScalar => {
-                &[Boolean, Int64, Float64, Utf8, TimestampNanosecond, Date32]
-            }
-            BuiltinScalarFunctionV1::SubtractInt64 => &[Int64, TimestampNanosecond],
-            BuiltinScalarFunctionV1::EpochSeconds
-            | BuiltinScalarFunctionV1::GreatestTimestampNanosecond
-            | BuiltinScalarFunctionV1::LeastTimestampNanosecond => &[TimestampNanosecond],
-            BuiltinScalarFunctionV1::FormatTime => {
-                if idx == 0 {
-                    &[TimestampNanosecond]
-                } else {
-                    &[Utf8]
-                }
-            }
-            BuiltinScalarFunctionV1::TimeBucketNanoseconds => match idx {
-                0 => &[Int64],
-                1 => &[TimestampNanosecond],
-                _ => &[Utf8],
-            },
-            BuiltinScalarFunctionV1::JsonValid | BuiltinScalarFunctionV1::JsonExtractString => {
-                &[Utf8]
-            }
-            BuiltinScalarFunctionV1::NullIfInt64 | BuiltinScalarFunctionV1::CoalesceInt64 => {
-                &[Int64]
-            }
-            BuiltinScalarFunctionV1::CoalesceUtf8 => &[Utf8],
-            BuiltinScalarFunctionV1::CoalesceTimestampNanosecond => &[TimestampNanosecond],
-            BuiltinScalarFunctionV1::CoalesceBoolean => &[Boolean],
-            BuiltinScalarFunctionV1::CoalesceDate32 => &[Date32],
-            BuiltinScalarFunctionV1::TryCastFloat64 => &[Utf8, Int64, Float64],
-            BuiltinScalarFunctionV1::CoalesceFloat64 | BuiltinScalarFunctionV1::NullIfFloat64 => {
-                &[Float64, Int64]
-            }
-            BuiltinScalarFunctionV1::RoundFloat64 if idx == 1 => &[Int64],
-            BuiltinScalarFunctionV1::Concat | BuiltinScalarFunctionV1::Trim => &[Utf8],
-            BuiltinScalarFunctionV1::Substring => match idx {
-                0 => &[Utf8],
-                _ => &[Int64],
-            },
-            BuiltinScalarFunctionV1::Upper
-            | BuiltinScalarFunctionV1::Lower
-            | BuiltinScalarFunctionV1::Length => &[Utf8],
-            BuiltinScalarFunctionV1::ExtractYear
-            | BuiltinScalarFunctionV1::ExtractMonth
-            | BuiltinScalarFunctionV1::ExtractDay
-            | BuiltinScalarFunctionV1::ExtractHour
-            | BuiltinScalarFunctionV1::ExtractMinute
-            | BuiltinScalarFunctionV1::ExtractSecond
-            | BuiltinScalarFunctionV1::DateTruncDay
-            | BuiltinScalarFunctionV1::DateTruncHour
-            | BuiltinScalarFunctionV1::DateTruncMinute
-            | BuiltinScalarFunctionV1::DateTruncSecond => {
-                if args.len() == 1 || idx == 1 {
-                    &[TimestampNanosecond]
-                } else {
-                    &[Utf8]
-                }
-            }
-            BuiltinScalarFunctionV1::TimestampAddNanoseconds
-            | BuiltinScalarFunctionV1::TimestampSubtractNanoseconds => match idx {
-                0 => &[TimestampNanosecond],
-                _ => &[Int64],
-            },
-            BuiltinScalarFunctionV1::DateAddDays => match idx {
-                0 => &[Date32],
-                _ => &[Int64],
-            },
-            BuiltinScalarFunctionV1::AbsFloat64
-            | BuiltinScalarFunctionV1::CeilFloat64
-            | BuiltinScalarFunctionV1::FloorFloat64
-            | BuiltinScalarFunctionV1::RoundFloat64
-            | BuiltinScalarFunctionV1::GreatestFloat64
-            | BuiltinScalarFunctionV1::LeastFloat64 => &[Float64, Int64],
-            BuiltinScalarFunctionV1::AddFloat64
-            | BuiltinScalarFunctionV1::SubtractFloat64
-            | BuiltinScalarFunctionV1::MultiplyFloat64
-            | BuiltinScalarFunctionV1::DivideFloat64 => &[Float64, Int64],
-            BuiltinScalarFunctionV1::AgeDays => &[Int64, TimestampNanosecond],
-        }
-    };
-
     for (idx, arg) in args.iter().enumerate() {
-        let allowed = allowed_at(idx);
+        let allowed = allowed_call_argument_types(function, idx, args);
         if !allowed.contains(&arg.result_type) {
             return Err(TypedExprError::Invalid(format!(
                 "function {function:?} argument {idx} type mismatch: expected one of {allowed:?}, got {:?}",
@@ -646,6 +766,15 @@ fn validate_call_argument_types(
         }
     }
     validate_temporal_unit_literal(function, args)?;
+    if function == BuiltinScalarFunctionV1::CoalesceScalar
+        && args
+            .iter()
+            .any(|arg| arg.result_type != args[0].result_type)
+    {
+        return Err(TypedExprError::Invalid(
+            "COALESCE requires matching scalar types".into(),
+        ));
+    }
     if function == BuiltinScalarFunctionV1::SubtractInt64
         && args[0].result_type != args[1].result_type
     {
@@ -799,9 +928,23 @@ fn validate_call_arity(
         | BuiltinScalarFunctionV1::AndBoolean
         | BuiltinScalarFunctionV1::OrBoolean
         | BuiltinScalarFunctionV1::SubtractInt64
+        | BuiltinScalarFunctionV1::MultiplyInt64
+        | BuiltinScalarFunctionV1::DivideInt64
+        | BuiltinScalarFunctionV1::ModuloInt64
+        | BuiltinScalarFunctionV1::AddInt32
+        | BuiltinScalarFunctionV1::SubtractInt32
+        | BuiltinScalarFunctionV1::MultiplyInt32
+        | BuiltinScalarFunctionV1::DivideInt32
+        | BuiltinScalarFunctionV1::ModuloInt32
+        | BuiltinScalarFunctionV1::AddInt64
         | BuiltinScalarFunctionV1::FormatTime => 2..=2,
-        BuiltinScalarFunctionV1::NullIfInt64 => 2..=2,
+        BuiltinScalarFunctionV1::GreatestInt32
+        | BuiltinScalarFunctionV1::LeastInt32
+        | BuiltinScalarFunctionV1::GreatestInt64
+        | BuiltinScalarFunctionV1::LeastInt64 => 2..=8,
+        BuiltinScalarFunctionV1::NullIfInt64 | BuiltinScalarFunctionV1::NullIfUtf8 => 2..=2,
         BuiltinScalarFunctionV1::IsNullScalar
+        | BuiltinScalarFunctionV1::Int32ToInt64
         | BuiltinScalarFunctionV1::Int64ToUtf8
         | BuiltinScalarFunctionV1::TryCastBoolean
         | BuiltinScalarFunctionV1::TimestampFromEpochSeconds
@@ -816,6 +959,7 @@ fn validate_call_arity(
             2..=2
         }
         BuiltinScalarFunctionV1::CoalesceFloat64
+        | BuiltinScalarFunctionV1::CoalesceScalar
         | BuiltinScalarFunctionV1::CoalesceInt64
         | BuiltinScalarFunctionV1::CoalesceUtf8
         | BuiltinScalarFunctionV1::CoalesceTimestampNanosecond
@@ -824,7 +968,9 @@ fn validate_call_arity(
         BuiltinScalarFunctionV1::RoundFloat64 => 1..=2,
         BuiltinScalarFunctionV1::Concat => 1..=8,
         BuiltinScalarFunctionV1::Substring => 2..=3,
-        BuiltinScalarFunctionV1::Trim => 1..=2,
+        BuiltinScalarFunctionV1::Trim
+        | BuiltinScalarFunctionV1::LTrim
+        | BuiltinScalarFunctionV1::RTrim => 1..=2,
         BuiltinScalarFunctionV1::Upper | BuiltinScalarFunctionV1::Lower => 1..=1,
         BuiltinScalarFunctionV1::Length => 1..=1,
         BuiltinScalarFunctionV1::ExtractYear
@@ -848,7 +994,8 @@ fn validate_call_arity(
         BuiltinScalarFunctionV1::AddFloat64
         | BuiltinScalarFunctionV1::SubtractFloat64
         | BuiltinScalarFunctionV1::MultiplyFloat64
-        | BuiltinScalarFunctionV1::DivideFloat64 => 2..=2,
+        | BuiltinScalarFunctionV1::DivideFloat64
+        | BuiltinScalarFunctionV1::ModuloFloat64 => 2..=2,
         BuiltinScalarFunctionV1::AgeDays => 2..=2,
     };
     if !expected.contains(&args.len()) {

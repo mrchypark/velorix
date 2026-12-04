@@ -314,6 +314,41 @@ pub struct CausalCutV1 {
     pub direct_source_catalog_epoch: u64,
     pub direct_source_frontiers: Vec<RuntimeCheckpointRelationCoverageV1>,
     pub direct_view_cursors: Vec<CausalViewCursorV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_input: Option<NoInputCutV1>,
+}
+
+/// The fenced publisher attests that the identified native constant checkpoint
+/// was restored and found initialized. Metadata checks the bound identities.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoInputCutV1 {
+    pub tenant_id: String,
+    pub program_id: String,
+    pub view_id: String,
+    pub view_generation: u64,
+    pub plan_hash: String,
+    pub output_schema_hash: String,
+    pub checkpoint_content_hash: String,
+    pub logical_epoch: LogicalEpoch,
+}
+
+impl NoInputCutV1 {
+    pub fn validate(&self) -> Result<(), StandingProgramRuntimeError> {
+        require_non_empty("no_input.tenant_id", &self.tenant_id)?;
+        require_non_empty("no_input.program_id", &self.program_id)?;
+        require_non_empty("no_input.view_id", &self.view_id)?;
+        require_non_empty("no_input.plan_hash", &self.plan_hash)?;
+        require_sha256("no_input.output_schema_hash", &self.output_schema_hash)?;
+        require_sha256(
+            "no_input.checkpoint_content_hash",
+            &self.checkpoint_content_hash,
+        )?;
+        if self.view_generation == 0 || self.logical_epoch == 0 {
+            return Err(invalid_causal_cut());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Ord, PartialOrd, Serialize)]
@@ -355,14 +390,26 @@ impl CausalCutV1 {
             direct_source_catalog_epoch: coverage.input_catalog_epoch,
             direct_source_frontiers: coverage.relations,
             direct_view_cursors,
+            no_input: None,
         }
         .canonicalized()
     }
 
     pub fn canonicalized(mut self) -> Result<Self, StandingProgramRuntimeError> {
-        if self.schema_version != CAUSAL_CUT_SCHEMA_VERSION_V1
-            || (self.direct_source_frontiers.is_empty() && self.direct_view_cursors.is_empty())
-        {
+        if self.schema_version != CAUSAL_CUT_SCHEMA_VERSION_V1 {
+            return Err(invalid_causal_cut());
+        }
+        if let Some(proof) = &self.no_input {
+            proof.validate()?;
+            if !self.direct_source_frontiers.is_empty()
+                || !self.direct_view_cursors.is_empty()
+                || self.direct_source_catalog_epoch != 0
+            {
+                return Err(invalid_causal_cut());
+            }
+            return Ok(self);
+        }
+        if self.direct_source_frontiers.is_empty() && self.direct_view_cursors.is_empty() {
             return Err(invalid_causal_cut());
         }
         let source_coverage = RuntimeCheckpointInputCoverageV1 {
@@ -537,6 +584,20 @@ impl RuntimeCheckpoint {
         if let Some(causal_cut) = &self.causal_cut {
             let canonical_cut = causal_cut.clone().canonicalized()?;
             causal_cut.stable_digest()?;
+            if let Some(proof) = &canonical_cut.no_input {
+                if proof.tenant_id != self.identity.tenant_id
+                    || proof.program_id != self.identity.program_id
+                    || self.identity.view_ids.as_slice() != [proof.view_id.clone()]
+                    || proof.output_schema_hash != self.identity.output_schema_hash
+                    || proof.checkpoint_content_hash != self.state_root.content_hash
+                    || proof.logical_epoch != self.logical_epoch
+                    || !self.input_frontiers.is_empty()
+                    || !self.input_event_time_frontiers.is_empty()
+                    || self.input_coverage.is_some()
+                {
+                    return Err(invalid_causal_cut());
+                }
+            }
             if let Some(coverage) = &self.input_coverage {
                 let expected = CausalCutV1::from_input_coverage(
                     coverage,
@@ -843,4 +904,67 @@ fn sha256_hex(bytes: &[u8]) -> String {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     )
+}
+
+#[cfg(test)]
+mod no_input_cut_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_proof_rejects_empty_implicit_mixed_and_invalid_identity() {
+        let proof = NoInputCutV1 {
+            tenant_id: "tenant".into(),
+            program_id: "program".into(),
+            view_id: "view".into(),
+            view_generation: 1,
+            plan_hash: "plan".into(),
+            output_schema_hash: format!("sha256:{}", "1".repeat(64)),
+            checkpoint_content_hash: format!("sha256:{}", "2".repeat(64)),
+            logical_epoch: 1,
+        };
+        let cut = CausalCutV1 {
+            schema_version: CAUSAL_CUT_SCHEMA_VERSION_V1,
+            direct_source_catalog_epoch: 0,
+            direct_source_frontiers: vec![],
+            direct_view_cursors: vec![],
+            no_input: Some(proof.clone()),
+        };
+        assert!(cut.clone().canonicalized().is_ok());
+        assert!(cut.stable_digest().is_ok());
+        let mut invalid = cut.clone();
+        invalid.no_input = None;
+        assert!(invalid.canonicalized().is_err());
+        let mut invalid = cut.clone();
+        invalid.direct_source_catalog_epoch = 1;
+        assert!(invalid.canonicalized().is_err());
+        let mut invalid = cut.clone();
+        invalid.direct_view_cursors.push(CausalViewCursorV1 {
+            input_edge: "edge".into(),
+            producer_tenant_id: "tenant".into(),
+            producer_program_id: "producer".into(),
+            producer_view_id: "view".into(),
+            producer_generation: 1,
+            output_stream: "output".into(),
+            output_epoch: 1,
+            commit_digest: format!("sha256:{}", "3".repeat(64)),
+        });
+        assert!(invalid.canonicalized().is_err());
+        let mut invalid = cut.clone();
+        invalid.no_input.as_mut().unwrap().logical_epoch = 0;
+        assert!(invalid.canonicalized().is_err());
+        let mut invalid = cut.clone();
+        invalid.no_input.as_mut().unwrap().view_generation = 0;
+        assert!(invalid.canonicalized().is_err());
+        let mut invalid = cut;
+        invalid.no_input.as_mut().unwrap().checkpoint_content_hash = "bad".into();
+        assert!(invalid.canonicalized().is_err());
+        let coverage = RuntimeCheckpointInputCoverageV1 {
+            schema_version: RUNTIME_CHECKPOINT_INPUT_COVERAGE_SCHEMA_VERSION_V1,
+            view_generation: 1,
+            plan_hash: "plan".into(),
+            input_catalog_epoch: 0,
+            relations: vec![],
+        };
+        assert!(CausalCutV1::from_input_coverage(&coverage, vec![]).is_err());
+    }
 }

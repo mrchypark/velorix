@@ -122,7 +122,7 @@ pub(crate) fn approx_quantile_estimate(
     let mut seen = BTreeSet::new();
     for entry in values {
         let input = entry.get("value").ok_or_else(invalid_runtime_state)?;
-        if !input.is_number() || !seen.insert(canonical_json(input)) {
+        if !input.is_number() || !seen.insert(sql_equality_key(input)) {
             return Err(invalid_runtime_state());
         }
         let value = aggregate_sum_as_f64(input)?;
@@ -682,6 +682,7 @@ impl StandingProgramRuntime for SingleKeySumCountRuntime {
                 &next_state,
                 &next_group_input_counts,
                 &self.plan,
+                &self.catalog,
             )?;
             let aggregate_outputs = supported_view_plan_aggregate_outputs(&self.plan);
             let published_state = publish_aggregate_state(&next_state, &self.plan)?;
@@ -954,7 +955,7 @@ impl SingleKeySumCountRuntime {
         limits: RuntimeResourceLimits,
     ) -> Result<Self, StandingProgramRuntimeError> {
         limits.validate()?;
-        checkpoint.validate_identity(&checkpoint.identity)?;
+        validate_nonconstant_checkpoint_identity(&checkpoint)?;
         let payload = Self::restore_payload(&checkpoint, limits)?;
         validate_checkpoint_frontiers(&checkpoint, &payload)?;
         let engine_checkpoint = payload.engine.into_checkpoint();
@@ -1020,6 +1021,12 @@ impl SingleKeySumCountRuntime {
         validate_published_output(&published_output)?;
         validate_published_output(&filtered_aggregate_state)?;
         if single_key_plan_uses_runtime_aggregate_state(&plan, &payload.catalog) {
+            super::validate_single_key_filtered_avg_checkpoint(
+                &filtered_aggregate_state,
+                &plan,
+                &payload.catalog,
+                &supported_view_plan_aggregate_outputs(&plan),
+            )?;
             validate_group_input_count_state(
                 &group_input_counts,
                 &filtered_aggregate_state,
@@ -1158,6 +1165,808 @@ mod tests {
     }
 
     #[test]
+    fn keyless_global_nullable_sum_addition_retracts_and_restores() {
+        let mut catalog = purchases_catalog();
+        catalog.relation_schema.primary_key_column_ids.clear();
+        catalog.relation_schema.columns[1].nullable = true;
+        catalog.incremental_adapter.adapter_id =
+            velorix_core::relation::CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into();
+        catalog.schema_fingerprint =
+            SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+        catalog.incremental_relation.schema_fingerprint = catalog.schema_fingerprint.clone();
+        let sql = "select sum(amount + 1) as total, sum(2 + amount) as other, count(*) as n from purchases";
+        let mut output = aggregate_output_schema("total", "n");
+        output.primary_key.clear();
+        output.columns = ["total", "other", "n"]
+            .into_iter()
+            .map(|name| ColumnSchema {
+                name: name.into(),
+                data_type: SqlDataType::Int64,
+                nullable: name != "n",
+            })
+            .collect();
+        let logical = lower_supported_view_sql_to_logical_plan(sql, &catalog, &output).unwrap();
+        let mut runtime = create_standing_runtime_with_logical_plan_and_catalogs(
+            &test_identity(sql),
+            std::slice::from_ref(&catalog),
+            logical,
+            &[catalog_input_relation_schema(&catalog).unwrap()],
+            &[output],
+        )
+        .unwrap();
+        let view = ScopedViewId {
+            tenant_id: "tenant-a".into(),
+            program_id: "program-purchases".into(),
+            view_id: "purchases_by_user".into(),
+        };
+        let check = |runtime: &dyn StandingProgramRuntime, expected: [Option<i64>; 3]| {
+            let page = runtime
+                .materialized_view_page(view.clone(), SnapshotPageRequest::default())
+                .unwrap();
+            let batch = &page.batches[0];
+            assert_eq!(batch.num_rows(), 1);
+            for (index, expected) in expected.into_iter().enumerate() {
+                let array = batch
+                    .column(index)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                assert_eq!((!array.is_null(0)).then(|| array.value(0)), expected);
+            }
+        };
+        check(runtime.as_ref(), [None, None, Some(0)]);
+        let input = |start, amounts: Vec<Option<i64>>, weights: Vec<i64>| {
+            let mut input =
+                purchases_input(&catalog, start, start + amounts.len() as u64, "same", 0);
+            input.batches = vec![RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("user_id", DataType::Utf8, false),
+                    Field::new("amount", DataType::Int64, true),
+                    Field::new("delta", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec!["same"; amounts.len()])),
+                    Arc::new(Int64Array::from(amounts)),
+                    Arc::new(Int64Array::from(weights)),
+                ],
+            )
+            .unwrap()];
+            input
+        };
+        runtime
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("sum-add-1").unwrap(),
+                vec![input(
+                    0,
+                    vec![Some(1), Some(1), Some(2), None],
+                    vec![1, 1, 1, 1],
+                )],
+            )
+            .unwrap();
+        check(runtime.as_ref(), [Some(7), Some(10), Some(4)]);
+        runtime = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+        check(runtime.as_ref(), [Some(7), Some(10), Some(4)]);
+        runtime
+            .apply_changes(
+                2,
+                EpochIdempotencyKey::new("sum-add-2").unwrap(),
+                vec![input(4, vec![Some(1), Some(1), Some(2)], vec![-1, -1, -1])],
+            )
+            .unwrap();
+        check(runtime.as_ref(), [None, None, Some(1)]);
+        runtime
+            .apply_changes(
+                3,
+                EpochIdempotencyKey::new("sum-add-3").unwrap(),
+                vec![input(7, vec![None], vec![-1])],
+            )
+            .unwrap();
+        runtime = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+        check(runtime.as_ref(), [None, None, Some(0)]);
+        let before = runtime.checkpoint().unwrap();
+        assert!(runtime
+            .apply_changes(
+                4,
+                EpochIdempotencyKey::new("sum-add-overflow").unwrap(),
+                vec![input(8, vec![Some(i64::MAX)], vec![1])],
+            )
+            .is_err());
+        assert_eq!(runtime.checkpoint().unwrap(), before);
+    }
+
+    #[test]
+    fn integer_avg_exact_state_survives_arrow_checkpoint_and_rejects_legacy() {
+        let mut catalog = purchases_catalog();
+        catalog.relation_schema.columns[1].nullable = true;
+        catalog.schema_fingerprint =
+            SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+        catalog.incremental_relation.schema_fingerprint = catalog.schema_fingerprint.clone();
+        let sql =
+            "select user_id, avg(amount) filter (where amount != 42) as mean, count(*) as rows from purchases group by user_id";
+        let mut output = aggregate_output_schema("mean", "rows");
+        output.columns[1].data_type = SqlDataType::Float64;
+        output.columns[1].nullable = true;
+        let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+        let plan = validate_supported_view_sql(sql, &catalog).unwrap();
+        let logical = lower_supported_view_sql_to_logical_plan(sql, &catalog, &output).unwrap();
+        let mut runtime = SingleKeySumCountRuntime::new_with_plan(
+            test_identity(sql),
+            catalog.clone(),
+            input_schema,
+            output,
+            sql.to_string(),
+            plan,
+            logical,
+        )
+        .unwrap();
+        for (epoch, amounts, weights, mean) in [
+            (
+                1,
+                vec![
+                    Some(9_007_199_254_740_992),
+                    Some(1),
+                    Some(-9_007_199_254_740_992),
+                    None,
+                ],
+                vec![1, 1, 1, 1],
+                Some(1.0_f64 / 3.0),
+            ),
+            (2, vec![Some(1), Some(3)], vec![-1, 1], Some(1.0)),
+            (
+                3,
+                vec![
+                    Some(9_007_199_254_740_992),
+                    Some(3),
+                    Some(-9_007_199_254_740_992),
+                ],
+                vec![-1, -1, -1],
+                None,
+            ),
+        ] {
+            let mut input = purchases_input(&catalog, epoch - 1, epoch, "alice", 0);
+            input.batches = vec![RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("user_id", DataType::Utf8, false),
+                    Field::new("amount", DataType::Int64, true),
+                    Field::new("delta", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec!["alice"; amounts.len()])),
+                    Arc::new(Int64Array::from(amounts)),
+                    Arc::new(Int64Array::from(weights)),
+                ],
+            )
+            .unwrap()];
+            runtime
+                .apply_changes(
+                    epoch,
+                    EpochIdempotencyKey::new(format!("integer-avg-{epoch}")).unwrap(),
+                    vec![input],
+                )
+                .unwrap();
+            let rows = runtime.published_output.net_rows().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].value.as_json()["mean"].as_f64(), mean);
+            let checkpoint = runtime.checkpoint().unwrap();
+            let payload = checkpoint
+                .state_payload
+                .as_ref()
+                .unwrap()
+                .payload
+                .as_bytes();
+            let decoded = velorix_core::arrow_state::ArrowState::from_ipc(
+                payload,
+                runtime.limits.max_checkpoint_bytes,
+            )
+            .unwrap();
+            assert_eq!(decoded, checkpoint.state_payload.as_ref().unwrap().payload);
+            runtime = SingleKeySumCountRuntime::restore(checkpoint).unwrap();
+        }
+        let mut data = runtime.checkpoint_data();
+        let mut rows = data.filtered_aggregate_state.net_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        for bad in [
+            serde_json::json!({"sum":0.0,"count":0}),
+            serde_json::json!({"kind":"integer_avg_canonical_i128_v1","sum":"1","count":"0"}),
+        ] {
+            let mut fields = rows[0].value.as_json().as_object().unwrap().clone();
+            fields.insert("mean".into(), bad);
+            rows[0].value = DeltaValue::from_json(Value::Object(fields));
+            data.filtered_aggregate_state = DeltaBatch::from_records(rows.clone());
+            let payload = velorix_core::arrow_state::to_state(&data).unwrap();
+            let mut checkpoint = runtime.checkpoint().unwrap();
+            checkpoint.state_root.content_hash = stable_bytes_hash(payload.as_bytes());
+            checkpoint.state_payload.as_mut().unwrap().payload = payload;
+            assert!(SingleKeySumCountRuntime::restore(checkpoint).is_err());
+        }
+    }
+
+    #[test]
+    fn factory_single_avg_preserves_live_zero_qualifying_groups() {
+        use arrow::array::Float64Array;
+        for (filtered, initial) in [(true, Some(0_i64)), (false, None)] {
+            let mut catalog = purchases_catalog();
+            catalog.relation_schema.columns[1].nullable = true;
+            catalog.schema_fingerprint =
+                SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+            catalog.incremental_relation.schema_fingerprint = catalog.schema_fingerprint.clone();
+            let sql = if filtered {
+                "select user_id, avg(amount) filter (where amount > 0) as mean from purchases group by user_id"
+            } else {
+                "select user_id, avg(amount) as mean from purchases group by user_id"
+            };
+            let mut output = aggregate_output_schema("mean", "unused");
+            output.columns.truncate(2);
+            output.columns[1].data_type = SqlDataType::Float64;
+            output.columns[1].nullable = true;
+            let logical =
+                lower_supported_sql_to_logical_plan(sql, std::slice::from_ref(&catalog), &output)
+                    .unwrap();
+            let VelorixLogicalViewExecutionV1::SingleKeySumCount { plan } = &logical.execution
+            else {
+                panic!("test must use single-key runtime")
+            };
+            if filtered {
+                assert!(
+                    plan.aggregate_filter_exprs.contains_key("mean"),
+                    "Core must preserve AVG FILTER"
+                );
+            }
+            let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+            let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+                &test_identity(sql),
+                std::slice::from_ref(&catalog),
+                sql,
+                &[input_schema],
+                &[output],
+            )
+            .unwrap();
+            let input = |start, end, amount, weight| {
+                let mut input = purchases_input(&catalog, start, end, "alice", 0);
+                input.batches = vec![RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![
+                        Field::new("user_id", DataType::Utf8, false),
+                        Field::new("amount", DataType::Int64, true),
+                        Field::new("delta", DataType::Int64, false),
+                    ])),
+                    vec![
+                        Arc::new(StringArray::from(vec!["alice"])),
+                        Arc::new(Int64Array::from(vec![amount])),
+                        Arc::new(Int64Array::from(vec![weight])),
+                    ],
+                )
+                .unwrap()];
+                input
+            };
+            let mean = |commit: &EpochCommit| {
+                let batch = &commit.output_batches[0].batches[0];
+                assert_eq!(batch.num_rows(), 1);
+                let value = batch
+                    .column_by_name("mean")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                if value.is_null(0) {
+                    None
+                } else {
+                    Some(value.value(0))
+                }
+            };
+            let commit = runtime
+                .apply_changes(
+                    1,
+                    EpochIdempotencyKey::new("single-empty-1").unwrap(),
+                    vec![input(0, 1, initial, 2)],
+                )
+                .unwrap();
+            assert_eq!(mean(&commit), None);
+            let commit = runtime
+                .apply_changes(
+                    2,
+                    EpochIdempotencyKey::new("single-positive").unwrap(),
+                    vec![input(1, 2, Some(3), 1)],
+                )
+                .unwrap();
+            assert_eq!(mean(&commit), Some(3.0));
+            runtime = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+            let commit = runtime
+                .apply_changes(
+                    3,
+                    EpochIdempotencyKey::new("single-positive-retract").unwrap(),
+                    vec![input(2, 3, Some(3), -1)],
+                )
+                .unwrap();
+            assert_eq!(mean(&commit), None);
+            let commit = runtime
+                .apply_changes(
+                    4,
+                    EpochIdempotencyKey::new("single-one-retract").unwrap(),
+                    vec![input(3, 4, initial, -1)],
+                )
+                .unwrap();
+            assert_eq!(mean(&commit), None);
+            let commit = runtime
+                .apply_changes(
+                    5,
+                    EpochIdempotencyKey::new("single-final-retract").unwrap(),
+                    vec![input(4, 5, initial, -1)],
+                )
+                .unwrap();
+            assert_eq!(commit.output_batches[0].batches[0].num_rows(), 0);
+        }
+    }
+
+    #[test]
+    fn factory_unfiltered_int64_avg_rounds_once_after_checkpoint_and_retraction() {
+        let catalog = purchases_catalog();
+        assert!(!catalog.relation_schema.columns[1].nullable);
+        let sql = "select user_id, avg(amount) as mean from purchases group by user_id";
+        let mut output = aggregate_output_schema("mean", "unused");
+        output.columns.truncate(2);
+        output.columns[1].data_type = SqlDataType::Float64;
+        output.columns[1].nullable = true;
+        let logical =
+            lower_supported_sql_to_logical_plan(sql, std::slice::from_ref(&catalog), &output)
+                .unwrap();
+        assert!(matches!(
+            logical.execution,
+            VelorixLogicalViewExecutionV1::SingleKeySumCount { .. }
+        ));
+        let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+        let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+            &test_identity(sql),
+            std::slice::from_ref(&catalog),
+            sql,
+            &[input_schema],
+            &[output],
+        )
+        .unwrap();
+        let input = |start, end, amounts: Vec<i64>, weights: Vec<i64>| {
+            let mut input = purchases_input(&catalog, start, end, "alice", 0);
+            input.batches = vec![RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("user_id", DataType::Utf8, false),
+                    Field::new("amount", DataType::Int64, false),
+                    Field::new("delta", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec!["alice"; amounts.len()])),
+                    Arc::new(Int64Array::from(amounts)),
+                    Arc::new(Int64Array::from(weights)),
+                ],
+            )
+            .unwrap()];
+            input
+        };
+        let mean = |commit: &EpochCommit| {
+            let batch = &commit.output_batches[0].batches[0];
+            batch
+                .column_by_name("mean")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow::array::Float64Array>()
+                .unwrap()
+                .value(0)
+        };
+        let first = runtime
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("exact-unfiltered-1").unwrap(),
+                vec![input(
+                    0,
+                    3,
+                    vec![9_007_199_254_740_992, 1, 0],
+                    vec![1, 1, 1],
+                )],
+            )
+            .unwrap();
+        assert_eq!(mean(&first), 3_002_399_751_580_331.0);
+        runtime = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+        let second = runtime
+            .apply_changes(
+                2,
+                EpochIdempotencyKey::new("exact-unfiltered-2").unwrap(),
+                vec![input(3, 4, vec![1], vec![-1])],
+            )
+            .unwrap();
+        assert_eq!(mean(&second), 4_503_599_627_370_496.0);
+    }
+
+    #[test]
+    fn factory_int64_avg_does_not_overflow_unrequested_sum() {
+        let catalog = purchases_catalog();
+        let sql = "select user_id, avg(amount) as mean from purchases group by user_id";
+        let mut output = aggregate_output_schema("mean", "unused");
+        output.columns.truncate(2);
+        output.columns[1].data_type = SqlDataType::Float64;
+        output.columns[1].nullable = true;
+        let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+        let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+            &test_identity(sql),
+            std::slice::from_ref(&catalog),
+            sql,
+            &[input_schema],
+            &[output],
+        )
+        .unwrap();
+        for epoch in 1..=2 {
+            let commit = runtime
+                .apply_changes(
+                    epoch,
+                    EpochIdempotencyKey::new(format!("max-avg-{epoch}")).unwrap(),
+                    vec![purchases_input(
+                        &catalog,
+                        epoch - 1,
+                        epoch,
+                        "alice",
+                        i64::MAX,
+                    )],
+                )
+                .unwrap();
+            let batch = &commit.output_batches[0].batches[0];
+            let avg = batch
+                .column_by_name("mean")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow::array::Float64Array>()
+                .unwrap();
+            assert_eq!(avg.value(0), i64::MAX as f64);
+        }
+        runtime = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+        let mut retract = purchases_input(&catalog, 2, 3, "alice", i64::MAX);
+        retract.batches = vec![RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("user_id", DataType::Utf8, false),
+                Field::new("amount", DataType::Int64, false),
+                Field::new("delta", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["alice"])),
+                Arc::new(Int64Array::from(vec![i64::MAX])),
+                Arc::new(Int64Array::from(vec![-1])),
+            ],
+        )
+        .unwrap()];
+        let commit = runtime
+            .apply_changes(
+                3,
+                EpochIdempotencyKey::new("max-avg-retract").unwrap(),
+                vec![retract],
+            )
+            .unwrap();
+        let batch = &commit.output_batches[0].batches[0];
+        let avg = batch
+            .column_by_name("mean")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow::array::Float64Array>()
+            .unwrap();
+        assert_eq!(avg.value(0), i64::MAX as f64);
+    }
+
+    #[test]
+    fn factory_integer_avg_all_widths_and_nullability() {
+        use arrow::array::{
+            ArrayRef, Int16Array, Int32Array, Int8Array, UInt16Array, UInt32Array, UInt64Array,
+            UInt8Array,
+        };
+        macro_rules! case {
+            ($logical:ident, $physical:ident, $data:ident, $array:ident, $value:expr, $expected:expr) => {
+                (
+                    VelorixLogicalTypeV1::$logical,
+                    ArrowPhysicalTypeV1::$physical,
+                    DataType::$data,
+                    Arc::new($array::from(vec![$value])) as ArrayRef,
+                    $expected,
+                )
+            };
+        }
+        for nullable in [false, true] {
+            let cases = [
+                case!(Int8, Int8, Int8, Int8Array, 7, 7.0),
+                case!(Int16, Int16, Int16, Int16Array, 7, 7.0),
+                case!(Int32, Int32, Int32, Int32Array, 7, 7.0),
+                case!(Int64, Int64, Int64, Int64Array, 7, 7.0),
+                case!(UInt8, UInt8, UInt8, UInt8Array, 7, 7.0),
+                case!(UInt16, UInt16, UInt16, UInt16Array, 7, 7.0),
+                case!(UInt32, UInt32, UInt32, UInt32Array, 7, 7.0),
+                case!(
+                    UInt64,
+                    UInt64,
+                    UInt64,
+                    UInt64Array,
+                    u64::MAX,
+                    18_446_744_073_709_551_616.0
+                ),
+            ];
+            for (logical_type, physical_type, data_type, values, expected) in cases {
+                let mut catalog = purchases_catalog();
+                let amount = &mut catalog.relation_schema.columns[1];
+                amount.logical_type = logical_type;
+                amount.physical_arrow_type = physical_type;
+                amount.nullable = nullable;
+                catalog.schema_fingerprint =
+                    SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+                catalog.incremental_relation.schema_fingerprint =
+                    catalog.schema_fingerprint.clone();
+                let sql = "select user_id, avg(amount) as mean, count(*) as rows from purchases group by user_id";
+                let mut output = aggregate_output_schema("mean", "rows");
+                output.columns[1].data_type = SqlDataType::Float64;
+                output.columns[1].nullable = true;
+                let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+                let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+                    &test_identity(sql),
+                    std::slice::from_ref(&catalog),
+                    sql,
+                    &[input_schema],
+                    &[output],
+                )
+                .unwrap();
+                let mut input = purchases_input(&catalog, 0, 1, "alice", 0);
+                input.batches = vec![RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![
+                        Field::new("user_id", DataType::Utf8, false),
+                        Field::new("amount", data_type, nullable),
+                        Field::new("delta", DataType::Int64, false),
+                    ])),
+                    vec![
+                        Arc::new(StringArray::from(vec!["alice"])),
+                        values,
+                        Arc::new(Int64Array::from(vec![1])),
+                    ],
+                )
+                .unwrap()];
+                let commit = runtime
+                    .apply_changes(
+                        1,
+                        EpochIdempotencyKey::new("factory-width-avg").unwrap(),
+                        vec![input],
+                    )
+                    .unwrap();
+                let batch = &commit.output_batches[0].batches[0];
+                let average = batch
+                    .column_by_name("mean")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<arrow::array::Float64Array>()
+                    .unwrap();
+                assert_eq!(average.value(0), expected, "nullable={nullable}");
+            }
+        }
+    }
+
+    #[test]
+    fn integer_avg_preserves_uint64_input_above_signed_range() {
+        for nullable in [false, true] {
+            let mut catalog = purchases_catalog();
+            let amount = &mut catalog.relation_schema.columns[1];
+            amount.logical_type = VelorixLogicalTypeV1::UInt64;
+            amount.physical_arrow_type = ArrowPhysicalTypeV1::UInt64;
+            amount.nullable = nullable;
+            catalog.schema_fingerprint =
+                SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+            catalog.incremental_relation.schema_fingerprint = catalog.schema_fingerprint.clone();
+            let sql =
+            "select user_id, avg(amount) as mean, count(*) as rows from purchases group by user_id";
+            let mut output = aggregate_output_schema("mean", "rows");
+            output.columns[1].data_type = SqlDataType::Float64;
+            output.columns[1].nullable = true;
+            let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+            let plan = validate_supported_view_sql(sql, &catalog).unwrap();
+            let logical = lower_supported_view_sql_to_logical_plan(sql, &catalog, &output).unwrap();
+            let mut runtime = SingleKeySumCountRuntime::new_with_plan(
+                test_identity(sql),
+                catalog.clone(),
+                input_schema,
+                output,
+                sql.to_string(),
+                plan,
+                logical,
+            )
+            .unwrap();
+            let mut input = purchases_input(&catalog, 0, 1, "alice", 0);
+            input.batches = vec![RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("user_id", DataType::Utf8, false),
+                    Field::new("amount", DataType::UInt64, nullable),
+                    Field::new("delta", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec!["alice"])),
+                    Arc::new(arrow::array::UInt64Array::from(vec![Some(u64::MAX)])),
+                    Arc::new(Int64Array::from(vec![1])),
+                ],
+            )
+            .unwrap()];
+            runtime
+                .apply_changes(
+                    1,
+                    EpochIdempotencyKey::new("uint64-avg").unwrap(),
+                    vec![input],
+                )
+                .unwrap();
+            let rows = runtime.published_output.net_rows().unwrap();
+            assert_eq!(
+                rows[0].value.as_json()["mean"].as_f64(),
+                Some(18_446_744_073_709_551_616.0)
+            );
+            SingleKeySumCountRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn uint64_predicates_keep_signed_literals_and_null_semantics() {
+        let mut catalog = purchases_catalog();
+        let column = &mut catalog.relation_schema.columns[1];
+        column.logical_type = VelorixLogicalTypeV1::UInt64;
+        column.physical_arrow_type = ArrowPhysicalTypeV1::UInt64;
+        let high = serde_json::json!(u64::MAX);
+        assert!(compare_catalog_scalar(
+            column,
+            &high,
+            PredicateOp::Gt,
+            &serde_json::json!(i64::MAX)
+        )
+        .unwrap());
+        assert!(compare_catalog_scalar(
+            column,
+            &serde_json::json!(0),
+            PredicateOp::Gt,
+            &serde_json::json!(-1)
+        )
+        .unwrap());
+        assert!(!compare_catalog_scalar(
+            column,
+            &high,
+            PredicateOp::Eq,
+            &serde_json::json!(i64::MAX)
+        )
+        .unwrap());
+        assert!(!compare_catalog_scalar(
+            column,
+            &Value::Null,
+            PredicateOp::Gt,
+            &serde_json::json!(0)
+        )
+        .unwrap());
+        assert!(
+            compare_catalog_scalar(column, &Value::Null, PredicateOp::IsNull, &Value::Null)
+                .unwrap()
+        );
+        assert!(compare_catalog_scalar(
+            column,
+            &high,
+            PredicateOp::Gt,
+            &serde_json::json!(u64::MAX)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn factory_uint64_avg_filter_and_where_restore_then_update() {
+        use arrow::array::{Float64Array, UInt64Array};
+        for (sql, first_rows, second_rows) in [
+            ("select user_id, avg(amount) filter (where amount > 0) as mean, count(*) as rows from purchases group by user_id", 2, 2),
+            ("select user_id, avg(amount) as mean, count(*) as rows from purchases where amount > 0 group by user_id", 1, 1),
+        ] {
+            let mut catalog = purchases_catalog();
+            catalog.relation_schema.columns[1].logical_type = VelorixLogicalTypeV1::UInt64;
+            catalog.relation_schema.columns[1].physical_arrow_type = ArrowPhysicalTypeV1::UInt64;
+            catalog.schema_fingerprint = SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+            catalog.incremental_relation.schema_fingerprint = catalog.schema_fingerprint.clone();
+            let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+            let mut output = aggregate_output_schema("mean", "rows");
+            output.columns[1].data_type = SqlDataType::Float64;
+            output.columns[1].nullable = true;
+            let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+                &test_identity(sql), std::slice::from_ref(&catalog), sql,
+                &[input_schema], &[output],
+            ).unwrap();
+            let input = |start, values: Vec<u64>, weights: Vec<i64>| {
+                let end = start + values.len() as u64;
+                let mut input = purchases_input(&catalog, start, end, "alice", 0);
+                input.batches = vec![RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![Field::new("user_id", DataType::Utf8, false), Field::new("amount", DataType::UInt64, false), Field::new("delta", DataType::Int64, false)])),
+                    vec![Arc::new(StringArray::from(vec!["alice"; values.len()])), Arc::new(UInt64Array::from(values)), Arc::new(Int64Array::from(weights))],
+                ).unwrap()];
+                input
+            };
+            let check = |commit: &EpochCommit, expected: f64, rows: i64| {
+                let batch = &commit.output_batches[0].batches[0];
+                let avg = batch.column_by_name("mean").unwrap().as_any().downcast_ref::<Float64Array>().unwrap();
+                let count = batch.column_by_name("rows").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+                assert_eq!(avg.value(0).to_bits(), expected.to_bits());
+                assert_eq!(count.value(0), rows);
+            };
+            let high = 9_223_372_036_854_775_808_u64;
+            let initial = runtime.apply_changes(1, EpochIdempotencyKey::new("u64-predicate-initial").unwrap(), vec![input(0, vec![high, 0], vec![1, 1])]).unwrap();
+            check(&initial, 9_223_372_036_854_775_808_f64, first_rows);
+            let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+            let updated = restored.apply_changes(2, EpochIdempotencyKey::new("u64-predicate-update").unwrap(), vec![input(2, vec![high, 6], vec![-1, 1])]).unwrap();
+            check(&updated, 6.0, second_rows);
+        }
+    }
+
+    #[test]
+    fn decimal_avg_nonnullable_roundtrips_and_nullable_is_rejected() {
+        let mut catalog = purchases_catalog();
+        let amount = &mut catalog.relation_schema.columns[1];
+        amount.logical_type = VelorixLogicalTypeV1::Decimal {
+            precision: 10,
+            scale: 2,
+        };
+        amount.physical_arrow_type = ArrowPhysicalTypeV1::Decimal128 {
+            precision: 10,
+            scale: 2,
+        };
+        amount.nullable = false;
+        catalog.schema_fingerprint =
+            SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+        catalog.incremental_relation.schema_fingerprint = catalog.schema_fingerprint.clone();
+        let sql =
+            "select user_id, avg(amount) as mean, count(*) as rows from purchases group by user_id";
+        let mut nullable_catalog = catalog.clone();
+        nullable_catalog.relation_schema.columns[1].nullable = true;
+        nullable_catalog.schema_fingerprint =
+            SchemaFingerprintV1::for_relation_schema(&nullable_catalog.relation_schema).unwrap();
+        nullable_catalog.incremental_relation.schema_fingerprint =
+            nullable_catalog.schema_fingerprint.clone();
+        let error = validate_supported_view_sql(sql, &nullable_catalog).unwrap_err();
+        assert!(
+            matches!(error, velorix_core::view_plan::ViewPlanError::UnsupportedShape { ref reason } if reason.contains("nullable Decimal value aggregates"))
+        );
+        let mut output = aggregate_output_schema("mean", "rows");
+        output.columns[1].data_type = SqlDataType::Float64;
+        output.columns[1].nullable = true;
+        let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+        let plan = validate_supported_view_sql(sql, &catalog).unwrap();
+        let logical = lower_supported_view_sql_to_logical_plan(sql, &catalog, &output).unwrap();
+        let mut runtime = SingleKeySumCountRuntime::new_with_plan(
+            test_identity(sql),
+            catalog.clone(),
+            input_schema,
+            output,
+            sql.to_string(),
+            plan,
+            logical,
+        )
+        .unwrap();
+        let mut input = purchases_input(&catalog, 0, 1, "alice", 0);
+        let amounts = arrow::array::Decimal128Array::from(vec![Some(850_i128), Some(150_i128)])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        input.batches = vec![RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("user_id", DataType::Utf8, false),
+                Field::new("amount", DataType::Decimal128(10, 2), false),
+                Field::new("delta", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["alice"; 2])),
+                Arc::new(amounts),
+                Arc::new(Int64Array::from(vec![1, 1])),
+            ],
+        )
+        .unwrap()];
+        runtime
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("decimal-avg").unwrap(),
+                vec![input],
+            )
+            .unwrap();
+        let before = runtime.published_output.clone();
+        assert_eq!(
+            before.net_rows().unwrap()[0].value.as_json()["mean"].as_f64(),
+            Some(5.0)
+        );
+        let restored = SingleKeySumCountRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
+        assert_eq!(restored.published_output, before);
+    }
+
+    #[test]
     fn nullable_float_aggregates_retract_and_restore() {
         let mut catalog = purchases_catalog();
         let amount = &mut catalog.relation_schema.columns[1];
@@ -1273,6 +2082,66 @@ mod tests {
                 .is_err());
             assert_eq!(runtime.checkpoint().unwrap(), before);
         }
+    }
+
+    #[test]
+    fn filtered_group_aggregate_requires_nullable_output_schema() {
+        let catalog = purchases_catalog();
+        let sql = "select user_id, sum(amount) filter (where amount > 100) as total, count(*) as n from purchases group by user_id";
+        let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+        let plan = validate_supported_view_sql(sql, &catalog).unwrap();
+
+        let nonnullable_output = aggregate_output_schema("total", "n");
+        let logical =
+            lower_supported_view_sql_to_logical_plan(sql, &catalog, &nonnullable_output).unwrap();
+        assert!(SingleKeySumCountRuntime::new_with_plan(
+            test_identity(sql),
+            catalog.clone(),
+            input_schema.clone(),
+            nonnullable_output,
+            sql.to_string(),
+            plan.clone(),
+            logical,
+        )
+        .is_err());
+
+        let mut nullable_output = aggregate_output_schema("total", "n");
+        nullable_output.columns[1].nullable = true;
+        let logical =
+            lower_supported_view_sql_to_logical_plan(sql, &catalog, &nullable_output).unwrap();
+        let mut runtime = SingleKeySumCountRuntime::new_with_plan(
+            test_identity(sql),
+            catalog.clone(),
+            input_schema,
+            nullable_output,
+            sql.to_string(),
+            plan,
+            logical,
+        )
+        .unwrap();
+        let commit = runtime
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("filtered-null-group").unwrap(),
+                vec![purchases_input(&catalog, 0, 1, "alice", 17)],
+            )
+            .unwrap();
+        let batch = &commit.output_batches[0].batches[0];
+        let total = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(total.null_count(), 1);
+        assert_eq!(
+            batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            1
+        );
     }
 
     #[test]
@@ -1458,6 +2327,167 @@ mod tests {
                 adapter_id: CATALOG_SINGLE_KEY_SUM_COUNT_INCREMENTAL_ADAPTER_ID.to_string(),
             },
         }
+    }
+
+    #[test]
+    fn singleton_sum_and_count_alias_cannot_share_internal_state() {
+        let mut catalog = purchases_catalog();
+        catalog.relation_schema.columns[1].nullable = true;
+        catalog.schema_fingerprint =
+            SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+        catalog.incremental_relation.schema_fingerprint = catalog.schema_fingerprint.clone();
+        let sql = "select sum(amount) as s, count(*) as \"__velorix_single_key_sum_qualifying_count_v1:s\" from purchases";
+        let plan = validate_supported_view_sql(sql, &catalog).unwrap();
+        let input = |amount, weight| {
+            DeltaBatch::from_records(vec![DeltaRecord::new(
+                DeltaKey::from_json(singleton_aggregate_key("state")),
+                DeltaValue::from_json(serde_json::json!({"amount": amount})),
+                weight,
+            )])
+        };
+        let (state, _) = apply_filtered_single_key_aggregate_delta(
+            &DeltaBatch::default(),
+            &input(Value::Null, 1),
+            &plan,
+            &catalog,
+        )
+        .unwrap();
+        let row = state.net_rows().unwrap().remove(0);
+        let value = row.value.as_json().as_object().unwrap();
+        assert_eq!(
+            project_aggregate_value(value, &plan.aggregate_outputs[0]).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            project_aggregate_value(value, &plan.aggregate_outputs[1]).unwrap(),
+            serde_json::json!(1)
+        );
+        let (state, _) = apply_filtered_single_key_aggregate_delta(
+            &state,
+            &input(serde_json::json!(4), 1),
+            &plan,
+            &catalog,
+        )
+        .unwrap();
+        let row = state.net_rows().unwrap().remove(0);
+        let value = row.value.as_json().as_object().unwrap();
+        assert_eq!(
+            project_aggregate_value(value, &plan.aggregate_outputs[0]).unwrap(),
+            serde_json::json!(4)
+        );
+        assert_eq!(
+            project_aggregate_value(value, &plan.aggregate_outputs[1]).unwrap(),
+            serde_json::json!(2)
+        );
+        let (state, _) = apply_filtered_single_key_aggregate_delta(
+            &state,
+            &input(serde_json::json!(4), -1),
+            &plan,
+            &catalog,
+        )
+        .unwrap();
+        let row = state.net_rows().unwrap().remove(0);
+        assert_eq!(
+            project_aggregate_value(
+                row.value.as_json().as_object().unwrap(),
+                &plan.aggregate_outputs[0]
+            )
+            .unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn singleton_publication_initializes_each_aggregate() {
+        let catalog = purchases_catalog();
+        let mut plan =
+            validate_supported_view_sql("select sum(amount) as total from purchases", &catalog)
+                .unwrap();
+        let grouped = validate_supported_view_sql(
+            "select user_id, sum(amount) as total, count(*) as samples, min(amount) as minimum, max(amount) as maximum, avg(amount) as mean from purchases group by user_id",
+            &catalog,
+        )
+        .unwrap();
+        plan.aggregate_outputs = grouped.aggregate_outputs;
+        let published = publish_aggregate_state(&DeltaBatch::default(), &plan).unwrap();
+        let rows = published.net_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        let value = rows[0].value.as_json().as_object().unwrap();
+        let projected = plan
+            .aggregate_outputs
+            .iter()
+            .map(|aggregate| {
+                (
+                    aggregate.output_column_id.as_str(),
+                    project_aggregate_value(value, aggregate).unwrap(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(projected["samples"], serde_json::json!(0));
+        for name in ["total", "minimum", "maximum", "mean"] {
+            assert_eq!(projected[name], Value::Null);
+        }
+
+        let input = |amount: Value, weight| {
+            DeltaBatch::from_records(vec![DeltaRecord::new(
+                DeltaKey::from_json(singleton_aggregate_key("state")),
+                DeltaValue::from_json(serde_json::json!({"amount": amount})),
+                weight,
+            )])
+        };
+        let (state, _) = apply_filtered_single_key_aggregate_delta(
+            &DeltaBatch::default(),
+            &input(Value::Null, 1),
+            &plan,
+            &catalog,
+        )
+        .unwrap();
+        let (state, _) = apply_filtered_single_key_aggregate_delta(
+            &state,
+            &input(serde_json::json!(4), 1),
+            &plan,
+            &catalog,
+        )
+        .unwrap();
+        let rows = state.net_rows().unwrap();
+        let value = rows[0].value.as_json().as_object().unwrap();
+        for aggregate in &plan.aggregate_outputs {
+            let expected = match aggregate.output_column_id.as_str() {
+                "samples" => serde_json::json!(2),
+                "mean" => serde_json::json!(4.0),
+                _ => serde_json::json!(4),
+            };
+            assert_eq!(project_aggregate_value(value, aggregate).unwrap(), expected);
+        }
+        let (state, _) = apply_filtered_single_key_aggregate_delta(
+            &state,
+            &input(serde_json::json!(4), -1),
+            &plan,
+            &catalog,
+        )
+        .unwrap();
+        let rows = state.net_rows().unwrap();
+        let value = rows[0].value.as_json().as_object().unwrap();
+        for aggregate in &plan.aggregate_outputs {
+            let expected = if aggregate.output_column_id == "samples" {
+                serde_json::json!(1)
+            } else {
+                Value::Null
+            };
+            assert_eq!(project_aggregate_value(value, aggregate).unwrap(), expected);
+        }
+        let (state, _) = apply_filtered_single_key_aggregate_delta(
+            &state,
+            &input(Value::Null, -1),
+            &plan,
+            &catalog,
+        )
+        .unwrap();
+        let state =
+            synchronize_filtered_aggregate_groups(&state, &DeltaBatch::default(), &plan, &catalog)
+                .unwrap();
+        assert!(state.net_rows().unwrap().is_empty());
+        assert_eq!(publish_aggregate_state(&state, &plan).unwrap(), published);
     }
 
     #[test]

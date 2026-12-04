@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use arrow::{
     array::{
-        Array, BooleanArray, Decimal128Array, Float64Array, Int64Array, StringArray,
+        Array, BooleanArray, Decimal128Array, Float64Array, Int32Array, Int64Array, StringArray,
         TimestampNanosecondArray,
     },
     datatypes::{DataType, Field, Schema},
@@ -3075,6 +3075,29 @@ fn runtime_materializes_filter_project_view_from_published_relation_delta_input(
         .unwrap();
     assert_projected_scores_page(runtime.as_ref(), 10, &[("alice", 10), ("carol", 3)]);
 
+    let before = runtime.checkpoint().unwrap();
+    for rows in [&[("alice", 10, -1)][..], &[][..]] {
+        let mut invalid = input_batch(10, 25, rows);
+        if let RelationInputEncodingV1::PublishedRelationDeltaV1 {
+            output_schema_hash, ..
+        } = &mut invalid.encoding
+        {
+            *output_schema_hash = "wrong-hash".into();
+        }
+        assert!(matches!(
+            runtime.apply_changes(
+                25,
+                EpochIdempotencyKey::new("published-epoch-25").unwrap(),
+                vec![invalid],
+            ),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "published_input.origin_or_binding"
+            })
+        ));
+        assert_eq!(runtime.checkpoint().unwrap(), before);
+        assert_projected_scores_page(runtime.as_ref(), 10, &[("alice", 10), ("carol", 3)]);
+    }
+
     runtime
         .apply_changes(
             25,
@@ -3442,6 +3465,143 @@ fn runtime_materializes_plain_select_distinct_filter_project_by_projected_output
         )
         .unwrap();
     assert_projected_distinct_scores_page(restored.as_ref(), 3, &[7]);
+}
+
+#[test]
+fn row_number_projects_input_columns_across_updates_and_restore() {
+    let mut catalog = scores_catalog();
+    for (name, logical_type, physical_arrow_type) in [
+        (
+            "observed_day",
+            VelorixLogicalTypeV1::Date,
+            ArrowPhysicalTypeV1::Date32,
+        ),
+        (
+            "observed_at",
+            VelorixLogicalTypeV1::Timestamp { timezone: None },
+            ArrowPhysicalTypeV1::TimestampNanosecond { timezone: None },
+        ),
+    ] {
+        catalog.relation_schema.columns.push(RelationColumnV1 {
+            column_id: name.into(),
+            name: name.into(),
+            logical_type,
+            physical_arrow_type,
+            nullable: true,
+            ordinal: catalog.relation_schema.columns.len() as u32,
+            semantic_role: RelationSemanticRoleV1::Metadata,
+        });
+    }
+    catalog.schema_fingerprint =
+        SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+    catalog.incremental_relation.schema_fingerprint = catalog.schema_fingerprint.clone();
+    let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+    let mut output_schema = scores_row_number_output_schema();
+    output_schema.columns.insert(
+        0,
+        ColumnSchema {
+            name: "points".to_string(),
+            data_type: SqlDataType::Int64,
+            nullable: false,
+        },
+    );
+    output_schema.columns.push(ColumnSchema {
+        name: "observed_day".into(),
+        data_type: SqlDataType::Date,
+        nullable: true,
+    });
+    output_schema.columns.push(ColumnSchema {
+        name: "observed_at".into(),
+        data_type: SqlDataType::Timestamp { timezone: None },
+        nullable: true,
+    });
+    let sql = "select score as points, user_id, row_number() over (partition by score order by score desc, user_id asc) as rank, observed_day, observed_at from scores";
+    let identity = standing_identity_with_view(sql, "scores_ranked");
+    let plan =
+        lower_supported_analytic_row_number_sql_to_logical_plan(sql, &catalog, &output_schema)
+            .unwrap();
+    let mut runtime = create_standing_runtime_with_logical_plan_and_catalogs(
+        &identity,
+        std::slice::from_ref(&catalog),
+        plan,
+        &[input_schema],
+        std::slice::from_ref(&output_schema),
+    )
+    .unwrap();
+    let input = |start, rows: &[(&str, i64, i64)]| RelationInputBatch {
+        encoding: RelationInputEncodingV1::SourceRelationV1,
+        relation_id: catalog.relation_schema.relation_id.clone(),
+        relation_version: catalog.relation_schema.relation_version.clone(),
+        stream_id: "test-stream".to_string(),
+        partition_id: 0,
+        schema_fingerprint: catalog.schema_fingerprint.to_string(),
+        start_offset_inclusive: start,
+        end_offset_exclusive: start + rows.len() as u64,
+        event_time_watermark: None,
+        batches: vec![{
+            let base = scores_rows_batch(rows);
+            let mut fields = base.schema().fields().iter().cloned().collect::<Vec<_>>();
+            fields.push(Arc::new(Field::new("observed_day", DataType::Date32, true)));
+            fields.push(Arc::new(Field::new(
+                "observed_at",
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, None),
+                true,
+            )));
+            let mut columns = base.columns().to_vec();
+            columns.push(Arc::new(arrow::array::Date32Array::from(
+                rows.iter()
+                    .map(|row| (row.0 == "alice").then_some(20000))
+                    .collect::<Vec<_>>(),
+            )));
+            columns.push(Arc::new(TimestampNanosecondArray::from(
+                rows.iter()
+                    .map(|row| (row.0 == "alice").then_some(42))
+                    .collect::<Vec<_>>(),
+            )));
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+        }],
+    };
+    let first = runtime
+        .apply_changes(
+            1,
+            EpochIdempotencyKey::new("projection-1").unwrap(),
+            vec![input(0, &[("alice", 10, 1), ("bob", 10, 1)])],
+        )
+        .unwrap();
+    assert_eq!(first.output_deltas[0].delta.net_rows().unwrap().len(), 2);
+    assert!(first.output_deltas[0]
+        .delta
+        .net_rows()
+        .unwrap()
+        .iter()
+        .any(|row| row.key.as_json() == "alice"
+            && row.value.as_json()["observed_day"] == 20000
+            && row.value.as_json()["observed_at"] == 42));
+    assert!(first.output_deltas[0]
+        .delta
+        .net_rows()
+        .unwrap()
+        .iter()
+        .any(|row| row.key.as_json() == "bob" && row.value.as_json()["observed_day"].is_null()));
+    let mut runtime = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+    let updated = runtime
+        .apply_changes(
+            2,
+            EpochIdempotencyKey::new("projection-2").unwrap(),
+            vec![input(2, &[("alice", 10, -1), ("alice", 20, 1)])],
+        )
+        .unwrap();
+    let rows = updated.output_deltas[0].delta.net_rows().unwrap();
+    assert!(rows.iter().any(|row| row.key.as_json() == "alice"
+        && row.weight == -1
+        && row.value.as_json()["points"] == 10));
+    assert!(rows.iter().any(|row| row.key.as_json() == "alice"
+        && row.weight == 1
+        && row.value.as_json()["points"] == 20));
+    assert!(rows.iter().any(|row| row.key.as_json() == "bob"
+        && row.weight == 1
+        && row.value.as_json()["rank"] == 1));
+    restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
 }
 
 #[test]
@@ -4869,6 +5029,109 @@ fn runtime_materializes_filter_project_cte_source_filters() {
 }
 
 #[test]
+fn anonymous_derived_projection_filter_replay_restore_and_incremental_changes() {
+    for sql in [
+        "select user_id, score from (select * from scores where score > 0) where user_id <> 'bob'",
+        "select s.user_id, s.score from (select * from scores where score > 0) s where s.user_id <> 'bob'",
+    ] {
+        let catalog = scores_catalog();
+        let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+        let mut output_schema = scores_projection_output_schema();
+        output_schema.primary_key.clear();
+        let identity = standing_identity_with_view(sql, "positive_scores");
+        let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+            &identity, std::slice::from_ref(&catalog), sql,
+            &[input_schema], std::slice::from_ref(&output_schema),
+        ).unwrap();
+        let first_input = relation_input(&catalog, "derived-scores", 0, 3,
+            scores_rows_batch(&[("alice", 10, 1), ("bob", 8, 1), ("carol", -2, 1)]));
+        let first = runtime.apply_changes(1, EpochIdempotencyKey::new("derived-1").unwrap(), vec![first_input.clone()]).unwrap();
+        assert_eq!(first.output_batches[0].batches[0].num_columns(), output_schema.columns.len());
+        assert_projected_scores_page(runtime.as_ref(), 1, &[("alice", 10)]);
+        let checkpoint = runtime.checkpoint().unwrap();
+        let payload = &checkpoint.state_payload.as_ref().unwrap().payload;
+        velorix_core::arrow_state::ArrowState::from_ipc(payload.as_bytes(), 64 * 1024 * 1024).unwrap();
+        let mut restored = restore_standing_runtime(checkpoint).unwrap();
+        let duplicate = restored.apply_changes(1, EpochIdempotencyKey::new("derived-1").unwrap(), vec![first_input]).unwrap();
+        assert!(duplicate.output_deltas.is_empty(), "replayed epoch emitted changes");
+        assert_projected_scores_page(restored.as_ref(), 1, &[("alice", 10)]);
+        let next = relation_input(&catalog, "derived-scores", 3, 5,
+            scores_rows_batch(&[("alice", 10, -1), ("dave", 9, 1)]));
+        let commit = restored.apply_changes(2, EpochIdempotencyKey::new("derived-2").unwrap(), vec![next]).unwrap();
+        assert_eq!(commit.output_batches[0].batches[0].num_columns(), output_schema.columns.len());
+        assert_projected_scores_page(restored.as_ref(), 2, &[("dave", 9)]);
+        let restored_again = restore_standing_runtime(restored.checkpoint().unwrap()).unwrap();
+        assert_projected_scores_page(restored_again.as_ref(), 2, &[("dave", 9)]);
+    }
+}
+
+#[test]
+fn anonymous_derived_aggregate_replay_restore_and_incremental_changes() {
+    for sql in [
+        "select user_id, sum(amount) as sum, count(*) as count from (select * from purchases where amount > 5) group by user_id",
+        "select p.user_id, sum(p.amount) as sum, count(*) as count from (select * from purchases where amount > 5) p group by p.user_id",
+    ] {
+        let catalog = purchases_catalog_without_value_role();
+        let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+        let output_schema = purchases_output_schema();
+        let identity = standing_identity_with_view(sql, "purchases_by_user");
+        let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+            &identity, std::slice::from_ref(&catalog), sql,
+            &[input_schema], std::slice::from_ref(&output_schema),
+        ).unwrap();
+        let first_input = relation_input(&catalog, "derived-purchases", 0, 3,
+            purchases_rows_batch(&[("alice", 10, 2), ("alice", 7, 1), ("bob", 3, 1)]));
+        let first = runtime.apply_changes(1, EpochIdempotencyKey::new("derived-aggregate-1").unwrap(), vec![first_input.clone()]).unwrap();
+        assert_eq!(first.output_batches[0].batches[0].num_columns(), output_schema.columns.len());
+        assert_sum_count_page(runtime.as_ref(), "purchases_by_user", 1, &[("alice", 27, 3)]);
+        let checkpoint = runtime.checkpoint().unwrap();
+        let payload = &checkpoint.state_payload.as_ref().unwrap().payload;
+        velorix_core::arrow_state::ArrowState::from_ipc(payload.as_bytes(), 64 * 1024 * 1024).unwrap();
+        let mut restored = restore_standing_runtime(checkpoint).unwrap();
+        let duplicate = restored.apply_changes(1, EpochIdempotencyKey::new("derived-aggregate-1").unwrap(), vec![first_input]).unwrap();
+        assert!(duplicate.output_deltas.is_empty(), "replayed epoch emitted changes");
+        assert_sum_count_page(restored.as_ref(), "purchases_by_user", 1, &[("alice", 27, 3)]);
+        let next = relation_input(&catalog, "derived-purchases", 3, 5,
+            purchases_rows_batch(&[("alice", 10, -1), ("bob", 8, 1)]));
+        let commit = restored.apply_changes(2, EpochIdempotencyKey::new("derived-aggregate-2").unwrap(), vec![next]).unwrap();
+        assert_eq!(commit.output_batches[0].batches[0].num_columns(), output_schema.columns.len());
+        assert_sum_count_page(restored.as_ref(), "purchases_by_user", 2, &[("alice", 17, 2), ("bob", 8, 1)]);
+        let restored_again = restore_standing_runtime(restored.checkpoint().unwrap()).unwrap();
+        assert_sum_count_page(restored_again.as_ref(), "purchases_by_user", 2, &[("alice", 17, 2), ("bob", 8, 1)]);
+    }
+}
+
+#[test]
+fn anonymous_derived_outer_scope_rejects_hidden_physical_qualifiers() {
+    let projection = "select scores.user_id, scores.score from (select * from scores where score > 0) where scores.user_id <> 'bob'";
+    let catalog = scores_catalog();
+    let result = create_standing_runtime_with_sql_and_catalogs(
+        &standing_identity_with_view(projection, "positive_scores"),
+        std::slice::from_ref(&catalog),
+        projection,
+        &[catalog_input_relation_schema(&catalog).unwrap()],
+        &[scores_projection_output_schema()],
+    );
+    assert!(
+        result.is_err(),
+        "hidden inner scores qualifier was admitted"
+    );
+    let aggregate = "select purchases.user_id, sum(purchases.amount) as sum, count(*) as count from (select * from purchases where amount > 5) group by purchases.user_id";
+    let catalog = purchases_catalog_without_value_role();
+    let result = create_standing_runtime_with_sql_and_catalogs(
+        &standing_identity_with_view(aggregate, "purchases_by_user"),
+        std::slice::from_ref(&catalog),
+        aggregate,
+        &[catalog_input_relation_schema(&catalog).unwrap()],
+        &[purchases_output_schema()],
+    );
+    assert!(
+        result.is_err(),
+        "hidden inner purchases qualifier was admitted"
+    );
+}
+
+#[test]
 fn runtime_materializes_filter_project_derived_table_source_filters() {
     let catalog = scores_catalog();
     let input_schema = catalog_input_relation_schema(&catalog).unwrap();
@@ -5311,9 +5574,18 @@ fn runtime_materializes_all_null_count_column_group_across_restore_and_retract()
 fn runtime_materializes_mixed_nullable_column_count_aggregate() {
     let catalog = purchases_catalog_with_nullable_amount();
     let input_schema = catalog_input_relation_schema(&catalog).unwrap();
-    let output_schema = purchases_output_schema();
+    let mut output_schema = purchases_output_schema();
     let sql = "select user_id, sum(amount) as sum, count(amount) as count from purchases group by user_id";
     let identity = standing_identity_with_view(sql, "purchases_by_user_nullable_count");
+    assert!(create_standing_runtime_with_sql_and_catalogs(
+        &identity,
+        std::slice::from_ref(&catalog),
+        sql,
+        std::slice::from_ref(&input_schema),
+        std::slice::from_ref(&output_schema),
+    )
+    .is_err());
+    output_schema.columns[1].nullable = true;
     let mut runtime = create_standing_runtime_with_sql_and_catalogs(
         &identity,
         std::slice::from_ref(&catalog),
@@ -6223,9 +6495,20 @@ fn runtime_materializes_single_relation_filtered_count_distinct_with_mixed_filte
 fn runtime_materializes_single_relation_mixed_min_max_avg_filters() {
     let catalog = scores_catalog();
     let input_schema = catalog_input_relation_schema(&catalog).unwrap();
-    let output_schema = scores_min_max_avg_output_schema();
+    let mut output_schema = scores_min_max_avg_output_schema();
     let sql = "select user_id, min(score) filter (where score > 0) as min_pos, max(score) filter (where score <= 0) as max_nonpos, avg(score) filter (where score > 10) as avg_hi from scores group by user_id";
     let identity = standing_identity_with_view(sql, "scores_by_user_stats");
+    assert!(create_standing_runtime_with_sql_and_catalogs(
+        &identity,
+        std::slice::from_ref(&catalog),
+        sql,
+        std::slice::from_ref(&input_schema),
+        std::slice::from_ref(&output_schema),
+    )
+    .is_err());
+    for column in &mut output_schema.columns[1..] {
+        column.nullable = true;
+    }
     let mut runtime = create_standing_runtime_with_sql_and_catalogs(
         &identity,
         std::slice::from_ref(&catalog),
@@ -6273,6 +6556,60 @@ fn runtime_materializes_single_relation_mixed_min_max_avg_filters() {
         1,
         &[("alice", 5, -2, 15.0), ("bob", 12, -1, 16.0)],
     );
+}
+
+#[test]
+fn public_single_filtered_integer_avg_exact_after_restore_and_retraction() {
+    let catalog = scores_catalog();
+    let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+    let mut output = scores_min_max_avg_output_schema();
+    for column in &mut output.columns[1..] {
+        column.nullable = true;
+    }
+    let sql = "select user_id, min(score) filter (where score > 0) as min_pos, max(score) filter (where score <= 0) as max_nonpos, avg(score) filter (where score != 42) as avg_hi from scores group by user_id";
+    let identity = standing_identity_with_view(sql, "scores_by_user_stats");
+    let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+        &identity,
+        std::slice::from_ref(&catalog),
+        sql,
+        &[input_schema],
+        std::slice::from_ref(&output),
+    )
+    .unwrap();
+    let big = 9_007_199_254_740_992_i64;
+    runtime
+        .apply_changes(
+            1,
+            EpochIdempotencyKey::new("filtered-avg-single-1").unwrap(),
+            vec![join_relation_input(
+                &catalog,
+                0,
+                4,
+                vec![scores_rows_batch(&[
+                    ("alice", big, 1),
+                    ("alice", 1, 1),
+                    ("alice", -big, 1),
+                    ("alice", 42, 1),
+                ])],
+            )],
+        )
+        .unwrap();
+    assert_scores_min_max_avg_page(runtime.as_ref(), 1, &[("alice", 1, -big, 1.0 / 3.0)]);
+    let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+    assert_scores_min_max_avg_page(restored.as_ref(), 1, &[("alice", 1, -big, 1.0 / 3.0)]);
+    restored
+        .apply_changes(
+            2,
+            EpochIdempotencyKey::new("filtered-avg-single-2").unwrap(),
+            vec![join_relation_input(
+                &catalog,
+                4,
+                6,
+                vec![scores_rows_batch(&[("alice", 1, -1), ("alice", 3, 1)])],
+            )],
+        )
+        .unwrap();
+    assert_scores_min_max_avg_page(restored.as_ref(), 2, &[("alice", 3, -big, 1.0)]);
 }
 
 #[test]
@@ -8457,6 +8794,374 @@ fn runtime_materializes_two_relation_join_and_restores_epoch_consistent_state() 
 }
 
 #[test]
+fn payload_group_decimal_sum_updates_retracts_restores_and_rolls_back_overflow() {
+    let mut scores = generic_adapter_catalog(scores_catalog());
+    let score = scores
+        .relation_schema
+        .columns
+        .iter_mut()
+        .find(|column| column.column_id == "score")
+        .unwrap();
+    score.logical_type = VelorixLogicalTypeV1::Decimal {
+        precision: 20,
+        scale: 2,
+    };
+    score.physical_arrow_type = ArrowPhysicalTypeV1::Decimal128 {
+        precision: 20,
+        scale: 2,
+    };
+    let fingerprint = SchemaFingerprintV1::for_relation_schema(&scores.relation_schema).unwrap();
+    scores.schema_fingerprint = fingerprint.clone();
+    scores.incremental_relation.schema_fingerprint = fingerprint;
+    let accounts = generic_adapter_catalog(accounts_catalog());
+    let schemas = vec![
+        catalog_input_relation_schema(&scores).unwrap(),
+        catalog_input_relation_schema(&accounts).unwrap(),
+    ];
+    let mut output = composite_join_output_schema();
+    output.columns[1].data_type = SqlDataType::Decimal {
+        precision: 20,
+        scale: 2,
+    };
+    let sql = "select a.tier as tenant_id, sum(s.score) as sum, count(*) as count from scores s join accounts a on s.user_id = a.account_id group by a.tier";
+    let identity = standing_identity_with_view(sql, "scores_by_tenant");
+    let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+        &identity,
+        &[scores.clone(), accounts.clone()],
+        sql,
+        &schemas,
+        &[output],
+    )
+    .unwrap();
+    let batch = |rows: &[(&str, i128, i64)]| {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("user_id", DataType::Utf8, false),
+                Field::new("score", DataType::Decimal128(20, 2), false),
+                Field::new("delta", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )) as _,
+                Arc::new(
+                    Decimal128Array::from(rows.iter().map(|r| r.1).collect::<Vec<_>>())
+                        .with_precision_and_scale(20, 2)
+                        .unwrap(),
+                ) as _,
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+                )) as _,
+            ],
+        )
+        .unwrap()
+    };
+    let check =
+        |commit: &velorix_core::standing_program::EpochCommit, expected: i128, count: i64| {
+            let output = &commit.output_batches[0].batches[0];
+            assert_eq!(output.num_rows(), 1);
+            assert_eq!(
+                output
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .unwrap()
+                    .value(0),
+                expected
+            );
+            assert_eq!(
+                output
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0),
+                count
+            );
+        };
+    let first = runtime
+        .apply_changes(
+            1,
+            EpochIdempotencyKey::new("decimal-group-1").unwrap(),
+            vec![
+                relation_input(
+                    &scores,
+                    "decimal-scores",
+                    0,
+                    2,
+                    batch(&[("alice", 9_000_000_000_000_000_025, 1), ("bob", 250, 1)]),
+                ),
+                relation_input(
+                    &accounts,
+                    "decimal-accounts",
+                    0,
+                    2,
+                    accounts_rows_batch(&[("alice", 5, "gold", 1), ("bob", 5, "gold", 1)]),
+                ),
+            ],
+        )
+        .unwrap();
+    check(&first, 9_000_000_000_000_000_275, 2);
+    let second = runtime
+        .apply_changes(
+            2,
+            EpochIdempotencyKey::new("decimal-group-2").unwrap(),
+            vec![relation_input(
+                &scores,
+                "decimal-scores",
+                2,
+                4,
+                batch(&[("alice", 9_000_000_000_000_000_025, -1), ("alice", 450, 1)]),
+            )],
+        )
+        .unwrap();
+    check(&second, 700, 2);
+    let mut runtime = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+    let third = runtime
+        .apply_changes(
+            3,
+            EpochIdempotencyKey::new("decimal-group-3").unwrap(),
+            vec![relation_input(
+                &scores,
+                "decimal-scores",
+                4,
+                7,
+                batch(&[
+                    ("alice", 99_999_999_999_999_999_999, 1),
+                    ("alice", 450, -1),
+                    ("bob", 250, -1),
+                ]),
+            )],
+        )
+        .unwrap();
+    check(&third, 99_999_999_999_999_999_999, 1);
+    let before = runtime.checkpoint().unwrap();
+    let too_large = runtime.apply_changes(
+        4,
+        EpochIdempotencyKey::new("decimal-group-4").unwrap(),
+        vec![relation_input(
+            &scores,
+            "decimal-scores",
+            7,
+            8,
+            batch(&[("alice", 1, 1)]),
+        )],
+    );
+    assert!(too_large.is_err());
+    assert_eq!(runtime.checkpoint().unwrap(), before);
+    let last = runtime
+        .apply_changes(
+            4,
+            EpochIdempotencyKey::new("decimal-group-4").unwrap(),
+            vec![relation_input(
+                &scores,
+                "decimal-scores",
+                7,
+                8,
+                batch(&[("alice", 99_999_999_999_999_999_999, -1)]),
+            )],
+        )
+        .unwrap();
+    assert_eq!(last.output_batches[0].batches[0].num_rows(), 0);
+    assert!(restore_standing_runtime(runtime.checkpoint().unwrap()).is_ok());
+}
+
+#[test]
+fn payload_group_float_sum_updates_retracts_and_restores() {
+    let mut scores = generic_adapter_catalog(scores_catalog());
+    let score = scores
+        .relation_schema
+        .columns
+        .iter_mut()
+        .find(|column| column.column_id == "score")
+        .unwrap();
+    score.logical_type = VelorixLogicalTypeV1::Float64;
+    score.physical_arrow_type = ArrowPhysicalTypeV1::Float64;
+    let fingerprint = SchemaFingerprintV1::for_relation_schema(&scores.relation_schema).unwrap();
+    scores.schema_fingerprint = fingerprint.clone();
+    scores.incremental_relation.schema_fingerprint = fingerprint;
+    let accounts = generic_adapter_catalog(accounts_catalog());
+    let schemas = vec![
+        catalog_input_relation_schema(&scores).unwrap(),
+        catalog_input_relation_schema(&accounts).unwrap(),
+    ];
+    let mut output = composite_join_output_schema();
+    output.columns[1].data_type = SqlDataType::Float64;
+    let sql = "select a.tier as tenant_id, sum(s.score) as sum, count(*) as count from scores s join accounts a on s.user_id = a.account_id group by a.tier";
+    let identity = standing_identity_with_view(sql, "scores_by_tenant");
+    let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+        &identity,
+        &[scores.clone(), accounts.clone()],
+        sql,
+        &schemas,
+        &[output],
+    )
+    .unwrap();
+    let batch = |rows: &[(&str, f64, i64)]| {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("user_id", DataType::Utf8, false),
+                Field::new("score", DataType::Float64, false),
+                Field::new("delta", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )) as _,
+                Arc::new(Float64Array::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )) as _,
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+                )) as _,
+            ],
+        )
+        .unwrap()
+    };
+    let check =
+        |commit: &velorix_core::standing_program::EpochCommit, expected: f64, count: i64| {
+            let output = &commit.output_batches[0].batches[0];
+            assert_eq!(output.num_rows(), 1);
+            assert_eq!(
+                output
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .value(0),
+                expected
+            );
+            assert_eq!(
+                output
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0),
+                count
+            );
+        };
+    let first = runtime
+        .apply_changes(
+            1,
+            EpochIdempotencyKey::new("float-group-1").unwrap(),
+            vec![
+                relation_input(
+                    &scores,
+                    "float-scores",
+                    0,
+                    2,
+                    batch(&[("alice", 1.25, 1), ("bob", 2.5, 1)]),
+                ),
+                relation_input(
+                    &accounts,
+                    "float-accounts",
+                    0,
+                    2,
+                    accounts_rows_batch(&[("alice", 5, "gold", 1), ("bob", 5, "gold", 1)]),
+                ),
+            ],
+        )
+        .unwrap();
+    check(&first, 3.75, 2);
+    let second = runtime
+        .apply_changes(
+            2,
+            EpochIdempotencyKey::new("float-group-2").unwrap(),
+            vec![relation_input(
+                &scores,
+                "float-scores",
+                2,
+                4,
+                batch(&[("alice", 1.25, -1), ("alice", 4.5, 1)]),
+            )],
+        )
+        .unwrap();
+    check(&second, 7.0, 2);
+    let mut runtime = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+    let third = runtime
+        .apply_changes(
+            3,
+            EpochIdempotencyKey::new("float-group-3").unwrap(),
+            vec![relation_input(
+                &scores,
+                "float-scores",
+                4,
+                5,
+                batch(&[("bob", 2.5, -1)]),
+            )],
+        )
+        .unwrap();
+    check(&third, 4.5, 1);
+}
+
+#[test]
+fn composite_join_groups_by_second_key_across_retraction_and_restore() {
+    let (scores, accounts) = composite_join_catalogs();
+    let schemas = vec![
+        catalog_input_relation_schema(&scores).unwrap(),
+        catalog_input_relation_schema(&accounts).unwrap(),
+    ];
+    let output = composite_join_output_schema();
+    let sql = "select a.account_id as tenant_id, sum(s.score) as sum, count(*) as count from scores s join accounts a on s.user_id = a.account_id and s.tenant_id = a.account_tenant_id group by a.account_id";
+    let identity = standing_identity_with_view(sql, "scores_by_tenant");
+    let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+        &identity,
+        &[scores.clone(), accounts.clone()],
+        sql,
+        &schemas,
+        &[output],
+    )
+    .unwrap();
+    runtime
+        .apply_changes(
+            1,
+            EpochIdempotencyKey::new("second-key-1").unwrap(),
+            vec![
+                relation_input(
+                    &scores,
+                    "second-key-scores",
+                    0,
+                    2,
+                    composite_scores_rows_batch(&[("alice", 10, "t1", 1), ("bob", 5, "t1", 1)]),
+                ),
+                relation_input(
+                    &accounts,
+                    "second-key-accounts",
+                    0,
+                    2,
+                    composite_accounts_rows_batch(&[
+                        ("alice", 100, "gold", "t1", 1),
+                        ("bob", 50, "gold", "t1", 1),
+                    ]),
+                ),
+            ],
+        )
+        .unwrap();
+    assert_join_page_for_view(
+        runtime.as_ref(),
+        "scores_by_tenant",
+        1,
+        &[("alice", 10, 1), ("bob", 5, 1)],
+    );
+    let mut runtime = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+    runtime
+        .apply_changes(
+            2,
+            EpochIdempotencyKey::new("second-key-2").unwrap(),
+            vec![relation_input(
+                &scores,
+                "second-key-scores",
+                2,
+                3,
+                composite_scores_rows_batch(&[("alice", 10, "t1", -1)]),
+            )],
+        )
+        .unwrap();
+    assert_join_page_for_view(runtime.as_ref(), "scores_by_tenant", 2, &[("bob", 5, 1)]);
+}
+
+#[test]
 fn runtime_materializes_composite_primary_key_join_across_retract_and_restart() {
     let (scores, accounts) = composite_join_catalogs();
     let input_schemas = vec![
@@ -10183,6 +10888,73 @@ fn general_aggregate_join_specialization_matches_native_dag_state_and_restart() 
 }
 
 #[test]
+fn public_join_filtered_integer_avg_exact_after_restore_and_retraction() {
+    let scores = scores_catalog();
+    let accounts = accounts_catalog();
+    let schemas = vec![
+        catalog_input_relation_schema(&scores).unwrap(),
+        catalog_input_relation_schema(&accounts).unwrap(),
+    ];
+    let mut output = join_stats_output_schema();
+    output.columns[5].nullable = true;
+    let sql = "select a.account_id, sum(s.score) as sum, count(*) as count, min(s.score) as min_score, max(s.score) as max_score, avg(s.score) filter (where s.score != 42) as avg_score from scores s join accounts a on s.user_id = a.account_id group by a.account_id";
+    let identity = standing_identity_with_view(sql, "scores_by_account_stats");
+    let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+        &identity,
+        &[scores.clone(), accounts.clone()],
+        sql,
+        &schemas,
+        std::slice::from_ref(&output),
+    )
+    .unwrap();
+    let big = 9_007_199_254_740_992_i64;
+    runtime
+        .apply_changes(
+            1,
+            EpochIdempotencyKey::new("filtered-avg-join-1").unwrap(),
+            vec![
+                join_relation_input(
+                    &scores,
+                    0,
+                    4,
+                    vec![scores_rows_batch(&[
+                        ("alice", big, 1),
+                        ("alice", 1, 1),
+                        ("alice", -big, 1),
+                        ("alice", 42, 1),
+                    ])],
+                ),
+                join_relation_input(&accounts, 0, 2, vec![accounts_alice_bob_batch()]),
+            ],
+        )
+        .unwrap();
+    assert_join_stats_page(
+        runtime.as_ref(),
+        1,
+        &[("alice", 43, 4, -big, big, 1.0 / 3.0)],
+    );
+    let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+    assert_join_stats_page(
+        restored.as_ref(),
+        1,
+        &[("alice", 43, 4, -big, big, 1.0 / 3.0)],
+    );
+    restored
+        .apply_changes(
+            2,
+            EpochIdempotencyKey::new("filtered-avg-join-2").unwrap(),
+            vec![join_relation_input(
+                &scores,
+                4,
+                6,
+                vec![scores_rows_batch(&[("alice", 1, -1), ("alice", 3, 1)])],
+            )],
+        )
+        .unwrap();
+    assert_join_stats_page(restored.as_ref(), 2, &[("alice", 45, 4, -big, big, 1.0)]);
+}
+
+#[test]
 fn general_aggregate_join_comparison_covers_filters_and_expression_inputs() {
     let scores = scores_catalog();
     let accounts = accounts_catalog();
@@ -10194,7 +10966,7 @@ fn general_aggregate_join_comparison_covers_filters_and_expression_inputs() {
     let cases = vec![
         (
             "select a.account_id, sum(s.score) filter (where s.score > 5) as sum, count(*) filter (where s.score > 0) as count from scores s join accounts a on s.user_id = a.account_id group by a.account_id",
-            join_output_schema(),
+            { let mut schema = join_output_schema(); schema.columns[1].nullable = true; schema },
             "scores_by_account",
         ),
         (
@@ -10987,7 +11759,8 @@ fn runtime_materializes_left_join_with_left_only_aggregate_filter_for_unmatched_
         catalog_input_relation_schema(&scores).unwrap(),
         catalog_input_relation_schema(&accounts).unwrap(),
     ];
-    let output_schema = join_output_schema();
+    let mut output_schema = join_output_schema();
+    output_schema.columns[1].nullable = true;
     let sql = "select s.user_id as account_id, sum(s.score) filter (where s.score > 0) as sum, count(*) as count from scores s left join accounts a on s.user_id = a.account_id group by s.user_id";
     let identity = standing_identity_with_view(sql, "scores_by_account");
     let mut runtime = create_standing_runtime_with_sql_and_catalogs(
@@ -12649,7 +13422,8 @@ fn runtime_materializes_two_relation_join_shared_aggregate_filter() {
         catalog_input_relation_schema(&scores).unwrap(),
         catalog_input_relation_schema(&accounts).unwrap(),
     ];
-    let output_schema = join_output_schema();
+    let mut output_schema = join_output_schema();
+    output_schema.columns[1].nullable = true;
     let sql = "select a.account_id, sum(s.score) filter (where s.score > 5) as sum, count(*) filter (where s.score > 5) as count from scores s join accounts a on s.user_id = a.account_id group by a.account_id";
     let identity = standing_identity_with_view(sql, "scores_by_account");
     let mut runtime = create_standing_runtime_with_sql_and_catalogs(
@@ -12693,7 +13467,27 @@ fn runtime_materializes_two_relation_join_shared_aggregate_filter() {
             ],
         )
         .unwrap();
-    assert_join_page(runtime.as_ref(), 1, &[("alice", 17, 2)]);
+    assert_nullable_join_page(
+        runtime.as_ref(),
+        1,
+        &[("alice", Some(17), 2), ("bob", None, 0)],
+    );
+    let page = runtime
+        .materialized_view_page(
+            ScopedViewId {
+                tenant_id: "tenant-a".into(),
+                program_id: "program-purchases".into(),
+                view_id: "scores_by_account".into(),
+            },
+            SnapshotPageRequest {
+                committed_epoch: Some(1),
+                page_token: None,
+                max_rows: None,
+            },
+        )
+        .unwrap();
+    assert!(!page.batches[0].column(1).is_null(0));
+    assert!(!page.batches[0].column(2).is_null(1));
 
     runtime
         .apply_changes(
@@ -12727,7 +13521,8 @@ fn runtime_materializes_two_relation_join_mixed_aggregate_filters() {
         catalog_input_relation_schema(&scores).unwrap(),
         catalog_input_relation_schema(&accounts).unwrap(),
     ];
-    let output_schema = join_output_schema();
+    let mut output_schema = join_output_schema();
+    output_schema.columns[1].nullable = true;
     let sql = "select a.account_id, sum(s.score) filter (where s.score > 5) as sum, count(*) filter (where s.score > 0) as count from scores s join accounts a on s.user_id = a.account_id group by a.account_id";
     let identity = standing_identity_with_view(sql, "scores_by_account");
     let mut runtime = create_standing_runtime_with_sql_and_catalogs(
@@ -12805,7 +13600,8 @@ fn runtime_materializes_two_relation_join_filtered_count_distinct() {
         catalog_input_relation_schema(&scores).unwrap(),
         catalog_input_relation_schema(&accounts).unwrap(),
     ];
-    let output_schema = join_distinct_output_schema();
+    let mut output_schema = join_distinct_output_schema();
+    output_schema.columns[1].nullable = true;
     let sql = "select a.account_id, sum(s.score) filter (where s.score > 5) as sum, count(distinct s.score) filter (where s.score > 0) as distinct_scores from scores s join accounts a on s.user_id = a.account_id group by a.account_id";
     let identity = standing_identity_with_view(sql, "scores_by_account");
     let mut runtime = create_standing_runtime_with_sql_and_catalogs(
@@ -12948,7 +13744,8 @@ fn runtime_materializes_two_relation_join_count_distinct_skips_null_left_values(
         catalog_input_relation_schema(&scores).unwrap(),
         catalog_input_relation_schema(&accounts).unwrap(),
     ];
-    let output_schema = join_distinct_output_schema();
+    let mut output_schema = join_distinct_output_schema();
+    output_schema.columns[1].nullable = true;
     let sql = "select a.account_id, sum(s.score) as sum, count(distinct s.score) as distinct_scores from scores s join accounts a on s.user_id = a.account_id group by a.account_id";
     let identity = standing_identity_with_view(sql, "scores_by_account");
     let mut runtime = create_standing_runtime_with_sql_and_catalogs(
@@ -13003,7 +13800,8 @@ fn runtime_materializes_two_relation_join_nullable_left_value_count() {
         catalog_input_relation_schema(&scores).unwrap(),
         catalog_input_relation_schema(&accounts).unwrap(),
     ];
-    let output_schema = join_output_schema();
+    let mut output_schema = join_output_schema();
+    output_schema.columns[1].nullable = true;
     let sql = "select a.account_id, sum(s.score) as sum, count(s.score) as count from scores s join accounts a on s.user_id = a.account_id group by a.account_id";
     let identity = standing_identity_with_view(sql, "scores_by_account");
     let mut runtime = create_standing_runtime_with_sql_and_catalogs(
@@ -14460,7 +15258,8 @@ fn runtime_materializes_tumbling_event_time_windows_and_restores_state() {
 fn runtime_materializes_tumbling_event_time_aggregate_with_matching_filters() {
     let catalog = purchases_event_time_catalog();
     let input_schema = catalog_input_relation_schema(&catalog).unwrap();
-    let output_schema = purchases_window_output_schema();
+    let mut output_schema = purchases_window_output_schema();
+    output_schema.columns[3].nullable = true;
     let sql = "select user_id, window_start, window_end, sum(amount) filter (where amount > 5) as total_amount, count(*) filter (where amount > 5) as event_count from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end";
     let identity = standing_identity_with_view(sql, "purchases_by_user_minute");
     let mut runtime = create_standing_runtime_with_sql_and_catalogs(
@@ -14502,13 +15301,14 @@ fn runtime_materializes_tumbling_event_time_aggregate_with_matching_filters() {
         )
         .unwrap();
 
-    assert_window_page(
+    assert_window_page_optional(
         runtime.as_ref(),
         1,
         &[
-            ("alice", 0, 60_000_000_000, 10, 1),
-            ("alice", 60_000_000_000, 120_000_000_000, 7, 1),
-            ("bob", 60_000_000_000, 120_000_000_000, 11, 1),
+            ("alice", 0, 60_000_000_000, Some(10), 1),
+            ("alice", 60_000_000_000, 120_000_000_000, Some(7), 1),
+            ("bob", 0, 60_000_000_000, None, 0),
+            ("bob", 60_000_000_000, 120_000_000_000, Some(11), 1),
         ],
     );
 }
@@ -14517,7 +15317,8 @@ fn runtime_materializes_tumbling_event_time_aggregate_with_matching_filters() {
 fn runtime_materializes_tumbling_event_time_aggregate_with_mixed_filters() {
     let catalog = purchases_event_time_catalog();
     let input_schema = catalog_input_relation_schema(&catalog).unwrap();
-    let output_schema = purchases_window_output_schema();
+    let mut output_schema = purchases_window_output_schema();
+    output_schema.columns[3].nullable = true;
     let sql = "select user_id, window_start, window_end, sum(amount) filter (where amount > 5) as total_amount, count(*) as event_count from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end";
     let identity = standing_identity_with_view(sql, "purchases_by_user_minute");
     let mut runtime = create_standing_runtime_with_sql_and_catalogs(
@@ -14559,26 +15360,26 @@ fn runtime_materializes_tumbling_event_time_aggregate_with_mixed_filters() {
         )
         .unwrap();
 
-    assert_window_page(
+    assert_window_page_optional(
         runtime.as_ref(),
         1,
         &[
-            ("alice", 0, 60_000_000_000, 10, 1),
-            ("alice", 60_000_000_000, 120_000_000_000, 7, 1),
-            ("bob", 0, 60_000_000_000, 0, 1),
-            ("bob", 60_000_000_000, 120_000_000_000, 11, 1),
+            ("alice", 0, 60_000_000_000, Some(10), 1),
+            ("alice", 60_000_000_000, 120_000_000_000, Some(7), 1),
+            ("bob", 0, 60_000_000_000, None, 1),
+            ("bob", 60_000_000_000, 120_000_000_000, Some(11), 1),
         ],
     );
 
     let restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
-    assert_window_page(
+    assert_window_page_optional(
         restored.as_ref(),
         1,
         &[
-            ("alice", 0, 60_000_000_000, 10, 1),
-            ("alice", 60_000_000_000, 120_000_000_000, 7, 1),
-            ("bob", 0, 60_000_000_000, 0, 1),
-            ("bob", 60_000_000_000, 120_000_000_000, 11, 1),
+            ("alice", 0, 60_000_000_000, Some(10), 1),
+            ("alice", 60_000_000_000, 120_000_000_000, Some(7), 1),
+            ("bob", 0, 60_000_000_000, None, 1),
+            ("bob", 60_000_000_000, 120_000_000_000, Some(11), 1),
         ],
     );
 }
@@ -14587,7 +15388,8 @@ fn runtime_materializes_tumbling_event_time_aggregate_with_mixed_filters() {
 fn runtime_materializes_tumbling_event_time_filtered_count_distinct_with_mixed_filters() {
     let catalog = purchases_event_time_catalog();
     let input_schema = catalog_input_relation_schema(&catalog).unwrap();
-    let output_schema = purchases_window_output_schema();
+    let mut output_schema = purchases_window_output_schema();
+    output_schema.columns[3].nullable = true;
     let sql = "select user_id, window_start, window_end, sum(amount) filter (where amount > 5) as total_amount, count(distinct amount) filter (where amount > 0) as event_count from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end";
     let identity = standing_identity_with_view(sql, "purchases_by_user_minute");
     let mut runtime = create_standing_runtime_with_sql_and_catalogs(
@@ -14630,26 +15432,26 @@ fn runtime_materializes_tumbling_event_time_filtered_count_distinct_with_mixed_f
         )
         .unwrap();
 
-    assert_window_page(
+    assert_window_page_optional(
         runtime.as_ref(),
         1,
         &[
-            ("alice", 0, 60_000_000_000, 20, 1),
-            ("alice", 60_000_000_000, 120_000_000_000, 7, 1),
-            ("bob", 0, 60_000_000_000, 0, 1),
-            ("bob", 60_000_000_000, 120_000_000_000, 11, 1),
+            ("alice", 0, 60_000_000_000, Some(20), 1),
+            ("alice", 60_000_000_000, 120_000_000_000, Some(7), 1),
+            ("bob", 0, 60_000_000_000, None, 1),
+            ("bob", 60_000_000_000, 120_000_000_000, Some(11), 1),
         ],
     );
 
     let restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
-    assert_window_page(
+    assert_window_page_optional(
         restored.as_ref(),
         1,
         &[
-            ("alice", 0, 60_000_000_000, 20, 1),
-            ("alice", 60_000_000_000, 120_000_000_000, 7, 1),
-            ("bob", 0, 60_000_000_000, 0, 1),
-            ("bob", 60_000_000_000, 120_000_000_000, 11, 1),
+            ("alice", 0, 60_000_000_000, Some(20), 1),
+            ("alice", 60_000_000_000, 120_000_000_000, Some(7), 1),
+            ("bob", 0, 60_000_000_000, None, 1),
+            ("bob", 60_000_000_000, 120_000_000_000, Some(11), 1),
         ],
     );
 }
@@ -14658,7 +15460,8 @@ fn runtime_materializes_tumbling_event_time_filtered_count_distinct_with_mixed_f
 fn runtime_materializes_tumbling_event_time_nullable_column_count() {
     let catalog = purchases_event_time_catalog_with_nullable_amount();
     let input_schema = catalog_input_relation_schema(&catalog).unwrap();
-    let output_schema = purchases_window_output_schema();
+    let mut output_schema = purchases_window_output_schema();
+    output_schema.columns[3].nullable = true;
     let sql = "select user_id, window_start, window_end, sum(amount) as total_amount, count(amount) as event_count from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end";
     let identity = standing_identity_with_view(sql, "purchases_by_user_minute");
     let mut runtime = create_standing_runtime_with_sql_and_catalogs(
@@ -14700,22 +15503,24 @@ fn runtime_materializes_tumbling_event_time_nullable_column_count() {
         )
         .unwrap();
 
-    assert_window_page(
+    assert_window_page_optional(
         runtime.as_ref(),
         1,
         &[
-            ("alice", 0, 60_000_000_000, 10, 1),
-            ("alice", 60_000_000_000, 120_000_000_000, 7, 1),
+            ("alice", 0, 60_000_000_000, Some(10), 1),
+            ("alice", 60_000_000_000, 120_000_000_000, Some(7), 1),
+            ("bob", 0, 60_000_000_000, None, 0),
         ],
     );
 
     let restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
-    assert_window_page(
+    assert_window_page_optional(
         restored.as_ref(),
         1,
         &[
-            ("alice", 0, 60_000_000_000, 10, 1),
-            ("alice", 60_000_000_000, 120_000_000_000, 7, 1),
+            ("alice", 0, 60_000_000_000, Some(10), 1),
+            ("alice", 60_000_000_000, 120_000_000_000, Some(7), 1),
+            ("bob", 0, 60_000_000_000, None, 0),
         ],
     );
 }
@@ -14724,7 +15529,8 @@ fn runtime_materializes_tumbling_event_time_nullable_column_count() {
 fn runtime_materializes_tumbling_event_time_filtered_nullable_column_count() {
     let catalog = purchases_event_time_catalog_with_nullable_amount();
     let input_schema = catalog_input_relation_schema(&catalog).unwrap();
-    let output_schema = purchases_window_output_schema();
+    let mut output_schema = purchases_window_output_schema();
+    output_schema.columns[3].nullable = true;
     let sql = "select user_id, window_start, window_end, sum(amount) filter (where amount > 5) as total_amount, count(amount) filter (where event_time >= 0) as event_count from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end";
     let identity = standing_identity_with_view(sql, "purchases_by_user_minute");
     let mut runtime = create_standing_runtime_with_sql_and_catalogs(
@@ -14766,12 +15572,13 @@ fn runtime_materializes_tumbling_event_time_filtered_nullable_column_count() {
         )
         .unwrap();
 
-    assert_window_page(
+    assert_window_page_optional(
         runtime.as_ref(),
         1,
         &[
-            ("alice", 0, 60_000_000_000, 10, 1),
-            ("alice", 60_000_000_000, 120_000_000_000, 7, 1),
+            ("alice", 0, 60_000_000_000, Some(10), 1),
+            ("alice", 60_000_000_000, 120_000_000_000, Some(7), 1),
+            ("bob", 0, 60_000_000_000, None, 0),
         ],
     );
 }
@@ -14780,7 +15587,8 @@ fn runtime_materializes_tumbling_event_time_filtered_nullable_column_count() {
 fn runtime_materializes_tumbling_event_time_mixed_filter_having_top_k() {
     let catalog = purchases_event_time_catalog();
     let input_schema = catalog_input_relation_schema(&catalog).unwrap();
-    let output_schema = purchases_window_output_schema();
+    let mut output_schema = purchases_window_output_schema();
+    output_schema.columns[3].nullable = true;
     let sql = "select user_id, window_start, window_end, sum(amount) filter (where amount > 5) as total_amount, count(*) as event_count from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end having total_amount > 0 order by total_amount desc limit 1";
     let identity = standing_identity_with_view(sql, "purchases_by_user_minute");
     let mut runtime = create_standing_runtime_with_sql_and_catalogs(
@@ -14840,7 +15648,8 @@ fn runtime_materializes_tumbling_event_time_mixed_filter_having_top_k() {
 fn runtime_materializes_tumbling_event_time_aggregate_with_different_filters() {
     let catalog = purchases_event_time_catalog();
     let input_schema = catalog_input_relation_schema(&catalog).unwrap();
-    let output_schema = purchases_window_output_schema();
+    let mut output_schema = purchases_window_output_schema();
+    output_schema.columns[3].nullable = true;
     let sql = "select user_id, window_start, window_end, sum(amount) filter (where amount > 5) as total_amount, count(*) filter (where amount <= 5) as event_count from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end";
     let identity = standing_identity_with_view(sql, "purchases_by_user_minute");
     let mut runtime = create_standing_runtime_with_sql_and_catalogs(
@@ -14882,14 +15691,14 @@ fn runtime_materializes_tumbling_event_time_aggregate_with_different_filters() {
         )
         .unwrap();
 
-    assert_window_page(
+    assert_window_page_optional(
         runtime.as_ref(),
         1,
         &[
-            ("alice", 0, 60_000_000_000, 10, 0),
-            ("alice", 60_000_000_000, 120_000_000_000, 7, 0),
-            ("bob", 0, 60_000_000_000, 0, 1),
-            ("bob", 60_000_000_000, 120_000_000_000, 11, 0),
+            ("alice", 0, 60_000_000_000, Some(10), 0),
+            ("alice", 60_000_000_000, 120_000_000_000, Some(7), 0),
+            ("bob", 0, 60_000_000_000, None, 1),
+            ("bob", 60_000_000_000, 120_000_000_000, Some(11), 0),
         ],
     );
 }
@@ -20554,6 +21363,221 @@ fn score_append_batch(user_id: &str, score: i64) -> RecordBatch {
 }
 
 #[test]
+fn published_window_corrections_validate_full_rows_and_restore() {
+    let sql = "select user_id, window_start, window_end, sum(amount) as total_amount, count(*) as event_count from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end";
+    assert_published_window_corrections(sql, &[(0, 60_000_000_000)]);
+}
+
+#[test]
+fn published_hop_corrections_update_overlapping_windows_and_restore() {
+    let sql = "select user_id, window_start, window_end, sum(amount) as total_amount, count(*) as event_count from hop(purchases, event_time, interval '30 seconds', interval '60 seconds') group by user_id, window_start, window_end";
+    assert_published_window_corrections(
+        sql,
+        &[(-30_000_000_000, 30_000_000_000), (0, 60_000_000_000)],
+    );
+}
+
+fn assert_published_window_corrections(sql: &str, windows: &[(i64, i64)]) {
+    let source_catalog = purchases_event_time_catalog();
+    let mut public_schema = catalog_input_relation_schema(&source_catalog).unwrap();
+    public_schema.columns.push(ColumnSchema {
+        name: "hidden_tag".into(),
+        data_type: SqlDataType::Utf8,
+        nullable: false,
+    });
+    let binding = published_relation_binding_v1(
+        "producer",
+        1,
+        "velorix-logical-view-plan-sha256-v1:plan",
+        &public_schema,
+    )
+    .unwrap();
+    let mut published_catalog = catalog_from_published_relation_binding(&binding).unwrap();
+    published_catalog.relation_schema.event_time_column_id = Some("event_time".into());
+    published_catalog
+        .relation_schema
+        .columns
+        .iter_mut()
+        .find(|column| column.column_id == "event_time")
+        .unwrap()
+        .semantic_role = RelationSemanticRoleV1::EventTime;
+    let output = purchases_window_output_schema();
+    let assert_page = |runtime: &(dyn StandingProgramRuntime + Send), epoch, total| {
+        let expected = windows
+            .iter()
+            .map(|(start, end)| ("alice", *start, *end, total, 2))
+            .collect::<Vec<_>>();
+        assert_window_page(runtime, epoch, &expected);
+    };
+    let published = |start, end, rows: &[(&str, i64, i64, &str, i64)]| {
+        let base = rows
+            .iter()
+            .map(|(key, amount, time, _, weight)| (*key, *amount, *time, *weight))
+            .collect::<Vec<_>>();
+        let source = purchases_event_time_batch(&base);
+        let mut fields = source.schema().fields().iter().cloned().collect::<Vec<_>>();
+        fields.insert(3, Arc::new(Field::new("hidden_tag", DataType::Utf8, false)));
+        fields[4] = Arc::new(Field::new(
+            PUBLISHED_DELTA_WEIGHT_FIELD_V1,
+            DataType::Int64,
+            false,
+        ));
+        let mut columns = source.columns().to_vec();
+        columns.insert(
+            3,
+            Arc::new(StringArray::from(
+                rows.iter().map(|row| row.3).collect::<Vec<_>>(),
+            )),
+        );
+        RelationInputBatch {
+            encoding: RelationInputEncodingV1::PublishedRelationDeltaV1 {
+                delta_codec_identity: binding.delta_codec_identity.clone(),
+                output_schema_hash: binding.output_schema_hash.clone(),
+                weight_field_name: PUBLISHED_DELTA_WEIGHT_FIELD_V1.into(),
+                weight_field_index: 4,
+            },
+            relation_id: binding.relation.relation_id.clone(),
+            relation_version: binding.relation.relation_version.clone(),
+            stream_id: binding.output_stream_id.clone(),
+            partition_id: 0,
+            schema_fingerprint: binding.relation.schema_fingerprint.clone(),
+            start_offset_inclusive: start,
+            end_offset_exclusive: end,
+            event_time_watermark: Some(InputEventTimeWatermark {
+                stream_id: binding.output_stream_id.clone(),
+                partition_id: 0,
+                event_time_column_id: "event_time".into(),
+                max_observed_event_time_ns: 70_000_000_000,
+                watermark_ns: 60_000_000_000,
+            }),
+            batches: vec![RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()],
+        }
+    };
+    for policy in [LateRowPolicy::Reject, LateRowPolicy::DropWithEvidence] {
+        let mut runtime =
+            window_runtime_with_policy(&published_catalog, sql, &output, Some(policy));
+        runtime
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("published-initial").unwrap(),
+                vec![published(0, 1, &[("alice", 10, 10_000_000_000, "a", 2)])],
+            )
+            .unwrap();
+        assert_page(runtime.as_ref(), 1, 20);
+
+        for round in 0..2 {
+            let before = runtime.checkpoint().unwrap();
+            let mut wrong_codec = published(1, 2, &[("alice", 10, 10_000_000_000, "a", -1)]);
+            if let RelationInputEncodingV1::PublishedRelationDeltaV1 {
+                delta_codec_identity,
+                ..
+            } = &mut wrong_codec.encoding
+            {
+                *delta_codec_identity = "wrong-codec".into();
+            }
+            assert!(matches!(
+                runtime.apply_changes(
+                    2,
+                    EpochIdempotencyKey::new("published-wrong-codec").unwrap(),
+                    vec![wrong_codec]
+                ),
+                Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                    field: "published_input.delta_codec_identity"
+                })
+            ));
+            let mut wrong_hash = published(1, 2, &[("alice", 10, 10_000_000_000, "a", -1)]);
+            if let RelationInputEncodingV1::PublishedRelationDeltaV1 {
+                output_schema_hash, ..
+            } = &mut wrong_hash.encoding
+            {
+                *output_schema_hash = "wrong-hash".into();
+            }
+            let mut wrong_origin = published(1, 2, &[("alice", 10, 10_000_000_000, "a", -1)]);
+            wrong_origin.encoding = RelationInputEncodingV1::SourceRelationV1;
+            let mut wrong_stream = published(1, 2, &[("alice", 10, 10_000_000_000, "a", -1)]);
+            wrong_stream.stream_id = "wrong-stream".into();
+            for invalid in [wrong_hash, wrong_origin, wrong_stream] {
+                assert!(matches!(
+                    runtime.apply_changes(
+                        2,
+                        EpochIdempotencyKey::new("published-wrong-origin").unwrap(),
+                        vec![invalid]
+                    ),
+                    Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                        field: "published_input.origin_or_binding"
+                    })
+                ));
+                assert_eq!(runtime.checkpoint().unwrap(), before);
+            }
+            for (amount, tag, weight) in [
+                (99, "a", -1), // Existing group, wrong amount.
+                (10, "b", -1), // Same projected values, different hidden input column.
+                (10, "a", -3), // More copies than the two retained inputs.
+            ] {
+                let result = runtime.apply_changes(
+                    2,
+                    EpochIdempotencyKey::new("published-correction").unwrap(),
+                    vec![published(
+                        1,
+                        2,
+                        &[
+                            ("bob", 1, 70_000_000_000, "new", 1),
+                            ("alice", amount, 10_000_000_000, tag, weight),
+                            ("alice", 15, 10_000_000_000, "a", -weight),
+                        ],
+                    )],
+                );
+                assert!(matches!(
+                    result,
+                    Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                        field: "published_input.row_membership_underflow"
+                    })
+                ));
+                assert_eq!(runtime.checkpoint().unwrap(), before);
+                assert_page(runtime.as_ref(), 1, 20);
+            }
+            if round == 0 {
+                runtime = restore_standing_runtime(before).unwrap();
+            }
+        }
+        // The rejected epoch did not consume its input offset or idempotency key.
+        runtime
+            .apply_changes(
+                2,
+                EpochIdempotencyKey::new("published-correction").unwrap(),
+                vec![published(
+                    1,
+                    2,
+                    &[
+                        ("bob", 1, 70_000_000_000, "new", 1),
+                        ("alice", 10, 10_000_000_000, "a", -1),
+                        ("alice", 15, 10_000_000_000, "a", 1),
+                    ],
+                )],
+            )
+            .unwrap();
+        assert_page(runtime.as_ref(), 2, 25);
+        let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+        assert_page(restored.as_ref(), 2, 25);
+        restored
+            .apply_changes(
+                3,
+                EpochIdempotencyKey::new("published-correction-after-restart").unwrap(),
+                vec![published(
+                    2,
+                    3,
+                    &[
+                        ("alice", 15, 10_000_000_000, "a", -1),
+                        ("alice", 20, 10_000_000_000, "a", 1),
+                    ],
+                )],
+            )
+            .unwrap();
+        assert_page(restored.as_ref(), 3, 30);
+    }
+}
+
+#[test]
 fn late_row_policy_drop_with_evidence_drops_late_rows_and_persists_evidence() {
     let catalog = purchases_event_time_catalog();
     let input_schema = catalog_input_relation_schema(&catalog).unwrap();
@@ -23577,7 +24601,7 @@ fn typed_family_matrix_output_schema() -> RelationSchema {
             },
             ColumnSchema {
                 name: "user_len".to_string(),
-                data_type: SqlDataType::Int64,
+                data_type: SqlDataType::Int32,
                 nullable: true,
             },
             ColumnSchema {
@@ -23817,6 +24841,7 @@ fn assert_typed_family_matrix_page(
         )
         .unwrap();
     let batch = &page.batches[0];
+    assert_eq!(batch.schema().field(6).data_type(), &DataType::Int32);
     let mut expected = expected_rows.to_vec();
     let mut actual = Vec::new();
     for index in 0..batch.num_rows() {
@@ -23825,6 +24850,12 @@ fn assert_typed_family_matrix_page(
             let column_value = batch.column(column);
             if let Some(array) = column_value.as_any().downcast_ref::<StringArray>() {
                 row.push(array.value(index).to_string());
+            } else if let Some(array) = column_value.as_any().downcast_ref::<Int32Array>() {
+                if array.is_null(index) {
+                    row.push("NULL".to_string());
+                } else {
+                    row.push(array.value(index).to_string());
+                }
             } else if let Some(array) = column_value.as_any().downcast_ref::<Int64Array>() {
                 if array.is_null(index) {
                     row.push("NULL".to_string());
@@ -28225,8 +29256,20 @@ fn cold_correction_exports_bounded_chunks_and_keeps_pending_rows_in_rollback_che
 
 #[test]
 fn cold_correction_nullable_count_and_signed_retractions_from_published_input() {
-    let catalog = purchases_event_time_catalog_with_nullable_amount();
-    let output = purchases_window_output_schema();
+    let source_catalog = purchases_event_time_catalog_with_nullable_amount();
+    let public_schema = catalog_input_relation_schema(&source_catalog).unwrap();
+    let binding = published_relation_binding_v1("producer", 1, "plan", &public_schema).unwrap();
+    let mut catalog = catalog_from_published_relation_binding(&binding).unwrap();
+    catalog.relation_schema.event_time_column_id = Some("event_time".into());
+    catalog
+        .relation_schema
+        .columns
+        .iter_mut()
+        .find(|column| column.column_id == "event_time")
+        .unwrap()
+        .semantic_role = RelationSemanticRoleV1::EventTime;
+    let mut output = purchases_window_output_schema();
+    output.columns[3].nullable = true;
     let sql = "select user_id, window_start, window_end, sum(amount) as total_amount, count(amount) as event_count from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end";
     let mut runtime = window_runtime_with_policy(
         &catalog,
@@ -28236,17 +29279,30 @@ fn cold_correction_nullable_count_and_signed_retractions_from_published_input() 
             horizon_ns: 60_000_000_000,
         }),
     );
+    let published_batch = |rows: &[(&str, Option<i64>, i64, i64)]| {
+        let batch = purchases_event_time_nullable_amount_batch(rows);
+        let mut fields = batch.schema().fields().iter().cloned().collect::<Vec<_>>();
+        fields[3] = Arc::new(Field::new(
+            PUBLISHED_DELTA_WEIGHT_FIELD_V1,
+            DataType::Int64,
+            false,
+        ));
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), batch.columns().to_vec()).unwrap()
+    };
+    let encoding = RelationInputEncodingV1::PublishedRelationDeltaV1 {
+        output_schema_hash: binding.output_schema_hash.clone(),
+        delta_codec_identity: binding.delta_codec_identity.clone(),
+        weight_field_name: PUBLISHED_DELTA_WEIGHT_FIELD_V1.into(),
+        weight_field_index: 3,
+    };
     let mut initial = correction_input(&catalog, 1, 600_000_000_000, &[]);
-    initial.batches = vec![purchases_event_time_nullable_amount_batch(&[
+    initial.stream_id = binding.output_stream_id.clone();
+    initial.event_time_watermark.as_mut().unwrap().stream_id = binding.output_stream_id.clone();
+    initial.batches = vec![published_batch(&[
         ("alice", Some(10), 10_000_000_000, 1),
         ("alice", None, 20_000_000_000, 1),
     ])];
-    initial.encoding = RelationInputEncodingV1::PublishedRelationDeltaV1 {
-        output_schema_hash: stable_bytes_hash(b"published-purchases"),
-        delta_codec_identity: PUBLISHED_RELATION_DELTA_CODEC_V1.to_string(),
-        weight_field_name: catalog.relation_schema.weight_column_id.clone(),
-        weight_field_index: 3,
-    };
+    initial.encoding = encoding.clone();
     runtime
         .apply_changes(
             1,
@@ -28259,7 +29315,10 @@ fn cold_correction_nullable_count_and_signed_retractions_from_published_input() 
     archive_window_state(runtime.as_mut(), &mut objects);
     runtime = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
     let mut input = correction_input(&catalog, 2, 600_000_000_000, &[]);
-    input.batches = vec![purchases_event_time_nullable_amount_batch(&[
+    input.stream_id = binding.output_stream_id.clone();
+    input.event_time_watermark.as_mut().unwrap().stream_id = binding.output_stream_id.clone();
+    input.encoding = encoding;
+    input.batches = vec![published_batch(&[
         ("alice", None, 20_000_000_000, -1),
         ("alice", Some(5), 30_000_000_000, 1),
     ])];
@@ -28484,4 +29543,868 @@ fn arrow_checkpoint_and_cold_correction_survive_fresh_processes() {
     run_child(&path, "1");
     directory.close().unwrap();
     assert!(!path.exists());
+}
+
+#[test]
+fn concrete_filter_project_restore_rejects_forged_no_input_cut() {
+    use velorix_core::standing_program::{CausalCutV1, NoInputCutV1, CAUSAL_CUT_SCHEMA_VERSION_V1};
+    use velorix_runtime::materialized_view_runtime::FilterProjectRuntime;
+
+    let catalog = scores_catalog();
+    let input = catalog_input_relation_schema(&catalog).unwrap();
+    let output = scores_projection_output_schema();
+    let sql = "select user_id, score from scores where score > 0 order by score desc";
+    let identity = standing_identity_with_view(sql, "positive_scores");
+    let logical =
+        lower_supported_filter_project_sql_to_logical_plan(sql, &catalog, &output).unwrap();
+    let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+        &identity,
+        &[catalog],
+        sql,
+        &[input],
+        &[output],
+    )
+    .unwrap();
+    runtime
+        .apply_changes_delta_only(1, EpochIdempotencyKey::new("empty").unwrap(), vec![])
+        .unwrap();
+    let mut checkpoint = runtime.checkpoint().unwrap();
+    assert!(checkpoint.input_frontiers.is_empty());
+    assert!(
+        FilterProjectRuntime::restore(checkpoint.clone()).is_ok(),
+        "unmodified concrete checkpoint must restore"
+    );
+    checkpoint.causal_cut = Some(CausalCutV1 {
+        schema_version: CAUSAL_CUT_SCHEMA_VERSION_V1,
+        direct_source_catalog_epoch: 0,
+        direct_source_frontiers: vec![],
+        direct_view_cursors: vec![],
+        no_input: Some(NoInputCutV1 {
+            tenant_id: identity.tenant_id.clone(),
+            program_id: identity.program_id.clone(),
+            view_id: identity.view_ids[0].clone(),
+            view_generation: 1,
+            plan_hash: logical.plan_hash.unwrap(),
+            output_schema_hash: identity.output_schema_hash.clone(),
+            checkpoint_content_hash: checkpoint.state_root.content_hash.clone(),
+            logical_epoch: checkpoint.logical_epoch,
+        }),
+    });
+    checkpoint
+        .validate_identity(&identity)
+        .expect("forged proof passes generic identity validation");
+    assert!(
+        FilterProjectRuntime::restore(checkpoint).is_err(),
+        "source-bound concrete restore must reject no-input proof"
+    );
+}
+
+fn assert_filtered_avg_zero_count_page(
+    runtime: &(dyn StandingProgramRuntime + Send),
+    view_id: &str,
+    epoch: u64,
+    expected: &[(&str, Option<f64>)],
+) {
+    let page = runtime
+        .materialized_view_page(
+            ScopedViewId {
+                tenant_id: "tenant-a".to_string(),
+                program_id: "program-purchases".to_string(),
+                view_id: view_id.to_string(),
+            },
+            SnapshotPageRequest {
+                committed_epoch: Some(epoch),
+                page_token: None,
+                max_rows: None,
+            },
+        )
+        .unwrap();
+    let batch = &page.batches[0];
+    assert!(batch.schema().field(1).is_nullable());
+    assert!(!batch.schema().field(2).is_nullable());
+    let keys = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let averages = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    let counts = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(batch.num_rows(), expected.len());
+    for (index, (key, average)) in expected.iter().enumerate() {
+        assert_eq!(keys.value(index), *key);
+        match average {
+            Some(value) => {
+                assert!(!averages.is_null(index));
+                assert_eq!(averages.value(index), *value);
+            }
+            None => assert!(averages.is_null(index)),
+        }
+        assert!(!counts.is_null(index));
+        assert_eq!(counts.value(index), 0);
+    }
+}
+
+fn filtered_avg_zero_count_output(mut output: RelationSchema) -> RelationSchema {
+    output.columns.truncate(1);
+    output.columns.push(ColumnSchema {
+        name: "mean".to_string(),
+        data_type: SqlDataType::Float64,
+        nullable: true,
+    });
+    output.columns.push(ColumnSchema {
+        name: "n".to_string(),
+        data_type: SqlDataType::Int64,
+        nullable: false,
+    });
+    output
+}
+
+#[test]
+fn public_single_filtered_avg_null_groups_survive_checkpoint_restore() {
+    let scores = scores_catalog_with_nullable_score();
+    let schema = catalog_input_relation_schema(&scores).unwrap();
+    let output = filtered_avg_zero_count_output(scores_min_max_avg_output_schema());
+    let sql = "select user_id, avg(score) filter (where score > 0) as mean, count(score) filter (where score > 10) as n from scores group by user_id";
+    let identity = standing_identity_with_view(sql, "scores_by_user_stats");
+    let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+        &identity,
+        std::slice::from_ref(&scores),
+        sql,
+        &[schema],
+        std::slice::from_ref(&output),
+    )
+    .unwrap();
+    runtime
+        .apply_changes(
+            1,
+            EpochIdempotencyKey::new("avg-null-single-1").unwrap(),
+            vec![join_relation_input(
+                &scores,
+                0,
+                2,
+                vec![scores_nullable_rows_batch(&[
+                    ("alice", Some(-1), 1),
+                    ("bob", None, 1),
+                ])],
+            )],
+        )
+        .unwrap();
+    let initial = &[("alice", None), ("bob", None)];
+    assert_filtered_avg_zero_count_page(runtime.as_ref(), "scores_by_user_stats", 1, initial);
+    let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+    assert_filtered_avg_zero_count_page(restored.as_ref(), "scores_by_user_stats", 1, initial);
+    restored
+        .apply_changes(
+            2,
+            EpochIdempotencyKey::new("avg-null-single-2").unwrap(),
+            vec![join_relation_input(
+                &scores,
+                2,
+                4,
+                vec![scores_nullable_rows_batch(&[
+                    ("alice", Some(2), 1),
+                    ("bob", Some(3), 1),
+                ])],
+            )],
+        )
+        .unwrap();
+    assert_filtered_avg_zero_count_page(
+        restored.as_ref(),
+        "scores_by_user_stats",
+        2,
+        &[("alice", Some(2.0)), ("bob", Some(3.0))],
+    );
+}
+
+#[test]
+fn public_join_filtered_avg_null_groups_survive_checkpoint_restore() {
+    let scores = scores_catalog_with_nullable_score();
+    let accounts = accounts_catalog();
+    let schemas = vec![
+        catalog_input_relation_schema(&scores).unwrap(),
+        catalog_input_relation_schema(&accounts).unwrap(),
+    ];
+    let output = filtered_avg_zero_count_output(join_output_schema());
+    let sql = "select a.account_id, avg(s.score) filter (where s.score > 0) as mean, count(s.score) filter (where s.score > 10) as n from scores s join accounts a on s.user_id = a.account_id group by a.account_id";
+    let identity = standing_identity_with_view(sql, "scores_by_account");
+    let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+        &identity,
+        &[scores.clone(), accounts.clone()],
+        sql,
+        &schemas,
+        std::slice::from_ref(&output),
+    )
+    .unwrap();
+    runtime
+        .apply_changes(
+            1,
+            EpochIdempotencyKey::new("avg-null-join-1").unwrap(),
+            vec![
+                join_relation_input(
+                    &scores,
+                    0,
+                    2,
+                    vec![scores_nullable_rows_batch(&[
+                        ("alice", Some(-1), 1),
+                        ("bob", None, 1),
+                    ])],
+                ),
+                join_relation_input(&accounts, 0, 2, vec![accounts_alice_bob_batch()]),
+            ],
+        )
+        .unwrap();
+    let initial = &[("alice", None), ("bob", None)];
+    assert_filtered_avg_zero_count_page(runtime.as_ref(), "scores_by_account", 1, initial);
+    let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+    assert_filtered_avg_zero_count_page(restored.as_ref(), "scores_by_account", 1, initial);
+    restored
+        .apply_changes(
+            2,
+            EpochIdempotencyKey::new("avg-null-join-2").unwrap(),
+            vec![join_relation_input(
+                &scores,
+                2,
+                4,
+                vec![scores_nullable_rows_batch(&[
+                    ("alice", Some(2), 1),
+                    ("bob", Some(3), 1),
+                ])],
+            )],
+        )
+        .unwrap();
+    assert_filtered_avg_zero_count_page(
+        restored.as_ref(),
+        "scores_by_account",
+        2,
+        &[("alice", Some(2.0)), ("bob", Some(3.0))],
+    );
+}
+#[tokio::test]
+async fn datafusion_oracle_shared_join_filter_preserves_empty_group() {
+    let context = datafusion::prelude::SessionContext::new();
+    for (name, batch) in [("scores", scores_batch()), ("accounts", accounts_batch())] {
+        let table =
+            datafusion::datasource::MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap();
+        context.register_table(name, Arc::new(table)).unwrap();
+    }
+    let sql = "select a.account_id, sum(s.score) filter (where s.score > 5) as sum, count(*) filter (where s.score > 5) as count from scores s join accounts a on s.user_id = a.account_id group by a.account_id";
+    let batches = context.sql(sql).await.unwrap().collect().await.unwrap();
+    let mut rows = std::collections::BTreeMap::new();
+    for batch in batches {
+        let keys = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let sums = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let counts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for index in 0..batch.num_rows() {
+            assert!(!keys.is_null(index));
+            assert!(!counts.is_null(index));
+            let sum = (!sums.is_null(index)).then(|| sums.value(index));
+            assert!(rows
+                .insert(keys.value(index).to_string(), (sum, counts.value(index)))
+                .is_none());
+        }
+    }
+    assert_eq!(
+        rows,
+        std::collections::BTreeMap::from([
+            ("alice".to_string(), (Some(17), 2)),
+            ("bob".to_string(), (None, 0)),
+        ])
+    );
+}
+#[test]
+fn public_window_filtered_sum_preserves_empty_groups_across_restore() {
+    for (from, windows_per_group) in [
+        ("tumble(purchases, event_time, interval '60 seconds')", 1),
+        (
+            "hop(purchases, event_time, interval '30 seconds', interval '60 seconds')",
+            2,
+        ),
+        ("session(purchases, event_time, interval '60 seconds')", 1),
+    ] {
+        let catalog = purchases_event_time_catalog_with_nullable_amount();
+        let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+        let mut output = purchases_window_output_schema();
+        output.columns[3].nullable = true;
+        let sql = format!("select user_id, window_start, window_end, sum(amount) filter (where amount >= -10) as total_amount, count(amount) filter (where amount >= -10) as event_count from {from} where user_id != 'skip' group by user_id, window_start, window_end");
+        let identity = standing_identity_with_view(&sql, "purchases_by_user_minute");
+        let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+            &identity,
+            std::slice::from_ref(&catalog),
+            &sql,
+            &[input_schema],
+            std::slice::from_ref(&output),
+        )
+        .unwrap();
+        runtime
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("window-null-1").unwrap(),
+                vec![RelationInputBatch {
+                    encoding: RelationInputEncodingV1::SourceRelationV1,
+                    relation_id: catalog.relation_schema.relation_id.clone(),
+                    relation_version: catalog.relation_schema.relation_version.clone(),
+                    stream_id: "test-stream".to_string(),
+                    partition_id: 0,
+                    schema_fingerprint: catalog.schema_fingerprint.to_string(),
+                    start_offset_inclusive: 0,
+                    end_offset_exclusive: 5,
+                    event_time_watermark: Some(InputEventTimeWatermark {
+                        stream_id: "test-stream".to_string(),
+                        partition_id: 0,
+                        event_time_column_id: "event_time".to_string(),
+                        max_observed_event_time_ns: 120_000_000_000,
+                        watermark_ns: 120_000_000_000,
+                    }),
+                    batches: vec![purchases_event_time_nullable_amount_batch(&[
+                        ("a", Some(-20), 10_000_000_000, 1),
+                        ("b", None, 10_000_000_000, 1),
+                        ("c", Some(3), 10_000_000_000, 1),
+                        ("c", Some(-3), 10_000_000_000, 1),
+                        ("skip", Some(1), 10_000_000_000, 1),
+                    ])],
+                }],
+            )
+            .unwrap();
+        let check =
+            |runtime: &(dyn StandingProgramRuntime + Send), epoch, expected_sum, expected_count| {
+                let page = runtime
+                    .materialized_view_page(
+                        ScopedViewId {
+                            tenant_id: "tenant-a".into(),
+                            program_id: "program-purchases".into(),
+                            view_id: "purchases_by_user_minute".into(),
+                        },
+                        SnapshotPageRequest {
+                            committed_epoch: Some(epoch),
+                            page_token: None,
+                            max_rows: None,
+                        },
+                    )
+                    .unwrap();
+                let batch = &page.batches[0];
+                assert!(batch.schema().field(3).is_nullable());
+                assert!(!batch.schema().field(4).is_nullable());
+                let keys = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let sums = batch
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                let counts = batch
+                    .column(4)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                assert_eq!(batch.num_rows(), 3 * windows_per_group);
+                let mut seen = std::collections::BTreeMap::new();
+                for i in 0..batch.num_rows() {
+                    let key = keys.value(i);
+                    *seen.entry(key.to_owned()).or_insert(0) += 1;
+                    assert!(!counts.is_null(i));
+                    match key {
+                        "a" | "b" => {
+                            assert!(sums.is_null(i));
+                            assert_eq!(counts.value(i), 0);
+                        }
+                        "c" => {
+                            assert!(!sums.is_null(i));
+                            assert_eq!(sums.value(i), expected_sum);
+                            assert_eq!(counts.value(i), expected_count);
+                        }
+                        _ => panic!("unexpected group {key}"),
+                    }
+                }
+                assert_eq!(
+                    seen,
+                    std::collections::BTreeMap::from([
+                        ("a".to_string(), windows_per_group),
+                        ("b".to_string(), windows_per_group),
+                        ("c".to_string(), windows_per_group)
+                    ])
+                );
+            };
+        check(runtime.as_ref(), 1, 0, 2);
+        let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+        check(restored.as_ref(), 1, 0, 2);
+        restored
+            .apply_changes(
+                2,
+                EpochIdempotencyKey::new("window-null-retract").unwrap(),
+                vec![RelationInputBatch {
+                    encoding: RelationInputEncodingV1::SourceRelationV1,
+                    relation_id: catalog.relation_schema.relation_id.clone(),
+                    relation_version: catalog.relation_schema.relation_version.clone(),
+                    stream_id: "test-stream".to_string(),
+                    partition_id: 0,
+                    schema_fingerprint: catalog.schema_fingerprint.to_string(),
+                    start_offset_inclusive: 5,
+                    end_offset_exclusive: 6,
+                    event_time_watermark: Some(InputEventTimeWatermark {
+                        stream_id: "test-stream".to_string(),
+                        partition_id: 0,
+                        event_time_column_id: "event_time".to_string(),
+                        max_observed_event_time_ns: 120_000_000_000,
+                        watermark_ns: 120_000_000_000,
+                    }),
+                    batches: vec![purchases_event_time_nullable_amount_batch(&[(
+                        "c",
+                        Some(-3),
+                        10_000_000_000,
+                        -1,
+                    )])],
+                }],
+            )
+            .unwrap();
+        check(restored.as_ref(), 2, 3, 1);
+    }
+}
+
+fn assert_window_page_optional(
+    runtime: &(dyn StandingProgramRuntime + Send),
+    epoch: u64,
+    expected: &[(&str, i64, i64, Option<i64>, i64)],
+) {
+    let page = runtime
+        .materialized_view_page(
+            ScopedViewId {
+                tenant_id: "tenant-a".into(),
+                program_id: "program-purchases".into(),
+                view_id: "purchases_by_user_minute".into(),
+            },
+            SnapshotPageRequest {
+                committed_epoch: Some(epoch),
+                page_token: None,
+                max_rows: None,
+            },
+        )
+        .unwrap();
+    let batch = &page.batches[0];
+    let keys = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let starts = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let ends = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let sums = batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let counts = batch
+        .column(4)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(batch.num_rows(), expected.len());
+    for (index, (key, start, end, sum, count)) in expected.iter().enumerate() {
+        assert_eq!(keys.value(index), *key);
+        assert_eq!(starts.value(index), *start);
+        assert_eq!(ends.value(index), *end);
+        match sum {
+            Some(value) => {
+                assert!(!sums.is_null(index));
+                assert_eq!(sums.value(index), *value);
+            }
+            None => assert!(sums.is_null(index)),
+        }
+        assert!(!counts.is_null(index));
+        assert_eq!(counts.value(index), *count);
+    }
+}
+
+#[test]
+fn public_window_sum_evaluates_null_operand_expression_before_counting() {
+    for (expression, filter, expected, nullable) in [
+        ("amount", "", None, true),
+        ("amount + 1", "", None, true),
+        ("coalesce(amount, 0)", "", Some(0), false),
+        (
+            "case when amount is null then amount + 1 else coalesce(amount, 0) end",
+            "",
+            None,
+            true,
+        ),
+        (
+            "case when amount is null then coalesce(amount, 0) + 1 else amount + 1 end",
+            "",
+            Some(1),
+            true,
+        ),
+        (
+            "case when amount is null then 5 else coalesce(amount, 0) end",
+            "",
+            Some(5),
+            false,
+        ),
+        (
+            "coalesce(amount, 0)",
+            "filter (where amount > 0)",
+            None,
+            true,
+        ),
+    ] {
+        let catalog = purchases_event_time_catalog_with_nullable_amount();
+        let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+        let mut output = purchases_window_output_schema();
+        output.columns[3].nullable = nullable;
+        let sql = format!("select user_id, window_start, window_end, sum({expression}) {filter} as total_amount, count(*) as event_count from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end");
+        let identity = standing_identity_with_view(&sql, "purchases_by_user_minute");
+        let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+            &identity,
+            std::slice::from_ref(&catalog),
+            &sql,
+            &[input_schema],
+            std::slice::from_ref(&output),
+        )
+        .unwrap();
+        runtime
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("window-expression-null").unwrap(),
+                vec![RelationInputBatch {
+                    encoding: RelationInputEncodingV1::SourceRelationV1,
+                    relation_id: catalog.relation_schema.relation_id.clone(),
+                    relation_version: catalog.relation_schema.relation_version.clone(),
+                    stream_id: "test-stream".to_string(),
+                    partition_id: 0,
+                    schema_fingerprint: catalog.schema_fingerprint.to_string(),
+                    start_offset_inclusive: 0,
+                    end_offset_exclusive: 1,
+                    event_time_watermark: Some(InputEventTimeWatermark {
+                        stream_id: "test-stream".to_string(),
+                        partition_id: 0,
+                        event_time_column_id: "event_time".to_string(),
+                        max_observed_event_time_ns: 60_000_000_000,
+                        watermark_ns: 60_000_000_000,
+                    }),
+                    batches: vec![purchases_event_time_nullable_amount_batch(&[(
+                        "alice",
+                        None,
+                        10_000_000_000,
+                        1,
+                    )])],
+                }],
+            )
+            .unwrap();
+        let check = |runtime: &(dyn StandingProgramRuntime + Send)| {
+            assert_window_page_optional(runtime, 1, &[("alice", 0, 60_000_000_000, expected, 1)]);
+        };
+        check(runtime.as_ref());
+        let restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+        check(restored.as_ref());
+    }
+}
+
+#[test]
+fn window_nullable_sum_expression_restores_and_retracts_across_window_kinds() {
+    for (source, expected_windows) in [
+        ("tumble(purchases, event_time, interval '60 seconds')", 1),
+        (
+            "hop(purchases, event_time, interval '30 seconds', interval '60 seconds')",
+            2,
+        ),
+        ("session(purchases, event_time, interval '60 seconds')", 1),
+    ] {
+        let catalog = purchases_event_time_catalog_with_nullable_amount();
+        let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+        let mut output = purchases_window_output_schema();
+        output.columns[3].nullable = true;
+        let sql = format!("select user_id, window_start, window_end, sum(amount + 1) as total_amount, count(*) as event_count from {source} group by user_id, window_start, window_end");
+        let identity = standing_identity_with_view(&sql, "purchases_by_user_minute");
+        let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+            &identity,
+            std::slice::from_ref(&catalog),
+            &sql,
+            &[input_schema],
+            std::slice::from_ref(&output),
+        )
+        .unwrap();
+        let input = |start, end, rows: &[(&str, Option<i64>, i64, i64)]| RelationInputBatch {
+            encoding: RelationInputEncodingV1::SourceRelationV1,
+            relation_id: catalog.relation_schema.relation_id.clone(),
+            relation_version: catalog.relation_schema.relation_version.clone(),
+            stream_id: "test-stream".into(),
+            partition_id: 0,
+            schema_fingerprint: catalog.schema_fingerprint.to_string(),
+            start_offset_inclusive: start,
+            end_offset_exclusive: end,
+            event_time_watermark: Some(InputEventTimeWatermark {
+                stream_id: "test-stream".into(),
+                partition_id: 0,
+                event_time_column_id: "event_time".into(),
+                max_observed_event_time_ns: 120_000_000_000,
+                watermark_ns: 120_000_000_000,
+            }),
+            batches: vec![purchases_event_time_nullable_amount_batch(rows)],
+        };
+        runtime
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("window-expr-insert").unwrap(),
+                vec![input(
+                    0,
+                    2,
+                    &[
+                        ("a", None, 10_000_000_000, 1),
+                        ("a", Some(2), 10_000_000_000, 1),
+                    ],
+                )],
+            )
+            .unwrap();
+        let check = |runtime: &(dyn StandingProgramRuntime + Send),
+                     epoch,
+                     expected_sum: Option<i64>,
+                     expected_count| {
+            let page = runtime
+                .materialized_view_page(
+                    ScopedViewId {
+                        tenant_id: "tenant-a".into(),
+                        program_id: "program-purchases".into(),
+                        view_id: "purchases_by_user_minute".into(),
+                    },
+                    SnapshotPageRequest {
+                        committed_epoch: Some(epoch),
+                        page_token: None,
+                        max_rows: None,
+                    },
+                )
+                .unwrap();
+            let batch = &page.batches[0];
+            let sums = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let counts = batch
+                .column(4)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(batch.num_rows(), expected_windows);
+            for index in 0..batch.num_rows() {
+                match expected_sum {
+                    Some(value) => {
+                        assert!(!sums.is_null(index));
+                        assert_eq!(sums.value(index), value);
+                    }
+                    None => assert!(sums.is_null(index)),
+                }
+                assert!(!counts.is_null(index));
+                assert_eq!(counts.value(index), expected_count);
+            }
+        };
+        check(runtime.as_ref(), 1, Some(3), 2);
+        let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+        check(restored.as_ref(), 1, Some(3), 2);
+        restored
+            .apply_changes(
+                2,
+                EpochIdempotencyKey::new("window-expr-retract").unwrap(),
+                vec![input(2, 3, &[("a", Some(2), 10_000_000_000, -1)])],
+            )
+            .unwrap();
+        check(restored.as_ref(), 2, None, 1);
+    }
+}
+
+// Every row is in the first closed window, so its aggregates equal a GROUP BY over these rows.
+fn api_aggregate_window_oracle_batch(nullable: bool) -> RecordBatch {
+    let amounts = if nullable {
+        vec![Some(10), None, Some(7), None]
+    } else {
+        vec![Some(10), Some(10), Some(7), Some(5)]
+    };
+    let times = [
+        10_000_000_000_i64,
+        20_000_000_000,
+        30_000_000_000,
+        30_000_000_000,
+    ];
+    let window_end = 60_000_000_000_i64;
+    let original_watermark = 60_000_000_000_i64;
+    assert!(times.iter().all(|time| (0..window_end).contains(time)));
+    assert!(window_end <= original_watermark);
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("user_id", DataType::Utf8, false),
+            Field::new("amount", DataType::Int64, nullable),
+            Field::new("event_time", DataType::Int64, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["alice", "alice", "alice", "bob"])),
+            Arc::new(Int64Array::from(amounts)),
+            Arc::new(Int64Array::from(times.to_vec())),
+        ],
+    )
+    .unwrap()
+}
+
+fn api_aggregate_join_oracle_batches(distinct: bool) -> (RecordBatch, RecordBatch) {
+    let (users, scores) = if distinct {
+        (
+            vec!["alice", "alice", "alice", "bob"],
+            vec![10_i64, 10, 7, 5],
+        )
+    } else {
+        (vec!["alice", "alice", "bob"], vec![10_i64, 7, 5])
+    };
+    let scores = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("user_id", DataType::Utf8, false),
+            Field::new("score", DataType::Int64, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from(users)),
+            Arc::new(Int64Array::from(scores)),
+        ],
+    )
+    .unwrap();
+    let accounts = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("account_id", DataType::Utf8, false),
+            Field::new("limit", DataType::Int64, false),
+            Field::new("tier", DataType::Utf8, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["alice", "bob"])),
+            Arc::new(Int64Array::from(vec![100, 50])),
+            Arc::new(StringArray::from(vec!["gold", "gold"])),
+        ],
+    )
+    .unwrap();
+    (scores, accounts)
+}
+
+async fn api_aggregate_assert_datafusion_oracle(
+    sql: &str,
+    inputs: Vec<(&str, RecordBatch)>,
+    expected: &[(&str, Option<i64>, i64)],
+) {
+    let context = datafusion::prelude::SessionContext::new();
+    for (name, batch) in inputs {
+        let table =
+            datafusion::datasource::MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap();
+        context.register_table(name, Arc::new(table)).unwrap();
+    }
+    let mut actual = std::collections::BTreeMap::new();
+    for batch in context.sql(sql).await.unwrap().collect().await.unwrap() {
+        let keys = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let sums = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let counts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for index in 0..batch.num_rows() {
+            assert!(!keys.is_null(index));
+            assert!(!counts.is_null(index));
+            let sum = (!sums.is_null(index)).then(|| sums.value(index));
+            assert!(actual
+                .insert(keys.value(index).to_owned(), (sum, counts.value(index)))
+                .is_none());
+        }
+    }
+    let expected = expected
+        .iter()
+        .map(|(key, sum, count)| (key.to_string(), (*sum, *count)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(actual, expected, "{sql}");
+}
+
+#[tokio::test]
+async fn api_aggregate_df_window_filtered_count_distinct() {
+    let sql = "select user_id, sum(amount) filter (where amount > 5) as total_amount, count(distinct amount) filter (where amount > 0) as event_count from purchases group by user_id";
+    api_aggregate_assert_datafusion_oracle(
+        sql,
+        vec![("purchases", api_aggregate_window_oracle_batch(false))],
+        &[("alice", Some(27), 2), ("bob", None, 1)],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn api_aggregate_df_window_nullable_count() {
+    let sql = "select user_id, sum(amount) as total_amount, count(amount) as event_count from purchases group by user_id";
+    api_aggregate_assert_datafusion_oracle(
+        sql,
+        vec![("purchases", api_aggregate_window_oracle_batch(true))],
+        &[("alice", Some(17), 2), ("bob", None, 0)],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn api_aggregate_df_window_filtered_nullable_count() {
+    let sql = "select user_id, sum(amount) filter (where amount > 5) as total_amount, count(amount) filter (where event_time >= 0) as event_count from purchases group by user_id";
+    api_aggregate_assert_datafusion_oracle(
+        sql,
+        vec![("purchases", api_aggregate_window_oracle_batch(true))],
+        &[("alice", Some(17), 2), ("bob", None, 0)],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn api_aggregate_df_join_mixed_aggregate_filter() {
+    let sql = "select a.account_id, sum(s.score) filter (where s.score > 5) as sum, count(*) filter (where s.score > 0) as count from scores s join accounts a on s.user_id = a.account_id group by a.account_id";
+    let (scores, accounts) = api_aggregate_join_oracle_batches(false);
+    api_aggregate_assert_datafusion_oracle(
+        sql,
+        vec![("scores", scores), ("accounts", accounts)],
+        &[("alice", Some(17), 2), ("bob", None, 1)],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn api_aggregate_df_join_filtered_count_distinct() {
+    let sql = "select a.account_id, sum(s.score) filter (where s.score > 5) as sum, count(distinct s.score) filter (where s.score > 0) as distinct_scores from scores s join accounts a on s.user_id = a.account_id group by a.account_id";
+    let (scores, accounts) = api_aggregate_join_oracle_batches(true);
+    api_aggregate_assert_datafusion_oracle(
+        sql,
+        vec![("scores", scores), ("accounts", accounts)],
+        &[("alice", Some(27), 2), ("bob", None, 1)],
+    )
+    .await;
 }

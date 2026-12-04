@@ -2460,6 +2460,7 @@ fn orders_view_bootstrap_request() -> BeginViewBootstrapRequest {
 fn checkpoint_pointer(epoch: u64, hash_seed: &str) -> StandingRuntimeCheckpointPointer {
     let hash = format!("{hash_seed:0<64}");
     StandingRuntimeCheckpointPointer {
+        no_input_cut: None,
         tenant_id: "default".to_string(),
         program_id: "program".to_string(),
         view_id: "view".to_string(),

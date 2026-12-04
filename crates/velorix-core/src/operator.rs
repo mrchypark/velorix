@@ -116,10 +116,7 @@ impl PreparedKeyedEquiJoinEpoch {
     pub fn touched_keys(&self, side: JoinInputSide) -> Vec<DeltaKey> {
         self.touched_keys
             .values()
-            .filter(|key| {
-                self.overlay(side)
-                    .contains_key(&canonical_json(key.as_json()))
-            })
+            .filter(|key| self.overlay(side).contains_key(&sql_key(key.as_json())))
             .cloned()
             .collect()
     }
@@ -147,10 +144,23 @@ where
     }
 
     pub fn apply_left(&mut self, input: &DeltaBatch) -> Result<DeltaBatch, OperatorError> {
-        let output = join_against(input, &self.right, &mut self.join_values)?;
-        self.left = self.left.applied(input)?;
+        let mut output = Vec::new();
+        let mut overlay = SideOverlay::default();
+        for record in input.records() {
+            let key = sql_key(record.key.as_json());
+            let value = canonical_json(record.value.as_json());
+            let representative = side_record(&self.left, &overlay, &key, &value)
+                .map_or(&record.key, |previous| &previous.key);
+            for right in self.right.net_records_for_key(&record.key)? {
+                let weight = checked_weight_product(record.weight, right.weight)?;
+                let value = (self.join_values)(&record.value, &right.value)?;
+                output.push(DeltaRecord::new(representative.clone(), value, weight));
+            }
+            apply_overlay_record(&self.left, &mut overlay, record)?;
+        }
+        apply_overlay(&mut self.left, overlay);
         self.revision = self.revision.wrapping_add(1);
-        Ok(output)
+        Ok(DeltaBatch::from_records(output))
     }
 
     pub fn apply_right(&mut self, input: &DeltaBatch) -> Result<DeltaBatch, OperatorError> {
@@ -159,7 +169,7 @@ where
             for left in self.left.net_records_for_key(&record.key)? {
                 let weight = checked_weight_product(record.weight, left.weight)?;
                 let value = (self.join_values)(&left.value, &record.value)?;
-                output.push(DeltaRecord::new(record.key.clone(), value, weight));
+                output.push(DeltaRecord::new(left.key.clone(), value, weight));
             }
         }
         self.right = self.right.applied(input)?;
@@ -184,7 +194,7 @@ where
         for (side, input) in inputs {
             for record in input.records() {
                 touched_keys
-                    .entry(canonical_json(record.key.as_json()))
+                    .entry(sql_key(record.key.as_json()))
                     .or_insert_with(|| record.key.clone());
                 let other = match side {
                     JoinInputSide::Left => {
@@ -204,7 +214,16 @@ where
                             (self.join_values)(&other_record.value, &record.value)?
                         }
                     };
-                    output.push(DeltaRecord::new(record.key.clone(), value, weight));
+                    let key = match side {
+                        JoinInputSide::Left => {
+                            let key = sql_key(record.key.as_json());
+                            let value = canonical_json(record.value.as_json());
+                            side_record(&self.left, &left_overlay, &key, &value)
+                                .map_or_else(|| record.key.clone(), |previous| previous.key.clone())
+                        }
+                        JoinInputSide::Right => other_record.key.clone(),
+                    };
+                    output.push(DeltaRecord::new(key, value, weight));
                 }
                 let (base, overlay) = match side {
                     JoinInputSide::Left => (&self.left, &mut left_overlay),
@@ -394,7 +413,7 @@ impl KeyedSumCountAggregate {
         for record in state.records() {
             let (sum, count, values) =
                 aggregate_state_sum_count_values(&record.value, value_mode, track_extrema)?;
-            let key = canonical_json(record.key.as_json());
+            let key = sql_key(record.key.as_json());
             let entry = aggregate
                 .state
                 .entry(key.clone())
@@ -434,7 +453,7 @@ impl KeyedSumCountAggregate {
         for record in input.records() {
             let amount = self.value_mode.parse_input(&record.value)?;
             let value = aggregate_sum_json_value(amount, self.value_mode)?;
-            let key = canonical_json(record.key.as_json());
+            let key = sql_key(record.key.as_json());
             let change = changes
                 .entry(key)
                 .or_insert_with(|| AggregateChange::new(record.key.clone()));
@@ -506,25 +525,6 @@ impl KeyedSumCountAggregate {
     }
 }
 
-fn join_against<F>(
-    input: &DeltaBatch,
-    other: &SideState,
-    join_values: &mut F,
-) -> Result<DeltaBatch, OperatorError>
-where
-    F: FnMut(&DeltaValue, &DeltaValue) -> Result<DeltaValue, OperatorError>,
-{
-    let mut output = Vec::new();
-    for record in input.records() {
-        for right in other.net_records_for_key(&record.key)? {
-            let weight = checked_weight_product(record.weight, right.weight)?;
-            let value = join_values(&record.value, &right.value)?;
-            output.push(DeltaRecord::new(record.key.clone(), value, weight));
-        }
-    }
-    Ok(DeltaBatch::from_records(output))
-}
-
 #[derive(Clone, Debug, Default)]
 struct SideState {
     records_by_key: BTreeMap<String, BTreeMap<String, SideStateRecord>>,
@@ -534,12 +534,27 @@ struct SideState {
 /// touches a key/value cell; `None` means that cell is pruned at commit.
 type SideOverlay = BTreeMap<String, BTreeMap<String, Option<SideStateRecord>>>;
 
+fn side_record<'a>(
+    base: &'a SideState,
+    overlay: &'a SideOverlay,
+    key: &str,
+    value: &str,
+) -> Option<&'a SideStateRecord> {
+    match overlay.get(key).and_then(|values| values.get(value)) {
+        Some(entry) => entry.as_ref(),
+        None => base
+            .records_by_key
+            .get(key)
+            .and_then(|values| values.get(value)),
+    }
+}
+
 fn merged_records_for_key(
     base: &SideState,
     overlay: &SideOverlay,
     key: &DeltaKey,
 ) -> Result<Vec<DeltaRecord>, OperatorError> {
-    let key_text = canonical_json(key.as_json());
+    let key_text = sql_key(key.as_json());
     let mut values = base
         .records_by_key
         .get(&key_text)
@@ -565,25 +580,18 @@ fn apply_overlay_record(
     overlay: &mut SideOverlay,
     record: &DeltaRecord,
 ) -> Result<(), OperatorError> {
-    let key = canonical_json(record.key.as_json());
+    let key = sql_key(record.key.as_json());
     let value = canonical_json(record.value.as_json());
-    let previous = match overlay.get(&key).and_then(|values| values.get(&value)) {
-        Some(entry) => entry.clone(),
-        None => base
-            .records_by_key
-            .get(&key)
-            .and_then(|values| values.get(&value))
-            .cloned(),
-    };
-    let weight = i128::from(previous.as_ref().map_or(0, |entry| entry.weight))
+    let previous = side_record(base, overlay, &key, &value);
+    let weight = i128::from(previous.map_or(0, |entry| entry.weight))
         .checked_add(i128::from(record.weight))
         .ok_or(OperatorError::WeightOverflow)?;
     let weight: DeltaWeight = weight
         .try_into()
         .map_err(|_| OperatorError::WeightOverflow)?;
     let replacement = (weight != 0).then(|| SideStateRecord {
-        key: record.key.clone(),
-        value: record.value.clone(),
+        key: previous.map_or_else(|| record.key.clone(), |row| row.key.clone()),
+        value: previous.map_or_else(|| record.value.clone(), |row| row.value.clone()),
         weight,
     });
     overlay.entry(key).or_default().insert(value, replacement);
@@ -614,10 +622,11 @@ impl SideState {
         let mut next = self.clone();
 
         for record in input.records() {
-            let key = canonical_json(record.key.as_json());
+            let key = sql_key(record.key.as_json());
             let value = canonical_json(record.value.as_json());
             let values = next.records_by_key.entry(key.clone()).or_default();
-            let weight = i128::from(values.get(&value).map_or(0, |entry| entry.weight))
+            let previous = values.get(&value);
+            let weight = i128::from(previous.map_or(0, |entry| entry.weight))
                 .checked_add(i128::from(record.weight))
                 .ok_or(OperatorError::WeightOverflow)?;
             let weight: DeltaWeight = weight
@@ -627,14 +636,12 @@ impl SideState {
             if weight == 0 {
                 values.remove(&value);
             } else {
-                values.insert(
-                    value,
-                    SideStateRecord {
-                        key: record.key.clone(),
-                        value: record.value.clone(),
-                        weight,
-                    },
-                );
+                let replacement = SideStateRecord {
+                    key: previous.map_or_else(|| record.key.clone(), |row| row.key.clone()),
+                    value: previous.map_or_else(|| record.value.clone(), |row| row.value.clone()),
+                    weight,
+                };
+                values.insert(value, replacement);
             }
 
             if values.is_empty() {
@@ -657,7 +664,7 @@ impl SideState {
     }
 
     fn net_records_for_key(&self, key: &DeltaKey) -> Result<Vec<DeltaRecord>, OperatorError> {
-        let Some(records) = self.records_by_key.get(&canonical_json(key.as_json())) else {
+        let Some(records) = self.records_by_key.get(&sql_key(key.as_json())) else {
             return Ok(Vec::new());
         };
 
@@ -1133,6 +1140,14 @@ fn checked_weight_product(
     right: DeltaWeight,
 ) -> Result<DeltaWeight, OperatorError> {
     left.checked_mul(right).ok_or(OperatorError::WeightOverflow)
+}
+
+fn sql_key(value: &Value) -> String {
+    crate::delta::encode_sql_kv_ordered(value, &Value::Null)
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn canonical_json(value: &Value) -> String {

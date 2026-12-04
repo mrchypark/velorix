@@ -21,7 +21,11 @@ use velorix_core::{
 
 use velorix_core::delta::DeltaRecord;
 
-use super::{canonical_json, invalid_runtime_state, project_aggregate_value};
+use super::{
+    canonical_json, invalid_runtime_state, project_aggregate_value,
+    FLOAT32_NEGATIVE_INFINITY_SENTINEL, FLOAT32_POSITIVE_INFINITY_SENTINEL,
+    FLOAT64_NEGATIVE_INFINITY_SENTINEL, FLOAT64_POSITIVE_INFINITY_SENTINEL,
+};
 use velorix_core::delta::encode_kv_ordered;
 
 pub(super) fn materialized_delta_to_record_batch(
@@ -158,11 +162,22 @@ pub(super) fn materialized_tumbling_delta_to_record_batch(
     state: &DeltaBatch,
     aggregate_outputs: &[SupportedAggregateOutput],
 ) -> Result<RecordBatch, StandingProgramRuntimeError> {
-    let [key_column, window_start_column, window_end_column, aggregate_columns @ ..] =
+    let [key_column, window_start_column, remaining_columns @ ..] =
         output_schema.columns.as_slice()
     else {
         return Err(invalid_runtime_state());
     };
+    let (window_end_column, aggregate_columns) =
+        if remaining_columns.len() == aggregate_outputs.len() + 1 {
+            let (window_end_column, aggregate_columns) = remaining_columns
+                .split_first()
+                .ok_or_else(invalid_runtime_state)?;
+            (Some(window_end_column), aggregate_columns)
+        } else if remaining_columns.len() == aggregate_outputs.len() {
+            (None, remaining_columns)
+        } else {
+            return Err(invalid_runtime_state());
+        };
     if aggregate_columns.len() != aggregate_outputs.len() {
         return Err(invalid_runtime_state());
     }
@@ -182,9 +197,12 @@ pub(super) fn materialized_tumbling_delta_to_record_batch(
             .as_json()
             .as_array()
             .ok_or_else(invalid_runtime_state)?;
-        let [group_key, window_start, window_end] = key_values.as_slice() else {
+        let expected_key_len = if window_end_column.is_some() { 3 } else { 2 };
+        if key_values.len() != expected_key_len {
             return Err(invalid_runtime_state());
-        };
+        }
+        let group_key = &key_values[0];
+        let window_start = &key_values[1];
         let value = row
             .value
             .as_json()
@@ -192,14 +210,18 @@ pub(super) fn materialized_tumbling_delta_to_record_batch(
             .ok_or_else(invalid_runtime_state)?;
         group_keys.push(group_key.clone());
         window_starts.push(window_start.clone());
-        window_ends.push(window_end.clone());
+        if let Some(window_end) = key_values.get(2) {
+            window_ends.push(window_end.clone());
+        }
         for (index, aggregate) in aggregate_outputs.iter().enumerate() {
             aggregate_values[index].push(project_aggregate_value(value, aggregate)?);
         }
     }
 
     let mut fields = Vec::with_capacity(output_schema.columns.len());
-    for column in [key_column, window_start_column, window_end_column] {
+    let mut key_columns = vec![key_column, window_start_column];
+    key_columns.extend(window_end_column);
+    for column in key_columns {
         fields.push(Field::new(
             column.name.as_str(),
             arrow_data_type(&column.data_type)?,
@@ -219,10 +241,12 @@ pub(super) fn materialized_tumbling_delta_to_record_batch(
         &window_start_column.data_type,
         &window_starts,
     )?);
-    arrays.push(output_value_array(
-        &window_end_column.data_type,
-        &window_ends,
-    )?);
+    if let Some(window_end_column) = window_end_column {
+        arrays.push(output_value_array(
+            &window_end_column.data_type,
+            &window_ends,
+        )?);
+    }
     for (column, values) in aggregate_columns.iter().zip(aggregate_values.iter()) {
         arrays.push(output_column_value_array(column, values)?);
     }
@@ -295,42 +319,33 @@ pub(super) fn materialized_generic_rows_to_record_batch(
     output_schema: &RelationSchema,
     rows: &[DeltaRecord],
 ) -> Result<RecordBatch, StandingProgramRuntimeError> {
-    let [key_column, value_columns @ ..] = output_schema.columns.as_slice() else {
+    let [key_name] = output_schema.primary_key.as_slice() else {
         return Err(invalid_runtime_state());
     };
-    let mut keys = Vec::new();
-    let mut column_values = vec![Vec::new(); value_columns.len()];
+    let mut column_values = vec![Vec::new(); output_schema.columns.len()];
     for row in rows {
         if row.weight != 1 {
             return Err(StandingProgramRuntimeError::InvalidProgramIdentityDynamic {
                 field: Cow::Owned(format!("generic_page_weight:{}", row.weight)),
             });
         }
-        keys.push(row.key.as_json().clone());
-        if !value_columns.is_empty() {
-            let value = row
-                .value
-                .as_json()
-                .as_object()
-                .ok_or_else(invalid_runtime_state)?;
-            for (index, column) in value_columns.iter().enumerate() {
-                column_values[index].push(
-                    value
-                        .get(column.name.as_str())
-                        .cloned()
-                        .ok_or_else(invalid_runtime_state)?,
-                );
-            }
+        for (index, column) in output_schema.columns.iter().enumerate() {
+            let value = if column.name == *key_name {
+                row.key.as_json().clone()
+            } else {
+                row.value
+                    .as_json()
+                    .as_object()
+                    .and_then(|value| value.get(column.name.as_str()))
+                    .cloned()
+                    .ok_or_else(invalid_runtime_state)?
+            };
+            column_values[index].push(value);
         }
     }
 
     let mut fields = Vec::with_capacity(output_schema.columns.len());
-    fields.push(Field::new(
-        key_column.name.as_str(),
-        arrow_data_type(&key_column.data_type)?,
-        false,
-    ));
-    for column in value_columns {
+    for column in &output_schema.columns {
         fields.push(Field::new(
             column.name.as_str(),
             arrow_data_type(&column.data_type)?,
@@ -338,9 +353,12 @@ pub(super) fn materialized_generic_rows_to_record_batch(
         ));
     }
     let mut arrays = Vec::with_capacity(output_schema.columns.len());
-    arrays.push(key_array(&key_column.data_type, &keys)?);
-    for (column, values) in value_columns.iter().zip(column_values.iter()) {
-        arrays.push(output_column_value_array(column, values)?);
+    for (column, values) in output_schema.columns.iter().zip(column_values.iter()) {
+        arrays.push(if column.name == *key_name {
+            key_array(&column.data_type, values)?
+        } else {
+            output_column_value_array(column, values)?
+        });
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(|_| invalid_runtime_state())
 }
@@ -507,10 +525,7 @@ fn output_column_value_array(
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())),
         SqlDataType::UInt64 => primitive_array!(UInt64Array, Value::as_u64),
-        SqlDataType::Float32 => primitive_array!(Float32Array, |v: &Value| v
-            .as_f64()
-            .map(|n| n as f32)
-            .filter(|n| n.is_finite())),
+        SqlDataType::Float32 => primitive_array!(Float32Array, output_float32_value),
         SqlDataType::Time => primitive_array!(Time64NanosecondArray, Value::as_i64),
         SqlDataType::Json => Ok(Arc::new(StringArray::from(
             values
@@ -588,7 +603,9 @@ fn output_column_value_array(
                     if value.is_null() {
                         Ok(None)
                     } else {
-                        value.as_f64().map(Some).ok_or_else(invalid_runtime_state)
+                        output_float64_value(value)
+                            .map(Some)
+                            .ok_or_else(invalid_runtime_state)
                     }
                 })
                 .collect::<Result<Vec<_>, _>>()?,
@@ -650,7 +667,27 @@ fn output_column_value_array(
     }
 }
 
-fn arrow_data_type(data_type: &SqlDataType) -> Result<DataType, StandingProgramRuntimeError> {
+fn output_float32_value(value: &Value) -> Option<f32> {
+    match value.as_str() {
+        Some(FLOAT32_POSITIVE_INFINITY_SENTINEL) => return Some(f32::INFINITY),
+        Some(FLOAT32_NEGATIVE_INFINITY_SENTINEL) => return Some(f32::NEG_INFINITY),
+        _ => {}
+    }
+    let converted = value.as_f64()? as f32;
+    converted.is_finite().then_some(converted)
+}
+
+fn output_float64_value(value: &Value) -> Option<f64> {
+    match value.as_str() {
+        Some(FLOAT64_POSITIVE_INFINITY_SENTINEL) => Some(f64::INFINITY),
+        Some(FLOAT64_NEGATIVE_INFINITY_SENTINEL) => Some(f64::NEG_INFINITY),
+        _ => value.as_f64(),
+    }
+}
+
+pub(super) fn arrow_data_type(
+    data_type: &SqlDataType,
+) -> Result<DataType, StandingProgramRuntimeError> {
     match data_type {
         SqlDataType::Utf8 | SqlDataType::Char { .. } | SqlDataType::Uuid => Ok(DataType::Utf8),
         SqlDataType::Int8 => Ok(DataType::Int8),
@@ -789,25 +826,36 @@ fn materialized_bag_canonical_rows_batch(
         let take = next.min(end).saturating_sub(position.max(offset));
         if take > 0 {
             for (index, column) in schema.columns.iter().enumerate() {
-                let value = row
-                    .key
-                    .as_json()
-                    .as_object()
-                    .and_then(|key| key.get(&column.name))
-                    .or_else(|| {
-                        if schema.primary_key == [column.name.clone()] {
-                            Some(row.key.as_json())
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| {
-                        row.value
+                let value = if schema.primary_key.is_empty() {
+                    match row.value.as_json().as_object() {
+                        Some(value) => value.get(&column.name),
+                        None => row
+                            .key
                             .as_json()
                             .as_object()
-                            .and_then(|value| value.get(&column.name))
-                    })
-                    .ok_or_else(invalid_runtime_state)?;
+                            .and_then(|key| key.get(&column.name)),
+                    }
+                } else if schema.primary_key == [column.name.clone()] {
+                    Some(
+                        row.key
+                            .as_json()
+                            .as_object()
+                            .and_then(|key| key.get(&column.name))
+                            .unwrap_or_else(|| row.key.as_json()),
+                    )
+                } else {
+                    row.key
+                        .as_json()
+                        .as_object()
+                        .and_then(|key| key.get(&column.name))
+                        .or_else(|| {
+                            row.value
+                                .as_json()
+                                .as_object()
+                                .and_then(|value| value.get(&column.name))
+                        })
+                }
+                .ok_or_else(invalid_runtime_state)?;
                 values[index].extend(std::iter::repeat_n(value.clone(), take));
             }
         }
@@ -986,6 +1034,108 @@ mod bag_page_tests {
             value: DeltaValue::from_json(json!({"power": power})),
             weight,
         }
+    }
+
+    #[test]
+    fn nullable_group_key_values_remain_null_in_arrow_output() {
+        for (data_type, value) in [
+            (SqlDataType::Utf8, json!("north")),
+            (SqlDataType::Int64, json!(42)),
+        ] {
+            let column = ColumnSchema {
+                name: "group_key".into(),
+                data_type,
+                nullable: true,
+            };
+            let array = output_column_value_array(&column, &[Value::Null, value]).unwrap();
+            assert!(array.is_null(0));
+            assert!(!array.is_null(1));
+        }
+    }
+
+    #[test]
+    fn float_infinity_sentinels_materialize_only_for_their_matching_float_type() {
+        for (data_type, sentinel, negative) in [
+            (
+                SqlDataType::Float32,
+                FLOAT32_POSITIVE_INFINITY_SENTINEL,
+                false,
+            ),
+            (
+                SqlDataType::Float32,
+                FLOAT32_NEGATIVE_INFINITY_SENTINEL,
+                true,
+            ),
+            (
+                SqlDataType::Float64,
+                FLOAT64_POSITIVE_INFINITY_SENTINEL,
+                false,
+            ),
+            (
+                SqlDataType::Float64,
+                FLOAT64_NEGATIVE_INFINITY_SENTINEL,
+                true,
+            ),
+        ] {
+            let column = ColumnSchema {
+                name: "value".into(),
+                data_type: data_type.clone(),
+                nullable: false,
+            };
+            let array =
+                output_column_value_array(&column, &[Value::String(sentinel.to_string())]).unwrap();
+            let (is_infinite, is_sign_negative) = match data_type {
+                SqlDataType::Float32 => {
+                    let values = array.as_any().downcast_ref::<Float32Array>().unwrap();
+                    (
+                        values.value(0).is_infinite(),
+                        values.value(0).is_sign_negative(),
+                    )
+                }
+                SqlDataType::Float64 => {
+                    let values = array.as_any().downcast_ref::<Float64Array>().unwrap();
+                    (
+                        values.value(0).is_infinite(),
+                        values.value(0).is_sign_negative(),
+                    )
+                }
+                _ => unreachable!(),
+            };
+            assert!(is_infinite);
+            assert_eq!(is_sign_negative, negative);
+        }
+
+        let float32_column = ColumnSchema {
+            name: "value".into(),
+            data_type: SqlDataType::Float32,
+            nullable: false,
+        };
+        assert!(output_column_value_array(
+            &float32_column,
+            &[Value::String(FLOAT64_POSITIVE_INFINITY_SENTINEL.into())]
+        )
+        .is_err());
+        let float64_column = ColumnSchema {
+            name: "value".into(),
+            data_type: SqlDataType::Float64,
+            nullable: false,
+        };
+        assert!(output_column_value_array(
+            &float64_column,
+            &[Value::String(FLOAT32_POSITIVE_INFINITY_SENTINEL.into())]
+        )
+        .is_err());
+        assert!(output_column_value_array(&float32_column, &[serde_json::json!(1e100)]).is_err());
+        let underflow =
+            output_column_value_array(&float32_column, &[serde_json::json!(1e-100)]).unwrap();
+        assert_eq!(
+            underflow
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .unwrap()
+                .value(0),
+            0.0
+        );
     }
 
     #[test]

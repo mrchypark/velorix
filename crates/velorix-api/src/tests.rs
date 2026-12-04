@@ -43,6 +43,417 @@ use velorix_core::{
     },
 };
 
+#[tokio::test]
+async fn full_checkpoint_proof_reuses_output_objects_and_rejects_changed_pointer() {
+    use futures::FutureExt as _;
+    let counts = ObjectStoreAccessCounts::default();
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(
+        Arc::new(InMemory::new()),
+        counts.clone(),
+    ));
+    let directory = tempfile::tempdir().unwrap();
+    let cache = Arc::new(
+        materialized_read_cache::MaterializedReadCache::open(
+            materialized_read_cache::MaterializedReadCacheConfig {
+                directory: directory.path().to_owned(),
+                memory_bytes: 1024 * 1024,
+                disk_bytes: 8 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let miss_directory = tempfile::tempdir().unwrap();
+    let miss_cache = Arc::new(
+        materialized_read_cache::MaterializedReadCache::open(
+            materialized_read_cache::MaterializedReadCacheConfig {
+                directory: miss_directory.path().to_owned(),
+                memory_bytes: 1024 * 1024,
+                disk_bytes: 8 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let test_result = std::panic::AssertUnwindSafe(async {
+        let state = test_public_api_state_with_store(store, "proof-cache", false)
+            .await
+            .with_materialized_read_cache(cache.clone());
+        let router = app(state.clone());
+        let (status, body) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id":"proof_cache", "sql":"VALUES (1), (1), (CAST(NULL AS BIGINT))"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, body) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views/proof_cache/query",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let active = read_test_active_view(&state, "proof_cache").await.unwrap();
+        let identity = active_standing_runtime_identity(&active).unwrap();
+        let meta = state.meta_store.as_ref().unwrap();
+        let pointer = meta
+            .read_standing_runtime_checkpoint(
+                &identity.tenant_id,
+                &identity.program_id,
+                "proof_cache",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let first = checkpoint_publication::read_standing_runtime_checkpoint_record_from_pointer(
+            &state,
+            identity,
+            "proof_cache",
+            &pointer,
+        )
+        .await
+        .unwrap();
+        assert!(first
+            .checkpoint
+            .causal_cut
+            .as_ref()
+            .unwrap()
+            .no_input
+            .is_some());
+        counts.clear();
+        let second = checkpoint_publication::read_standing_runtime_checkpoint_record_from_pointer(
+            &state,
+            identity,
+            "proof_cache",
+            &pointer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.manifest_hash, second.manifest_hash);
+        assert!(
+            !counts.get_paths().iter().any(|path| [
+                "v1/standing-runtime-output-deltas/",
+                "v1/standing-runtime-output-manifests/",
+                "v1/standing-runtime-output-pages/",
+            ]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))),
+            "repeated full proof must reuse validated output objects"
+        );
+        for (prefix, label) in [
+            ("v1/standing-runtime-output-deltas/", "request"),
+            ("v1/standing-runtime-output-manifests/", "bytes"),
+            ("v1/standing-runtime-output-pages/", "page"),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counted = calls.clone();
+            let mut bounded = state.clone();
+            bounded.materialized_read_cache_hit_accountant = Some(Arc::new(move |path, _bytes| {
+                if path.starts_with(prefix) {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    return Err(ApiError::bad_request(format!("{label} budget rejected")));
+                }
+                Ok(())
+            }));
+            counts.clear();
+            let error =
+                checkpoint_publication::read_standing_runtime_checkpoint_record_from_pointer(
+                    &bounded,
+                    identity,
+                    "proof_cache",
+                    &pointer,
+                )
+                .await
+                .unwrap_err();
+            assert!(error.message.contains(&format!("{label} budget rejected")));
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "artifact hit must reach accountant"
+            );
+            assert!(
+                !counts
+                    .get_paths()
+                    .iter()
+                    .any(|path| path.starts_with(prefix)),
+                "budget rejection must not fetch the source object"
+            );
+        }
+        let hit_calls = Arc::new(AtomicUsize::new(0));
+        let observed_hits = hit_calls.clone();
+        let mut miss_state = state
+            .clone()
+            .with_materialized_read_cache(miss_cache.clone());
+        miss_state.materialized_read_cache_hit_accountant = Some(Arc::new(move |path, _bytes| {
+            if path.starts_with("v1/standing-runtime-output-") {
+                observed_hits.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }));
+        counts.clear();
+        checkpoint_publication::read_standing_runtime_checkpoint_record_from_pointer(
+            &miss_state,
+            identity,
+            "proof_cache",
+            &pointer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hit_calls.load(Ordering::SeqCst),
+            0,
+            "misses must not be charged as hits"
+        );
+        for prefix in [
+            "v1/standing-runtime-output-deltas/",
+            "v1/standing-runtime-output-manifests/",
+            "v1/standing-runtime-output-pages/",
+        ] {
+            assert_eq!(
+                counts
+                    .get_paths()
+                    .iter()
+                    .filter(|path| path.starts_with(prefix))
+                    .count(),
+                1,
+                "each miss must fetch once"
+            );
+        }
+        drop(miss_state);
+        let mut forged = pointer.clone();
+        forged.manifest_hash = stable_bytes_hash(b"wrong pointer hash");
+        assert!(
+            checkpoint_publication::read_standing_runtime_checkpoint_record_from_pointer(
+                &state,
+                identity,
+                "proof_cache",
+                &forged,
+            )
+            .await
+            .is_err(),
+            "cached output cannot authorize a mismatched pointer"
+        );
+        drop(router);
+        drop(state);
+    })
+    .catch_unwind()
+    .await;
+    let cache_close_result = cache.close().await;
+    drop(cache);
+    let miss_cache_close_result = miss_cache.close().await;
+    drop(miss_cache);
+    let miss_directory_path = miss_directory.path().to_owned();
+    let miss_directory_close_result = miss_directory.close();
+    let miss_directory_removed = matches!(
+        std::fs::symlink_metadata(&miss_directory_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    let directory_path = directory.path().to_owned();
+    let directory_close_result = directory.close();
+    let directory_removed = matches!(
+        std::fs::symlink_metadata(&directory_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    eprintln!(
+        "proof cache cleanup: close={cache_close_result:?}, directory={directory_close_result:?}, removed={directory_removed}; miss close={miss_cache_close_result:?}, directory={miss_directory_close_result:?}, removed={miss_directory_removed}"
+    );
+    if let Err(panic) = test_result {
+        std::panic::resume_unwind(panic);
+    }
+    assert!(cache_close_result.is_ok(), "Foyer cache close failed");
+    assert!(
+        miss_cache_close_result.is_ok(),
+        "miss Foyer cache close failed"
+    );
+    assert!(
+        miss_directory_close_result.is_ok() && miss_directory_removed,
+        "miss Foyer directory cleanup failed"
+    );
+    assert!(
+        directory_close_result.is_ok() && directory_removed,
+        "Foyer directory cleanup failed"
+    );
+}
+
+#[test]
+fn uint64_query_parameter_keeps_exact_json_and_sql_value() {
+    let value = json!(u64::MAX);
+    let bind = inferred_bind_value_for_json_value("max_value", &value)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bind, QueryBindValue::UInt64(u64::MAX));
+    assert_eq!(
+        query_bind_value_to_sql_literal(&bind).unwrap(),
+        "18446744073709551615"
+    );
+
+    let field = MaterializedViewRequestFieldSpec {
+        field_name: "max_value".into(),
+        field_in: "query".into(),
+        r#type: "uint64".into(),
+        default_value: None,
+        description: None,
+        validators: vec!["integer".into()],
+    };
+    assert_eq!(
+        bind_value_for_request_field("max_value", &field, &value).unwrap(),
+        QueryBindValue::UInt64(u64::MAX)
+    );
+    validate_request_field_contract(&field).unwrap();
+    apply_template_filter("max_value", &value, "is_integer").unwrap();
+    assert_eq!(
+        caller_sql_parameter_bind_value("max_value", Some(&value), &["is_integer".into()]).unwrap(),
+        Some(QueryBindValue::UInt64(u64::MAX))
+    );
+    let rendered = render_caller_sql_as_parameterized_bound_sql(
+        "SELECT * FROM output WHERE power = {{context.params.max_value}}",
+        &BTreeMap::from([("max_value".into(), value)]),
+    )
+    .unwrap();
+    assert_eq!(rendered.sql, "SELECT * FROM output WHERE power = $1");
+    assert_eq!(rendered.bind_values, vec![QueryBindValue::UInt64(u64::MAX)]);
+}
+
+#[test]
+fn scalar_integer_bounds_cover_signed_and_unsigned_limits() {
+    for (value, filter, expected) in [
+        (
+            json!(i64::MIN),
+            "is_integer(min=-9223372036854775808)",
+            true,
+        ),
+        (
+            json!(i64::MIN),
+            "is_integer(greater=-9223372036854775808)",
+            false,
+        ),
+        (
+            json!(i64::MIN + 1),
+            "is_integer(greater=-9223372036854775808)",
+            true,
+        ),
+        (json!(i64::MAX), "is_integer(max=9223372036854775807)", true),
+        (
+            json!((i64::MAX as u64) + 1),
+            "is_integer(max=9223372036854775807)",
+            false,
+        ),
+        (
+            json!((i64::MAX as u64) + 1),
+            "is_integer(min=9223372036854775808)",
+            true,
+        ),
+        (
+            json!(u64::MAX),
+            "is_integer(max=18446744073709551615)",
+            true,
+        ),
+        (
+            json!(u64::MAX),
+            "is_integer(less=18446744073709551615)",
+            false,
+        ),
+        (
+            json!(u64::MAX - 1),
+            "is_integer(less=18446744073709551615)",
+            true,
+        ),
+        (
+            json!("18446744073709551615"),
+            "is_integer(greater=18446744073709551614)",
+            true,
+        ),
+    ] {
+        validate_filter_contract("v", filter).unwrap();
+        assert_eq!(
+            apply_template_filter("v", &value, filter).is_ok(),
+            expected,
+            "{value} {filter}"
+        );
+    }
+    assert!(apply_template_filter("v", &json!("18446744073709551616"), "is_integer").is_err());
+}
+
+#[test]
+fn scalar_number_bounds_preserve_integer_precision() {
+    for value in [json!(9007199254740993_u64), json!("9007199254740993")] {
+        assert!(apply_template_filter("v", &value, "is_number(max=9007199254740992)").is_err());
+        assert!(apply_template_filter("v", &value, "is_number(min=9007199254740993)").is_ok());
+    }
+    for value in [json!(u64::MAX), json!("18446744073709551615")] {
+        assert!(apply_template_filter("v", &value, "is_number(max=18446744073709551615)").is_ok());
+        assert!(apply_template_filter("v", &value, "is_number(min=18446744073709551615)").is_ok());
+        assert!(apply_template_filter("v", &value, "is_number(max=18446744073709551614)").is_err());
+        assert!(
+            apply_template_filter("v", &value, "is_number(greater=18446744073709551615)").is_err()
+        );
+    }
+    assert!(apply_template_filter("v", &json!(1), "is_number(max=2)").is_ok());
+    assert!(apply_template_filter("v", &json!(1.5), "is_number(max=2.5)").is_ok());
+    assert!(apply_template_filter("v", &json!(2.5), "is_number(less=2.5)").is_err());
+    for (value, filter, expected) in [
+        (json!(1), "is_number(max=1.5)", true),
+        (json!(1), "is_number(max=1e2)", true),
+        (
+            json!(9007199254740993_u64),
+            "is_number(max=9007199254740992.5)",
+            false,
+        ),
+        (
+            json!(9007199254740992_u64),
+            "is_number(max=9007199254740992.5)",
+            true,
+        ),
+        (
+            json!(u64::MAX),
+            "is_number(max=18446744073709551615.5)",
+            true,
+        ),
+        (
+            json!(u64::MAX),
+            "is_number(min=18446744073709551615.5)",
+            false,
+        ),
+        (json!(-2), "is_number(max=-1.5)", true),
+        (json!(-1), "is_number(max=-1.5)", false),
+        (json!(-2), "is_number(greater=-2.0)", false),
+        (json!(-2), "is_number(min=-2e0)", true),
+        (json!(100), "is_number(less=1e2)", false),
+        (json!(100), "is_number(max=1e2)", true),
+        (json!(0), "is_number(less=1e-1000)", true),
+        (json!(0), "is_number(greater=-1e-1000)", true),
+        (json!(0), "is_number(max=-0.000)", true),
+    ] {
+        assert_eq!(
+            apply_template_filter("v", &value, filter).is_ok(),
+            expected,
+            "{value} {filter}"
+        );
+    }
+    let field = MaterializedViewRequestFieldSpec {
+        field_name: "v".into(),
+        field_in: "query".into(),
+        r#type: "uint64".into(),
+        default_value: None,
+        description: None,
+        validators: vec![],
+    };
+    assert!(validate_request_field_type("v", &field, &json!("9007199254740993.0")).is_err());
+    for filter in [
+        "is_number(max=NaN)",
+        "is_number(max=inf)",
+        "is_number(max=1e999)",
+    ] {
+        assert!(validate_filter_contract("v", filter).is_err());
+        assert!(apply_template_filter("v", &json!(1.5), filter).is_err());
+    }
+}
+
 #[test]
 fn unsafe_dev_multi_api_mode_is_explicit_and_keeps_other_modes_guarded() {
     let mode = StandingRuntimeFencingMode::from_env(Some("unsafe-dev-multi-api"), 3).unwrap();
@@ -549,6 +960,7 @@ fn legacy_key(prefix: &str, suffix: &str) -> String {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ObjectStoreAccessCounts {
+    logical: Arc<Mutex<LogicalObjectStoreCounts>>,
     get_paths: Arc<Mutex<Vec<String>>>,
     get_object_bytes: Arc<Mutex<Vec<(String, u64)>>>,
     list_prefixes: Arc<Mutex<Vec<String>>>,
@@ -556,8 +968,25 @@ pub(super) struct ObjectStoreAccessCounts {
     max_concurrent_ingest_puts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+/// Logical wrapper calls, not SDK HTTP requests or retries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LogicalObjectStoreCounts {
+    pub(super) get_attempts: u64,
+    pub(super) head_attempts: u64,
+    pub(super) put_attempts: u64,
+    pub(super) put_attempt_bytes: u64,
+    pub(super) multipart_starts: u64,
+    pub(super) list_calls: u64,
+    pub(super) list_offset_calls: u64,
+    pub(super) list_delimiter_calls: u64,
+    pub(super) delete_stream_calls: u64,
+    pub(super) delete_paths_consumed: u64,
+    pub(super) copy_attempts: u64,
+}
+
 impl ObjectStoreAccessCounts {
     pub(super) fn clear(&self) {
+        *self.logical.lock().unwrap() = LogicalObjectStoreCounts::default();
         self.get_paths.lock().unwrap().clear();
         self.get_object_bytes.lock().unwrap().clear();
         self.list_prefixes.lock().unwrap().clear();
@@ -565,6 +994,10 @@ impl ObjectStoreAccessCounts {
             .store(0, std::sync::atomic::Ordering::SeqCst);
         self.max_concurrent_ingest_puts
             .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn logical_snapshot(&self) -> LogicalObjectStoreCounts {
+        *self.logical.lock().unwrap()
     }
 
     pub(super) fn get_paths(&self) -> Vec<String> {
@@ -762,6 +1195,13 @@ impl ObjectStore for CountingObjectStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> ObjectStoreResult<PutResult> {
+        {
+            let mut logical = self.counts.logical.lock().unwrap();
+            logical.put_attempts += 1;
+            logical.put_attempt_bytes = logical
+                .put_attempt_bytes
+                .saturating_add(payload.content_length() as u64);
+        }
         let track_ingest_put = location.to_string().starts_with("v1/ingest/");
         if track_ingest_put {
             self.counts.start_ingest_put();
@@ -781,10 +1221,19 @@ impl ObjectStore for CountingObjectStore {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+        self.counts.logical.lock().unwrap().multipart_starts += 1;
         self.inner.put_multipart_opts(location, opts).await
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> ObjectStoreResult<GetResult> {
+        {
+            let mut logical = self.counts.logical.lock().unwrap();
+            if options.head {
+                logical.head_attempts += 1;
+            } else {
+                logical.get_attempts += 1;
+            }
+        }
         // ObjectStore's default head() delegates to get_opts(head=true).
         // Count payload reads separately from metadata-only size checks.
         if !options.head {
@@ -819,6 +1268,7 @@ impl ObjectStore for CountingObjectStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        self.counts.logical.lock().unwrap().list_calls += 1;
         self.counts
             .list_prefixes
             .lock()
@@ -827,14 +1277,38 @@ impl ObjectStore for CountingObjectStore {
         self.inner.list(prefix)
     }
 
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        use futures::TryStreamExt;
+        self.counts.logical.lock().unwrap().list_offset_calls += 1;
+        let offset = offset.clone();
+        self.list(prefix)
+            .try_filter(move |item| futures::future::ready(item.location > offset))
+            .boxed()
+    }
+
     fn delete_stream(
         &self,
         locations: BoxStream<'static, ObjectStoreResult<Path>>,
     ) -> BoxStream<'static, ObjectStoreResult<Path>> {
+        self.counts.logical.lock().unwrap().delete_stream_calls += 1;
+        let counts = self.counts.clone();
+        let locations = locations
+            .map(move |result| {
+                if result.is_ok() {
+                    counts.logical.lock().unwrap().delete_paths_consumed += 1;
+                }
+                result
+            })
+            .boxed();
         self.inner.delete_stream(locations)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> ObjectStoreResult<ListResult> {
+        self.counts.logical.lock().unwrap().list_delimiter_calls += 1;
         self.inner.list_with_delimiter(prefix).await
     }
 
@@ -844,8 +1318,80 @@ impl ObjectStore for CountingObjectStore {
         to: &Path,
         options: CopyOptions,
     ) -> ObjectStoreResult<()> {
+        self.counts.logical.lock().unwrap().copy_attempts += 1;
         self.inner.copy_opts(from, to, options).await
     }
+}
+
+#[tokio::test]
+async fn counting_store_records_logical_calls_without_changing_legacy_counts() {
+    use object_store::ObjectStoreExt;
+    let counts = ObjectStoreAccessCounts::default();
+    let store = CountingObjectStore::new(Arc::new(InMemory::new()), counts.clone());
+    let key = Path::from("metrics/source");
+    let copied = Path::from("metrics/copy");
+    store
+        .put(&key, PutPayload::from_static(b"abc"))
+        .await
+        .unwrap();
+    assert!(store
+        .put_opts(
+            &key,
+            PutPayload::from_static(b"abc"),
+            PutMode::Create.into()
+        )
+        .await
+        .is_err());
+    store.head(&key).await.unwrap();
+    assert_eq!(
+        store
+            .get(&key)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        b"abc"
+    );
+    assert_eq!(store.list(None).collect::<Vec<_>>().await.len(), 1);
+    assert_eq!(
+        store
+            .list_with_offset(None, &Path::from("a"))
+            .collect::<Vec<_>>()
+            .await
+            .len(),
+        1
+    );
+    store.list_with_delimiter(None).await.unwrap();
+    store.copy(&key, &copied).await.unwrap();
+    store.delete(&key).await.unwrap();
+    let observed = counts.logical_snapshot();
+    assert_eq!(observed.put_attempts, 2);
+    assert_eq!(observed.put_attempt_bytes, 6);
+    assert_eq!((observed.get_attempts, observed.head_attempts), (1, 1));
+    assert_eq!(
+        (
+            observed.list_calls,
+            observed.list_offset_calls,
+            observed.list_delimiter_calls
+        ),
+        (2, 1, 1)
+    );
+    assert_eq!(
+        (observed.delete_stream_calls, observed.delete_paths_consumed),
+        (1, 1)
+    );
+    assert_eq!(observed.copy_attempts, 1);
+    assert_eq!(counts.get_paths(), vec![key.to_string()]);
+    assert_eq!(counts.get_object_bytes(), vec![(key.to_string(), 3)]);
+    assert_eq!(counts.list_prefixes().len(), 2);
+    counts.clear();
+    assert_eq!(
+        counts.logical_snapshot(),
+        LogicalObjectStoreCounts::default()
+    );
+    assert!(counts.get_paths().is_empty());
 }
 
 #[test]
@@ -4270,6 +4816,221 @@ fn materialized_runtime_output_schema_supports_tumbling_event_time_window() {
 }
 
 #[test]
+fn left_join_payload_output_schema_tracks_nullability_and_published_key() {
+    let mut accounts = test_accounts_catalog();
+    accounts
+        .relation_schema
+        .columns
+        .iter_mut()
+        .find(|column| column.column_id == "tier")
+        .unwrap()
+        .nullable = true;
+    let fingerprint = SchemaFingerprintV1::for_relation_schema(&accounts.relation_schema).unwrap();
+    accounts.schema_fingerprint = fingerprint.clone();
+    accounts.incremental_relation.schema_fingerprint = fingerprint;
+    let catalogs = vec![accounts, test_scores_catalog()];
+    let sql = "select a.tier, sum(s.score + 1) as total, count(*) as all_rows, count(s.score) as matched_rows, min(s.score) as minimum, max(s.score) as maximum, avg(s.score) as average from accounts a left join scores s on a.account_id = s.user_id group by a.tier";
+    let plan = validate_supported_join_view_sql(sql, &catalogs).unwrap();
+    let schema = join_sum_count_output_schema("scores_by_tier", &catalogs, &plan).unwrap();
+    assert_eq!(schema.primary_key, vec!["tier"]);
+    assert_eq!(
+        schema
+            .columns
+            .iter()
+            .map(|column| column.nullable)
+            .collect::<Vec<_>>(),
+        vec![true, true, false, false, true, true, true]
+    );
+    let binding = published_relation_binding_v1(
+        "scores_by_tier",
+        1,
+        &format!("sha256:{}", "1".repeat(64)),
+        &schema,
+    )
+    .unwrap();
+    let catalog =
+        velorix_core::view_contract::catalog_from_published_relation_binding(&binding).unwrap();
+    assert!(catalog.relation_schema.columns[0].nullable);
+    assert_eq!(catalog.relation_schema.primary_key_column_ids, vec!["tier"]);
+}
+
+#[tokio::test]
+async fn rest_left_join_payload_nulls_match_and_restore() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_api_state_with_store(store.clone(), "api-left-payload-owner-a", false).await;
+    let restart_meta = Arc::clone(state.meta_store.as_ref().unwrap());
+    let restart_owner_id = state.owner_id.clone();
+    let router = app(state);
+    let mut accounts = test_accounts_catalog();
+    accounts
+        .relation_schema
+        .columns
+        .iter_mut()
+        .find(|column| column.column_id == "tier")
+        .unwrap()
+        .nullable = true;
+    let fingerprint = SchemaFingerprintV1::for_relation_schema(&accounts.relation_schema).unwrap();
+    accounts.schema_fingerprint = fingerprint.clone();
+    accounts.incremental_relation.schema_fingerprint = fingerprint;
+    for catalog in [accounts, test_scores_catalog()] {
+        let response = call_json(
+            &router,
+            Method::POST,
+            "/v1/relations",
+            json!({"catalog": public_catalog_fixture(&catalog)}),
+        )
+        .await;
+        assert_eq!(response.0, StatusCode::CREATED, "{response:?}");
+    }
+    let view = call_json(&router, Method::POST, "/v1/views", json!({
+        "view_id":"scores_by_tier",
+        "input_relation_refs":[
+            {"relation_id":"accounts", "relation_version":"2026-05-24.v1"},
+            {"relation_id":"scores", "relation_version":"2026-05-24.v1"}
+        ],
+        "sql":"select a.tier, sum(s.score + 1) as total, count(*) as all_rows, count(s.score) as matched_rows from accounts a left join scores s on a.account_id = s.user_id group by a.tier",
+        "source_kind":"standing_view"
+    })).await;
+    assert_eq!(view.0, StatusCode::CREATED, "{view:?}");
+    let initial = call_json(&router, Method::POST, "/v1/relations/ingest", json!({"batches":[{
+        "relation_id":"accounts", "relation_version":"2026-05-24.v1", "stream_id":"accounts-left-payload", "partition_id":0, "start_offset_inclusive":0,
+        "rows":[{"account_id":"alice", "limit":100, "tier":"gold"}, {"account_id":"bob", "limit":50, "tier":"gold"}, {"account_id":"charlie", "limit":30, "tier":null}]
+    }]})).await;
+    assert_eq!(initial.0, StatusCode::CREATED, "{initial:?}");
+    let query = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/scores_by_tier/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(query.0, StatusCode::OK, "{query:?}");
+    let rows = query.1["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(&json!({"tier":"gold", "total":null, "all_rows":2, "matched_rows":0})));
+    assert!(rows.contains(&json!({"tier":null, "total":null, "all_rows":1, "matched_rows":0})));
+    let first = call_json(&router, Method::POST, "/v1/relations/ingest", json!({"batches":[{
+        "relation_id":"scores", "relation_version":"2026-05-24.v1", "stream_id":"scores-left-payload", "partition_id":0, "start_offset_inclusive":0,
+        "rows":[{"user_id":"alice", "score":10}]
+    }]})).await;
+    assert_eq!(first.0, StatusCode::CREATED, "{first:?}");
+    let matched = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/scores_by_tier/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(matched.0, StatusCode::OK, "{matched:?}");
+    assert!(matched.1["rows"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"tier":"gold", "total":11, "all_rows":2, "matched_rows":1})));
+    drop(router);
+    let restarted = restart_test_api_state_with_store(
+        restart_meta,
+        restart_owner_id,
+        store,
+        "api-left-payload-owner-b",
+        true,
+    )
+    .await;
+    assert_eq!(
+        restarted
+            .restore_standing_program_runtimes_from_active_views()
+            .await
+            .unwrap(),
+        1
+    );
+    let router = app(restarted);
+    let restored = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/scores_by_tier/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(restored.0, StatusCode::OK, "{restored:?}");
+    assert_eq!(restored.1["rows"], matched.1["rows"]);
+    let late = call_json(&router, Method::POST, "/v1/relations/ingest", json!({"batches":[{
+        "relation_id":"scores", "relation_version":"2026-05-24.v1", "stream_id":"scores-left-payload", "partition_id":0, "start_offset_inclusive":1,
+        "rows":[{"user_id":"bob", "score":7}]
+    }]})).await;
+    assert_eq!(late.0, StatusCode::CREATED, "{late:?}");
+    let query = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/scores_by_tier/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(query.0, StatusCode::OK, "{query:?}");
+    let rows = query.1["rows"].as_array().unwrap();
+    assert!(rows.contains(&json!({"tier":"gold", "total":19, "all_rows":2, "matched_rows":2})));
+    assert!(rows.contains(&json!({"tier":null, "total":null, "all_rows":1, "matched_rows":0})));
+}
+
+#[test]
+fn join_output_schema_keeps_unverified_numeric_types_rejected() {
+    for (logical_type, physical_type, aggregate) in [
+        (
+            VelorixLogicalTypeV1::Float64,
+            ArrowPhysicalTypeV1::Float64,
+            "sum",
+        ),
+        (
+            VelorixLogicalTypeV1::Float64,
+            ArrowPhysicalTypeV1::Float64,
+            "min",
+        ),
+        (
+            VelorixLogicalTypeV1::Float64,
+            ArrowPhysicalTypeV1::Float64,
+            "max",
+        ),
+        (
+            VelorixLogicalTypeV1::Float64,
+            ArrowPhysicalTypeV1::Float64,
+            "avg",
+        ),
+        (
+            VelorixLogicalTypeV1::Decimal {
+                precision: 20,
+                scale: 2,
+            },
+            ArrowPhysicalTypeV1::Decimal128 {
+                precision: 20,
+                scale: 2,
+            },
+            "avg",
+        ),
+    ] {
+        let mut accounts = test_accounts_catalog();
+        let column = accounts
+            .relation_schema
+            .columns
+            .iter_mut()
+            .find(|column| column.column_id == "limit")
+            .unwrap();
+        column.logical_type = logical_type;
+        column.physical_arrow_type = physical_type;
+        let fingerprint =
+            SchemaFingerprintV1::for_relation_schema(&accounts.relation_schema).unwrap();
+        accounts.schema_fingerprint = fingerprint.clone();
+        accounts.incremental_relation.schema_fingerprint = fingerprint;
+        let catalogs = vec![test_scores_catalog(), accounts];
+        let sql = format!(
+            "select a.account_id, sum(s.score) as total, {aggregate}(a.limit) as measured from scores s join accounts a on s.user_id = a.account_id group by a.account_id"
+        );
+        let plan = validate_supported_join_view_sql(&sql, &catalogs).unwrap();
+        assert!(
+            join_sum_count_output_schema("numeric_join", &catalogs, &plan).is_err(),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn materialized_runtime_output_schema_supports_join_min_max_avg() {
     let catalogs = vec![test_scores_catalog(), test_accounts_catalog()];
     let plan = validate_supported_join_view_sql(
@@ -5868,7 +6629,7 @@ async fn rest_tumbling_window_filtered_count_distinct_view_materializes_outputs(
         4,
         json!([
             {"user_id": "alice", "window_start": 0, "window_end": 60_000_000_000i64, "total_amount": 27, "event_count": 2},
-            {"user_id": "bob", "window_start": 0, "window_end": 60_000_000_000i64, "total_amount": 0, "event_count": 1}
+            {"user_id": "bob", "window_start": 0, "window_end": 60_000_000_000i64, "total_amount": null, "event_count": 1}
         ]),
     );
 
@@ -6006,7 +6767,8 @@ async fn rest_tumbling_window_nullable_column_count_view_materializes_outputs() 
         &query_response.1,
         4,
         json!([
-            {"user_id": "alice", "window_start": 0, "window_end": 60_000_000_000i64, "total_amount": 17, "event_count": 2}
+            {"user_id": "alice", "window_start": 0, "window_end": 60_000_000_000i64, "total_amount": 17, "event_count": 2},
+            {"user_id": "bob", "window_start": 0, "window_end": 60_000_000_000i64, "total_amount": null, "event_count": 0}
         ]),
     );
 
@@ -6144,7 +6906,8 @@ async fn rest_tumbling_window_filtered_nullable_column_count_view_materializes_o
         &query_response.1,
         4,
         json!([
-            {"user_id": "alice", "window_start": 0, "window_end": 60_000_000_000i64, "total_amount": 17, "event_count": 2}
+            {"user_id": "alice", "window_start": 0, "window_end": 60_000_000_000i64, "total_amount": 17, "event_count": 2},
+            {"user_id": "bob", "window_start": 0, "window_end": 60_000_000_000i64, "total_amount": null, "event_count": 0}
         ]),
     );
 
@@ -7291,8 +8054,8 @@ async fn rest_unsupported_single_input_sql_admission_fails_closed_without_creati
             "select user_id, sum(score) as sum, count(*) as count from scores group by rollup(user_id)",
         ),
         (
-            "unsupported_scores_union_all",
-            "select user_id, score from scores where score > 0 union all select user_id, score from scores where score >= 10",
+            "unsupported_scores_mixed_union_all_distinct",
+            "select user_id, score from scores where score > 0 union all select user_id, score from scores where score >= 10 union distinct select user_id, score from scores where score is null",
         ),
     ] {
         let view_request = CreateViewRequest {
@@ -7602,8 +8365,8 @@ async fn rest_sql_admission_corpus_fails_closed_without_metadata_or_runtime_bind
             scores.clone(),
         ),
         (
-            "corpus_union_all",
-            "select user_id, score from scores where score > 0 union all select user_id, score from scores where score >= 10",
+            "corpus_mixed_union_all_distinct",
+            "select user_id, score from scores where score > 0 union all select user_id, score from scores where score >= 10 union distinct select user_id, score from scores where score is null",
             scores.clone(),
         ),
         (
@@ -8678,7 +9441,7 @@ async fn rest_composite_and_global_aggregates_survive_restart_and_final_retracti
             "view_id":"order_fact_count",
             "input_relation_id":"positive_order_facts",
             "input_relation_version":"v1",
-            "sql":"select count(*) as count from positive_order_facts"
+            "sql":"select sum(amount) as total, count(*) as \"__velorix_single_key_sum_qualifying_count_v1:total\", min(amount) as minimum, max(amount) as maximum, avg(amount) as mean from positive_order_facts"
         }),
     )
     .await;
@@ -8716,7 +9479,10 @@ async fn rest_composite_and_global_aggregates_survive_restart_and_final_retracti
     )
     .await;
     assert_eq!(global.0, StatusCode::OK, "{global:?}");
-    assert_eq!(global.1["rows"], json!([{"count": 3}]));
+    assert_eq!(
+        global.1["rows"],
+        json!([{"total":27,"__velorix_single_key_sum_qualifying_count_v1:total":3,"minimum":5,"maximum":15,"mean":9.0}])
+    );
 
     let restarted_state = restart_test_api_state_with_store(
         restart_meta.clone(),
@@ -8786,7 +9552,356 @@ async fn rest_composite_and_global_aggregates_survive_restart_and_final_retracti
     )
     .await;
     assert_eq!(reset_global.0, StatusCode::OK, "{reset_global:?}");
-    assert_eq!(reset_global.1["rows"], json!([{"count": 0}]));
+    assert_eq!(
+        reset_global.1["rows"],
+        json!([{"total":null,"__velorix_single_key_sum_qualifying_count_v1:total":0,"minimum":null,"maximum":null,"mean":null}])
+    );
+}
+
+#[tokio::test]
+async fn rest_anonymous_derived_projection_and_aggregate_restore_and_append() {
+    for (view_id, sql, column, initial_rows, final_rows) in [
+        (
+            "derived_projection",
+            "SELECT amount FROM (SELECT amount FROM numeric_inputs WHERE amount > 0) WHERE amount >= 2",
+            "amount",
+            json!([{"amount":2},{"amount":2}]),
+            json!([{"amount":2},{"amount":2},{"amount":4}]),
+        ),
+        (
+            "derived_aggregate",
+            "SELECT SUM(amount) AS sum FROM (SELECT amount FROM numeric_inputs WHERE amount > 0)",
+            "sum",
+            json!([{"sum":4}]),
+            json!([{"sum":8}]),
+        ),
+    ] {
+        let counts = ObjectStoreAccessCounts::default();
+        let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(Arc::new(InMemory::new()), counts.clone()));
+        let state = test_public_api_state_with_store(store.clone(), "anonymous-derived-owner", false).await;
+        assert!(!state.experimental_advanced_view_features);
+        let policy = state.public_view_feature_policy;
+        let meta = Arc::clone(state.meta_store.as_ref().unwrap());
+        let owner = state.owner_id.clone();
+        let router = app(state.clone());
+        let registration = json!({"catalog":{"relation_schema":{
+            "relation_id":"numeric_inputs", "relation_name":"numeric_inputs", "relation_version":"v1",
+            "columns":[{"column_id":"amount", "name":"amount", "logical_type":{"kind":"int64"},
+                "physical_arrow_type":{"kind":"int64"}, "nullable":true, "ordinal":0}],
+            "primary_key_column_ids":[], "allowed_operations":["insert"], "event_time_column_id":null
+        }, "adapter_id":"incremental-adapter-generic-v1"}});
+        assert_eq!(registration["catalog"]["relation_schema"]["columns"].as_array().unwrap().len(), 1);
+        let relation = call_json(&router, Method::POST, "/v1/relations", registration).await;
+        assert_eq!(relation.0, StatusCode::CREATED, "{relation:?}");
+        let registered = read_relation_catalog(&state, "numeric_inputs", "v1").await.unwrap();
+        let input_column = registered.relation_schema.columns.iter().find(|column| column.name == "amount").unwrap();
+        assert_eq!(input_column.logical_type, VelorixLogicalTypeV1::Int64);
+        assert_eq!(input_column.physical_arrow_type, ArrowPhysicalTypeV1::Int64);
+        assert!(input_column.nullable);
+        let invalid = call_json(&router, Method::POST, "/v1/views", json!({
+            "view_id":"hidden_qualifier", "input_relation_id":"numeric_inputs", "input_relation_version":"v1",
+            "sql":"SELECT numeric_inputs.amount FROM (SELECT amount FROM numeric_inputs)"
+        })).await;
+        assert!(invalid.0.is_client_error(), "hidden inner qualifier must fail admission: {invalid:?}");
+        let view = call_json(&router, Method::POST, "/v1/views", json!({
+            "view_id":view_id, "input_relation_id":"numeric_inputs", "input_relation_version":"v1", "sql":sql
+        })).await;
+        assert_eq!(view.0, StatusCode::CREATED, "{view:?}");
+        let columns = view.1["output_relations"][0]["columns"].as_array().unwrap();
+        assert_eq!(columns.len(), 1, "internal weight must not appear in public schema");
+        assert_eq!(columns[0]["name"], column);
+        assert_eq!(columns[0]["data_type"], json!({"kind":"int64"}));
+        assert_eq!(columns[0]["nullable"], true);
+        assert_eq!(view.1["output_relations"][0]["primary_key"], json!([]));
+        let active = read_test_active_view(&state, view_id).await.unwrap();
+        assert_eq!(active.spec.sql, sql);
+        let initial = json!({"relation_version":"v1", "stream_id":"anonymous-derived-stream",
+            "partition_id":0, "start_offset_inclusive":0,
+            "rows":[{"amount":2},{"amount":2},{"amount":null}]});
+        let ingest = call_json(&router, Method::POST, "/v1/relations/numeric_inputs/ingest", initial.clone()).await;
+        assert_eq!(ingest.0, StatusCode::CREATED, "{ingest:?}");
+        let query_path = format!("/v1/views/{view_id}/query");
+        let query = call_json(&router, Method::POST, &query_path, json!({})).await;
+        assert_eq!(query.0, StatusCode::OK, "{query:?}");
+        assert_eq!(query.1["rows"], initial_rows);
+        let retry = call_json(&router, Method::POST, "/v1/relations/numeric_inputs/ingest", initial.clone()).await;
+        assert_eq!(retry.0, StatusCode::OK, "{retry:?}");
+        assert_eq!(retry.1["outcome"], "duplicate");
+        let unchanged = call_json(&router, Method::POST, &query_path, json!({})).await;
+        assert_eq!(unchanged.0, StatusCode::OK, "{unchanged:?}");
+        assert_eq!(unchanged.1["rows"], initial_rows);
+        let checkpoint = meta.read_standing_runtime_checkpoint("default", view_id, view_id).await.unwrap().expect("published checkpoint");
+        drop(router);
+        drop(state);
+        let mut restored = restart_test_api_state_with_store(meta, owner, store, "anonymous-derived-restart", true).await;
+        restored = restored.with_experimental_advanced_view_features(false);
+        assert_eq!(restored.public_view_feature_policy, policy);
+        counts.clear();
+        assert_eq!(restored.restore_standing_program_runtimes_from_active_views().await.unwrap(), 1);
+        assert!(counts.get_object_bytes().iter().any(|(path, _)| path == &checkpoint.checkpoint_key));
+        let router = app(restored);
+        let recovered = call_json(&router, Method::POST, &query_path, json!({})).await;
+        assert_eq!(recovered.0, StatusCode::OK, "{recovered:?}");
+        assert_eq!(recovered.1["rows"], initial_rows);
+        let recovered_retry = call_json(&router, Method::POST, "/v1/relations/numeric_inputs/ingest", initial).await;
+        assert_eq!(recovered_retry.0, StatusCode::OK, "{recovered_retry:?}");
+        assert_eq!(recovered_retry.1["outcome"], "duplicate");
+        let appended = call_json(&router, Method::POST, "/v1/relations/numeric_inputs/ingest", json!({
+            "relation_version":"v1", "stream_id":"anonymous-derived-stream", "partition_id":0,
+            "start_offset_inclusive":3, "rows":[{"amount":4}]
+        })).await;
+        assert_eq!(appended.0, StatusCode::CREATED, "{appended:?}");
+        let final_json = call_json(&router, Method::POST, &query_path, json!({})).await;
+        assert_eq!(final_json.0, StatusCode::OK, "{final_json:?}");
+        let mut final_json_rows = final_json.1["rows"].as_array().unwrap().clone();
+        let mut expected_rows = final_rows.as_array().unwrap().clone();
+        final_json_rows.sort_by_key(Value::to_string);
+        expected_rows.sort_by_key(Value::to_string);
+        assert_eq!(final_json_rows, expected_rows);
+        let response = router.clone().oneshot(Request::builder().method(Method::POST).uri(query_path.as_str())
+            .header(header::CONTENT_TYPE, "application/json").body(Body::from("{}")).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/vnd.apache.arrow.stream");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let reader = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None).unwrap();
+        assert_eq!(reader.schema().fields().len(), 1);
+        assert_eq!(reader.schema().field(0).name(), column);
+        assert_eq!(reader.schema().field(0).data_type(), &arrow::datatypes::DataType::Int64);
+        assert!(reader.schema().field(0).is_nullable());
+        let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+        let mut arrow_rows = crate::record_batches_to_json_rows(&batches).unwrap();
+        let mut expected = final_rows.as_array().unwrap().clone();
+        arrow_rows.sort_by_key(Value::to_string);
+        expected.sort_by_key(Value::to_string);
+        assert_eq!(arrow_rows, expected);
+    }
+}
+
+#[tokio::test]
+async fn rest_unaliased_global_sum_expression_survives_restart_and_incremental_ingest() {
+    let counts = ObjectStoreAccessCounts::default();
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(
+        Arc::new(InMemory::new()),
+        counts.clone(),
+    ));
+    let state = test_public_api_state_with_store(
+        store.clone(),
+        "api-test-global-sum-expression-owner-a",
+        false,
+    )
+    .await;
+    assert!(!state.experimental_advanced_view_features);
+    let initial_policy = state.public_view_feature_policy;
+    let restart_meta = Arc::clone(
+        state
+            .meta_store
+            .as_ref()
+            .expect("restart fixture requires Meta"),
+    );
+    let restart_owner_id = state.owner_id.clone();
+    let router = app(state);
+
+    let relation = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({
+            "catalog": {
+                "relation_schema": {
+                    "relation_id": "numeric_inputs",
+                    "relation_name": "numeric_inputs",
+                    "relation_version": "v1",
+                    "columns": [{
+                        "column_id": "amount",
+                        "name": "amount",
+                        "logical_type": {"kind": "int64"},
+                        "physical_arrow_type": {"kind": "int64"},
+                        "nullable": true,
+                        "ordinal": 0
+                    }],
+                    "primary_key_column_ids": [],
+                    "allowed_operations": ["insert"],
+                    "event_time_column_id": null
+                },
+                "adapter_id": "incremental-adapter-generic-v1"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(relation.0, StatusCode::CREATED, "{relation:?}");
+
+    let view = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id": "global_sum_expression",
+            "input_relation_id": "numeric_inputs",
+            "input_relation_version": "v1",
+            "sql": "SELECT SUM(amount+1) FROM numeric_inputs"
+        }),
+    )
+    .await;
+    assert_eq!(view.0, StatusCode::CREATED, "{view:?}");
+    assert_eq!(
+        view.1["output_relations"][0]["columns"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let output_column = &view.1["output_relations"][0]["columns"][0];
+    assert_eq!(output_column["name"], "sum");
+    assert_eq!(output_column["data_type"], json!({"kind": "int64"}));
+    assert_eq!(output_column["nullable"], true);
+    assert_eq!(view.1["output_relations"][0]["primary_key"], json!([]));
+
+    let initial = json!({
+        "relation_version": "v1",
+        "stream_id": "global-sum-expression-stream",
+        "partition_id": 0,
+        "start_offset_inclusive": 0,
+        "rows": [{"amount": 2}, {"amount": 2}, {"amount": null}]
+    });
+    let ingest = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/numeric_inputs/ingest",
+        initial.clone(),
+    )
+    .await;
+    assert_eq!(ingest.0, StatusCode::CREATED, "{ingest:?}");
+    let query = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/global_sum_expression/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(query.0, StatusCode::OK, "{query:?}");
+    assert_eq!(query.1["rows"], json!([{"sum": 6}]));
+
+    let retry = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/numeric_inputs/ingest",
+        initial,
+    )
+    .await;
+    assert_eq!(retry.0, StatusCode::OK, "{retry:?}");
+    assert_eq!(retry.1["outcome"], "duplicate");
+    let unchanged = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/global_sum_expression/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(unchanged.0, StatusCode::OK, "{unchanged:?}");
+    assert_eq!(unchanged.1["rows"], json!([{"sum": 6}]));
+
+    let additional_ingest = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/numeric_inputs/ingest",
+        json!({
+            "relation_version": "v1",
+            "stream_id": "global-sum-expression-stream",
+            "partition_id": 0,
+            "start_offset_inclusive": 3,
+            "rows": [{"amount": 4}]
+        }),
+    )
+    .await;
+    assert_eq!(
+        additional_ingest.0,
+        StatusCode::CREATED,
+        "{additional_ingest:?}"
+    );
+    let before_restart = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/global_sum_expression/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(before_restart.0, StatusCode::OK, "{before_restart:?}");
+    assert_eq!(before_restart.1["rows"], json!([{"sum": 11}]));
+
+    let checkpoint = restart_meta
+        .read_standing_runtime_checkpoint(
+            "default",
+            "global_sum_expression",
+            "global_sum_expression",
+        )
+        .await
+        .unwrap()
+        .expect("metadata must reference a checkpoint before reconstruction");
+    assert!(!checkpoint.checkpoint_key.is_empty());
+
+    // Reconstruct in memory with the same owner, not a new process or lease.
+    drop(router);
+    let restarted = restart_test_api_state_with_store(
+        restart_meta,
+        restart_owner_id,
+        store,
+        "api-test-global-sum-expression-owner-b",
+        true,
+    )
+    .await
+    .with_experimental_advanced_view_features(false);
+    assert!(!restarted.experimental_advanced_view_features);
+    assert_eq!(restarted.public_view_feature_policy, initial_policy);
+    counts.clear();
+    assert_eq!(
+        restarted
+            .restore_standing_program_runtimes_from_active_views()
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        counts
+            .get_object_bytes()
+            .iter()
+            .any(|(path, _)| path == &checkpoint.checkpoint_key),
+        "restore must read the metadata checkpoint: {:?}",
+        checkpoint.checkpoint_key
+    );
+    let restarted_router = app(restarted);
+    let restored = call_json(
+        &restarted_router,
+        Method::POST,
+        "/v1/views/global_sum_expression/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(restored.0, StatusCode::OK, "{restored:?}");
+    assert_eq!(restored.1["rows"], json!([{"sum": 11}]));
+
+    let after_restart = call_json(
+        &restarted_router,
+        Method::POST,
+        "/v1/relations/numeric_inputs/ingest",
+        json!({
+            "relation_version": "v1",
+            "stream_id": "global-sum-expression-stream",
+            "partition_id": 0,
+            "start_offset_inclusive": 4,
+            "rows": [{"amount": 1}]
+        }),
+    )
+    .await;
+    assert_eq!(after_restart.0, StatusCode::CREATED, "{after_restart:?}");
+    let final_query = call_json(
+        &restarted_router,
+        Method::POST,
+        "/v1/views/global_sum_expression/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(final_query.0, StatusCode::OK, "{final_query:?}");
+    assert_eq!(final_query.1["rows"], json!([{"sum": 13}]));
 }
 
 #[tokio::test]
@@ -9019,7 +10134,7 @@ async fn rest_row_number_view_materializes_relation_scoped_ingest_and_survives_r
             input_relation_version: "2026-05-24.v1".to_string(),
             input_relation_refs: Vec::new(),
             input_relations: Vec::new(),
-            sql: "select account_id, row_number() over (partition by tier order by limit desc, account_id asc) as tier_rank from accounts where limit > 0".to_string(),
+            sql: "select limit as points, row_number() over (partition by tier order by limit desc, account_id asc) as tier_rank, account_id from accounts where limit > 0".to_string(),
             source_kind: SqlSourceKind::StandingView,
             output_relation_ids: Vec::new(),
             sql_template: None,
@@ -9070,10 +10185,10 @@ async fn rest_row_number_view_materializes_relation_scoped_ingest_and_survives_r
     assert_eq!(
         query_response.1["rows"],
         json!([
-            {"account_id": "aaron", "tier_rank": 1},
-            {"account_id": "alice", "tier_rank": 2},
-            {"account_id": "bob", "tier_rank": 3},
-            {"account_id": "carol", "tier_rank": 1}
+            {"account_id": "aaron", "tier_rank": 1, "points": 100},
+            {"account_id": "alice", "tier_rank": 2, "points": 100},
+            {"account_id": "bob", "tier_rank": 3, "points": 50},
+            {"account_id": "carol", "tier_rank": 1, "points": 80}
         ])
     );
 
@@ -11738,9 +12853,9 @@ async fn rest_filter_project_order_by_limit_view_materializes_top_k_outputs() {
             "partition_id": 0,
             "start_offset_inclusive": 0,
             "rows": [
+                {"user_id": "carol", "score": 12},
                 {"user_id": "alice", "score": 10},
                 {"user_id": "bob", "score": 8},
-                {"user_id": "carol", "score": 6}
             ]
         }),
     )
@@ -11759,10 +12874,53 @@ async fn rest_filter_project_order_by_limit_view_materializes_top_k_outputs() {
     assert_eq!(
         query.1["rows"],
         json!([
-            {"user_id": "alice", "score": 10},
-            {"user_id": "bob", "score": 8}
+            {"user_id": "carol", "score": 12},
+            {"user_id": "alice", "score": 10}
         ])
     );
+
+    let filtered_sql = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/positive_scores_top_k/query",
+        json!({"sql": "select * from positive_scores_top_k where score >= 10"}),
+    )
+    .await;
+    assert_eq!(filtered_sql.0, StatusCode::OK, "{filtered_sql:?}");
+    assert_eq!(
+        filtered_sql.1["rows"],
+        json!([
+            {"user_id": "carol", "score": 12},
+            {"user_id": "alice", "score": 10}
+        ])
+    );
+
+    let first_page = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/positive_scores_top_k/query",
+        json!({"max_rows": 1}),
+    )
+    .await;
+    assert_eq!(first_page.0, StatusCode::OK, "{first_page:?}");
+    assert_eq!(
+        first_page.1["rows"],
+        json!([{"user_id": "carol", "score": 12}])
+    );
+    let page_token = first_page.1["next_page_token"].as_str().unwrap();
+    let second_page = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/positive_scores_top_k/query",
+        json!({"max_rows": 1, "page_token": page_token}),
+    )
+    .await;
+    assert_eq!(second_page.0, StatusCode::OK, "{second_page:?}");
+    assert_eq!(
+        second_page.1["rows"],
+        json!([{"user_id": "alice", "score": 10}])
+    );
+    assert!(second_page.1["next_page_token"].is_null());
 
     let delete_top_row = call_json(
         &router,
@@ -11774,8 +12932,8 @@ async fn rest_filter_project_order_by_limit_view_materializes_top_k_outputs() {
             "partition_id": 0,
             "start_offset_inclusive": 3,
             "rows": [{"operation":"update",
-                "before":{"user_id":"alice","score":10},
-                "after":{"user_id":"alice","score":0}
+                "before":{"user_id":"carol","score":12},
+                "after":{"user_id":"carol","score":0}
             }]
         }),
     )
@@ -11794,8 +12952,172 @@ async fn rest_filter_project_order_by_limit_view_materializes_top_k_outputs() {
     assert_eq!(
         query.1["rows"],
         json!([
-            {"user_id": "bob", "score": 8},
-            {"user_id": "carol", "score": 6}
+            {"user_id": "alice", "score": 10},
+            {"user_id": "bob", "score": 8}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn rest_order_by_limit_view_sorts_top_k_across_materialized_page_boundaries() {
+    let state = test_api_state_with_store(
+        Arc::new(InMemory::new()),
+        "api-test-top-k-page-boundary-owner",
+        false,
+    )
+    .await;
+    let router = app(state);
+
+    let relation = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog": public_catalog_fixture(&test_scores_catalog())}),
+    )
+    .await;
+    assert_eq!(relation.0, StatusCode::CREATED, "{relation:?}");
+
+    let view = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id": "paged_top_k",
+            "input_relation_id": "scores",
+            "input_relation_version": "2026-05-24.v1",
+            "sql": "select user_id, score from scores order by score desc limit 513"
+        }),
+    )
+    .await;
+    assert_eq!(view.0, StatusCode::CREATED, "{view:?}");
+
+    let rows = (0..512)
+        .map(|index| json!({"user_id": format!("user-{index:04}"), "score": index + 1}))
+        .chain(std::iter::once(
+            json!({"user_id": "zz-last", "score": 1_000}),
+        ))
+        .collect::<Vec<_>>();
+    let ingest = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/scores/ingest",
+        json!({
+            "relation_version": "2026-05-24.v1",
+            "stream_id": "paged-top-k-stream",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "rows": rows
+        }),
+    )
+    .await;
+    assert_eq!(ingest.0, StatusCode::CREATED, "{ingest:?}");
+
+    let first_page = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/paged_top_k/query",
+        json!({"max_rows": 2}),
+    )
+    .await;
+    assert_eq!(first_page.0, StatusCode::OK, "{first_page:?}");
+    assert_eq!(
+        first_page.1["rows"],
+        json!([
+            {"user_id": "zz-last", "score": 1_000},
+            {"user_id": "user-0511", "score": 512}
+        ])
+    );
+    assert!(first_page.1["next_page_token"].is_string());
+}
+
+#[tokio::test]
+async fn rest_order_by_limit_view_uses_sql_null_placement_for_both_directions() {
+    let state = test_api_state_with_store(
+        Arc::new(InMemory::new()),
+        "api-test-top-k-null-order-owner",
+        false,
+    )
+    .await;
+    let router = app(state);
+
+    let relation = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog": public_catalog_fixture(&test_scores_catalog_with_nullable_score())}),
+    )
+    .await;
+    assert_eq!(relation.0, StatusCode::CREATED, "{relation:?}");
+
+    for (view_id, direction) in [
+        ("nullable_top_k_desc", "desc"),
+        ("nullable_top_k_asc", "asc"),
+    ] {
+        let view = call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": view_id,
+                "input_relation_id": "scores",
+                "input_relation_version": "2026-05-24.v1",
+                "sql": format!("select user_id, score from scores order by score {direction} limit 3")
+            }),
+        )
+        .await;
+        assert_eq!(view.0, StatusCode::CREATED, "{view_id}: {view:?}");
+    }
+
+    let ingest = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/scores/ingest",
+        json!({
+            "relation_version": "2026-05-24.v1",
+            "stream_id": "nullable-top-k-order-stream",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "rows": [
+                {"user_id": "alice", "score": 10},
+                {"user_id": "bob", "score": null},
+                {"user_id": "carol", "score": 8}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ingest.0, StatusCode::CREATED, "{ingest:?}");
+
+    let descending = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/nullable_top_k_desc/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(descending.0, StatusCode::OK, "{descending:?}");
+    assert_eq!(
+        descending.1["rows"],
+        json!([
+            {"user_id": "bob", "score": null},
+            {"user_id": "alice", "score": 10},
+            {"user_id": "carol", "score": 8}
+        ])
+    );
+
+    let ascending = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/nullable_top_k_asc/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(ascending.0, StatusCode::OK, "{ascending:?}");
+    assert_eq!(
+        ascending.1["rows"],
+        json!([
+            {"user_id": "carol", "score": 8},
+            {"user_id": "alice", "score": 10},
+            {"user_id": "bob", "score": null}
         ])
     );
 }
@@ -13669,6 +14991,9 @@ pub(super) struct DurableCapabilityMetaStore {
     renewal_delay: Option<Arc<RenewalDelayHook>>,
     reacquire_fault: Arc<AtomicUsize>,
     owner_read_fault: Arc<AtomicUsize>,
+    noinput_pointer_fault: Arc<AtomicUsize>,
+    scope_reuse_owner_mutations: Arc<AtomicUsize>,
+    full_scope_control_fault: Arc<AtomicUsize>,
 }
 
 struct RenewalDelayHook {
@@ -13694,6 +15019,9 @@ impl DurableCapabilityMetaStore {
             renewal_delay: None,
             reacquire_fault: Arc::new(AtomicUsize::new(0)),
             owner_read_fault: Arc::new(AtomicUsize::new(0)),
+            noinput_pointer_fault: Arc::new(AtomicUsize::new(0)),
+            scope_reuse_owner_mutations: Arc::new(AtomicUsize::new(0)),
+            full_scope_control_fault: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -13816,6 +15144,8 @@ impl MetaStore for DurableCapabilityMetaStore {
         &self,
         request: AcquireStandingRuntimeOwnerRequest,
     ) -> Result<AcquireStandingRuntimeOwnerOutcome, MetaStoreError> {
+        self.scope_reuse_owner_mutations
+            .fetch_add(1, Ordering::SeqCst);
         self.inner.acquire_standing_runtime_owner(request).await
     }
 
@@ -13824,6 +15154,8 @@ impl MetaStore for DurableCapabilityMetaStore {
         request: AcquireStandingRuntimeOwnerRequest,
         owner_endpoint: String,
     ) -> Result<AcquireStandingRuntimeOwnerOutcome, MetaStoreError> {
+        self.scope_reuse_owner_mutations
+            .fetch_add(1, Ordering::SeqCst);
         self.inner
             .acquire_standing_runtime_owner_with_endpoint(request, owner_endpoint)
             .await
@@ -13833,6 +15165,8 @@ impl MetaStore for DurableCapabilityMetaStore {
         &self,
         request: ReacquireStandingRuntimeOwnerRequest,
     ) -> Result<AcquireStandingRuntimeOwnerOutcome, MetaStoreError> {
+        self.scope_reuse_owner_mutations
+            .fetch_add(1, Ordering::SeqCst);
         let fault = self.reacquire_fault.swap(0, Ordering::SeqCst);
         match fault {
             1 => Err(MetaStoreError::UnexpectedOutcome(
@@ -13862,6 +15196,8 @@ impl MetaStore for DurableCapabilityMetaStore {
         owner: StandingRuntimeOwnerToken,
         ttl_ms: u64,
     ) -> Result<StandingRuntimeOwnerClaim, MetaStoreError> {
+        self.scope_reuse_owner_mutations
+            .fetch_add(1, Ordering::SeqCst);
         let delay = self
             .renewal_delay
             .as_ref()
@@ -13925,9 +15261,26 @@ impl MetaStore for DurableCapabilityMetaStore {
         program_id: &str,
         view_id: &str,
     ) -> Result<Option<StandingRuntimeCheckpointPointer>, MetaStoreError> {
-        self.inner
+        let mut pointer = self
+            .inner
             .read_standing_runtime_checkpoint(tenant_id, program_id, view_id)
-            .await
+            .await?;
+        if pointer.as_ref().is_some_and(|p| p.no_input_cut.is_some()) {
+            match self.noinput_pointer_fault.load(Ordering::SeqCst) {
+                1 => {
+                    if let Some(pointer) = &mut pointer {
+                        pointer.no_input_cut = None;
+                    }
+                }
+                2 => {
+                    if let Some(proof) = pointer.as_mut().and_then(|p| p.no_input_cut.as_mut()) {
+                        proof.plan_hash.push_str("-forged");
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(pointer)
     }
 
     async fn read_view_dependency_graph_revision(
@@ -14036,9 +15389,19 @@ impl MetaStore for DurableCapabilityMetaStore {
         program_id: &str,
         view_id: &str,
     ) -> Result<Option<ViewBootstrapControlV1>, MetaStoreError> {
-        self.inner
+        let mut control = self
+            .inner
             .read_view_bootstrap(tenant_id, program_id, view_id)
-            .await
+            .await?;
+        if let Some(control) = &mut control {
+            match self.full_scope_control_fault.load(Ordering::SeqCst) {
+                1 => control.lifecycle = ViewBootstrapLifecycleV1::Bootstrapping,
+                2 => control.bootstrap_generation += 1,
+                3 => control.plan_hash.push_str("-mismatched"),
+                _ => {}
+            }
+        }
+        Ok(control)
     }
 
     async fn fix_view_bootstrap_activation_cut(
@@ -14056,7 +15419,7 @@ impl MetaStore for DurableCapabilityMetaStore {
     }
 }
 
-async fn test_authoritative_api_state_with_store(
+pub(super) async fn test_authoritative_api_state_with_store(
     store: Arc<dyn ObjectStore>,
     owner_id: &str,
     meta_store: Arc<dyn MetaStore>,
@@ -19381,7 +20744,7 @@ async fn rest_two_relation_join_mixed_aggregate_filter_view_materializes_outputs
         query_response.1["rows"],
         json!([
             {"account_id": "alice", "sum": 17, "count": 2},
-            {"account_id": "bob", "sum": 0, "count": 1}
+            {"account_id": "bob", "sum": null, "count": 1}
         ])
     );
 }
@@ -19489,7 +20852,7 @@ async fn rest_two_relation_join_filtered_count_distinct_view_materializes_output
         query_response.1["rows"],
         json!([
             {"account_id": "alice", "sum": 27, "distinct_scores": 2},
-            {"account_id": "bob", "sum": 0, "distinct_scores": 1}
+            {"account_id": "bob", "sum": null, "distinct_scores": 1}
         ])
     );
 }
@@ -20154,8 +21517,15 @@ async fn rest_two_relation_join_right_cte_source_filter_view_materializes_output
 
 #[tokio::test]
 async fn rest_two_relation_join_two_cte_source_filter_view_materializes_outputs() {
-    let state =
-        test_api_state_with_store(Arc::new(InMemory::new()), "api-test-join-two-cte", false).await;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_api_state_with_store(store.clone(), "api-test-join-two-cte-a", false).await;
+    let restart_meta = Arc::clone(
+        state
+            .meta_store
+            .as_ref()
+            .expect("restart fixture requires Meta"),
+    );
+    let restart_owner_id = state.owner_id.clone();
     let router = app(state);
 
     for catalog in [test_scores_catalog(), test_accounts_catalog()] {
@@ -20251,6 +21621,83 @@ async fn rest_two_relation_join_two_cte_source_filter_view_materializes_outputs(
     assert_eq!(
         query_response.1["rows"],
         json!([{"account_id": "alice", "sum": 17, "count": 2}])
+    );
+
+    let restarted_state = restart_test_api_state_with_store(
+        restart_meta,
+        restart_owner_id,
+        store,
+        "api-test-join-two-cte-b",
+        true,
+    )
+    .await;
+    let restored = restarted_state
+        .restore_standing_program_runtimes_from_active_views()
+        .await
+        .unwrap();
+    assert_eq!(restored, 1);
+    let restarted_router = app(restarted_state);
+    let restarted_query = call_json(
+        &restarted_router,
+        Method::POST,
+        "/v1/views/scores_by_account_two_cte/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(restarted_query.0, StatusCode::OK, "{restarted_query:?}");
+    assert_eq!(restarted_query.1["rows"], query_response.1["rows"]);
+
+    let late_ingest = call_json(
+        &restarted_router,
+        Method::POST,
+        "/v1/relations/ingest",
+        json!({
+            "batches": [
+                {
+                    "relation_id": "scores",
+                    "relation_version": "2026-05-24.v1",
+                    "stream_id": "scores-join-two-cte-stream",
+                    "partition_id": 0,
+                    "start_offset_inclusive": 4,
+                    "rows": [{"user_id": "dave", "score": 6}]
+                },
+                {
+                    "relation_id": "accounts",
+                    "relation_version": "2026-05-24.v1",
+                    "stream_id": "accounts-join-two-cte-stream",
+                    "partition_id": 0,
+                    "start_offset_inclusive": 3,
+                    "rows": [{"account_id": "dave", "limit": 90, "tier": "silver"}]
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(late_ingest.0, StatusCode::CREATED, "{late_ingest:?}");
+    assert_eq!(late_ingest.1["materialization"]["status"], "completed");
+    let late_query = call_json(
+        &restarted_router,
+        Method::POST,
+        "/v1/views/scores_by_account_two_cte/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(late_query.0, StatusCode::OK, "{late_query:?}");
+    let mut rows = late_query.1["rows"].as_array().unwrap().clone();
+    rows.sort_by(|left, right| {
+        left["account_id"]
+            .as_str()
+            .cmp(&right["account_id"].as_str())
+    });
+    assert_eq!(
+        rows,
+        json!([
+            {"account_id": "alice", "sum": 17, "count": 2},
+            {"account_id": "dave", "sum": 6, "count": 1}
+        ])
+        .as_array()
+        .unwrap()
+        .clone()
     );
 }
 
@@ -22099,6 +23546,7 @@ fn test_checkpoint_pointer(
     checkpoint: &RuntimeCheckpoint,
 ) -> StandingRuntimeCheckpointPointer {
     StandingRuntimeCheckpointPointer {
+        no_input_cut: None,
         published_input_bootstrap: None,
         tenant_id: checkpoint.identity.tenant_id.clone(),
         program_id: checkpoint.identity.program_id.clone(),
@@ -23800,6 +25248,129 @@ async fn scenario_list_views_empty_then_create() {
 }
 
 #[tokio::test]
+async fn public_three_stage_aggregate_filter_projection_survives_late_insert_and_restart() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_api_state_with_store(store.clone(), "api-generic-dag-owner", false).await;
+    let meta = Arc::clone(
+        state
+            .meta_store
+            .as_ref()
+            .expect("restart fixture requires Meta"),
+    );
+    let owner = state.owner_id.clone();
+    let router = app(state);
+
+    let mut schema = test_purchases_event_time_catalog().relation_schema;
+    schema.relation_id = "metric_events".into();
+    schema.relation_name = "metric_events".into();
+    schema.allowed_operations = vec![RelationOperationV1::Insert];
+    let catalog = VelorixRelationCatalogV1::from_relation_schema(
+        schema,
+        CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+    )
+    .unwrap();
+    let registered = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({
+            "catalog": public_catalog_fixture(&catalog)
+        }),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+
+    for (view, input, version, sql) in [
+        (
+            "metric_totals",
+            "metric_events",
+            "2026-05-24.v1",
+            "SELECT user_id, SUM(amount) AS total FROM metric_events GROUP BY user_id",
+        ),
+        (
+            "metric_filtered",
+            "metric_totals",
+            "v1",
+            "SELECT user_id, total FROM metric_totals WHERE total >= 5",
+        ),
+        (
+            "metric_final",
+            "metric_filtered",
+            "v1",
+            "SELECT user_id, total FROM metric_filtered",
+        ),
+    ] {
+        let created = call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": view, "input_relation_id": input, "input_relation_version": version,
+                "sql": sql, "response_formats": ["json"]
+            }),
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::CREATED, "{view}: {created:?}");
+    }
+
+    for (offset, amount, event_time, expected) in [(0, 10, 100, 10), (1, -3, 50, 7)] {
+        let ingested = call_json(&router, Method::POST, "/v1/relations/metric_events/ingest", json!({
+            "relation_version":"2026-05-24.v1", "stream_id":"metric-stream", "partition_id":0,
+            "start_offset_inclusive":offset,
+            "event_time_watermark":{"event_time_column_id":"event_time","max_observed_event_time_ns":100,"watermark_ns":100},
+            "rows":[{"user_id":"a","amount":amount,"event_time":event_time}]
+        })).await;
+        assert_eq!(ingested.0, StatusCode::CREATED, "{ingested:?}");
+        let result = call_json(
+            &router,
+            Method::POST,
+            "/v1/views/metric_final/query",
+            json!({}),
+        )
+        .await;
+        assert_eq!(result.0, StatusCode::OK, "{result:?}");
+        assert_eq!(result.1["rows"], json!([{"user_id":"a","total":expected}]));
+    }
+
+    let restarted =
+        restart_test_api_state_with_store(meta, owner, store, "api-generic-dag-restart", true)
+            .await;
+    assert_eq!(
+        restarted
+            .restore_standing_program_runtimes_from_active_views()
+            .await
+            .unwrap(),
+        3
+    );
+    let router = app(restarted);
+    let restored = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/metric_final/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(restored.0, StatusCode::OK, "{restored:?}");
+    assert_eq!(restored.1["rows"], json!([{"user_id":"a","total":7}]));
+    let ingested = call_json(&router, Method::POST, "/v1/relations/metric_events/ingest", json!({
+        "relation_version":"2026-05-24.v1", "stream_id":"metric-stream", "partition_id":0,
+        "start_offset_inclusive":2,
+        "event_time_watermark":{"event_time_column_id":"event_time","max_observed_event_time_ns":100,"watermark_ns":100},
+        "rows":[{"user_id":"a","amount":4,"event_time":30}]
+    })).await;
+    assert_eq!(ingested.0, StatusCode::CREATED, "{ingested:?}");
+    let result = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/metric_final/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(result.0, StatusCode::OK, "{result:?}");
+    assert_eq!(result.1["rows"], json!([{"user_id":"a","total":11}]));
+}
+
+#[tokio::test]
 async fn rest_three_level_filter_aggregate_topk_chain_exact() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let state = test_api_state_with_store(store.clone(), "api-test-chain-owner-a", false).await;
@@ -24050,8 +25621,8 @@ async fn rest_three_level_filter_aggregate_topk_chain_exact() {
     assert_eq!(
         top_query.1["rows"],
         json!([
-            {"user_id": "alice", "total": 7},
-            {"user_id": "carol", "total": 8}
+            {"user_id": "carol", "total": 8},
+            {"user_id": "alice", "total": 7}
         ])
     );
     let top_sql_query = call_json(
@@ -24162,8 +25733,8 @@ async fn rest_three_level_filter_aggregate_topk_chain_exact() {
     assert_eq!(
         top_query.1["rows"],
         json!([
-            {"user_id": "alice", "total": 6},
-            {"user_id": "carol", "total": 8}
+            {"user_id": "carol", "total": 8},
+            {"user_id": "alice", "total": 6}
         ])
     );
 
@@ -24197,8 +25768,8 @@ async fn rest_three_level_filter_aggregate_topk_chain_exact() {
     assert_eq!(
         top_query.1["rows"],
         json!([
-            {"user_id": "carol", "total": 8},
-            {"user_id": "eve", "total": 12}
+            {"user_id": "eve", "total": 12},
+            {"user_id": "carol", "total": 8}
         ])
     );
 }
@@ -24693,6 +26264,90 @@ fn correction_configuration_defaults_and_binds_runtime_identity() {
 }
 
 #[tokio::test]
+async fn corpus_fixed_window_sql_materializes_without_projecting_window_end() {
+    let state =
+        test_api_state_with_store(Arc::new(InMemory::new()), "api-corpus-fixed-window", false)
+            .await;
+    let router = app(state);
+    let mut catalog = test_purchases_event_time_catalog();
+    catalog.relation_schema.relation_id = "orders".into();
+    catalog.relation_schema.relation_name = "orders".into();
+    catalog
+        .relation_schema
+        .columns
+        .iter_mut()
+        .for_each(|column| {
+            if column.column_id == "user_id" {
+                column.column_id = "customer_id".into();
+                column.name = "customer_id".into();
+            }
+        });
+    catalog.relation_schema.primary_key_column_ids = vec!["customer_id".into()];
+    catalog.datafusion_registration.name = "orders".into();
+    catalog.incremental_relation.relation_id = "orders".into();
+    let fingerprint = SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+    catalog.schema_fingerprint = fingerprint.clone();
+    catalog.incremental_relation.schema_fingerprint = fingerprint;
+
+    let registered = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog": public_catalog_fixture(&catalog)}),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+    let sql = "SELECT customer_id, window_start, SUM(amount) AS total FROM TUMBLE(orders, DESCRIPTOR(event_time), INTERVAL '2' MINUTE) GROUP BY customer_id, window_start";
+    let created = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({"view_id": "fixed_window_corpus", "input_relation_id": "orders", "input_relation_version": "2026-05-24.v1", "sql": sql}),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{created:?}");
+    let ingested = call_json(
+        &router,
+        Method::POST,
+        "/v1/ingest",
+        json!({
+            "relation_id": "orders",
+            "relation_version": "2026-05-24.v1",
+            "stream_id": "fixed-window-corpus",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "event_time_watermark": {
+                "event_time_column_id": "event_time",
+                "max_observed_event_time_ns": 240_000_000_000i64,
+                "watermark_ns": 240_000_000_000i64
+            },
+            "rows": [
+                {"customer_id": "c1", "amount": 50, "event_time": 0},
+                {"customer_id": "c1", "amount": 10, "event_time": 60_000_000_000i64},
+                {"customer_id": "c2", "amount": 100, "event_time": 120_000_000_000i64}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ingested.0, StatusCode::CREATED, "{ingested:?}");
+    let queried = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/fixed_window_corpus/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(queried.0, StatusCode::OK, "{queried:?}");
+    assert_eq!(
+        queried.1["rows"],
+        json!([
+            {"customer_id": "c1", "window_start": 0, "total": 60},
+            {"customer_id": "c2", "window_start": 120_000_000_000i64, "total": 100}
+        ])
+    );
+}
+
+#[tokio::test]
 async fn rest_correction_configuration_rejects_invalid_horizons_and_shapes() {
     let state =
         test_api_state_with_store(Arc::new(InMemory::new()), "api-correction-admission", false)
@@ -24735,9 +26390,7 @@ async fn rest_correction_configuration_rejects_invalid_horizons_and_shapes() {
                 .contains("correction_horizon_ns"),
             "{response:?}"
         );
-        assert!(
-            read_test_active_view(&state, id).await.is_err()
-        );
+        assert!(read_test_active_view(&state, id).await.is_err());
     }
     for (id, sql) in [
         ("default_window", tumble),
@@ -24774,6 +26427,16 @@ async fn rest_correction_configuration_rejects_invalid_horizons_and_shapes() {
 #[tokio::test]
 async fn rest_correction_configuration_survives_activation_and_checkpoint_restart() {
     correction_restart_regression(false).await;
+}
+
+#[tokio::test]
+async fn rest_window_end_omitted_correction_survives_restart_and_later_update() {
+    window_end_omitted_correction_restart_regression(false).await;
+}
+
+#[tokio::test]
+async fn authoritative_window_end_omitted_correction_survives_restart_and_later_update() {
+    window_end_omitted_correction_restart_regression(true).await;
 }
 
 #[tokio::test]
@@ -25362,6 +27025,189 @@ async fn rest_window_archival_drains_multiple_bounded_export_chunks() {
             .is_empty(),
         "published archives must be acknowledged"
     );
+}
+
+async fn window_end_omitted_correction_restart_regression(authoritative: bool) {
+    async fn state_for_mode(
+        store: Arc<dyn ObjectStore>,
+        owner: &str,
+        meta: Option<Arc<DurableCapabilityMetaStore>>,
+        previous: Option<&ApiState>,
+    ) -> ApiState {
+        match meta {
+            Some(meta) => {
+                meta.inner
+                    .set_partition_authority_clock_for_test(
+                        u64::from(*owner.as_bytes().last().unwrap()) * 100_000,
+                    )
+                    .await;
+                let mut state = test_authoritative_api_state_with_store(
+                    store,
+                    "stable-omitted-window-owner",
+                    meta,
+                )
+                .await;
+                state.owner_id = "omitted-window-runtime-owner".to_string();
+                state
+            }
+            None => {
+                let mut state = test_api_state_with_store(store, owner, previous.is_some()).await;
+                if let Some(previous) = previous {
+                    state.meta_store = previous.meta_store.clone();
+                    state.view_bootstrap_meta_store = previous.view_bootstrap_meta_store.clone();
+                    state.owner_id = previous.owner_id.clone();
+                }
+                state
+            }
+        }
+    }
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let meta = authoritative
+        .then(|| Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default())));
+    let state = state_for_mode(store.clone(), "api-omitted-window-a", meta.clone(), None).await;
+    let router = app(state.clone());
+    let relation = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog": public_catalog_fixture(&test_purchases_event_time_catalog())}),
+    )
+    .await;
+    assert_eq!(relation.0, StatusCode::CREATED, "{relation:?}");
+    let sql = "select user_id, window_start, sum(amount) as total, count(*) as count from tumble(purchases, DESCRIPTOR(event_time), interval '60 seconds') group by user_id, window_start";
+    let created = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({"view_id": "omitted_correctable", "input_relation_id": "purchases", "input_relation_version": "2026-05-24.v1", "sql": sql, "correction_horizon_ns": 120_000_000_000i64}),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{created:?}");
+    if authoritative {
+        seed_legacy_eager_checkpoint_for_compatibility(&state, "omitted_correctable").await;
+    }
+    let batch = |offset, rows| {
+        json!({
+            "relation_id": "purchases",
+            "relation_version": "2026-05-24.v1",
+            "stream_id": "omitted-correction-stream",
+            "partition_id": 0,
+            "start_offset_inclusive": offset,
+            "event_time_watermark": {
+                "event_time_column_id": "event_time",
+                "max_observed_event_time_ns": 60_000_000_000i64,
+                "watermark_ns": 60_000_000_000i64
+            },
+            "rows": rows
+        })
+    };
+    let initial = call_json(
+        &router,
+        Method::POST,
+        "/v1/ingest",
+        batch(
+            0,
+            json!([{"user_id":"alice","amount":10,"event_time":10_000_000_000i64}]),
+        ),
+    )
+    .await;
+    assert_eq!(initial.0, StatusCode::CREATED, "{initial:?}");
+    let late_correction = call_json(
+        &router,
+        Method::POST,
+        "/v1/ingest",
+        batch(
+            1,
+            json!([{"user_id":"alice","amount":7,"event_time":20_000_000_000i64}]),
+        ),
+    )
+    .await;
+    assert_eq!(
+        late_correction.0,
+        StatusCode::CREATED,
+        "{late_correction:?}"
+    );
+    let before_restart = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/omitted_correctable/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(before_restart.0, StatusCode::OK, "{before_restart:?}");
+    assert_eq!(
+        before_restart.1["rows"],
+        json!([{"user_id":"alice","window_start":0,"total":17,"count":2}])
+    );
+    assert!(
+        !before_restart.1["rows"][0]
+            .as_object()
+            .unwrap()
+            .contains_key("window_end"),
+        "window_end must remain absent from this view's public schema"
+    );
+
+    let restarted = state_for_mode(
+        store.clone(),
+        "api-omitted-window-b",
+        meta.clone(),
+        Some(&state),
+    )
+    .await;
+    assert_eq!(
+        restarted
+            .restore_standing_program_runtimes_from_active_views()
+            .await
+            .unwrap(),
+        1
+    );
+    let router = app(restarted.clone());
+    let after_restart = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/omitted_correctable/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(after_restart.0, StatusCode::OK, "{after_restart:?}");
+    assert_eq!(after_restart.1["rows"], before_restart.1["rows"]);
+
+    let update_after_restart = call_json(
+        &router,
+        Method::POST,
+        "/v1/ingest",
+        batch(
+            2,
+            json!([{
+                "operation":"update",
+                "before":{"user_id":"alice","amount":10,"event_time":10_000_000_000i64},
+                "after":{"user_id":"alice","amount":1,"event_time":10_000_000_000i64}
+            }]),
+        ),
+    )
+    .await;
+    assert_eq!(
+        update_after_restart.0,
+        StatusCode::CREATED,
+        "{update_after_restart:?}"
+    );
+    let corrected_after_restart = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/omitted_correctable/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(corrected_after_restart.0, StatusCode::OK);
+    assert_eq!(
+        corrected_after_restart.1["rows"],
+        json!([{"user_id":"alice","window_start":0,"total":8,"count":2}])
+    );
+    assert!(!corrected_after_restart.1["rows"][0]
+        .as_object()
+        .unwrap()
+        .contains_key("window_end"));
 }
 
 async fn correction_restart_regression(authoritative: bool) {
@@ -26088,4 +27934,2891 @@ async fn explicit_http_scope_migrates_an_existing_eager_checkpoint() {
         migrated.checkpoint.input_frontiers, old.checkpoint.input_frontiers,
         "migration must preserve the already applied input prefix"
     );
+}
+
+#[tokio::test]
+async fn rest_nullable_boolean_truth_predicates_survive_restore_and_incremental_ingest() {
+    rest_nullable_boolean_truth_predicates_lifecycle("").await;
+}
+
+#[tokio::test]
+async fn rest_nullable_boolean_truth_predicates_all_survive_restore_and_incremental_ingest() {
+    rest_nullable_boolean_truth_predicates_lifecycle(" ALL").await;
+}
+
+async fn rest_nullable_boolean_truth_predicates_lifecycle(select_quantifier: &str) {
+    let counts = ObjectStoreAccessCounts::default();
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(
+        Arc::new(InMemory::new()),
+        counts.clone(),
+    ));
+    let state =
+        test_public_api_state_with_store(store.clone(), "api-test-boolean-truth-owner-a", false)
+            .await;
+    assert!(!state.experimental_advanced_view_features);
+    let initial_policy = state.public_view_feature_policy;
+    let restart_meta = Arc::clone(state.meta_store.as_ref().unwrap());
+    let restart_owner_id = state.owner_id.clone();
+    let router = app(state);
+
+    let relation = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog":{"relation_schema":{"relation_id":"boolean_inputs","relation_name":"boolean_inputs","relation_version":"v1","columns":[{"column_id":"id","name":"id","logical_type":{"kind":"utf8"},"physical_arrow_type":{"kind":"utf8"},"nullable":false,"ordinal":0},{"column_id":"flag","name":"flag","logical_type":{"kind":"bool"},"physical_arrow_type":{"kind":"boolean"},"nullable":true,"ordinal":1}],"primary_key_column_ids":["id"],"allowed_operations":["insert"],"event_time_column_id":null},"adapter_id":"incremental-adapter-generic-v1"}}),
+    )
+    .await;
+    assert_eq!(relation.0, StatusCode::CREATED, "{relation:?}");
+
+    let view = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({"view_id":"boolean_truth","input_relation_id":"boolean_inputs","input_relation_version":"v1","sql":format!("SELECT{select_quantifier} flag IS TRUE AS is_true, flag IS FALSE AS is_false, flag IS NOT TRUE AS is_not_true, flag IS NOT FALSE AS is_not_false, flag IS UNKNOWN AS is_unknown, flag IS NOT UNKNOWN AS is_not_unknown FROM boolean_inputs")}),
+    )
+    .await;
+    assert_eq!(view.0, StatusCode::CREATED, "{view:?}");
+    let columns = view.1["output_relations"][0]["columns"].as_array().unwrap();
+    assert_eq!(columns.len(), 6);
+    for (column, name) in columns.iter().zip([
+        "is_true",
+        "is_false",
+        "is_not_true",
+        "is_not_false",
+        "is_unknown",
+        "is_not_unknown",
+    ]) {
+        assert_eq!(column["name"], name);
+        assert_eq!(column["data_type"], json!({"kind":"bool"}));
+        assert_eq!(column["nullable"], false);
+    }
+
+    let assert_rows = |response: &(StatusCode, Value), mut expected: Vec<Value>| {
+        assert_eq!(response.0, StatusCode::OK, "{response:?}");
+        let mut actual = response.1["rows"].as_array().unwrap().clone();
+        actual.sort_by_key(Value::to_string);
+        expected.sort_by_key(Value::to_string);
+        assert_eq!(actual, expected);
+    };
+    let initial = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/boolean_inputs/ingest",
+        json!({"relation_version":"v1","stream_id":"boolean-truth-stream","partition_id":0,"start_offset_inclusive":0,"rows":[{"id":"true-a","flag":true},{"id":"true-b","flag":true},{"id":"false-a","flag":false},{"id":"null-a","flag":null}]}),
+    )
+    .await;
+    assert_eq!(initial.0, StatusCode::CREATED, "{initial:?}");
+    let query = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/boolean_truth/query",
+        json!({}),
+    )
+    .await;
+    let true_row = json!({"is_true":true,"is_false":false,"is_not_true":false,"is_not_false":true,"is_unknown":false,"is_not_unknown":true});
+    let false_row = json!({"is_true":false,"is_false":true,"is_not_true":true,"is_not_false":false,"is_unknown":false,"is_not_unknown":true});
+    let null_row = json!({"is_true":false,"is_false":false,"is_not_true":true,"is_not_false":true,"is_unknown":true,"is_not_unknown":false});
+    assert_rows(
+        &query,
+        vec![
+            true_row.clone(),
+            true_row.clone(),
+            false_row.clone(),
+            null_row,
+        ],
+    );
+
+    let checkpoint = restart_meta
+        .read_standing_runtime_checkpoint("default", "boolean_truth", "boolean_truth")
+        .await
+        .unwrap()
+        .expect("metadata must reference the view checkpoint before reconstruction");
+    drop(router);
+    let restarted = restart_test_api_state_with_store(
+        restart_meta,
+        restart_owner_id,
+        store,
+        "api-test-boolean-truth-owner-b",
+        true,
+    )
+    .await
+    .with_experimental_advanced_view_features(false);
+    assert!(!restarted.experimental_advanced_view_features);
+    assert_eq!(restarted.public_view_feature_policy, initial_policy);
+    counts.clear();
+    assert_eq!(
+        restarted
+            .restore_standing_program_runtimes_from_active_views()
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(counts
+        .get_object_bytes()
+        .iter()
+        .any(|(path, _)| path == &checkpoint.checkpoint_key));
+    let restarted_router = app(restarted);
+    let restored = call_json(
+        &restarted_router,
+        Method::POST,
+        "/v1/views/boolean_truth/query",
+        json!({}),
+    )
+    .await;
+    assert_rows(
+        &restored,
+        vec![
+            true_row.clone(),
+            true_row.clone(),
+            false_row.clone(),
+            json!({"is_true":false,"is_false":false,"is_not_true":true,"is_not_false":true,"is_unknown":true,"is_not_unknown":false}),
+        ],
+    );
+
+    let appended = call_json(
+        &restarted_router,
+        Method::POST,
+        "/v1/relations/boolean_inputs/ingest",
+        json!({"relation_version":"v1","stream_id":"boolean-truth-stream","partition_id":0,"start_offset_inclusive":4,"rows":[{"id":"false-b","flag":false}]}),
+    )
+    .await;
+    assert_eq!(appended.0, StatusCode::CREATED, "{appended:?}");
+    let final_query = call_json(
+        &restarted_router,
+        Method::POST,
+        "/v1/views/boolean_truth/query",
+        json!({}),
+    )
+    .await;
+    assert_rows(
+        &final_query,
+        vec![
+            true_row.clone(),
+            true_row,
+            false_row.clone(),
+            false_row,
+            json!({"is_true":false,"is_false":false,"is_not_true":true,"is_not_false":true,"is_unknown":true,"is_not_unknown":false}),
+        ],
+    );
+}
+
+#[path = "checkpoint_s3_meta_cas_tests.rs"]
+mod checkpoint_s3_meta_cas_tests;
+
+#[tokio::test]
+async fn no_input_checkpoint_is_verified_before_fenced_publication_and_promotion() {
+    use velorix_core::standing_program::{BuiltinRuntimeIdentity, NativeCodePolicy};
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_public_api_state_with_store(Arc::clone(&store), "no-input-test", false).await;
+    let meta_store = Arc::clone(state.view_bootstrap_meta_store.as_ref().unwrap());
+    let sql = "SELECT CAST(NULL AS BIGINT) AS n WHERE false";
+    let output = RelationSchema {
+        relation_id: "result".into(),
+        relation_name: "result".into(),
+        relation_version: "v1".into(),
+        schema_fingerprint: format!("sha256:{}", "3".repeat(64)),
+        columns: vec![ColumnSchema {
+            name: "n".into(),
+            data_type: SqlDataType::Int64,
+            nullable: true,
+        }],
+        primary_key: vec![],
+    };
+    let plan = lower_supported_sql_to_logical_plan(sql, &[], &output).unwrap();
+    let plan_hash = plan.plan_hash.clone().unwrap();
+    let identity = StandingProgramIdentity {
+        tenant_id: "tenant".into(),
+        program_id: "constant".into(),
+        view_ids: vec!["result".into()],
+        sql_hash: stable_bytes_hash(sql.as_bytes()),
+        input_catalog_hash: stable_bytes_hash(b"[]"),
+        output_schema_hash: stable_bytes_hash(&serde_json::to_vec(&[&output]).unwrap()),
+        planner_identity: "velorix-logical-view-planner@1".into(),
+        builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+            name: MATERIALIZED_VIEW_RUNTIME_NAME.into(),
+            version: "0.1.0".into(),
+        }],
+        runtime_capabilities: vec!["materialized-view-runtime-v1".into()],
+        runtime_compatibility: "velorix-materialized-view-runtime-v1".into(),
+        checkpoint_codec_identity: "velorix-standing-program-checkpoint-v1".into(),
+        native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+    };
+    let spec = StandingViewSpec {
+        view_id: "result".into(),
+        sql: sql.into(),
+        dialect: SqlDialect::VelorixSql,
+        source_kind: SqlSourceKind::StandingView,
+        input_relations: vec![],
+        output_relations: vec![output.clone()],
+        shape: StandingViewShape {
+            is_materialized: true,
+            multi_input: false,
+            multi_output: false,
+        },
+    };
+    let control = match meta_store
+        .begin_view_bootstrap(BeginViewBootstrapRequest {
+            tenant_id: identity.tenant_id.clone(),
+            program_id: identity.program_id.clone(),
+            view_id: "result".into(),
+            plan_hash: plan_hash.clone(),
+            view_spec_json: serde_json::to_vec(&spec).unwrap(),
+            relations: vec![],
+            view_inputs: vec![],
+            expected_graph_revision: 0,
+        })
+        .await
+        .unwrap()
+    {
+        BeginViewBootstrapOutcome::Created(control) => control,
+        other => panic!("{other:?}"),
+    };
+    let mut runtime = velorix_runtime::materialized_view_runtime::create_standing_runtime_with_logical_plan_and_catalogs(
+        &identity, &[], plan, &[], std::slice::from_ref(&output)).unwrap();
+    let before = runtime.checkpoint().unwrap();
+    let context = test_checkpoint_persist_context(&state, &before, "result").await;
+    let owner = context.owner.clone().unwrap();
+    assert!(
+        persist_standing_runtime_checkpoint(&state, "result", &before, &[], context, None)
+            .await
+            .is_err()
+    );
+    assert!(meta_store
+        .read_standing_runtime_checkpoint(&identity.tenant_id, &identity.program_id, "result")
+        .await
+        .unwrap()
+        .is_none());
+    let commit = runtime
+        .apply_changes(1, EpochIdempotencyKey::new("first").unwrap(), vec![])
+        .unwrap();
+    let checkpoint = runtime.checkpoint().unwrap();
+    let binding =
+        published_relation_binding_v1("result", control.bootstrap_generation, &plan_hash, &output)
+            .unwrap();
+    let mut forged = checkpoint.clone();
+    forged.state_root.content_hash = format!("sha256:{}", "0".repeat(64));
+    let context = test_checkpoint_persist_context(&state, &forged, "result").await;
+    assert!(persist_standing_runtime_checkpoint(
+        &state,
+        "result",
+        &forged,
+        &commit.output_deltas,
+        context,
+        None
+    )
+    .await
+    .is_err());
+    let context = test_checkpoint_persist_context(&state, &checkpoint, "result")
+        .await
+        .with_published_relation(Some(binding.clone()));
+    persist_standing_runtime_checkpoint(
+        &state,
+        "result",
+        &checkpoint,
+        &commit.output_deltas,
+        context,
+        None,
+    )
+    .await
+    .unwrap();
+    let pointer = meta_store
+        .read_standing_runtime_checkpoint(&identity.tenant_id, &identity.program_id, "result")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pointer.no_input_cut.is_some());
+    let mut stale_owner = owner.clone();
+    stale_owner.owner_epoch += 1;
+    assert!(meta_store
+        .publish_standing_runtime_checkpoint(PublishStandingRuntimeCheckpointRequest {
+            expected_previous: None,
+            candidate: pointer.clone(),
+            owner: stale_owner,
+            expected_relation_source_cuts: None,
+        })
+        .await
+        .is_err());
+    meta_store
+        .fix_view_bootstrap_activation_cut(FixViewBootstrapActivationCutRequest {
+            tenant_id: identity.tenant_id.clone(),
+            program_id: identity.program_id.clone(),
+            view_id: "result".into(),
+            bootstrap_generation: control.bootstrap_generation,
+            plan_hash: plan_hash.clone(),
+            owner: owner.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        meta_store
+            .promote_view_bootstrap(PromoteViewBootstrapRequest {
+                tenant_id: identity.tenant_id.clone(),
+                program_id: identity.program_id.clone(),
+                view_id: "result".into(),
+                bootstrap_generation: control.bootstrap_generation,
+                plan_hash: plan_hash.clone(),
+                checkpoint: pointer,
+                owner,
+            })
+            .await
+            .unwrap(),
+        PromoteViewBootstrapOutcome::Promoted(_)
+    ));
+    drop(state);
+    let restarted = test_api_state_with_store(store, "no-input-restart", false)
+        .await
+        .with_meta_store(meta_store);
+    let restored = read_latest_standing_runtime_checkpoint(&restarted, &identity, "result")
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, output_commit) = read_standing_runtime_output_delta_record(
+        &restarted,
+        test_output_commit_ref(&restored.checkpoint),
+        "result",
+    )
+    .await
+    .unwrap();
+    let producer = output_commit.producer_commit.as_ref().unwrap();
+    assert_eq!(
+        producer.producer_view_generation,
+        control.bootstrap_generation
+    );
+    assert_eq!(producer.producer_plan_hash, plan_hash);
+    assert_eq!(
+        producer_cursor_digest_from_header(&restored, &binding).unwrap(),
+        producer.producer_commit_digest
+    );
+    let mut missing = restored.checkpoint.clone();
+    missing.causal_cut = None;
+    assert!(producer_checkpoint_lineage(&missing, &binding).is_err());
+    let mut forged = restored.checkpoint.clone();
+    forged
+        .causal_cut
+        .as_mut()
+        .unwrap()
+        .no_input
+        .as_mut()
+        .unwrap()
+        .logical_epoch += 1;
+    assert!(producer_checkpoint_lineage(&forged, &binding).is_err());
+    let mut mixed = restored.checkpoint.clone();
+    mixed.input_coverage = Some(RuntimeCheckpointInputCoverageV1 {
+        schema_version: RUNTIME_CHECKPOINT_INPUT_COVERAGE_SCHEMA_VERSION_V1,
+        view_generation: control.bootstrap_generation,
+        plan_hash,
+        input_catalog_epoch: 0,
+        relations: vec![],
+    });
+    assert!(producer_checkpoint_lineage(&mixed, &binding).is_err());
+    let mut wrong_output = binding.clone();
+    wrong_output.relation.columns[0].nullable = false;
+    assert!(producer_checkpoint_lineage(&restored.checkpoint, &wrong_output).is_err());
+}
+
+async fn declaration_object_keys(
+    store: &Arc<dyn ObjectStore>,
+) -> std::collections::BTreeSet<String> {
+    use futures::TryStreamExt;
+    store
+        .list(None)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|meta| meta.location.to_string())
+        .collect()
+}
+
+async fn assert_only_spec_written_on_declaration(
+    state: &ApiState,
+    store: &Arc<dyn ObjectStore>,
+    counts: &ObjectStoreAccessCounts,
+    factory_creates: &AtomicUsize,
+    before: &std::collections::BTreeSet<String>,
+    view: &str,
+) {
+    let active = read_test_active_view(state, view).await.unwrap();
+    let identity = active_standing_runtime_identity(&active).unwrap();
+    assert!(active.spec.input_relations.is_empty());
+    assert_eq!(factory_creates.load(Ordering::SeqCst), 0);
+    assert!(state.standing_runtime(identity, view).unwrap().is_none());
+    let meta = state.meta_store.as_ref().unwrap();
+    assert!(meta
+        .read_standing_runtime_owner("default", view, view)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(meta
+        .read_standing_runtime_checkpoint("default", view, view)
+        .await
+        .unwrap()
+        .is_none());
+    let declaration_io = counts.logical_snapshot();
+    assert_eq!(declaration_io.put_attempts, 1);
+    assert_eq!(declaration_io.head_attempts, 0);
+    assert_eq!(declaration_io.list_delimiter_calls, 0);
+    assert_eq!(declaration_io.multipart_starts, 0);
+    assert_eq!(declaration_io.copy_attempts, 0);
+    assert_eq!(declaration_io.delete_stream_calls, 0);
+    assert_eq!(declaration_io.delete_paths_consumed, 0);
+    assert!(counts
+        .get_paths()
+        .iter()
+        .all(|path| !path.starts_with("v1/ingest") && !path.starts_with("v1/relations/")));
+    assert!(counts.list_prefixes().iter().all(|path| !path.is_empty()
+        && !path.starts_with("v1/ingest")
+        && !path.starts_with("v1/relations")));
+    let key = state
+        .view_registry()
+        .unwrap()
+        .object_key(view, &active.spec_hash)
+        .unwrap();
+    let mut expected = before.clone();
+    assert!(
+        expected.insert(key.as_str().to_owned()),
+        "spec already existed before declaration"
+    );
+    assert_eq!(declaration_object_keys(store).await, expected);
+    let bytes = store
+        .get(&Path::from(key.as_str()))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(
+        bytes.as_ref(),
+        serde_json::to_vec(&active.spec).unwrap().as_slice()
+    );
+}
+
+#[tokio::test]
+async fn public_source_free_constant_declaration_demand_and_restart() {
+    let counts = ObjectStoreAccessCounts::default();
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(
+        Arc::new(InMemory::new()),
+        counts.clone(),
+    ));
+    let factory_creates = Arc::new(AtomicUsize::new(0));
+    let state = test_public_api_state_with_store(store.clone(), "constant-public", false).await;
+    state.register_standing_program_runtime_factory(
+        MATERIALIZED_VIEW_RUNTIME_NAME,
+        ConstantCreateCountingFactory(factory_creates.clone()),
+    );
+    let meta = Arc::clone(state.meta_store.as_ref().unwrap());
+    let router = app(state.clone());
+    for (view, sql, rows) in [
+        (
+            "constant_select",
+            "SELECT CAST(NULL AS BIGINT) AS n",
+            json!([{ "n": null }]),
+        ),
+        (
+            "constant_values",
+            "VALUES (1), (1), (CAST(NULL AS BIGINT))",
+            json!([{ "column1": 1 }, { "column1": 1 }, { "column1": null }]),
+        ),
+        ("constant_empty", "SELECT 1 AS n WHERE false", json!([])),
+    ] {
+        let objects_before = declaration_object_keys(&store).await;
+        counts.clear();
+        factory_creates.store(0, Ordering::SeqCst);
+        let (status, body) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({"view_id":view,"sql":sql,"response_formats":["json","arrow"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{view}: {body}");
+        assert_only_spec_written_on_declaration(
+            &state,
+            &store,
+            &counts,
+            &factory_creates,
+            &objects_before,
+            view,
+        )
+        .await;
+        if view == "constant_select" {
+            let (status, body) = call_json(
+                &router,
+                Method::POST,
+                "/v1/views",
+                json!({
+                    "view_id":"constant_consumer", "input_relation_id":"constant_select",
+                    "input_relation_version":"v1", "sql":"SELECT n FROM constant_select"
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+        }
+        assert!(meta
+            .read_standing_runtime_checkpoint("default", view, view)
+            .await
+            .unwrap()
+            .is_none());
+        let (status, _) = call_json(
+            &router,
+            Method::POST,
+            &format!("/v1/views/{view}/query"),
+            json!({"sql":"SELECT * FROM unregistered_relation"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(meta
+            .read_standing_runtime_checkpoint("default", view, view)
+            .await
+            .unwrap()
+            .is_none());
+        let (status, body) = call_json(
+            &router,
+            Method::POST,
+            &format!("/v1/views/{view}/query"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{view}: {body}");
+        let mut actual = body["rows"].as_array().unwrap().clone();
+        let mut expected = rows.as_array().unwrap().clone();
+        actual.sort_by_key(Value::to_string);
+        expected.sort_by_key(Value::to_string);
+        assert_eq!(actual, expected, "{view}");
+        let before = meta
+            .read_standing_runtime_checkpoint("default", view, view)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(before.no_input_cut.is_some());
+        let active = read_test_active_view(&state, view).await.unwrap();
+        let identity = active_standing_runtime_identity(&active).unwrap();
+        let mut missing = before.clone();
+        missing.no_input_cut = None;
+        assert!(
+            checkpoint_publication::read_standing_runtime_checkpoint_record_from_pointer(
+                &state, identity, view, &missing,
+            )
+            .await
+            .is_err(),
+            "missing proof must fail closed"
+        );
+        let mut forged = before.clone();
+        forged.no_input_cut.as_mut().unwrap().plan_hash.push('x');
+        assert!(
+            checkpoint_publication::read_standing_runtime_checkpoint_record_from_pointer(
+                &state, identity, view, &forged,
+            )
+            .await
+            .is_err(),
+            "forged proof must fail closed"
+        );
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/v1/views/{view}/query"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/vnd.apache.arrow.stream")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{view}: Arrow response");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let reader =
+            arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None).unwrap();
+        assert_eq!(
+            reader.schema().field(0).data_type(),
+            &arrow::datatypes::DataType::Int64
+        );
+        let mut arrow_values = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let array = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .unwrap();
+            for i in 0..array.len() {
+                arrow_values.push(if arrow::array::Array::is_null(array, i) {
+                    None
+                } else {
+                    Some(array.value(i))
+                });
+            }
+        }
+        arrow_values.sort();
+        let mut expected_values: Vec<Option<i64>> = expected
+            .iter()
+            .map(|row| row.as_object().unwrap().values().next().unwrap().as_i64())
+            .collect();
+        expected_values.sort();
+        assert_eq!(arrow_values, expected_values, "{view}: Arrow values");
+        if view == "constant_values" {
+            let (status, body) = call_json(
+                &router,
+                Method::POST,
+                "/v1/views/constant_values/query",
+                json!({"sql":"SELECT * FROM constant_values WHERE column1 = 1"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["rows"].as_array().unwrap().len(), 2);
+        }
+        let (status, _) = call_json(
+            &router,
+            Method::POST,
+            &format!("/v1/views/{view}/query"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            meta.read_standing_runtime_checkpoint("default", view, view)
+                .await
+                .unwrap(),
+            Some(before)
+        );
+    }
+    let (status, _) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({"view_id":"bad_selector","input_relation_id":"missing","sql":"SELECT 1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({"view_id":"bad_source","sql":"SELECT x FROM missing"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    drop(router);
+    let pointer_before = meta
+        .read_standing_runtime_checkpoint("default", "constant_values", "constant_values")
+        .await
+        .unwrap()
+        .unwrap();
+    let original_owner = meta
+        .read_standing_runtime_owner("default", "constant_values", "constant_values")
+        .await
+        .unwrap()
+        .unwrap();
+    let restarted = restart_test_api_state_with_store(
+        meta.clone(),
+        "constant-reader".into(),
+        store.clone(),
+        "constant-public",
+        false,
+    )
+    .await
+    .with_service_role(
+        worker_role::ServiceRole::Api,
+        vec![original_owner
+            .owner_endpoint
+            .clone()
+            .expect("creator has an owner endpoint")],
+        1,
+    )
+    .unwrap();
+    assert_ne!(restarted.owner_id, original_owner.owner_id);
+    assert!(!restarted.allows_local_materialization());
+    let creates = Arc::new(AtomicUsize::new(0));
+    restarted.register_standing_program_runtime_factory(
+        MATERIALIZED_VIEW_RUNTIME_NAME,
+        ConstantCreateCountingFactory(creates.clone()),
+    );
+    let router = app(restarted.clone());
+    let (status, body) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/constant_values/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(creates.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        meta.read_standing_runtime_owner("default", "constant_values", "constant_values")
+            .await
+            .unwrap(),
+        Some(original_owner)
+    );
+    assert_eq!(
+        meta.read_standing_runtime_checkpoint("default", "constant_values", "constant_values")
+            .await
+            .unwrap(),
+        Some(pointer_before)
+    );
+    let pointer = restarted
+        .meta_store
+        .as_ref()
+        .unwrap()
+        .read_standing_runtime_checkpoint("default", "constant_values", "constant_values")
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .put(
+            &ObjectPath::from(pointer.checkpoint_key),
+            bytes::Bytes::from_static(b"corrupt").into(),
+        )
+        .await
+        .unwrap();
+    let cold = restart_test_api_state_with_store(
+        Arc::clone(restarted.meta_store.as_ref().unwrap()),
+        "constant-public".into(),
+        store,
+        "constant-public",
+        false,
+    )
+    .await;
+    let (status, _) = call_json(
+        &app(cold),
+        Method::POST,
+        "/v1/views/constant_values/query",
+        json!({}),
+    )
+    .await;
+    assert!(!status.is_success(), "corrupt checkpoint must fail closed");
+}
+
+// Count real factory creation on a cold request while retaining the normal native factory.
+struct ConstantCreateCountingFactory(Arc<AtomicUsize>);
+
+impl StandingProgramRuntimeFactory for ConstantCreateCountingFactory {
+    fn output_schemas_for_view_request(
+        &self,
+        view_id: &str,
+        sql: &str,
+        catalog: &VelorixRelationCatalogV1,
+        input_schema_fingerprint: &str,
+    ) -> Result<Option<Vec<RelationSchema>>, ApiError> {
+        MaterializedViewRuntimeFactory.output_schemas_for_view_request(
+            view_id,
+            sql,
+            catalog,
+            input_schema_fingerprint,
+        )
+    }
+
+    fn output_schemas_for_view_request_with_catalogs(
+        &self,
+        view_id: &str,
+        sql: &str,
+        catalogs: &[VelorixRelationCatalogV1],
+        input_schema_fingerprint: &str,
+    ) -> Result<Option<Vec<RelationSchema>>, ApiError> {
+        MaterializedViewRuntimeFactory.output_schemas_for_view_request_with_catalogs(
+            view_id,
+            sql,
+            catalogs,
+            input_schema_fingerprint,
+        )
+    }
+
+    fn create(
+        &self,
+        identity: &StandingProgramIdentity,
+    ) -> Result<Box<dyn StandingProgramRuntime + Send>, String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        MaterializedViewRuntimeFactory.create(identity)
+    }
+
+    fn create_with_resource_limits(
+        &self,
+        identity: &StandingProgramIdentity,
+        catalogs: &[VelorixRelationCatalogV1],
+        logical_plan: &VelorixLogicalViewPlanV1,
+        spec: &StandingViewSpec,
+        input_schemas: &[RelationSchema],
+        output_schemas: &[RelationSchema],
+        limits: velorix_runtime::materialized_view_runtime::RuntimeResourceLimits,
+    ) -> Result<Box<dyn StandingProgramRuntime + Send>, String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        MaterializedViewRuntimeFactory.create_with_resource_limits(
+            identity,
+            catalogs,
+            logical_plan,
+            spec,
+            input_schemas,
+            output_schemas,
+            limits,
+        )
+    }
+
+    fn restore(
+        &self,
+        checkpoint: RuntimeCheckpoint,
+    ) -> Result<Box<dyn StandingProgramRuntime + Send>, String> {
+        MaterializedViewRuntimeFactory.restore(checkpoint)
+    }
+
+    fn restore_with_resource_limits(
+        &self,
+        checkpoint: RuntimeCheckpoint,
+        catalogs: &[VelorixRelationCatalogV1],
+        spec: &StandingViewSpec,
+        input_schemas: &[RelationSchema],
+        output_schemas: &[RelationSchema],
+        limits: velorix_runtime::materialized_view_runtime::RuntimeResourceLimits,
+    ) -> Result<Box<dyn StandingProgramRuntime + Send>, String> {
+        MaterializedViewRuntimeFactory.restore_with_resource_limits(
+            checkpoint,
+            catalogs,
+            spec,
+            input_schemas,
+            output_schemas,
+            limits,
+        )
+    }
+}
+
+#[tokio::test]
+async fn public_constant_missing_or_corrupt_native_payload_fails_closed_without_recompute() {
+    for missing in [true, false] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let state =
+            test_public_api_state_with_store(store.clone(), "constant-payload-owner", false).await;
+        let meta = Arc::clone(state.meta_store.as_ref().unwrap());
+        let router = app(state.clone());
+        let (status, body) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({"view_id":"payload_test", "sql":"VALUES (1), (1), (CAST(NULL AS BIGINT))"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, body) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views/payload_test/query",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let pointer = meta
+            .read_standing_runtime_checkpoint("default", "payload_test", "payload_test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pointer.no_input_cut.is_some());
+        let manifest_path = ObjectPath::from(pointer.checkpoint_key.clone());
+        let bytes = state
+            .store
+            .get(&manifest_path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let record = standing_runtime_checkpoint_record_from_slice(&bytes).unwrap();
+        assert!(
+            record.checkpoint.state_payload.is_none(),
+            "fixture must use an external payload"
+        );
+        let payload_key = record.checkpoint.state_root.object_key.clone();
+        assert_ne!(payload_key, pointer.checkpoint_key);
+        ObjectKey::parse_standing_runtime_state_payload(payload_key.clone()).unwrap();
+        let payload_path = ObjectPath::from(payload_key);
+        let original_payload = state
+            .store
+            .get(&payload_path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert!(
+            !original_payload.is_empty(),
+            "published state object must exist before fault injection"
+        );
+        if missing {
+            state.store.delete(&payload_path).await.unwrap();
+        } else {
+            state
+                .store
+                .put(
+                    &payload_path,
+                    bytes::Bytes::from_static(b"corrupt native state").into(),
+                )
+                .await
+                .unwrap();
+        }
+        let mut objects_before: Vec<_> = state
+            .store
+            .list(None)
+            .map(|item| item.unwrap().location.to_string())
+            .collect()
+            .await;
+        objects_before.sort();
+        drop(router);
+        let cold = restart_test_api_state_with_store(
+            meta.clone(),
+            "constant-payload-owner".into(),
+            store,
+            "constant-payload",
+            false,
+        )
+        .await;
+        assert!(
+            cold.materialized_read_cache.is_none(),
+            "fault request must not use a read cache"
+        );
+        let creates = Arc::new(AtomicUsize::new(0));
+        cold.register_standing_program_runtime_factory(
+            MATERIALIZED_VIEW_RUNTIME_NAME,
+            ConstantCreateCountingFactory(creates.clone()),
+        );
+        let active = read_test_active_view(&cold, "payload_test").await.unwrap();
+        let identity = active_standing_runtime_identity(&active).unwrap();
+        assert!(cold
+            .standing_runtime(identity, "payload_test")
+            .unwrap()
+            .is_none());
+        let (status, body) = call_json(
+            &app(cold.clone()),
+            Method::POST,
+            "/v1/views/payload_test/query",
+            json!({}),
+        )
+        .await;
+        assert!(!status.is_success(), "missing={missing}: {status} {body}");
+        assert_eq!(
+            creates.load(Ordering::SeqCst),
+            0,
+            "failed state hydration must not create or recompute a runtime"
+        );
+        assert!(cold
+            .standing_runtime(identity, "payload_test")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            meta.read_standing_runtime_checkpoint("default", "payload_test", "payload_test")
+                .await
+                .unwrap(),
+            Some(pointer)
+        );
+        let mut objects_after: Vec<_> = cold
+            .store
+            .list(None)
+            .map(|item| item.unwrap().location.to_string())
+            .collect()
+            .await;
+        objects_after.sort();
+        assert_eq!(
+            objects_before, objects_after,
+            "fault must not create replacement objects"
+        );
+    }
+}
+
+#[tokio::test]
+async fn public_constant_first_request_with_foreign_owner_does_not_publish_or_activate() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_public_api_state_with_store(store, "constant-owner", false).await;
+    let meta = Arc::clone(state.meta_store.as_ref().unwrap());
+    let router = app(state);
+    let created = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({"view_id":"owner_conflict", "sql":"SELECT 1 AS n"}),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{:?}", created.1);
+    let claim = meta
+        .acquire_standing_runtime_owner(AcquireStandingRuntimeOwnerRequest {
+            tenant_id: "default".into(),
+            program_id: "owner_conflict".into(),
+            view_id: "owner_conflict".into(),
+            owner_id: "foreign-owner".into(),
+            ttl_ms: 30_000,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        claim,
+        AcquireStandingRuntimeOwnerOutcome::Acquired(_)
+    ));
+    let (status, body) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/owner_conflict/query",
+        json!({"materialization":{"budget":{"max_duration_ms":100}}}),
+    )
+    .await;
+    assert!(
+        status == StatusCode::ACCEPTED || status.is_client_error() || status.is_server_error(),
+        "{status}: {body}"
+    );
+    assert_ne!(
+        body.pointer("/materialization/complete"),
+        Some(&json!(true))
+    );
+    assert!(meta
+        .read_standing_runtime_checkpoint("default", "owner_conflict", "owner_conflict")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        meta.read_view_bootstrap("default", "owner_conflict", "owner_conflict")
+            .await
+            .unwrap()
+            .unwrap()
+            .lifecycle,
+        ViewBootstrapLifecycleV1::Bootstrapping
+    );
+}
+
+#[tokio::test]
+async fn public_constant_owner_loss_before_publish_does_not_publish_or_activate() {
+    let hook = Arc::new(GuardRaceHook {
+        reached: Notify::new(),
+        release: Notify::new(),
+        fire_once: AtomicBool::new(true),
+        all_checkpoints: true,
+    });
+    let meta: Arc<dyn MetaStore> = Arc::new(
+        DurableCapabilityMetaStore::new(InMemoryMetaStore::default()).with_guard_race(hook.clone()),
+    );
+    let state =
+        test_public_api_state_with_store(Arc::new(InMemory::new()), "constant-race-owner", false)
+            .await
+            .with_view_bootstrap_meta_store(meta.clone());
+    let state = with_initialized_active_view_meta_store(state, meta.clone()).await;
+    assert!(Arc::ptr_eq(state.meta_store.as_ref().unwrap(), &meta));
+    assert!(Arc::ptr_eq(
+        state.view_bootstrap_meta_store.as_ref().unwrap(),
+        &meta
+    ));
+    let router = app(state.clone());
+    let created = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({"view_id":"owner_loss", "sql":"SELECT 1 AS n"}),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{:?}", created.1);
+    let query_router = router.clone();
+    let mut query = tokio::spawn(async move {
+        call_json(
+            &query_router,
+            Method::POST,
+            "/v1/views/owner_loss/query",
+            json!({"materialization":{"budget":{"max_duration_ms":5000}}}),
+        )
+        .await
+    });
+    tokio::select! {
+        biased;
+        _ = hook.reached.notified() => {}
+        result = &mut query => {
+            hook.release.notify_one();
+            match result {
+                Ok((status, body)) => panic!("constant query finished before publication barrier: {status}: {body}"),
+                Err(error) => panic!("constant query task failed before publication barrier: {error}"),
+            }
+        }
+        _ = tokio::time::sleep(Duration::from_secs(4)) => {
+            hook.release.notify_one();
+            query.abort();
+            panic!("first constant checkpoint did not reach the publication barrier within 4s");
+        }
+    }
+    assert!(
+        !hook.fire_once.load(Ordering::SeqCst),
+        "publication hook was not consumed"
+    );
+    let claim = meta
+        .read_standing_runtime_owner("default", "owner_loss", "owner_loss")
+        .await;
+    let claim = match claim {
+        Ok(Some(claim)) => claim,
+        result => {
+            hook.release.notify_one();
+            query.abort();
+            panic!("publication barrier had no owner claim: {result:?}");
+        }
+    };
+    let Some(endpoint) = claim.owner_endpoint.clone() else {
+        hook.release.notify_one();
+        query.abort();
+        panic!("publication owner claim has no endpoint");
+    };
+    let replacement = meta
+        .reacquire_standing_runtime_owner(ReacquireStandingRuntimeOwnerRequest {
+            expected_current: claim.clone(),
+            owner_id: "successor-owner".into(),
+            owner_endpoint: endpoint,
+            ttl_ms: 30_000,
+        })
+        .await;
+    hook.release.notify_one();
+    let replacement = replacement.unwrap();
+    let AcquireStandingRuntimeOwnerOutcome::Acquired(successor) = replacement else {
+        panic!("expected fenced owner replacement");
+    };
+    assert_eq!(successor.owner_epoch, claim.owner_epoch + 1);
+    assert_ne!(successor.owner_id, claim.owner_id);
+    assert_eq!(successor.owner_endpoint, claim.owner_endpoint);
+    let result = tokio::time::timeout(Duration::from_secs(7), &mut query).await;
+    if result.is_err() {
+        query.abort();
+    }
+    let (status, body) = result
+        .expect("query did not finish after the barrier")
+        .unwrap();
+    assert!(
+        status == StatusCode::ACCEPTED || status.is_client_error() || status.is_server_error(),
+        "{status}: {body}"
+    );
+    assert_ne!(
+        body.pointer("/materialization/complete"),
+        Some(&json!(true))
+    );
+    assert!(meta
+        .read_standing_runtime_checkpoint("default", "owner_loss", "owner_loss")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        meta.read_view_bootstrap("default", "owner_loss", "owner_loss")
+            .await
+            .unwrap()
+            .unwrap()
+            .lifecycle,
+        ViewBootstrapLifecycleV1::Bootstrapping
+    );
+}
+
+#[tokio::test]
+async fn explicit_materialization_budget_without_ingest_is_limited_to_verified_constant() {
+    let state =
+        test_public_api_state_with_store(Arc::new(InMemory::new()), "constant-budget", false).await;
+    let router = app(state);
+    let created = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({"view_id":"budget_constant", "sql":"SELECT 1 AS n"}),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{:?}", created.1);
+    for uri in [
+        "/v1/views/budget_constant/query",
+        "/v1/views/budget_constant/outputs/budget_constant/query",
+    ] {
+        let (status, body) = call_json(
+            &router,
+            Method::POST,
+            uri,
+            json!({"materialization":{"budget":{"max_duration_ms":1000}}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(body["rows"], json!([{"n":1}]));
+        let (status, body) = call_json(
+            &router,
+            Method::POST,
+            uri,
+            json!({"epoch":1,"materialization":{}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert!(body.to_string().contains("cannot be combined"), "{body}");
+    }
+    let catalog = test_purchases_catalog();
+    let registered = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog":public_catalog_fixture(&catalog)}),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{:?}", registered.1);
+    let bound = call_json(&router, Method::POST, "/v1/views", json!({"view_id":"budget_bound","input_relation_id":"purchases","input_relation_version":"2026-05-24.v1","sql":"SELECT user_id, amount FROM purchases"})).await;
+    assert_eq!(bound.0, StatusCode::CREATED, "{:?}", bound.1);
+    for uri in [
+        "/v1/views/budget_bound/query",
+        "/v1/views/budget_bound/outputs/budget_bound/query",
+    ] {
+        let (status, body) =
+            call_json(&router, Method::POST, uri, json!({"materialization":{}})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert!(
+            body.to_string()
+                .contains("explicit materialization requires authoritative relation ingest"),
+            "{body}"
+        );
+    }
+}
+
+async fn sourcefree_dag_query_until_complete(router: &Router, view: &str) -> Value {
+    let mut last = None;
+    for _ in 0..32 {
+        let (status, body) = call_json(
+            router,
+            Method::POST,
+            &format!("/v1/views/{view}/query"),
+            json!({}),
+        )
+        .await;
+        if status == StatusCode::OK {
+            return body;
+        }
+        assert_eq!(status, StatusCode::ACCEPTED, "{view}: {body}");
+        assert_eq!(body["materialization"]["complete"], false, "{view}: {body}");
+        assert!(body.get("rows").is_none(), "partial rows escaped: {body}");
+        last = Some((status, body));
+    }
+    panic!("source-free dependency closure did not complete: {view}; last response: {last:?}")
+}
+
+#[tokio::test]
+async fn public_sourcefree_published_dag_bootstraps_once_and_survives_cold_reader() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_public_api_state_with_store(store.clone(), "constant-dag-owner", false).await;
+    let meta = Arc::clone(state.meta_store.as_ref().unwrap());
+    let router = app(state.clone());
+    for body in [
+        json!({"view_id":"dag_base","sql":"VALUES (1), (1), (CAST(NULL AS BIGINT))"}),
+        json!({"view_id":"dag_mid","input_relation_id":"dag_base","input_relation_version":"v1","sql":"SELECT column1 FROM dag_base"}),
+        json!({"view_id":"dag_top","input_relation_id":"dag_mid","input_relation_version":"v1","sql":"SELECT column1 FROM dag_mid"}),
+        json!({"view_id":"dag_empty","sql":"SELECT CAST(NULL AS BIGINT) AS n WHERE false"}),
+        json!({"view_id":"dag_empty_consumer","input_relation_id":"dag_empty","input_relation_version":"v1","sql":"SELECT n FROM dag_empty"}),
+    ] {
+        let (status, response) = call_json(&router, Method::POST, "/v1/views", body).await;
+        assert_eq!(status, StatusCode::CREATED, "{response}");
+    }
+    for view in [
+        "dag_base",
+        "dag_mid",
+        "dag_top",
+        "dag_empty",
+        "dag_empty_consumer",
+    ] {
+        assert!(
+            meta.read_standing_runtime_checkpoint("default", view, view)
+                .await
+                .unwrap()
+                .is_none(),
+            "declaration computed {view}"
+        );
+    }
+    let result = sourcefree_dag_query_until_complete(&router, "dag_top").await;
+    let mut rows = result["rows"].as_array().unwrap().clone();
+    rows.sort_by_key(Value::to_string);
+    let mut expected = vec![
+        json!({"column1":1}),
+        json!({"column1":1}),
+        json!({"column1":null}),
+    ];
+    expected.sort_by_key(Value::to_string);
+    assert_eq!(rows, expected);
+    let empty = sourcefree_dag_query_until_complete(&router, "dag_empty_consumer").await;
+    assert_eq!(empty["rows"], json!([]));
+    let base = meta
+        .read_standing_runtime_checkpoint("default", "dag_base", "dag_base")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(base.no_input_cut.is_some());
+    assert!(!base.output_manifest_refs.is_empty());
+    let empty_base = meta
+        .read_standing_runtime_checkpoint("default", "dag_empty", "dag_empty")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(empty_base.no_input_cut.is_some());
+    assert!(!empty_base.output_manifest_refs.is_empty());
+    let mut saved = Vec::new();
+    for view in ["dag_mid", "dag_top", "dag_empty_consumer"] {
+        let pointer = meta
+            .read_standing_runtime_checkpoint("default", view, view)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            pointer.no_input_cut.is_none(),
+            "consumer must not reuse producer proof"
+        );
+        assert!(pointer
+            .published_input_bootstrap
+            .as_ref()
+            .is_some_and(|progress| progress.is_complete()));
+        assert_eq!(
+            meta.read_view_bootstrap("default", view, view)
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle,
+            ViewBootstrapLifecycleV1::Active
+        );
+        let active = read_test_active_view(&state, view).await.unwrap();
+        let record = read_latest_standing_runtime_checkpoint(
+            &state,
+            active_standing_runtime_identity(&active).unwrap(),
+            view,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let control = meta
+            .read_view_bootstrap("default", view, view)
+            .await
+            .unwrap()
+            .unwrap();
+        let binding = view_admission::published_relation_binding_for_active_view(&active)
+            .unwrap()
+            .unwrap();
+        demand_materialization::validate_source_free_completed_control(
+            &control, &active, &record, &binding,
+        )
+        .unwrap();
+        if view == "dag_mid" {
+            let runtime = active.runtime.as_ref().unwrap();
+            let StandingInputBindingV1::PublishedView {
+                published_relation, ..
+            } = &runtime.input_bindings[0]
+            else {
+                panic!("expected published input")
+            };
+            let catalog = catalog_from_published_relation_binding(published_relation).unwrap();
+            let alternate = view_admission::lower_materialized_view_runtime_sql_to_logical_plan(
+                "SELECT column1 + 1 AS column1 FROM dag_base",
+                &[catalog],
+                &active.spec.output_relations[0],
+            )
+            .expect("alternate shallow SQL must produce a valid plan over the same schemas");
+            velorix_core::view_plan::validate_logical_view_plan(&alternate).unwrap();
+            let alternate_hash = alternate.plan_hash.clone().unwrap();
+            assert_ne!(
+                Some(alternate_hash.as_str()),
+                runtime.logical_plan.as_ref().unwrap().plan_hash.as_deref()
+            );
+            let mut bad_active = active.clone();
+            let bad_runtime = bad_active.runtime.as_mut().unwrap();
+            bad_runtime.logical_plan = Some(alternate);
+            bad_runtime.published_relations[0].producer_plan_hash = alternate_hash.clone();
+            let bad_binding = bad_runtime.published_relations[0].clone();
+            let mut aligned_control = control.clone();
+            aligned_control.plan_hash = alternate_hash.clone();
+            aligned_control
+                .active_checkpoint
+                .as_mut()
+                .unwrap()
+                .plan_hash = alternate_hash.clone();
+            let mut aligned_record = record.clone();
+            aligned_record
+                .published_input_bootstrap
+                .as_mut()
+                .unwrap()
+                .plan_hash = alternate_hash.clone();
+            aligned_record
+                .checkpoint
+                .input_coverage
+                .as_mut()
+                .unwrap()
+                .plan_hash = alternate_hash;
+            assert!(
+                demand_materialization::validate_source_free_completed_control(
+                    &aligned_control,
+                    &bad_active,
+                    &aligned_record,
+                    &bad_binding,
+                )
+                .is_err(),
+                "a different valid plan and matching copied hash must not replace canonical SQL"
+            );
+
+            let mut bad_input = active.clone();
+            bad_input.spec.input_relations[0]
+                .schema_fingerprint
+                .push_str("-wrong");
+            assert!(
+                demand_materialization::validate_source_free_completed_control(
+                    &control, &bad_input, &record, &binding
+                )
+                .is_err()
+            );
+            let mut bad_output = binding.clone();
+            bad_output.relation.schema_fingerprint.push_str("-wrong");
+            assert!(
+                demand_materialization::validate_source_free_completed_control(
+                    &control,
+                    &active,
+                    &record,
+                    &bad_output
+                )
+                .is_err()
+            );
+        }
+        let mut bad_control = control.clone();
+        bad_control.bootstrap_generation += 1;
+        assert!(
+            demand_materialization::validate_source_free_completed_control(
+                &bad_control,
+                &active,
+                &record,
+                &binding
+            )
+            .is_err()
+        );
+        let mut bad_control = control.clone();
+        bad_control.plan_hash.push_str("-wrong");
+        assert!(
+            demand_materialization::validate_source_free_completed_control(
+                &bad_control,
+                &active,
+                &record,
+                &binding
+            )
+            .is_err()
+        );
+        let mut bad_control = control.clone();
+        bad_control.view_inputs[0]
+            .output_schema_hash
+            .push_str("-wrong");
+        assert!(
+            demand_materialization::validate_source_free_completed_control(
+                &bad_control,
+                &active,
+                &record,
+                &binding
+            )
+            .is_err()
+        );
+        let mut bad_record = record.clone();
+        bad_record
+            .published_input_bootstrap
+            .as_mut()
+            .unwrap()
+            .plan_hash
+            .push_str("-wrong");
+        assert!(
+            demand_materialization::validate_source_free_completed_control(
+                &control,
+                &active,
+                &bad_record,
+                &binding
+            )
+            .is_err()
+        );
+        let mut bad_record = record.clone();
+        bad_record
+            .checkpoint
+            .input_coverage
+            .as_mut()
+            .unwrap()
+            .view_generation += 1;
+        assert!(
+            demand_materialization::validate_source_free_completed_control(
+                &control,
+                &active,
+                &bad_record,
+                &binding
+            )
+            .is_err()
+        );
+        let runtime = active.runtime.as_ref().unwrap();
+        assert!(view_dependencies::published_inputs_bijective(
+            &active.spec.input_relations,
+            &runtime.input_bindings
+        ));
+        let mut relations = active.spec.input_relations.clone();
+        let mut another = relations[0].clone();
+        another.relation_id.push_str("-different");
+        relations.push(another);
+        let mut bindings = runtime.input_bindings.clone();
+        bindings.push(bindings[0].clone());
+        assert!(
+            !view_dependencies::published_inputs_bijective(&relations, &bindings),
+            "[A,B] must not match duplicate [A,A] bindings"
+        );
+        assert!(record
+            .checkpoint
+            .causal_cut
+            .as_ref()
+            .is_some_and(|cut| !cut.direct_view_cursors.is_empty() && cut.no_input.is_none()));
+        saved.push((view, pointer));
+    }
+    let top_pointer = saved
+        .iter()
+        .find(|(view, _)| *view == "dag_top")
+        .unwrap()
+        .1
+        .clone();
+    let top_owner = meta
+        .read_standing_runtime_owner("default", "dag_top", "dag_top")
+        .await
+        .unwrap()
+        .unwrap();
+    let token = standing_runtime_owner_token_from_claim(&top_owner);
+    let duplicate = meta
+        .publish_standing_runtime_checkpoint(PublishStandingRuntimeCheckpointRequest {
+            expected_previous: Some(top_pointer.clone()),
+            candidate: top_pointer.clone(),
+            owner: token.clone(),
+            expected_relation_source_cuts: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        duplicate,
+        PublishStandingRuntimeCheckpointOutcome::Duplicate
+    );
+    let mut changed = top_pointer.clone();
+    changed.manifest_hash = stable_bytes_hash(b"changed same-position manifest");
+    let rejected = meta
+        .publish_standing_runtime_checkpoint(PublishStandingRuntimeCheckpointRequest {
+            expected_previous: Some(top_pointer.clone()),
+            candidate: changed,
+            owner: token.clone(),
+            expected_relation_source_cuts: None,
+        })
+        .await;
+    assert!(matches!(
+        rejected,
+        Err(MetaStoreError::NonMonotonicCheckpointEpoch { .. })
+    ));
+    let active_top = read_test_active_view(&state, "dag_top").await.unwrap();
+    let top_record = read_latest_standing_runtime_checkpoint(
+        &state,
+        active_standing_runtime_identity(&active_top).unwrap(),
+        "dag_top",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let prior = top_record
+        .previous_checkpoint
+        .expect("baseline and completion have distinct checkpoints");
+    let stale = meta
+        .publish_standing_runtime_checkpoint(PublishStandingRuntimeCheckpointRequest {
+            expected_previous: Some(prior.clone()),
+            candidate: prior,
+            owner: token,
+            expected_relation_source_cuts: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(stale, PublishStandingRuntimeCheckpointOutcome::Conflict);
+    let again = sourcefree_dag_query_until_complete(&router, "dag_top").await;
+    let mut again_rows = again["rows"].as_array().unwrap().clone();
+    again_rows.sort_by_key(Value::to_string);
+    assert_eq!(again_rows, expected);
+    for (view, pointer) in &saved {
+        assert_eq!(
+            meta.read_standing_runtime_checkpoint("default", view, view)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(pointer)
+        );
+    }
+    let restarted = restart_test_api_state_with_store(
+        meta.clone(),
+        "constant-dag-owner".into(),
+        store,
+        "constant-dag",
+        false,
+    )
+    .await;
+    let cold = sourcefree_dag_query_until_complete(&app(restarted), "dag_top").await;
+    let mut cold_rows = cold["rows"].as_array().unwrap().clone();
+    cold_rows.sort_by_key(Value::to_string);
+    assert_eq!(cold_rows, expected);
+    for (view, pointer) in saved {
+        assert_eq!(
+            meta.read_standing_runtime_checkpoint("default", view, view)
+                .await
+                .unwrap(),
+            Some(pointer)
+        );
+    }
+}
+
+#[tokio::test]
+async fn public_sourcefree_published_partial_bootstrap_resumes_and_rejects_forged_binding() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state =
+        test_public_api_state_with_store(store.clone(), "partial-constant-dag", false).await;
+    let meta = Arc::clone(state.meta_store.as_ref().unwrap());
+    let router = app(state.clone());
+    for body in [
+        json!({"view_id":"partial_base","sql":"VALUES (1), (1), (CAST(NULL AS BIGINT))"}),
+        json!({"view_id":"partial_consumer","input_relation_id":"partial_base","input_relation_version":"v1","sql":"SELECT column1 FROM partial_base"}),
+    ] {
+        let (status, body) = call_json(&router, Method::POST, "/v1/views", body).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    sourcefree_dag_query_until_complete(&router, "partial_base").await;
+    let (status, body) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/partial_consumer/query",
+        json!({"materialization":{"budget":{"batch_limit":1,"max_rows":1}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["materialization"]["complete"], false);
+    assert!(body.get("rows").is_none());
+    let partial = meta
+        .read_standing_runtime_checkpoint("default", "partial_consumer", "partial_consumer")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(partial.no_input_cut.is_none());
+    assert!(partial
+        .published_input_bootstrap
+        .as_ref()
+        .is_some_and(|progress| !progress.is_complete()));
+    assert_ne!(
+        meta.read_view_bootstrap("default", "partial_consumer", "partial_consumer")
+            .await
+            .unwrap()
+            .unwrap()
+            .lifecycle,
+        ViewBootstrapLifecycleV1::Active
+    );
+    let original_claim = meta
+        .read_standing_runtime_owner("default", "partial_consumer", "partial_consumer")
+        .await
+        .unwrap()
+        .expect("partial consumer must retain its compute owner");
+    assert_eq!(original_claim.owner_id, state.owner_id);
+    assert_eq!(
+        original_claim.owner_endpoint.as_deref(),
+        Some(state.owner_endpoint.as_str())
+    );
+    let restarted = restart_test_api_state_with_store(
+        meta.clone(),
+        state.owner_id.clone(),
+        store,
+        "partial-constant-dag",
+        false,
+    )
+    .await;
+    assert_eq!(restarted.owner_id, original_claim.owner_id);
+    assert_eq!(
+        original_claim.owner_endpoint.as_deref(),
+        Some(restarted.owner_endpoint.as_str())
+    );
+    let completed =
+        sourcefree_dag_query_until_complete(&app(restarted.clone()), "partial_consumer").await;
+    let mut rows = completed["rows"].as_array().unwrap().clone();
+    rows.sort_by_key(Value::to_string);
+    let mut expected = vec![
+        json!({"column1":1}),
+        json!({"column1":1}),
+        json!({"column1":null}),
+    ];
+    expected.sort_by_key(Value::to_string);
+    assert_eq!(rows, expected);
+    let active = read_test_active_view(&restarted, "partial_consumer")
+        .await
+        .unwrap();
+    let record = read_latest_standing_runtime_checkpoint(
+        &restarted,
+        active_standing_runtime_identity(&active).unwrap(),
+        "partial_consumer",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut inputs = view_dependencies::consumer_direct_view_inputs(&active, &record).unwrap();
+    assert_eq!(inputs.len(), 1);
+    let input = inputs.remove(0);
+    let mut forged = input.published_relation;
+    forged.producer_plan_hash.push_str("-forged");
+    assert!(
+        checkpoint_publication::read_authoritative_cursor_checkpoint_header(
+            &restarted,
+            &input.cursor.producer_tenant_id,
+            &forged,
+            &input.cursor
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn public_sourcefree_dag_rejects_corrupt_ancestor_body_before_consumer_publication() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_public_api_state_with_store(store.clone(), "dag-fault-owner", false).await;
+    let meta = Arc::clone(state.meta_store.as_ref().unwrap());
+    let router = app(state.clone());
+    for body in [
+        json!({"view_id":"fault_base", "sql":"VALUES (1), (1), (CAST(NULL AS BIGINT))"}),
+        json!({"view_id":"fault_consumer", "input_relation_id":"fault_base", "input_relation_version":"v1", "sql":"SELECT column1 FROM fault_base"}),
+    ] {
+        let (status, body) = call_json(&router, Method::POST, "/v1/views", body).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    sourcefree_dag_query_until_complete(&router, "fault_base").await;
+    let pointer = meta
+        .read_standing_runtime_checkpoint("default", "fault_base", "fault_base")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pointer.no_input_cut.is_some());
+    let raw = state
+        .store
+        .get(&ObjectPath::from(pointer.checkpoint_key.clone()))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let record = standing_runtime_checkpoint_record_from_slice(&raw).unwrap();
+    assert!(record.checkpoint.state_payload.is_none());
+    let path = ObjectPath::from(record.checkpoint.state_root.object_key);
+    state
+        .store
+        .put(
+            &path,
+            bytes::Bytes::from_static(b"corrupted ancestor native state").into(),
+        )
+        .await
+        .unwrap();
+    let cold = restart_test_api_state_with_store(
+        meta.clone(),
+        "dag-fault-owner".into(),
+        store,
+        "dag-fault",
+        false,
+    )
+    .await;
+    assert!(cold.materialized_read_cache.is_none());
+    let (status, body) = call_json(
+        &app(cold),
+        Method::POST,
+        "/v1/views/fault_consumer/query",
+        json!({}),
+    )
+    .await;
+    assert!(
+        status.is_client_error() || status.is_server_error(),
+        "{status}: {body}"
+    );
+    assert_eq!(
+        meta.read_standing_runtime_checkpoint("default", "fault_base", "fault_base")
+            .await
+            .unwrap(),
+        Some(pointer)
+    );
+    assert!(meta
+        .read_standing_runtime_checkpoint("default", "fault_consumer", "fault_consumer")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        meta.read_view_bootstrap("default", "fault_consumer", "fault_consumer")
+            .await
+            .unwrap()
+            .unwrap()
+            .lifecycle,
+        ViewBootstrapLifecycleV1::Bootstrapping
+    );
+}
+
+#[tokio::test]
+async fn public_sourcefree_dag_consumer_owner_loss_fences_first_publication() {
+    let hook = Arc::new(GuardRaceHook {
+        reached: Notify::new(),
+        release: Notify::new(),
+        fire_once: AtomicBool::new(false),
+        all_checkpoints: true,
+    });
+    let meta: Arc<dyn MetaStore> = Arc::new(
+        DurableCapabilityMetaStore::new(InMemoryMetaStore::default()).with_guard_race(hook.clone()),
+    );
+    let state =
+        test_public_api_state_with_store(Arc::new(InMemory::new()), "dag-fence-owner", false)
+            .await
+            .with_view_bootstrap_meta_store(meta.clone());
+    let state = with_initialized_active_view_meta_store(state, meta.clone()).await;
+    let router = app(state);
+    for body in [
+        json!({"view_id":"fence_base", "sql":"VALUES (1), (1), (CAST(NULL AS BIGINT))"}),
+        json!({"view_id":"fence_consumer", "input_relation_id":"fence_base", "input_relation_version":"v1", "sql":"SELECT column1 FROM fence_base"}),
+    ] {
+        let (status, body) = call_json(&router, Method::POST, "/v1/views", body).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    sourcefree_dag_query_until_complete(&router, "fence_base").await;
+    hook.fire_once.store(true, Ordering::SeqCst);
+    let query_router = router.clone();
+    let mut query = tokio::spawn(async move {
+        call_json(
+            &query_router,
+            Method::POST,
+            "/v1/views/fence_consumer/query",
+            json!({"materialization":{"budget":{"max_duration_ms":5000}}}),
+        )
+        .await
+    });
+    tokio::select! {
+        biased;
+        _ = hook.reached.notified() => {}
+        result = &mut query => {
+            hook.release.notify_one();
+            panic!("consumer query ended before publication barrier: {result:?}");
+        }
+        _ = tokio::time::sleep(Duration::from_secs(4)) => {
+            hook.release.notify_one(); query.abort();
+            panic!("consumer checkpoint did not reach publication barrier");
+        }
+    }
+    assert!(!hook.fire_once.load(Ordering::SeqCst));
+    let claim = match meta
+        .read_standing_runtime_owner("default", "fence_consumer", "fence_consumer")
+        .await
+    {
+        Ok(Some(claim)) => claim,
+        result => {
+            hook.release.notify_one();
+            query.abort();
+            panic!("missing consumer owner: {result:?}")
+        }
+    };
+    let Some(endpoint) = claim.owner_endpoint.clone() else {
+        hook.release.notify_one();
+        query.abort();
+        panic!("consumer owner endpoint missing")
+    };
+    let replacement = meta
+        .reacquire_standing_runtime_owner(ReacquireStandingRuntimeOwnerRequest {
+            expected_current: claim.clone(),
+            owner_id: "dag-successor".into(),
+            owner_endpoint: endpoint,
+            ttl_ms: 30_000,
+        })
+        .await;
+    hook.release.notify_one();
+    let AcquireStandingRuntimeOwnerOutcome::Acquired(successor) = replacement.unwrap() else {
+        panic!("consumer owner handoff failed")
+    };
+    assert_eq!(successor.owner_epoch, claim.owner_epoch + 1);
+    let result = tokio::time::timeout(Duration::from_secs(7), &mut query).await;
+    if result.is_err() {
+        query.abort();
+    }
+    let (status, body) = result.expect("consumer query did not finish").unwrap();
+    assert!(
+        status == StatusCode::ACCEPTED || status.is_client_error() || status.is_server_error(),
+        "{status}: {body}"
+    );
+    assert_ne!(
+        body.pointer("/materialization/complete"),
+        Some(&json!(true))
+    );
+    assert!(meta
+        .read_standing_runtime_checkpoint("default", "fence_consumer", "fence_consumer")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        meta.read_view_bootstrap("default", "fence_consumer", "fence_consumer")
+            .await
+            .unwrap()
+            .unwrap()
+            .lifecycle,
+        ViewBootstrapLifecycleV1::Bootstrapping
+    );
+}
+
+#[tokio::test]
+async fn public_sourcefree_dag_rejects_missing_or_forged_ancestor_pointer_proof() {
+    for mode in [1, 2] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let meta = Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+        let state = test_public_api_state_with_store(store.clone(), "dag-proof-owner", false)
+            .await
+            .with_view_bootstrap_meta_store(meta.clone());
+        let state = with_initialized_active_view_meta_store(state, meta.clone()).await;
+        let router = app(state);
+        for body in [
+            json!({"view_id":"proof_base", "sql":"VALUES (1), (1)"}),
+            json!({"view_id":"proof_consumer", "input_relation_id":"proof_base", "input_relation_version":"v1", "sql":"SELECT column1 FROM proof_base"}),
+        ] {
+            let (status, body) = call_json(&router, Method::POST, "/v1/views", body).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+        }
+        sourcefree_dag_query_until_complete(&router, "proof_base").await;
+        let pointer = meta
+            .inner
+            .read_standing_runtime_checkpoint("default", "proof_base", "proof_base")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pointer.no_input_cut.is_some());
+        meta.noinput_pointer_fault.store(mode, Ordering::SeqCst);
+        let cold = restart_test_api_state_with_store(
+            meta.clone(),
+            "dag-proof-owner".into(),
+            store,
+            "dag-proof",
+            false,
+        )
+        .await;
+        let (status, body) = call_json(
+            &app(cold),
+            Method::POST,
+            "/v1/views/proof_consumer/query",
+            json!({}),
+        )
+        .await;
+        assert!(
+            status.is_client_error() || status.is_server_error(),
+            "mode={mode}: {status}: {body}"
+        );
+        assert_eq!(
+            meta.inner
+                .read_standing_runtime_checkpoint("default", "proof_base", "proof_base")
+                .await
+                .unwrap(),
+            Some(pointer)
+        );
+        assert!(meta
+            .inner
+            .read_standing_runtime_checkpoint("default", "proof_consumer", "proof_consumer")
+            .await
+            .unwrap()
+            .is_none());
+    }
+}
+async fn sourcefree_scope_reuse_snapshot(state: &ApiState, view: &str) -> Value {
+    let meta = state.meta_store.as_ref().unwrap();
+    let active = read_test_active_view(state, view).await.unwrap();
+    let record = read_latest_standing_runtime_checkpoint(
+        state,
+        active_standing_runtime_identity(&active).unwrap(),
+        view,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let progress = record.demand_materialization.as_ref().unwrap();
+    assert!(progress.full_complete, "{view}");
+    let control = meta
+        .read_view_bootstrap("default", view, view)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        control.lifecycle,
+        ViewBootstrapLifecycleV1::Active,
+        "{view}"
+    );
+    let standalone = view_admission::is_verified_source_free_plan(&active);
+    if standalone {
+        demand_materialization::validate_no_input_checkpoint(
+            &record,
+            &active,
+            control.bootstrap_generation,
+            &control.plan_hash,
+        )
+        .unwrap();
+    } else {
+        let published = view_admission::published_relation_binding_for_active_view(&active)
+            .unwrap()
+            .unwrap();
+        demand_materialization::validate_source_free_completed_control(
+            &control, &active, &record, &published,
+        )
+        .unwrap();
+    }
+    json!({
+        "proof_kind": if standalone { "no_input" } else { "published_inputs" },
+        "pointer": meta.read_standing_runtime_checkpoint("default", view, view).await.unwrap().unwrap(),
+        "owner": meta.read_standing_runtime_owner("default", view, view).await.unwrap().unwrap(),
+        "certificates": progress.certificates,
+        "bootstrap": control,
+    })
+}
+
+async fn assert_sourcefree_scope_reuse_unchanged(
+    reader: &ApiState,
+    meta: &DurableCapabilityMetaStore,
+    saved: &[(&str, Value)],
+    creates: &AtomicUsize,
+    worker_requests: &AtomicUsize,
+) {
+    assert_eq!(creates.load(Ordering::SeqCst), 0, "local factory create");
+    assert_eq!(
+        meta.scope_reuse_owner_mutations.load(Ordering::SeqCst),
+        0,
+        "owner acquire/reacquire/renew"
+    );
+    assert_eq!(
+        worker_requests.load(Ordering::SeqCst),
+        0,
+        "worker status/claim/forward HTTP"
+    );
+    for (view, expected) in saved {
+        assert_eq!(
+            sourcefree_scope_reuse_snapshot(reader, view).await,
+            *expected,
+            "{view}: pointer/owner/certificates/bootstrap changed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn public_sourcefree_completed_new_scopes_are_cold_api_only_reads() {
+    use futures::FutureExt as _;
+
+    // Only this test owns the loopback trap. Any worker HTTP request is counted
+    // and refused; it can never compute or hide an owner-forward fallback.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let endpoint = format!("http://{address}");
+    let worker_requests = Arc::new(AtomicUsize::new(0));
+    let calls = worker_requests.clone();
+    let trap = Router::new().fallback(move || {
+        let calls = calls.clone();
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, trap).await });
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let meta = Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+        let writer = test_public_api_state_with_store(store.clone(), "scope-reuse-writer", false)
+            .await
+            .with_view_bootstrap_meta_store(meta.clone())
+            .with_owner_endpoint(endpoint.clone())
+            .unwrap()
+            .with_standing_runtime_owner_ttl_ms(60_000);
+        let writer = with_initialized_active_view_meta_store(writer, meta.clone()).await;
+        let router = app(writer.clone());
+        for request in [
+            json!({"view_id":"scope_leaf", "sql":"VALUES (1), (1), (2), (2), (CAST(NULL AS BIGINT)), (CAST(NULL AS BIGINT))"}),
+            json!({"view_id":"scope_mid", "input_relation_id":"scope_leaf", "input_relation_version":"v1", "sql":"SELECT column1 FROM scope_leaf"}),
+            json!({"view_id":"scope_top", "input_relation_id":"scope_mid", "input_relation_version":"v1", "sql":"SELECT column1 FROM scope_mid"}),
+        ] {
+            let (status, body) = call_json(&router, Method::POST, "/v1/views", request).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+        }
+        let warm = sourcefree_dag_query_until_complete(&router, "scope_top").await;
+        assert_eq!(warm["rows"].as_array().unwrap().len(), 6);
+        let full_scope_hash = demand_materialization::scope_hash(None).unwrap();
+        let mut saved = Vec::new();
+        for view in ["scope_leaf", "scope_mid", "scope_top"] {
+            let snapshot = sourcefree_scope_reuse_snapshot(&writer, view).await;
+            let certificates = snapshot["certificates"].as_array().unwrap();
+            if snapshot["proof_kind"] == "published_inputs" {
+                assert!(snapshot["pointer"]["no_input_cut"].is_null());
+                assert!(!certificates.is_empty());
+                assert!(certificates.iter().all(|certificate| certificate["scope_sql"].is_null() && certificate["scope_hash"] == full_scope_hash));
+            } else {
+                assert_eq!(snapshot["proof_kind"], "no_input");
+                assert!(snapshot["pointer"]["no_input_cut"].is_object());
+            }
+            assert_eq!(snapshot["owner"]["owner_id"], writer.owner_id);
+            assert_eq!(snapshot["owner"]["owner_endpoint"], endpoint);
+            saved.push((view, snapshot));
+        }
+        let reader = restart_test_api_state_with_store(
+            meta.clone(), "scope-reuse-reader".into(), store, "scope-reuse", false,
+        ).await.with_service_role(worker_role::ServiceRole::Api, vec![endpoint.clone()], 1).unwrap();
+        assert_ne!(reader.owner_id, writer.owner_id);
+        assert!(!reader.allows_local_materialization());
+        let creates = Arc::new(AtomicUsize::new(0));
+        reader.register_standing_program_runtime_factory(
+            MATERIALIZED_VIEW_RUNTIME_NAME, ConstantCreateCountingFactory(creates.clone()),
+        );
+        let reader_router = app(reader.clone());
+        meta.scope_reuse_owner_mutations.store(0, Ordering::SeqCst);
+        worker_requests.store(0, Ordering::SeqCst);
+        // The standalone leaf is a control; the published-only DAG must obey
+        // the same read-only contract without adding a scope certificate.
+        for view in ["scope_leaf", "scope_top"] {
+            let uri = format!("/v1/views/{view}/query");
+            let mut previous_scope_hash = full_scope_hash.clone();
+            for (predicate, other_predicate, expected_row) in [
+                ("column1 = 1", "column1 IS NULL", json!({"column1": 1})),
+                ("column1 IS NULL", "column1 = 1", json!({"column1": null})),
+            ] {
+                let sql = format!("SELECT * FROM {view} WHERE {predicate}");
+                let expected_scope_hash = demand_materialization::scope_hash(Some(predicate)).unwrap();
+                assert_ne!(expected_scope_hash, full_scope_hash);
+                assert_ne!(expected_scope_hash, previous_scope_hash);
+                let (status, first) = call_json(&reader_router, Method::POST, &uri, json!({"sql":sql, "max_rows":1})).await;
+                assert_eq!(status, StatusCode::OK, "{view} new {predicate}: {first}");
+                assert_eq!(first["rows"], json!([expected_row.clone()]));
+                let token = first["next_page_token"].as_str().expect("two matching duplicate rows must paginate").to_string();
+                // Inspect only server-issued metadata. No explicit scope was
+                // supplied: Some(scope_sql) therefore observes actual inference,
+                // not a test copy of the inference algorithm or a None bypass.
+                // The continuation below exercises production MAC validation.
+                let envelope: Value = serde_json::from_str(token.strip_prefix("demand-page-v1:").unwrap()).unwrap();
+                let cursor = &envelope["cursor"];
+                assert_eq!(cursor["scope_sql"].as_str(), Some(predicate));
+                assert_eq!(cursor["scope_hash"], expected_scope_hash);
+                assert_eq!(cursor["output_id"], view);
+                assert_sourcefree_scope_reuse_unchanged(&reader, &meta, &saved, &creates, &worker_requests).await;
+
+                let (status, next) = call_json(&reader_router, Method::POST, &uri, json!({"sql":sql, "max_rows":1, "page_token":token})).await;
+                assert_eq!(status, StatusCode::OK, "{view} continuation: {next}");
+                assert_eq!(next["rows"], json!([expected_row.clone()]));
+                assert!(next["next_page_token"].is_null(), "{next}");
+                assert_sourcefree_scope_reuse_unchanged(&reader, &meta, &saved, &creates, &worker_requests).await;
+
+                let changed_sql = format!("SELECT * FROM {view} WHERE {other_predicate}");
+                let (status, rejected) = call_json(&reader_router, Method::POST, &uri, json!({"sql":changed_sql, "max_rows":1, "page_token":token})).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "retargeted continuation: {rejected}");
+                assert!(rejected.get("rows").is_none(), "{rejected}");
+                assert_sourcefree_scope_reuse_unchanged(&reader, &meta, &saved, &creates, &worker_requests).await;
+
+                let (status, repeated) = call_json(&reader_router, Method::POST, &uri, json!({"sql":sql})).await;
+                assert_eq!(status, StatusCode::OK, "{view} repeated {predicate}: {repeated}");
+                assert_eq!(repeated["rows"], json!([expected_row.clone(), expected_row]));
+                assert_sourcefree_scope_reuse_unchanged(&reader, &meta, &saved, &creates, &worker_requests).await;
+                previous_scope_hash = expected_scope_hash;
+            }
+        }
+    }).catch_unwind().await;
+    // Abort+join drops this test's listener on success and assertion panic.
+    // Preserve the original assertion if cleanup itself cannot be confirmed.
+    server.abort();
+    let _ = server.await;
+    let closed = matches!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::net::TcpStream::connect(address)
+        )
+        .await,
+        Ok(Err(_))
+    );
+    if let Err(panic) = outcome {
+        if !closed {
+            eprintln!("scope RED owned loopback endpoint cleanup unverified: {address}");
+        }
+        std::panic::resume_unwind(panic);
+    }
+    assert!(
+        closed,
+        "scope RED owned loopback endpoint still reachable: {address}"
+    );
+}
+
+async fn full_scope_proof_fixture() -> (ApiState, Arc<DurableCapabilityMetaStore>) {
+    let meta = Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let state =
+        test_public_api_state_with_store(Arc::new(InMemory::new()), "full-scope-proof", false)
+            .await
+            .with_view_bootstrap_meta_store(meta.clone())
+            .with_standing_runtime_owner_ttl_ms(60_000);
+    let state = with_initialized_active_view_meta_store(state, meta.clone()).await;
+    let router = app(state.clone());
+    for request in [
+        json!({"view_id":"proof_leaf", "sql":"VALUES (1), (1), (CAST(NULL AS BIGINT))"}),
+        json!({"view_id":"proof_output", "input_relation_id":"proof_leaf", "input_relation_version":"v1", "sql":"SELECT column1 FROM proof_leaf"}),
+    ] {
+        let (status, body) = call_json(&router, Method::POST, "/v1/views", request).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let complete = sourcefree_dag_query_until_complete(&router, "proof_output").await;
+    assert_eq!(complete["rows"].as_array().unwrap().len(), 3);
+    (state, meta)
+}
+
+// A real fenced empty epoch advances immutable lineage without changing SQL,
+// schemas, rows, generation, applied producer cursors or certificates.
+async fn advance_full_scope_proof_epoch(
+    state: &ApiState,
+    view: &str,
+) -> StandingRuntimeCheckpointRecord {
+    let active = read_test_active_view(state, view).await.unwrap();
+    let identity = active_standing_runtime_identity(&active).unwrap();
+    let operation = state
+        .standing_runtime_operation_lock(identity, view)
+        .unwrap();
+    let guard = operation.lock_owned().await;
+    let previous = read_latest_standing_runtime_checkpoint(state, identity, view)
+        .await
+        .unwrap()
+        .unwrap();
+    let epoch = previous.checkpoint.logical_epoch;
+    let progress = previous.demand_materialization.clone().unwrap();
+    assert!(progress.full_complete);
+    let bootstrap = previous.published_input_bootstrap.clone();
+    let direct_inputs = if active.runtime.as_ref().unwrap().input_bindings.is_empty() {
+        Vec::new()
+    } else {
+        view_dependencies::consumer_direct_view_inputs(&active, &previous).unwrap()
+    };
+    let mut cursor_proofs = Vec::new();
+    for input in &direct_inputs {
+        let (_, proof) = checkpoint_publication::read_authoritative_cursor_checkpoint_header(
+            state,
+            &input.cursor.producer_tenant_id,
+            &input.published_relation,
+            &input.cursor,
+        )
+        .await
+        .unwrap();
+        cursor_proofs.push(proof);
+    }
+    let lease = owner_lease::BackfillOwnerLease::start(state, identity, view)
+        .await
+        .unwrap();
+    let guard = demand_materialization::commit_demand_unit_locked(
+        state,
+        &active,
+        Some(previous),
+        progress,
+        Vec::new(),
+        demand_materialization::DemandPublication {
+            bootstrap,
+            direct_inputs,
+            cursor_proofs,
+            ..Default::default()
+        },
+        lease.clone(),
+        guard,
+    )
+    .await
+    .unwrap();
+    drop(guard);
+    drop(lease);
+    let next = read_latest_standing_runtime_checkpoint(state, identity, view)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(next.checkpoint.logical_epoch > epoch);
+    next
+}
+
+#[tokio::test]
+async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
+    let (state, meta) = full_scope_proof_fixture().await;
+    let snapshot =
+        view_dependencies::ActiveViewReadSnapshot::load_demand_closure(&state, "proof_output")
+            .await
+            .unwrap();
+    let active = snapshot.view("proof_output").unwrap();
+    let record = read_latest_standing_runtime_checkpoint(
+        &state,
+        active_standing_runtime_identity(active).unwrap(),
+        "proof_output",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let baseline = demand_materialization::completed_published_preflight(
+        &state,
+        active,
+        Some("column1 = 1"),
+        &snapshot,
+        Some(&record),
+        true,
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("valid full-scope cut must admit a new predicate");
+    assert!(baseline.complete);
+    assert_eq!(baseline.work_units, 0);
+
+    // These copies exercise the internal proof predicate, not immutable-object
+    // authentication. HTTP/pointer authentication is covered by separate tests.
+    let mut absent_certificate = record.clone();
+    absent_certificate
+        .demand_materialization
+        .as_mut()
+        .unwrap()
+        .certificates
+        .clear();
+    let mut partial = record.clone();
+    partial
+        .demand_materialization
+        .as_mut()
+        .unwrap()
+        .full_complete = false;
+    let mut partial_bootstrap = record.clone();
+    let input = &mut partial_bootstrap
+        .published_input_bootstrap
+        .as_mut()
+        .unwrap()
+        .inputs[0];
+    assert!(input.total_pages > 0);
+    input.next_page_index = 0;
+    input.applied_rows = 0;
+    let mut mismatched_cut = record.clone();
+    for certificate in &mut mismatched_cut
+        .demand_materialization
+        .as_mut()
+        .unwrap()
+        .certificates
+    {
+        certificate.captured_cut_hash = stable_bytes_hash(b"different producer cut");
+    }
+    for (label, invalid) in [
+        ("no certificate", absent_certificate),
+        ("partial", partial),
+        ("partial bootstrap", partial_bootstrap),
+        ("wrong cut digest", mismatched_cut),
+    ] {
+        let result = demand_materialization::completed_published_preflight(
+            &state,
+            active,
+            Some("column1 = 1"),
+            &snapshot,
+            Some(&invalid),
+            true,
+            true,
+        )
+        .await;
+        assert!(
+            !matches!(result, Ok(Some(_))),
+            "{label}: accepted an invalid complete proof"
+        );
+    }
+    for mode in [1, 2, 3] {
+        meta.full_scope_control_fault.store(mode, Ordering::SeqCst);
+        let result = demand_materialization::completed_published_preflight(
+            &state,
+            active,
+            Some("column1 = 1"),
+            &snapshot,
+            Some(&record),
+            true,
+            true,
+        )
+        .await;
+        meta.full_scope_control_fault.store(0, Ordering::SeqCst);
+        assert!(
+            !matches!(result, Ok(Some(_))),
+            "control fault mode {mode} was accepted"
+        );
+    }
+    let mut physical = active.clone();
+    physical.runtime.as_mut().unwrap().input_bindings[0] = StandingInputBindingV1::Source {
+        relation: physical.spec.input_relations[0].clone(),
+        relation_generation: 1,
+    };
+    assert!(
+        demand_materialization::completed_published_preflight(
+            &state,
+            &physical,
+            Some("column1 = 1"),
+            &snapshot,
+            Some(&record),
+            true,
+            true,
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "a Source binding must not gain a full-scope exception"
+    );
+
+    // Use a genuine newly published producer head to test freshness, rather
+    // than merely fabricating a digest that never existed.
+    let head = advance_full_scope_proof_epoch(&state, "proof_leaf").await;
+    assert!(head.checkpoint.logical_epoch > 1);
+    assert!(
+        demand_materialization::completed_published_preflight(
+            &state,
+            active,
+            Some("column1 = 1"),
+            &snapshot,
+            Some(&record),
+            true,
+            true,
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "old consumer certificate must miss the fresh producer cut"
+    );
+}
+
+#[tokio::test]
+async fn full_scope_old_token_survives_same_generation_heads_but_rejects_new_generation() {
+    let (state, meta) = full_scope_proof_fixture().await;
+    let initial = sourcefree_scope_reuse_snapshot(&state, "proof_output").await;
+    let original_owner = meta
+        .read_standing_runtime_owner("default", "proof_output", "proof_output")
+        .await
+        .unwrap()
+        .unwrap();
+    let reader = restart_test_api_state_with_store(
+        meta.clone(),
+        "full-scope-cold-reader".into(),
+        state.store.clone(),
+        "full-scope-continuation",
+        false,
+    )
+    .await
+    .with_service_role(
+        worker_role::ServiceRole::Api,
+        vec![original_owner.owner_endpoint.clone().unwrap()],
+        1,
+    )
+    .unwrap();
+    assert_ne!(reader.owner_id, state.owner_id);
+    assert!(!reader.allows_local_materialization());
+    let creates = Arc::new(AtomicUsize::new(0));
+    reader.register_standing_program_runtime_factory(
+        MATERIALIZED_VIEW_RUNTIME_NAME,
+        ConstantCreateCountingFactory(creates.clone()),
+    );
+    let router = app(reader.clone());
+    let sql = "SELECT * FROM proof_output WHERE column1 = 1";
+    let uri = "/v1/views/proof_output/query";
+    let (status, first) =
+        call_json(&router, Method::POST, uri, json!({"sql":sql,"max_rows":1})).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["rows"], json!([{"column1":1}]));
+    let token = first["next_page_token"].as_str().unwrap().to_owned();
+    let envelope: Value =
+        serde_json::from_str(token.strip_prefix("demand-page-v1:").unwrap()).unwrap();
+    let pinned_epoch = envelope["cursor"]["epoch"].as_u64().unwrap();
+    assert_eq!(first["logical_epoch"], pinned_epoch);
+    assert_eq!(
+        envelope["cursor"]["checkpoint_key"],
+        initial["pointer"]["checkpoint_key"]
+    );
+    assert_eq!(
+        envelope["cursor"]["checkpoint_hash"],
+        initial["pointer"]["manifest_hash"]
+    );
+
+    advance_full_scope_proof_epoch(&state, "proof_leaf").await;
+    let latest = advance_full_scope_proof_epoch(&state, "proof_output").await;
+    assert!(latest.checkpoint.logical_epoch > pinned_epoch);
+    assert_ne!(
+        latest.checkpoint_key,
+        envelope["cursor"]["checkpoint_key"].as_str().unwrap()
+    );
+    let mut saved = Vec::new();
+    for view in ["proof_leaf", "proof_output"] {
+        saved.push((view, sourcefree_scope_reuse_snapshot(&state, view).await));
+    }
+    meta.scope_reuse_owner_mutations.store(0, Ordering::SeqCst);
+    let (status, continued) = call_json(
+        &router,
+        Method::POST,
+        uri,
+        json!({"sql":sql,"max_rows":1,"page_token":token}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{continued}");
+    assert_eq!(continued["rows"], json!([{"column1":1}]));
+    assert_eq!(
+        continued["logical_epoch"], pinned_epoch,
+        "continuation retargeted the latest consumer head"
+    );
+    assert!(continued["next_page_token"].is_null());
+    assert_eq!(creates.load(Ordering::SeqCst), 0);
+    assert_eq!(meta.scope_reuse_owner_mutations.load(Ordering::SeqCst), 0);
+
+    meta.full_scope_control_fault.store(2, Ordering::SeqCst);
+    let (status, rejected) = call_json(
+        &router,
+        Method::POST,
+        uri,
+        json!({"sql":sql,"max_rows":1,"page_token":token}),
+    )
+    .await;
+    meta.full_scope_control_fault.store(0, Ordering::SeqCst);
+    assert!(
+        status.is_client_error() || status.is_server_error(),
+        "generation mismatch: {status}: {rejected}"
+    );
+    assert!(rejected.get("rows").is_none());
+    assert_eq!(creates.load(Ordering::SeqCst), 0);
+    assert_eq!(meta.scope_reuse_owner_mutations.load(Ordering::SeqCst), 0);
+    for (view, expected) in saved {
+        assert_eq!(
+            sourcefree_scope_reuse_snapshot(&reader, view).await,
+            expected
+        );
+    }
+}
+
+#[path = "native_dag_lifecycle_tests.rs"]
+mod native_dag_lifecycle_tests;
+
+#[tokio::test]
+async fn public_values_aggregate_is_demand_materialized_and_recovers() {
+    let counts = ObjectStoreAccessCounts::default();
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(
+        Arc::new(InMemory::new()),
+        counts.clone(),
+    ));
+    let state = test_public_api_state_with_store(store.clone(), "values-aggregate", false).await;
+    let factory_creates = Arc::new(AtomicUsize::new(0));
+    state.register_standing_program_runtime_factory(
+        MATERIALIZED_VIEW_RUNTIME_NAME,
+        ConstantCreateCountingFactory(factory_creates.clone()),
+    );
+    let meta = Arc::clone(state.meta_store.as_ref().unwrap());
+    let owner = state.owner_id.clone();
+    let router = app(state.clone());
+    let objects_before = declaration_object_keys(&store).await;
+    counts.clear();
+    let sql = "SELECT SUM(n) AS total, AVG(n) AS mean FROM (VALUES (1), (2), (3)) AS v(n)";
+    let (status, body) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({"view_id":"values_aggregate", "sql":sql}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let active = read_test_active_view(&state, "values_aggregate")
+        .await
+        .unwrap();
+    assert_eq!(active.spec.sql, sql);
+    assert!(view_admission::is_verified_source_free_plan(&active));
+    let mut altered = active.clone();
+    altered.spec.sql.push_str(" -- changed");
+    assert!(!view_admission::is_verified_source_free_plan(&altered));
+    let mut forged_plan = active.clone();
+    forged_plan
+        .runtime
+        .as_mut()
+        .unwrap()
+        .logical_plan
+        .as_mut()
+        .unwrap()
+        .plan_hash = Some("forged".into());
+    assert!(!view_admission::is_verified_source_free_plan(&forged_plan));
+    assert!(active.spec.input_relations.is_empty());
+    assert!(meta
+        .read_standing_runtime_owner("default", "values_aggregate", "values_aggregate")
+        .await
+        .unwrap()
+        .is_none());
+    assert_only_spec_written_on_declaration(
+        &state,
+        &store,
+        &counts,
+        &factory_creates,
+        &objects_before,
+        "values_aggregate",
+    )
+    .await;
+    let (status, body) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({"view_id":"values_consumer", "input_relation_id":"values_aggregate",
+            "input_relation_version":"v1", "sql":"SELECT total FROM values_aggregate"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(meta
+        .read_standing_runtime_checkpoint("default", "values_aggregate", "values_aggregate")
+        .await
+        .unwrap()
+        .is_none());
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/views/values_aggregate/query")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/vnd.apache.arrow.stream"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let reader =
+        arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None).unwrap();
+    assert_eq!(reader.schema().field(0).name(), "total");
+    assert_eq!(reader.schema().field(1).name(), "mean");
+    assert_eq!(
+        reader.schema().field(0).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(
+        reader.schema().field(1).data_type(),
+        &arrow::datatypes::DataType::Float64
+    );
+    let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(
+        crate::record_batches_to_json_rows(&batches).unwrap(),
+        vec![json!({"total":6,"mean":2.0})]
+    );
+    let pointer = meta
+        .read_standing_runtime_checkpoint("default", "values_aggregate", "values_aggregate")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pointer.no_input_cut.is_some());
+    let (status, body) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/values_consumer/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"], json!([{"total":6}]));
+    let consumer = meta
+        .read_standing_runtime_checkpoint("default", "values_consumer", "values_consumer")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(consumer.no_input_cut.is_none());
+    drop(router);
+    drop(state);
+    let restored =
+        restart_test_api_state_with_store(meta.clone(), owner, store, "values-aggregate", false)
+            .await;
+    let router = app(restored);
+    let (status, body) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/values_aggregate/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"], json!([{"total":6,"mean":2.0}]));
+    assert_eq!(
+        meta.read_standing_runtime_checkpoint("default", "values_aggregate", "values_aggregate")
+            .await
+            .unwrap(),
+        Some(pointer)
+    );
+}
+
+#[tokio::test]
+async fn public_values_mixed_is_rejected_and_scan_keeps_real_input_cut() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_public_api_state_with_store(store, "values-mixed", false).await;
+    let meta = Arc::clone(state.meta_store.as_ref().unwrap());
+    let router = app(state);
+    let relation = call_json(&router, Method::POST, "/v1/relations", json!({
+        "catalog":{"relation_schema":{
+            "relation_id":"values_mixed_input", "relation_name":"values_mixed_input", "relation_version":"v1",
+            "columns":[{"column_id":"n", "name":"n", "logical_type":{"kind":"int64"},
+                "physical_arrow_type":{"kind":"int64"}, "nullable":false, "ordinal":0}],
+            "primary_key_column_ids":[], "allowed_operations":["insert"], "event_time_column_id":null
+        }, "adapter_id":"incremental-adapter-generic-v1"}
+    })).await;
+    assert_eq!(relation.0, StatusCode::CREATED, "{relation:?}");
+    let sql = "SELECT n FROM values_mixed_input UNION ALL SELECT n FROM (VALUES (CAST(9 AS BIGINT))) AS v(n)";
+    let view = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id":"values_mixed", "input_relation_id":"values_mixed_input",
+            "input_relation_version":"v1", "sql":sql
+        }),
+    )
+    .await;
+    assert_eq!(view.0, StatusCode::BAD_REQUEST, "{view:?}");
+    assert!(meta
+        .read_standing_runtime_checkpoint("default", "values_mixed", "values_mixed")
+        .await
+        .unwrap()
+        .is_none());
+    let scan = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id":"values_scan", "input_relation_id":"values_mixed_input",
+            "input_relation_version":"v1", "sql":"SELECT n FROM values_mixed_input"
+        }),
+    )
+    .await;
+    assert_eq!(scan.0, StatusCode::CREATED, "{scan:?}");
+    let ingest = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/values_mixed_input/ingest",
+        json!({
+            "relation_version":"v1", "stream_id":"values-mixed-stream", "partition_id":0,
+            "start_offset_inclusive":0, "rows":[{"n":2}]
+        }),
+    )
+    .await;
+    assert_eq!(ingest.0, StatusCode::CREATED, "{ingest:?}");
+    let (status, body) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/values_scan/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut rows = body["rows"].as_array().unwrap().clone();
+    rows.sort_by_key(Value::to_string);
+    assert_eq!(rows, vec![json!({"n":2})]);
+    let pointer = meta
+        .read_standing_runtime_checkpoint("default", "values_scan", "values_scan")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pointer.no_input_cut.is_none());
+    let rejected = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id":"values_join_unsupported",
+            "sql":"SELECT * FROM (VALUES (1)) AS a(n) JOIN (VALUES (2)) AS b(n) ON a.n = b.n"
+        }),
+    )
+    .await;
+    assert_eq!(rejected.0, StatusCode::BAD_REQUEST, "{rejected:?}");
+}
+
+#[tokio::test]
+async fn public_values_native_program_boundary_preserves_json_text() {
+    use velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns;
+
+    // The new NativeDag Values boundary excludes UdfCall and JSON programs.
+    // These assertions exercise Core directly, not just an earlier API gate.
+    for sql in [
+        "SELECT n FROM (VALUES (vx_strlen('abc'))) AS v(n)",
+        r#"SELECT s FROM (VALUES ('{"k":1}' ->> 'k')) AS v(s)"#,
+    ] {
+        assert!(infer_generic_dag_output_columns(sql, &[]).is_err(), "{sql}");
+    }
+    assert!(velorix_core::view_plan::validate_supported_constant_sql("SELECT vx_sign(1)").is_ok());
+    // Only the typed CASE subset currently accepted by Core is exercised.
+    for supported in [
+        "SELECT x FROM (VALUES (CASE WHEN true THEN CAST(2.0 AS DOUBLE) ELSE CAST(3.0 AS DOUBLE) END)) t(x)",
+        "SELECT SUM(x) FROM (VALUES (1 + 2), (3)) t(x)",
+        "SELECT x FROM (VALUES (CAST(1 AS BIGINT))) t(x)",
+    ] {
+        assert!(infer_generic_dag_output_columns(supported, &[]).is_ok(), "{supported}");
+    }
+    let int_case = "SELECT x FROM (VALUES (CASE WHEN true THEN CAST(2 AS BIGINT) ELSE CAST(3 AS BIGINT) END)) t(x)";
+    assert!(infer_generic_dag_output_columns(int_case, &[]).is_err());
+    let sql = r#"SELECT s FROM (VALUES ('{"k":1}')) AS v(s)"#;
+    let columns = infer_generic_dag_output_columns(sql, &[]).unwrap();
+    assert_eq!(columns.len(), 1);
+    assert_eq!(columns[0].data_type, SqlDataType::Utf8);
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_public_api_state_with_store(store, "values-json-text", false).await;
+    let meta = Arc::clone(state.meta_store.as_ref().unwrap());
+    let router = app(state.clone());
+    for (view, rejected_sql) in [
+        (
+            "values_udf_rejected",
+            "SELECT n FROM (VALUES (vx_sign(1))) AS v(n)",
+        ),
+        (
+            "values_json_program_rejected",
+            r#"SELECT s FROM (VALUES ('{"k":1}' ->> 'k')) AS v(s)"#,
+        ),
+    ] {
+        let (status, body) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({"view_id":view, "sql":rejected_sql}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{view}: {body}");
+        assert!(meta
+            .read_standing_runtime_checkpoint("default", view, view)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    let (status, body) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id":"values_json_text", "sql":sql
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let active = read_test_active_view(&state, "values_json_text")
+        .await
+        .unwrap();
+    assert!(matches!(
+        &active
+            .runtime
+            .as_ref()
+            .unwrap()
+            .logical_plan
+            .as_ref()
+            .unwrap()
+            .execution,
+        VelorixLogicalViewExecutionV1::NativeDag { .. }
+    ));
+    assert!(view_admission::is_verified_source_free_plan(&active));
+    assert!(meta
+        .read_standing_runtime_checkpoint("default", "values_json_text", "values_json_text")
+        .await
+        .unwrap()
+        .is_none());
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/views/values_json_text/query")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/vnd.apache.arrow.stream"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let reader =
+        arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None).unwrap();
+    assert_eq!(
+        reader.schema().field(0).data_type(),
+        &arrow::datatypes::DataType::Utf8
+    );
+    let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(
+        crate::record_batches_to_json_rows(&batches).unwrap(),
+        vec![json!({"s":"{\"k\":1}"})]
+    );
+    let pointer = meta
+        .read_standing_runtime_checkpoint("default", "values_json_text", "values_json_text")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pointer.no_input_cut.is_some());
 }

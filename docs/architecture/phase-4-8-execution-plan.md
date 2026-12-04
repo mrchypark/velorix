@@ -352,11 +352,13 @@ Not supported as group key or join key.
 - [x] **Add string comparison predicates** (LIKE/NOT LIKE, Eq/NotEq, IS NULL on
       Utf8 columns implemented in `PredicateOp`)
 
-**Current state**: Complete. CONCAT/SUBSTRING/SUBSTR/UPPER/LOWER/TRIM/
-LENGTH/CHAR_LENGTH admitted through the typed projection surface
+**Current state**: Complete. CONCAT/SUBSTRING/SUBSTR/UPPER/LOWER/TRIM/LTRIM/
+RTRIM/LENGTH/CHAR_LENGTH admitted through the typed projection surface
 (`TypedExprKindV1::Call` + `BuiltinScalarFunctionV1`), including the AST
-forms `SUBSTRING(x FROM n FOR m)` and `TRIM(chars FROM x)`. Strict null
-propagation; LENGTH counts Unicode scalar values. Evidence:
+forms `SUBSTRING(x FROM n FOR m)`, `TRIM(chars FROM x)` and directional
+`TRIM(LEADING|TRAILING|BOTH chars FROM x)`. Without a character-set argument,
+TRIM variants remove ASCII spaces; with one, they remove only characters from
+that set. Strict null propagation; LENGTH counts Unicode scalar values. Evidence:
 `runtime_materializes_string_temporal_float_typed_projections_and_restores`
 and the Phase 6.6 type-family matrix.
 
