@@ -2158,8 +2158,38 @@ mod runner {
                     }
                     continue;
                 }
-                let mut parsed = DFParser::parse_sql(&item.sql)
-                    .map_err(|_| "prior_statement_parse_unsupported")?;
+                let mut parsed = match DFParser::parse_sql(&item.sql) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        let StatementExpect::Error(expected) = &item.expected else {
+                            return Err("prior_statement_parse_unsupported".into());
+                        };
+                        let actual = match oracle.sql(&item.sql).await {
+                            Ok(_) => {
+                                return Err(format!(
+                                    "prior_statement_parse_expectation_unverified: sql={:?}, expected an error but the statement parsed",
+                                    item.sql
+                                ));
+                            }
+                            Err(error) => {
+                                format!("DataFusion error: {}", error.strip_backtrace())
+                            }
+                        };
+                        if !actual.contains("ParserError") && !actual.contains("Parser error") {
+                            return Err(format!(
+                                "prior_statement_parse_failed_outside_parser: sql={:?}, actual={actual:?}",
+                                item.sql
+                            ));
+                        }
+                        if !expected.is_match(&actual, None) {
+                            return Err(format!(
+                                "prior_statement_parse_expectation_unverified: sql={:?}, actual={actual:?}",
+                                item.sql
+                            ));
+                        }
+                        continue;
+                    }
+                };
                 if parsed.len() != 1 {
                     return Err("prior_multiple_statements".into());
                 }
@@ -2605,6 +2635,38 @@ mod runner {
             assert_eq!(setup, ["CREATE TABLE users AS VALUES (1)"]);
             assert_eq!(oracle, setup);
             assert!(taint.is_none());
+        }
+
+        #[tokio::test]
+        async fn relation_scope_accepts_expected_parser_errors_without_replay() {
+            let history = vec![
+                EarlierStatement {
+                    sql: "CREATE EXTERNAL TABLE missing_location STORED AS CSV".into(),
+                    expected: StatementExpect::Error(sqllogictest::parser::ExpectedError::Empty),
+                    usable: true,
+                },
+                EarlierStatement {
+                    sql: "CREATE TABLE users AS VALUES (1)".into(),
+                    expected: StatementExpect::Ok,
+                    usable: true,
+                },
+            ];
+            let (setup, oracle, taint, _) = relation_scope(&history, "SELECT * FROM users")
+                .await
+                .unwrap();
+            assert_eq!(setup, ["CREATE TABLE users AS VALUES (1)"]);
+            assert_eq!(oracle, setup);
+            assert!(taint.is_none());
+
+            let history = vec![EarlierStatement {
+                sql: "CREATE EXTERNAL TABLE missing_location STORED AS CSV".into(),
+                expected: StatementExpect::Ok,
+                usable: true,
+            }];
+            assert_eq!(
+                relation_scope(&history, "SELECT 1").await.unwrap_err(),
+                "prior_statement_parse_unsupported"
+            );
         }
 
         #[tokio::test]
