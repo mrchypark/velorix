@@ -16,7 +16,7 @@ RUSTC_WRAPPER="$HOME/.local/lib/kache/2.5.0/kache" cargo check
 
 ## CI와 비활성화
 
-GitHub Actions의 MSRV, Clippy, 테스트, Rhiza backend, benchmark smoke job에서 Kache action v2.5.0을 사용합니다. `rust-cache`는 Cargo registry와 설치된 도구만 보관하고, Kache가 컴파일 결과를 맡습니다.
+GitHub Actions의 MSRV, Clippy, 테스트, Rhiza backend, benchmark smoke job에서는 고정된 kache-action 커밋이 Kache 2.5.0을 설치합니다. `rust-cache`는 Cargo registry와 설치된 도구만 보관하고, Kache가 컴파일 결과를 맡습니다. 현재 S3/R2 원격 캐시는 설정하지 않았으므로 action은 GitHub Actions 캐시를 저장소로 사용합니다.
 
 현재 명령만 우회하려면 다음처럼 실행합니다.
 
