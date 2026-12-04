@@ -255,6 +255,10 @@ pub enum BuiltinScalarFunctionV1 {
     LeastInt32,
     GreatestInt64,
     LeastInt64,
+    #[serde(rename = "ltrim")]
+    LTrim,
+    #[serde(rename = "rtrim")]
+    RTrim,
 }
 
 impl TypedExprProgramV1 {
@@ -499,6 +503,8 @@ fn builtin_call_result_type(
         | BuiltinScalarFunctionV1::Upper
         | BuiltinScalarFunctionV1::Lower
         | BuiltinScalarFunctionV1::Trim
+        | BuiltinScalarFunctionV1::LTrim
+        | BuiltinScalarFunctionV1::RTrim
         | BuiltinScalarFunctionV1::NullIfUtf8 => Utf8,
         BuiltinScalarFunctionV1::Length
         | BuiltinScalarFunctionV1::AddInt32
@@ -685,7 +691,10 @@ pub(super) fn allowed_call_argument_types(
             &[Float64, Int64]
         }
         BuiltinScalarFunctionV1::RoundFloat64 if idx == 1 => &[Int64],
-        BuiltinScalarFunctionV1::Concat | BuiltinScalarFunctionV1::Trim => &[Utf8],
+        BuiltinScalarFunctionV1::Concat
+        | BuiltinScalarFunctionV1::Trim
+        | BuiltinScalarFunctionV1::LTrim
+        | BuiltinScalarFunctionV1::RTrim => &[Utf8],
         BuiltinScalarFunctionV1::Substring => match idx {
             0 => &[Utf8],
             _ => &[Int64],
@@ -959,7 +968,9 @@ fn validate_call_arity(
         BuiltinScalarFunctionV1::RoundFloat64 => 1..=2,
         BuiltinScalarFunctionV1::Concat => 1..=8,
         BuiltinScalarFunctionV1::Substring => 2..=3,
-        BuiltinScalarFunctionV1::Trim => 1..=2,
+        BuiltinScalarFunctionV1::Trim
+        | BuiltinScalarFunctionV1::LTrim
+        | BuiltinScalarFunctionV1::RTrim => 1..=2,
         BuiltinScalarFunctionV1::Upper | BuiltinScalarFunctionV1::Lower => 1..=1,
         BuiltinScalarFunctionV1::Length => 1..=1,
         BuiltinScalarFunctionV1::ExtractYear

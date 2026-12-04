@@ -311,7 +311,7 @@ fn preflight_string_call(
                 .ok_or_else(overflow)?,
             _ => 0,
         },
-        F::Trim => len(&args[0]).checked_mul(2).ok_or_else(overflow)?,
+        F::Trim | F::LTrim | F::RTrim => len(&args[0]).checked_mul(2).ok_or_else(overflow)?,
         F::NullIfUtf8 | F::NullIfInt64 => len(&args[0]),
         F::Int64ToUtf8 => {
             let value = match args[0] {
@@ -943,7 +943,9 @@ fn evaluate_call_inner(
                 other.data_type()
             ))),
         },
-        BuiltinScalarFunctionV1::Trim => {
+        BuiltinScalarFunctionV1::Trim
+        | BuiltinScalarFunctionV1::LTrim
+        | BuiltinScalarFunctionV1::RTrim => {
             let value = match &args[0] {
                 RuntimeScalarValue::Utf8(value) => value.clone(),
                 RuntimeScalarValue::Null(_) => {
@@ -956,11 +958,9 @@ fn evaluate_call_inner(
                     )));
                 }
             };
-            let trimmed = if args.len() > 1 {
+            let chars = if args.len() > 1 {
                 match &args[1] {
-                    RuntimeScalarValue::Utf8(chars) => {
-                        value.trim_matches(|c| chars.contains(c)).to_string()
-                    }
+                    RuntimeScalarValue::Utf8(chars) => Some(chars.as_str()),
                     RuntimeScalarValue::Null(_) => {
                         return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8));
                     }
@@ -972,7 +972,13 @@ fn evaluate_call_inner(
                     }
                 }
             } else {
-                value.trim().to_string()
+                None
+            };
+            let trim = |c: char| chars.map_or(c == ' ', |chars| chars.contains(c));
+            let trimmed = match function {
+                BuiltinScalarFunctionV1::LTrim => value.trim_start_matches(trim).to_string(),
+                BuiltinScalarFunctionV1::RTrim => value.trim_end_matches(trim).to_string(),
+                _ => value.trim_matches(trim).to_string(),
             };
             Ok(RuntimeScalarValue::Utf8(trimmed))
         }
@@ -1907,6 +1913,59 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn directional_trim_uses_ascii_spaces_or_an_explicit_character_set() {
+        for (function, expected) in [
+            (BuiltinScalarFunctionV1::Trim, "\tvalue\t"),
+            (BuiltinScalarFunctionV1::LTrim, "\tvalue\t "),
+            (BuiltinScalarFunctionV1::RTrim, " \tvalue\t"),
+        ] {
+            assert_eq!(
+                evaluate_call(function, &[RuntimeScalarValue::Utf8(" \tvalue\t ".into())]).unwrap(),
+                RuntimeScalarValue::Utf8(expected.into())
+            );
+        }
+        for (function, expected) in [
+            (BuiltinScalarFunctionV1::Trim, "value"),
+            (BuiltinScalarFunctionV1::LTrim, "valueyxy"),
+            (BuiltinScalarFunctionV1::RTrim, "xyxvalue"),
+        ] {
+            assert_eq!(
+                evaluate_call(
+                    function,
+                    &[
+                        RuntimeScalarValue::Utf8("xyxvalueyxy".into()),
+                        RuntimeScalarValue::Utf8("xy".into()),
+                    ]
+                )
+                .unwrap(),
+                RuntimeScalarValue::Utf8(expected.into())
+            );
+            assert_eq!(
+                evaluate_call(
+                    function,
+                    &[
+                        RuntimeScalarValue::Utf8(" \tvalue\t ".into()),
+                        RuntimeScalarValue::Utf8("-".into()),
+                    ]
+                )
+                .unwrap(),
+                RuntimeScalarValue::Utf8(" \tvalue\t ".into())
+            );
+        }
+        assert_eq!(
+            evaluate_call(
+                BuiltinScalarFunctionV1::LTrim,
+                &[
+                    RuntimeScalarValue::Utf8("value".into()),
+                    RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8),
+                ]
+            )
+            .unwrap(),
+            RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8)
+        );
     }
 
     #[test]

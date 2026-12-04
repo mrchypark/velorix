@@ -187,6 +187,23 @@ increase by 42 and isolated passes increase by one. The exact transition set is
 there are no pass regressions. These fixtures expose prerequisites but do not
 close the remaining fixture, engine or public lifecycle requirements.
 
+Source261 adds directional string trimming to the same generic typed-expression
+path. `LTRIM` and `RTRIM` use distinct persisted function identities. With no
+second argument they remove ASCII spaces from the requested side; with a
+character-set argument they remove only characters from that set. The parser's
+`TRIM(LEADING ...)`, `TRIM(TRAILING ...)` and `TRIM(BOTH ...)` forms lower to the
+same three identities without SQL rewriting.
+
+The full pinned 504 files / 15,173 queries completed with no parse or execution
+failures: **22 passed, 447 isolated passes, 6,155 admission rejections and
+8,531 adapter blocks**, with the same 9 error-policy, 1 numeric-policy and 8
+order-policy differences. Report SHA-256 is
+`28a3bd208b243a310b6c63513fccb62519412f9ccfabbe459243bff99befc30c`. Compared
+with source260, the only transitions are 14 admission-rejected cases becoming
+isolated passes in `expr.slt` and `functions.slt`; there are no pass regressions.
+Isolated passes retain unverified prior state, so this evidence does not close
+the remaining SQL, public lifecycle, storage or performance requirements.
+
 ### Current query-level support registry
 
 - [sql-support-registry-v1.jsonl](../../crates/velorix-runtime/tests/fixtures/sql-support-registry-v1.jsonl)

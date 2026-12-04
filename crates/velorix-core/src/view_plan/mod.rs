@@ -18274,11 +18274,6 @@ fn typed_expr_node_unchecked(
                 );
             }
             let name = function_name.to_string();
-            if name.eq_ignore_ascii_case("ltrim") || name.eq_ignore_ascii_case("rtrim") {
-                return unsupported(
-                    "LTRIM/RTRIM are not supported by the typed runtime; use TRIM until directional trim semantics are implemented",
-                );
-            }
             // Phase 8.4: compiled-in UDF names always route to the typed
             // surface with their pinned identity.
             if let Some(identity) = builtin_udf_identity_for_name(name.as_str()) {
@@ -19053,14 +19048,11 @@ fn typed_expr_node_unchecked(
             expr,
             trim_characters,
         } => {
-            if matches!(
-                trim_where,
-                Some(TrimWhereField::Leading) | Some(TrimWhereField::Trailing)
-            ) {
-                return unsupported(
-                    "TRIM with LEADING/TRAILING is not supported; use TRIM(x) or TRIM(chars FROM x)",
-                );
-            }
+            let function = match trim_where {
+                Some(TrimWhereField::Leading) => BuiltinScalarFunctionV1::LTrim,
+                Some(TrimWhereField::Trailing) => BuiltinScalarFunctionV1::RTrim,
+                Some(TrimWhereField::Both) | None => BuiltinScalarFunctionV1::Trim,
+            };
             if trim_what.is_some()
                 && trim_characters
                     .as_ref()
@@ -19107,7 +19099,6 @@ fn typed_expr_node_unchecked(
                     return unsupported("TRIM characters must be Utf8");
                 }
             }
-            let function = BuiltinScalarFunctionV1::Trim;
             let result_type = typed_call_result_type(function, &arg_nodes)?;
             Ok(Some(TypedExprNodeV1 {
                 result_type,
@@ -19317,7 +19308,9 @@ fn typed_function_for_name(name: &str) -> Option<BuiltinScalarFunctionV1> {
         "substring" | "substr" => Some(BuiltinScalarFunctionV1::Substring),
         "upper" | "ucase" => Some(BuiltinScalarFunctionV1::Upper),
         "lower" | "lcase" => Some(BuiltinScalarFunctionV1::Lower),
-        "trim" | "btrim" | "ltrim" | "rtrim" => Some(BuiltinScalarFunctionV1::Trim),
+        "trim" | "btrim" => Some(BuiltinScalarFunctionV1::Trim),
+        "ltrim" => Some(BuiltinScalarFunctionV1::LTrim),
+        "rtrim" => Some(BuiltinScalarFunctionV1::RTrim),
         "length" | "char_length" | "character_length" => Some(BuiltinScalarFunctionV1::Length),
         "extract" => Some(BuiltinScalarFunctionV1::ExtractYear),
         "date_trunc" => Some(BuiltinScalarFunctionV1::DateTruncDay),
@@ -19401,7 +19394,9 @@ fn typed_call_result_type(
         | BuiltinScalarFunctionV1::Substring
         | BuiltinScalarFunctionV1::Upper
         | BuiltinScalarFunctionV1::Lower
-        | BuiltinScalarFunctionV1::Trim => {
+        | BuiltinScalarFunctionV1::Trim
+        | BuiltinScalarFunctionV1::LTrim
+        | BuiltinScalarFunctionV1::RTrim => {
             if !args
                 .first()
                 .is_some_and(|arg| arg.result_type == RuntimeScalarTypeV1::Utf8)

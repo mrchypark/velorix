@@ -13428,6 +13428,12 @@ fn multi_argument_scalar_signatures_fail_closed_during_public_admission() {
         // TRIM accepts at most one optional string character set.
         "select user_id, trim(user_id, score) as value from scores",
         "select user_id, trim(user_id, '-', '.') as value from scores",
+        "select user_id, ltrim(user_id, score) as value from scores",
+        "select user_id, rtrim(user_id, score) as value from scores",
+        "select user_id, ltrim(user_id, '-', '.') as value from scores",
+        "select user_id, rtrim(user_id, '-', '.') as value from scores",
+        "select user_id, trim(leading score from user_id) as value from scores",
+        "select user_id, trim(trailing score from user_id) as value from scores",
         // Reject invalid COALESCE and IF signatures.
         "select user_id, coalesce(score) as value from scores",
         "select user_id, coalesce(user_id, 0) as value from scores",
@@ -13636,6 +13642,13 @@ fn substring_ast_forms_and_supported_trim_forms_are_admitted_without_sql_rewriti
         "select user_id, substring(user_id, 2, 2) as value from scores",
         "select user_id, trim(user_id) as value from scores",
         "select user_id, trim(user_id, '-') as value from scores",
+        "select user_id, ltrim(user_id) as value from scores",
+        "select user_id, ltrim(user_id, '-') as value from scores",
+        "select user_id, rtrim(user_id) as value from scores",
+        "select user_id, rtrim(user_id, '-') as value from scores",
+        "select user_id, trim(leading '-' from user_id) as value from scores",
+        "select user_id, trim(trailing '-' from user_id) as value from scores",
+        "select user_id, trim(both '-' from user_id) as value from scores",
         "select user_id, concat(user_id, 'trim(both from user_id)') as value from scores",
         "select user_id, upper(user_id) as \"trim(both from marker\" from scores",
         "select user_id, trim(user_id) as value from scores -- trim(both from user_id)\n",
@@ -13646,14 +13659,44 @@ fn substring_ast_forms_and_supported_trim_forms_are_admitted_without_sql_rewriti
             "supported normalized form was rejected: {sql}: {result:?}"
         );
     }
-    for sql in [
-        "select user_id, ltrim(user_id) as value from scores",
-        "select user_id, rtrim(user_id) as value from scores",
-        "select user_id, trim(both from user_id) as value from scores",
+    for (sql, expected) in [
+        (
+            "select user_id, ltrim(user_id) as value from scores",
+            BuiltinScalarFunctionV1::LTrim,
+        ),
+        (
+            "select user_id, rtrim(user_id) as value from scores",
+            BuiltinScalarFunctionV1::RTrim,
+        ),
+        (
+            "select user_id, trim(leading '-' from user_id) as value from scores",
+            BuiltinScalarFunctionV1::LTrim,
+        ),
+        (
+            "select user_id, trim(trailing '-' from user_id) as value from scores",
+            BuiltinScalarFunctionV1::RTrim,
+        ),
+        (
+            "select user_id, trim(both '-' from user_id) as value from scores",
+            BuiltinScalarFunctionV1::Trim,
+        ),
     ] {
+        let plan = validate_supported_filter_project_sql(sql, &catalog).unwrap();
         assert!(
-            validate_supported_filter_project_sql(sql, &catalog).is_err(),
-            "unsupported trim form was admitted: {sql}"
+            matches!(
+                &plan.typed_value_columns[0].program.root.kind,
+                TypedExprKindV1::Call { function, .. } if *function == expected
+            ),
+            "wrong trim direction for {sql}"
+        );
+        let restored: velorix_core::view_plan::SupportedFilterProjectPlan =
+            serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+        assert!(
+            matches!(
+                &restored.typed_value_columns[0].program.root.kind,
+                TypedExprKindV1::Call { function, .. } if *function == expected
+            ),
+            "trim direction was not preserved across persisted plan restore for {sql}"
         );
     }
 }
