@@ -14724,6 +14724,17 @@ fn generic_dag_values_rejects_bad_bindings_types_and_budget() {
 }
 
 #[test]
+fn generic_dag_rejects_interval_literals_with_conflicting_fields() {
+    use velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns;
+    for sql in [
+        "SELECT interval '5 day' hour",
+        "SELECT interval '5 day 1' hour",
+    ] {
+        assert!(infer_generic_dag_output_columns(sql, &[]).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn generic_dag_values_mixed_with_registered_relation_fails_closed() {
     use velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns;
     let mut catalog = scores_catalog();

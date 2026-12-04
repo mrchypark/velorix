@@ -58,7 +58,7 @@ mod runner {
                 expected:
                     QueryExpect::Results {
                         types,
-                        label,
+                        label: _,
                         results,
                         ..
                     },
@@ -70,12 +70,9 @@ mod runner {
             if types.is_empty()
                 || types
                     .iter()
-                    .any(|kind| !matches!(kind.0, 'I' | 'T' | 'R' | 'B'))
+                    .any(|kind| !matches!(kind.0, '?' | 'B' | 'D' | 'I' | 'P' | 'T' | 'R'))
             {
                 return Err("unsupported official result type");
-            }
-            if label.is_some() {
-                return Err("unsupported official expectation format");
             }
             if actual.iter().any(|row| row.len() != types.len()) {
                 return Err("actual row width does not match official types");
@@ -216,6 +213,27 @@ mod runner {
                 .then_some("oracle_numeric_policy_difference")
         }
 
+        fn expected_error_policy_difference(
+            sql: &str,
+            expected: &sqllogictest::ExpectedError,
+        ) -> Option<String> {
+            let expected = expected.to_string();
+            let sql = sql.to_ascii_lowercase();
+            let kind = if expected.contains("Invalid interval arithmetic operation:")
+                && sql.contains("interval")
+                && (sql.contains('*') || sql.contains('/'))
+            {
+                "oracle_rejects_interval_scalar_arithmetic"
+            } else if expected.contains("exceeds the maximum supported precision: 76")
+                || expected.contains("exceeds the minimum supported scale: \\-128")
+            {
+                "oracle_rejects_wider_decimal_literal"
+            } else {
+                return None;
+            };
+            Some(json!({"kind": kind, "expected_error": expected}).to_string())
+        }
+
         fn policy_difference_outcome(classification: Option<&'static str>) -> Option<&'static str> {
             match classification {
                 Some("oracle_numeric_policy_difference") => {
@@ -349,6 +367,31 @@ mod runner {
                 ),
                 None
             );
+        }
+
+        #[test]
+        fn harness_separates_only_oracle_interval_arithmetic_error_policy() {
+            let expected = sqllogictest::ExpectedError::Multiline(
+                "Invalid interval arithmetic operation: Interval(MonthDayNano) * Interval(MonthDayNano)"
+                    .into(),
+            );
+            let detail =
+                expected_error_policy_difference("SELECT interval '1 day' * 21", &expected)
+                    .unwrap();
+            let payload: serde_json::Value = serde_json::from_str(&detail).unwrap();
+            assert_eq!(payload["kind"], "oracle_rejects_interval_scalar_arithmetic");
+            assert!(expected_error_policy_difference("SELECT 1 * 2", &expected).is_none());
+            let other = sqllogictest::ExpectedError::Empty;
+            assert!(
+                expected_error_policy_difference("SELECT interval '1 day' * 21", &other).is_none()
+            );
+
+            let decimal = sqllogictest::ExpectedError::Multiline(
+                "Decimal precision 77 exceeds the maximum supported precision: 76".into(),
+            );
+            let detail = expected_error_policy_difference("SELECT -1e-77", &decimal).unwrap();
+            let payload: serde_json::Value = serde_json::from_str(&detail).unwrap();
+            assert_eq!(payload["kind"], "oracle_rejects_wider_decimal_literal");
         }
 
         #[test]
@@ -2261,8 +2304,8 @@ mod runner {
             let tables = required_slt_tables(&case.query_sql, &case.tables)
                 .map_err(|error| ("adapter", error.reason))?;
             if tables.is_empty() {
-                let (_, _, mut runtime) = source_free_runtime_tracked(&case.query_sql, attempts)
-                    .map_err(|error| {
+                let (identity, output_schema, mut runtime) =
+                    source_free_runtime_tracked(&case.query_sql, attempts).map_err(|error| {
                         let error = error.to_string();
                         (
                             if error.starts_with("ADMISSION_REJECT:") {
@@ -2281,6 +2324,20 @@ mod runner {
                         vec![],
                     )
                     .map_err(|error| ("runtime_apply", error.to_string()))?;
+                runtime
+                    .materialized_view_page(
+                        ScopedViewId {
+                            tenant_id: identity.tenant_id.clone(),
+                            program_id: identity.program_id.clone(),
+                            view_id: output_schema.relation_id,
+                        },
+                        SnapshotPageRequest {
+                            committed_epoch: Some(1),
+                            page_token: None,
+                            max_rows: None,
+                        },
+                    )
+                    .map_err(|error| ("runtime_snapshot", error.to_string()))?;
                 return Ok(());
             }
             let catalogs = tables
@@ -2293,43 +2350,9 @@ mod runner {
                 .map(catalog_input_relation_schema)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| ("adapter", error.to_string()))?;
-            let oracle = SessionContext::new();
-            for table in &tables {
-                if table.external {
-                    oracle
-                        .register_batch(&table.name, slt_oracle_source_batch(table))
-                        .map_err(|error| ("oracle", error.to_string()))?;
-                }
-            }
-            for sql in &case.setup_sql {
-                if is_external_setup(sql) {
-                    continue;
-                }
-                oracle
-                    .sql(sql)
-                    .await
-                    .map_err(|error| ("oracle", error.to_string()))?
-                    .collect()
-                    .await
-                    .map_err(|error| ("oracle", error.to_string()))?;
-            }
-            let frame = oracle
-                .sql(&case.query_sql)
-                .await
-                .map_err(|error| ("oracle", error.to_string()))?;
-            let schema = oracle_query_schema(&frame).map_err(|error| ("oracle", error))?;
-            let columns = schema
-                .fields()
-                .iter()
-                .map(|field| {
-                    Ok(ColumnSchema {
-                        name: field.name().clone(),
-                        data_type: slt_output_data_type(field.data_type())
-                            .map_err(|error| ("oracle", error))?,
-                        nullable: field.is_nullable(),
-                    })
-                })
-                .collect::<Result<Vec<_>, (&str, String)>>()?;
+            attempts.admission();
+            let columns = infer_generic_dag_output_columns(&case.query_sql, &catalogs)
+                .map_err(|error| ("admission", format!("ADMISSION_REJECT: {error}")))?;
             let output_id = format!("slt_error_{}", stable_bytes_hash(case.query_sql.as_bytes()));
             let output_schema = RelationSchema {
                 relation_id: output_id.clone(),
@@ -2342,10 +2365,9 @@ mod runner {
                 columns,
                 primary_key: Vec::new(),
             };
-            attempts.admission();
             let plan =
                 lower_supported_sql_to_logical_plan(&case.query_sql, &catalogs, &output_schema)
-                    .map_err(|error| ("admission", error.to_string()))?;
+                    .map_err(|error| ("admission", format!("ADMISSION_REJECT: {error}")))?;
             let identity = standing_identity(&case.query_sql, &output_id);
             let mut runtime = create_standing_runtime_with_logical_plan_and_catalogs(
                 &identity,
@@ -2379,27 +2401,47 @@ mod runner {
                     ingests,
                 )
                 .map_err(|error| ("runtime_apply", error.to_string()))?;
-            snapshot_slt_rows(
-                runtime.as_ref(),
-                &identity,
-                &output_id,
-                &output_schema,
-                &case.expected_types,
-                1,
-            )
-            .map_err(|error| ("runtime_snapshot", error.to_string()))?;
+            runtime
+                .materialized_view_page(
+                    ScopedViewId {
+                        tenant_id: identity.tenant_id.clone(),
+                        program_id: identity.program_id.clone(),
+                        view_id: output_id,
+                    },
+                    SnapshotPageRequest {
+                        committed_epoch: Some(1),
+                        page_token: None,
+                        max_rows: None,
+                    },
+                )
+                .map_err(|error| ("runtime_snapshot", error.to_string()))?;
             Ok(())
         }
 
         fn classify_expected_error_result(
+            expected: &sqllogictest::ExpectedError,
             result: Result<(), (&str, String)>,
         ) -> (&'static str, String) {
             match result {
                 Ok(()) => ("failed", "expected_error_but_runtime_succeeded".into()),
-                Err(("admission", error)) => ("admission_rejected", error),
-                Err((stage, error)) => (
+                Err(("admission", error)) if expected.is_match(&error, None) => {
+                    ("admission_rejected", error)
+                }
+                Err(("admission", error)) => (
+                    "adapter_blocked",
+                    format!(
+                        "expected_error_mismatch_at_admission: expected={expected}, actual={error}"
+                    ),
+                ),
+                Err((stage, error)) if expected.is_match(&error, None) => (
                     "adapter_blocked",
                     format!("expected_error_origin_unverified_at_{stage}: {error}"),
+                ),
+                Err((stage, error)) => (
+                    "adapter_blocked",
+                    format!(
+                        "expected_error_mismatch_at_{stage}: expected={expected}, actual={error}"
+                    ),
                 ),
             }
         }
@@ -2895,7 +2937,7 @@ mod runner {
         }
 
         #[tokio::test]
-        async fn unsupported_original_array_sort_query_does_not_taint_followup_count() {
+        async fn unsupported_original_array_sort_query_reaches_admission_without_taint() {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("suite");
             fs::create_dir(&root).unwrap();
@@ -2920,9 +2962,8 @@ mod runner {
             let expected = queries[0]["expected"].as_str().unwrap();
             assert!(expected.contains("SltType('I')"), "{expected}");
             assert!(expected.contains("SltType('?')"), "{expected}");
-            assert_eq!(queries[0]["outcome"], "adapter_blocked");
-            assert_eq!(queries[0]["detail"], "expectation_format_unsupported");
-            assert_eq!(queries[0]["native_admission_attempted"], false);
+            assert_eq!(queries[0]["outcome"], "admission_rejected");
+            assert_eq!(queries[0]["native_admission_attempted"], true);
             assert_eq!(queries[0]["native_query_execution_attempted"], false);
             assert_eq!(queries[1]["sql"], "SELECT COUNT(*) FROM users;");
             assert_eq!(queries[1]["outcome"], "isolated_pass");
@@ -5371,7 +5412,7 @@ mod runner {
                                     types,
                                     sort_mode,
                                     result_mode,
-                                    label,
+                                    label: _,
                                     results,
                                 } = expected
                                 {
@@ -5381,10 +5422,9 @@ mod runner {
                                         .or(global_result)
                                         .unwrap_or(ResultMode::RowWise);
                                     if !types.is_empty()
-                                        && types
-                                            .iter()
-                                            .all(|t| matches!(t.0, 'I' | 'T' | 'R' | 'B'))
-                                        && label.is_none()
+                                        && types.iter().all(|t| {
+                                            matches!(t.0, '?' | 'B' | 'D' | 'I' | 'P' | 'T' | 'R')
+                                        })
                                     {
                                         {
                                             let mut blocks = active_setup
@@ -5528,11 +5568,8 @@ mod runner {
                                     }
                                 }
                             }
-                            if selected
-                                && generic_settings == 0
-                                && sql.split_whitespace().nth(1) == Some("*")
-                            {
-                                if let QueryExpect::Error(_) = expected {
+                            if let QueryExpect::Error(expected_error) = expected {
+                                if selected {
                                     let mut blocks = active_setup
                                         .iter()
                                         .map(|(sql, _)| SlTBlock::Statement {
@@ -5551,7 +5588,7 @@ mod runner {
                                                 outcome = "failed";
                                             }
                                             detail =
-                                                format!("expected_error_adapter: {}", error.reason)
+                                                format!("expected_error_adapter: {}", error.reason);
                                         }
                                         Ok(case) => {
                                             match AssertUnwindSafe(product_error_case(
@@ -5566,34 +5603,29 @@ mod runner {
                                                 }
                                                 Ok(result) => {
                                                     (outcome, detail) =
-                                                        classify_expected_error_result(result);
+                                                        classify_expected_error_result(
+                                                            expected_error,
+                                                            result,
+                                                        );
+                                                    if outcome == "failed"
+                                                        && detail
+                                                            == "expected_error_but_runtime_succeeded"
+                                                    {
+                                                        if let Some(policy) =
+                                                            expected_error_policy_difference(
+                                                                sql,
+                                                                expected_error,
+                                                            )
+                                                        {
+                                                            outcome =
+                                                                "oracle_error_policy_difference";
+                                                            detail = policy;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                }
-                            }
-                            if selected && detail == "query_expectation_unsupported" {
-                                let mut blocks = active_setup
-                                    .iter()
-                                    .map(|(sql, _)| SlTBlock::Statement {
-                                        header: "statement ok".into(),
-                                        sql: sql.clone(),
-                                    })
-                                    .collect::<Vec<_>>();
-                                blocks.push(SlTBlock::Query {
-                                    header: "query II rowsort".into(),
-                                    sql: sql.clone(),
-                                    expected: Vec::new(),
-                                });
-                                match adapt_blocks_with_native_ctas(&blocks).await {
-                                    Err(error) => {
-                                        if ctas_adaptation_mismatch(&error.reason) {
-                                            outcome = "failed";
-                                        }
-                                        detail = format!("adapter: {}", error.reason);
-                                    }
-                                    Ok(_) => detail = "expectation_format_unsupported".into(),
                                 }
                             }
                             let failure_classification = failure_classification(sql, &detail);
@@ -5787,8 +5819,9 @@ mod runner {
             let case = adapt_blocks(&parse_slt(&fixture).unwrap()).unwrap();
             let attempts = NativeAttempts::default();
             let result = product_error_case(&case, &attempts).await;
+            let expected = sqllogictest::ExpectedError::Empty;
             assert_eq!(
-                classify_expected_error_result(result).0,
+                classify_expected_error_result(&expected, result).0,
                 "admission_rejected"
             );
             assert!(attempts.native.get() && attempts.admission.get());
@@ -5798,7 +5831,10 @@ mod runner {
             let case = adapt_blocks(&parse_slt(success).unwrap()).unwrap();
             let attempts = NativeAttempts::default();
             let result = product_error_case(&case, &attempts).await;
-            assert_eq!(classify_expected_error_result(result).0, "failed");
+            assert_eq!(
+                classify_expected_error_result(&expected, result).0,
+                "failed"
+            );
             assert!(attempts.native.get() && attempts.admission.get() && attempts.execution.get());
 
             let mut blocked = adapt_blocks(&parse_slt(success).unwrap()).unwrap();
@@ -5831,7 +5867,7 @@ mod runner {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("suite");
             fs::create_dir(&root).unwrap();
-            let source = b"query error unsupported\nSELECT * FROM (VALUES (1)) AS a(n) JOIN (VALUES (2)) AS b(n) ON true;\n";
+            let source = b"query error\nSELECT * FROM (VALUES (1)) AS a(n) JOIN (VALUES (2)) AS b(n) ON true;\n";
             fs::write(root.join("join.slt"), source).unwrap();
             let hash = corpus_sha256_hex(source);
             let selected = Occurrence {
@@ -5860,6 +5896,35 @@ mod runner {
                 && row["status"] == "no_native_query_executed"));
         }
 
+        #[tokio::test]
+        async fn inventory_expected_errors_separate_unsupported_mismatch_and_success() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("errors.slt"),
+                "query error this-error-does-not-exist\nSELECT * FROM (VALUES (1)) AS a(n) JOIN (VALUES (2)) AS b(n) ON true;\n\nquery error\nSELECT 1;\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let error = inventory(&root, &report).await.unwrap_err();
+            assert!(error.contains("1 execution failures"), "{error}");
+            let queries = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|record| record["kind"] == "query")
+                .collect::<Vec<_>>();
+            assert_eq!(queries.len(), 2);
+            assert_eq!(queries[0]["outcome"], "adapter_blocked");
+            assert!(queries[0]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("expected_error_mismatch_at_admission:"));
+            assert_eq!(queries[1]["outcome"], "failed");
+            assert_eq!(queries[1]["detail"], "expected_error_but_runtime_succeeded");
+        }
+
         #[test]
         fn expected_error_never_accepts_unverified_runtime_failures() {
             let expected = sqllogictest::ExpectedError::Empty;
@@ -5871,16 +5936,23 @@ mod runner {
             ] {
                 let error = "the runtime failed";
                 assert!(expected.is_match(error, None));
-                let (outcome, detail) = classify_expected_error_result(Err((stage, error.into())));
+                let (outcome, detail) =
+                    classify_expected_error_result(&expected, Err((stage, error.into())));
                 assert_eq!(outcome, "adapter_blocked");
                 assert!(detail.contains(stage));
                 assert!(detail.contains(error));
             }
-            let (outcome, _) = classify_expected_error_result(Ok(()));
+            let (outcome, _) = classify_expected_error_result(&expected, Ok(()));
             assert_eq!(outcome, "failed");
             let (outcome, _) =
-                classify_expected_error_result(Err(("admission", "unsupported".into())));
+                classify_expected_error_result(&expected, Err(("admission", "unsupported".into())));
             assert_eq!(outcome, "admission_rejected");
+
+            let mismatch = sqllogictest::ExpectedError::Multiline("different error".into());
+            let (outcome, detail) =
+                classify_expected_error_result(&mismatch, Err(("admission", "unsupported".into())));
+            assert_eq!(outcome, "adapter_blocked");
+            assert!(detail.starts_with("expected_error_mismatch_at_admission:"));
         }
 
         #[tokio::test]
@@ -6027,6 +6099,31 @@ mod runner {
             let counts = inventory(&root, &report).await.unwrap();
             assert_eq!(counts.get("passed"), Some(&1));
             assert_eq!(counts.get("include_expansions"), Some(&1));
+        }
+
+        #[tokio::test]
+        async fn inventory_accepts_any_date_timestamp_and_labeled_expectations() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("types.slt"),
+                "query ?\nSELECT 1;\n----\n1\n\nquery I label-value\nSELECT 2;\n----\n2\n\nquery D\nSELECT DATE '2001-09-28';\n----\n2001-09-28\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            inventory(&root, &report).await.unwrap();
+            let output = fs::read_to_string(report).unwrap();
+            let queries = output
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|record| record["kind"] == "query")
+                .collect::<Vec<_>>();
+            assert_eq!(queries.len(), 3);
+            assert_eq!(queries[0]["outcome"], "passed");
+            assert_eq!(queries[1]["outcome"], "passed");
+            assert_eq!(queries[2]["outcome"], "admission_rejected");
+            assert_ne!(queries[2]["detail"], "expectation_format_unsupported");
         }
 
         #[tokio::test]

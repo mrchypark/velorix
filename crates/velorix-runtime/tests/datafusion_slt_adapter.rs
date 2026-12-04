@@ -16,6 +16,7 @@ use arrow::{
     array::{Array, ArrayRef, Int32Array, Int64Array, StringArray},
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
+    util::display::{ArrayFormatter, FormatOptions},
 };
 use datafusion::{
     prelude::SessionContext,
@@ -894,6 +895,9 @@ async fn source_free_slt_cases_use_native_runtime_and_restore() {
         "query I\nSELECT count(*);\n----\n1\n",
         "query I\nSELECT count(NULL);\n----\n0\n",
         "query I\nSELECT sum(CAST(NULL AS BIGINT));\n----\nNULL\n",
+        "query ?\nSELECT 1;\n----\n1\n",
+        "query ?\nSELECT lower('ABC');\n----\nabc\n",
+        "query I label-4\nSELECT 1;\n----\n1\n",
         "query I rowsort\nSELECT n FROM (SELECT 1 AS n UNION ALL SELECT 2) AS v;\n----\n1\n2\n",
         "query I rowsort\nVALUES (1), (1), (NULL);\n----\n1\n1\nNULL\n",
         "query IT rowsort\nSELECT * FROM (VALUES (1, 'x'), (1, 'x'), (NULL, 'y')) AS v(n, label);\n----\n1 x\n1 x\nNULL y\n",
@@ -922,6 +926,30 @@ async fn source_free_slt_cases_use_native_runtime_and_restore() {
         assert!(error.starts_with("ADMISSION_REJECT:"), "{sql}: {error}");
     }
     assert!(required_slt_tables("SELECT x FROM missing", &[]).is_err());
+}
+
+#[test]
+fn slt_accepts_any_date_and_timestamp_expectations() {
+    for (fixture, expected_types, arrow_types) in [
+        ("query ?\nSELECT 1;\n----\n1\n", "?", vec![DataType::Int64]),
+        (
+            "query D\nSELECT DATE '2001-09-28';\n----\n2001-09-28\n",
+            "D",
+            vec![DataType::Date32],
+        ),
+        (
+            "query P\nSELECT TIMESTAMP '2000-01-01 00:00:00';\n----\n2000-01-01T00:00:00\n",
+            "P",
+            vec![DataType::Timestamp(
+                arrow::datatypes::TimeUnit::Nanosecond,
+                None,
+            )],
+        ),
+    ] {
+        let case = adapt_blocks(&parse_slt(fixture).unwrap()).unwrap();
+        assert_eq!(case.expected_types, expected_types);
+        validate_slt_output_types(&case.expected_types, &arrow_types).unwrap();
+    }
 }
 
 #[test]
@@ -2313,6 +2341,7 @@ fn validate_slt_output_types(expected: &str, actual: &[DataType]) -> Result<(), 
     for (ordinal, (expected, actual)) in expected.chars().zip(actual).enumerate() {
         slt_output_data_type(actual).map_err(|error| format!("OUTPUT_BLOCKED: {error}"))?;
         let matches = match expected {
+            '?' => true,
             'B' => matches!(actual, DataType::Boolean),
             'I' => matches!(
                 actual,
@@ -2330,6 +2359,8 @@ fn validate_slt_output_types(expected: &str, actual: &[DataType]) -> Result<(), 
                 DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8
             ),
             'R' => matches!(actual, DataType::Float32 | DataType::Float64),
+            'D' => matches!(actual, DataType::Date32 | DataType::Date64),
+            'P' => matches!(actual, DataType::Timestamp(_, _)),
             _ => false,
         };
         if !matches {
@@ -2492,9 +2523,13 @@ fn real_expectation_parsing_preserves_protocol_boundaries() {
         parse_slt_expected_rows("T", &["null".into()]).unwrap(),
         vec![vec![SltValue::Text("null".into())]]
     );
-    for code in ["D", "P", "?", "F"] {
-        assert!(parse_slt_expected_rows(code, &["1".into()]).is_err());
+    for code in ["D", "P", "?"] {
+        assert_eq!(
+            parse_slt_expected_rows(code, &["1".into()]).unwrap(),
+            vec![vec![SltValue::Text("1".into())]]
+        );
     }
+    assert!(parse_slt_expected_rows("F", &["1".into()]).is_err());
 }
 
 #[tokio::test]
@@ -4110,6 +4145,7 @@ fn parse_expected_row(line: &str, header: &str) -> Result<Vec<SltValue>, Adapter
                         .map_err(|_| blocked(line, "expected integer output is malformed"))
                 }),
                 'T' => Ok(SltValue::Text(cell.to_string())),
+                '?' | 'D' | 'P' => Ok(SltValue::Text(cell.to_string())),
                 'R' => cell
                     .parse::<f64>()
                     .map(|value| SltValue::Float64(value.to_bits()))
@@ -5485,11 +5521,11 @@ fn adapt_query_block(
     if type_code.is_empty()
         || !type_code
             .chars()
-            .all(|kind| matches!(kind, 'B' | 'I' | 'T' | 'R'))
+            .all(|kind| matches!(kind, '?' | 'B' | 'D' | 'I' | 'P' | 'T' | 'R'))
     {
         return Err(blocked(
             sql,
-            "only Boolean, integer, text, and Float32/Float64 real SQLLogicTest output types are supported",
+            "only Any, Boolean, date, integer, timestamp, text, and real SQLLogicTest output types are supported",
         ));
     }
     if expected.iter().any(|row| row.len() != type_code.len())
@@ -5505,9 +5541,11 @@ fn adapt_query_block(
             !matches!(value, SltValue::Null)
                 && !matches!(
                     (kind, value),
-                    ('I', SltValue::Integer(_) | SltValue::Unsigned(_))
+                    ('?', _)
+                        | ('I', SltValue::Integer(_) | SltValue::Unsigned(_))
                         | ('T', SltValue::Text(_))
                         | ('B', SltValue::Boolean(_))
+                        | ('D' | 'P', SltValue::Text(_))
                         | ('R', SltValue::Float32(_) | SltValue::Float64(_))
                 )
         })
@@ -5533,6 +5571,7 @@ fn parse_sort_mode(header: &str, sql: &str) -> Result<QuerySortMode, AdapterBloc
     match tokens.get(2).copied() {
         None | Some("nosort") => Ok(QuerySortMode::NoSort),
         Some("rowsort") => Ok(QuerySortMode::RowSort),
+        Some(label) if label.starts_with("label-") => Ok(QuerySortMode::NoSort),
         Some(mode) => Err(blocked(
             sql,
             &format!("SLT sort mode {mode} is unsupported"),
@@ -6911,6 +6950,15 @@ fn read_slt_rows(batches: &[RecordBatch]) -> Result<SltRows, String> {
                                 Ok(SltValue::Float64(value.to_bits()))
                             };
                         }
+                        if matches!(
+                            array.data_type(),
+                            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+                        ) {
+                            let formatter =
+                                ArrayFormatter::try_new(array, &FormatOptions::default())
+                                    .map_err(|error| format!("format typed output: {error}"))?;
+                            return Ok(SltValue::Text(formatter.value(row).to_string()));
+                        }
                         integer_value(array, row).map(SltValue::Integer)
                     })
                     .collect::<Result<Vec<_>, _>>()
@@ -6968,6 +7016,11 @@ fn slt_output_data_type(data_type: &DataType) -> Result<SqlDataType, String> {
         DataType::Float32 => Ok(SqlDataType::Float32),
         DataType::Float64 => Ok(SqlDataType::Float64),
         DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => Ok(SqlDataType::Utf8),
+        DataType::Date32 | DataType::Date64 => Ok(SqlDataType::Date),
+        DataType::Timestamp(_, None) => Ok(SqlDataType::Timestamp { timezone: None }),
+        DataType::Timestamp(_, Some(timezone)) => {
+            Err(format!("unsupported timezone-aware timestamp {timezone}"))
+        }
         other => Err(format!("unsupported output type {other}")),
     }
 }

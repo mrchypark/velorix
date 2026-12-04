@@ -19562,7 +19562,7 @@ fn typed_interval_nanoseconds(interval: &sqlparser::ast::Interval) -> Option<Opt
                     };
                     (*number, parsed_unit)
                 }
-                ([number, ..], Some(field)) => (*number, field.clone()),
+                ([number], Some(field)) => (*number, field.clone()),
                 ([number], None) => (*number, DateTimeField::Second),
                 _ => return None,
             };

@@ -8,14 +8,35 @@ describes the current supported shapes.
 
 ## Current verification and limits
 
-### Latest bounded evidence — source247
+### Latest bounded evidence — source252
 
-- Source247 completed the pinned 504-file / 15,173-query corpus with zero parse
-  or unexplained execution failures: **22 passed, 345 isolated passes, 3,565
-  admission rejections, 11,232 adapter blocks, 1 oracle numeric policy
-  difference and 8 oracle order-policy differences**. The local report SHA-256 is
-  `0f4e95dbac0be08ff98f5fe642974a30d32361ea7c42e61312579d438f55144a`.
-  Source-free scalar and aggregate SELECT now handles FROM-less
+- Source252 completed the pinned 504-file / 15,173-query corpus with zero parse
+  or unexplained execution failures: **22 passed, 347 isolated passes, 4,926
+  admission rejections, 9,860 adapter blocks, 9 oracle error-policy
+  differences, 1 oracle numeric policy difference and 8 oracle order-policy
+  differences**. The local report SHA-256 is
+  `9db9881b8c177101af4a826d561fe50616dde4ca6a5d0947da0c3a3e0ecfaef7`.
+  Expected-error cases now execute through the native admission/runtime path
+  and must match the original error contract. Of the 376 cases previously left
+  as `expectation_format_unsupported`, 27 now reach a matching admission
+  rejection, 9 are retained as an explicit oracle error-policy difference and
+  340 remain blocked because their expected error or error origin is not yet
+  established. The nine policy differences are limited to six upstream
+  interval-scalar arithmetic errors and three Decimal-76 boundary errors;
+  they remain separate outcomes rather than passes.
+- Source247 remains historical CI evidence. Its exact-head run
+  [47376370820](https://github.com/mrchypark/velorix/actions/runs/47376370820)
+  passed all nine jobs. Its corpus artifact
+  `sql-corpus-inventory-47376370820-1` has SHA-256
+  `d66412d0d8c0473eb732b8f00c00015ed6ec55840e9e4ded15148d1d3a9f13a7`;
+  the 14,465 query keys shared with the local report have zero outcome or
+  detail differences. The PR-smoke benchmark gate also passed. Its benchmark
+  records Actions merge commit
+  `f6fcb6de2c57615e1f4018bf3c7f4ce32187dc62`, whose parents are the base and
+  PR-head commits, while the run metadata identifies PR head
+  `154d2d66f0bc9715e90f06fe4ce368da33ffe077`. This remains a PR smoke, not
+  performance or release certification. The source247 report also showed that
+  source-free scalar and aggregate SELECT handles FROM-less
   aggregates and constant-derived SELECT/UNION shapes without a relation
   catalog; compared with source243 this adds 11 matching executions and removes
   11 admission rejections. The policy difference is
@@ -30,24 +51,13 @@ describes the current supported shapes.
   cases are explicitly adapter-blocked because the required Spark session was
   not replayed. Explicit `ORDER BY`, `rowsort`, value modes and hashes remain
   strict.
-- Core view-plan **409 / 0 failed**, inventory **195 / 0 failed / 9 ignored**,
-  SLT adapter **98 / 0 failed / 2 ignored**, runtime library **218 / 0 failed**,
-  materialized runtime integration **286 / 0 failed**, full API **525 / 0 failed /
-  5 ignored**, and workspace all-target Clippy `-D warnings` passed. The deep typed-expression
-  probe also passed at depths **128, 512 and 1024 on a 2 MiB worker stack**
-  after scalar evaluation moved to a heap task stack. Core library **144 / 1
-  benchmark ignored** remains an earlier bounded result. The exact source247
-  branch [CI run 47376370820](https://github.com/mrchypark/velorix/actions/runs/47376370820)
-  passed all nine jobs. Its corpus artifact
-  `sql-corpus-inventory-47376370820-1` has SHA-256
-  `d66412d0d8c0473eb732b8f00c00015ed6ec55840e9e4ded15148d1d3a9f13a7`;
-  the 14,465 query keys shared with the local report have zero outcome or
-  detail differences. The PR-smoke benchmark gate also passed. Its benchmark
-  records Actions merge commit
-  `f6fcb6de2c57615e1f4018bf3c7f4ce32187dc62`, whose parents are the base and
-  PR-head commits, while the run metadata identifies PR head
-  `154d2d66f0bc9715e90f06fe4ce368da33ffe077`. This remains a PR smoke, not
-  performance or release certification.
+- Core view-plan **410 / 0 failed**, inventory **199 / 0 failed / 9 ignored**,
+  SLT adapter **99 / 0 failed / 2 ignored**, runtime library **218 / 0 failed**,
+  materialized runtime integration **286 / 0 failed**, and workspace all-target
+  Clippy `-D warnings` passed. Full API **525 / 0 failed / 5 ignored** and the
+  deep typed-expression probe remain source247 results. The source252
+  working tree has not been rerun in CI; the listed source247 CI result does
+  not qualify this snapshot.
 - Recursive SLT parsing exceeds the default test-thread stack. The corpus CI
   step now sets `RUST_MIN_STACK=16777216`; this changes only the diagnostic test
   process and does not add a product execution path or claim general SQL
@@ -55,7 +65,7 @@ describes the current supported shapes.
   35 supported SQL forms.
 - All twelve completion requirements remain open. The dated evidence below,
   including the source146/148 and source133 sections, is historical; their
-  then-current limitations are not statements about source247.
+  then-current limitations are not statements about source252.
 
 ### Current query-level support registry
 
