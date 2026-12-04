@@ -20,8 +20,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.98.1
-        uses: dtolnay/rust-toolchain@1.98.1
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2
@@ -41,12 +41,38 @@ jobs:
           mkdir -p "$source_dir"
           tar -xzf "$archive" -C "$source_dir" --strip-components=1
 
+      - name: Fetch and verify pinned SLT fixtures
+        shell: bash
+        env:
+          VELORIX_SLT_FIXTURE_ROOT: ${{ runner.temp }}/velorix-datafusion-slt-fixtures-${{ github.run_id }}-${{ github.run_attempt }}
+        run: sh scripts/fetch-datafusion-slt-fixtures.sh "$VELORIX_SLT_FIXTURE_ROOT"
+
+      - name: Strict native CSV runtime conformance
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target
+          CARGO_TERM_COLOR: never
+          VELORIX_SLT_FIXTURE_ROOT: ${{ runner.temp }}/velorix-datafusion-slt-fixtures-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          for probe in \
+            runner::pinned_csv_preserves_types_and_matches_native_projection \
+            runner::inventory_runner::scoped_pinned_external_and_mixed_inputs_use_verified_batches; do
+            probe_log="$RUNNER_TEMP/strict-csv-probe-${probe//::/-}-${{ github.run_id }}-${{ github.run_attempt }}.log"
+            cargo test --locked -p velorix-runtime --test datafusion_slt_inventory \
+              "$probe" -- --ignored --exact --nocapture 2>&1 | tee "$probe_log"
+            awk '/^test result:/ { summary = $0 } END { exit (summary !~ /^test result: ok[.] 1 passed; 0 failed; 0 ignored; /) }' "$probe_log"
+          done
+
       - name: Run the exact official corpus inventory
         id: inventory
         shell: bash
         env:
+          # Recursive SLT parsing exceeds the test thread's 2 MiB default.
+          RUST_MIN_STACK: '16777216'
           VELORIX_SLT_REPORT: ${{ runner.temp }}/official-corpus-${{ github.run_id }}-${{ github.run_attempt }}.jsonl
           CARGO_TARGET_DIR: target
+          VELORIX_SLT_FIXTURE_ROOT: ${{ runner.temp }}/velorix-datafusion-slt-fixtures-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set +e
           cargo test --locked -p velorix-runtime --test datafusion_slt_inventory \
@@ -93,5 +119,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: sql-corpus-inventory-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/official-corpus-${{ github.run_id }}-${{ github.run_attempt }}.jsonl
+          path: |
+            ${{ runner.temp }}/official-corpus-${{ github.run_id }}-${{ github.run_attempt }}.jsonl
+            ${{ runner.temp }}/strict-csv-probe-*-${{ github.run_id }}-${{ github.run_attempt }}.log
           if-no-files-found: warn

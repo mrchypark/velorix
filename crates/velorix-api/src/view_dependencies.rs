@@ -18,6 +18,161 @@ pub(super) enum ResolvedAdmissionInputV1 {
     },
 }
 
+/// A published-only closure is source-free only when every leaf is a
+/// verified native constant and every edge matches its declared producer.
+pub(super) fn source_free_published_closure_in_views<'a>(
+    root: &'a ActiveMaterializedView,
+    views: &'a [ActiveMaterializedView],
+) -> bool {
+    let mut pending = vec![(root, false)];
+    let mut visiting = BTreeSet::new();
+    let mut finished = BTreeSet::new();
+    let mut found_leaf = false;
+    while let Some((view, exit)) = pending.pop() {
+        if exit {
+            visiting.remove(&view.spec.view_id);
+            finished.insert(view.spec.view_id.clone());
+            continue;
+        }
+        if finished.contains(&view.spec.view_id) {
+            continue;
+        }
+        if !visiting.insert(view.spec.view_id.clone()) {
+            return false;
+        }
+        pending.push((view, true));
+        if view_admission::is_verified_source_free_plan(view) {
+            found_leaf = true;
+            continue;
+        }
+        let Some(runtime) = view.runtime.as_ref() else {
+            return false;
+        };
+        let Some(plan) = runtime.logical_plan.as_ref() else {
+            return false;
+        };
+        if runtime.input_bindings.is_empty()
+            || runtime.input_bindings.len() != view.spec.input_relations.len()
+            || validate_materialized_standing_view_spec(&view.spec).is_err()
+            || plan.view_sql != view.spec.sql
+            || velorix_core::view_plan::validate_logical_view_plan(plan).is_err()
+        {
+            return false;
+        }
+        if !published_inputs_bijective(&view.spec.input_relations, &runtime.input_bindings) {
+            return false;
+        }
+        for input in &runtime.input_bindings {
+            let StandingInputBindingV1::PublishedView {
+                published_relation,
+                producer_tenant_id,
+                producer_program_id,
+                ..
+            } = input
+            else {
+                return false;
+            };
+            let Some(producer) = views
+                .iter()
+                .find(|item| item.spec.view_id == published_relation.producer_view_id)
+            else {
+                return false;
+            };
+            let Some(identity) = active_standing_runtime_identity(producer) else {
+                return false;
+            };
+            if identity.tenant_id != *producer_tenant_id
+                || identity.program_id != *producer_program_id
+                || published_relation_binding_for_active_view(producer)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    != Some(published_relation)
+            {
+                return false;
+            }
+            pending.push((producer, false));
+        }
+    }
+    found_leaf
+}
+
+pub(super) fn published_inputs_bijective(
+    relations: &[RelationSchema],
+    bindings: &[StandingInputBindingV1],
+) -> bool {
+    if relations.is_empty() || relations.len() != bindings.len() {
+        return false;
+    }
+    let mut matched_inputs = BTreeSet::new();
+    let mut matched_edges = BTreeSet::new();
+    for binding in bindings {
+        let StandingInputBindingV1::PublishedView {
+            edge_id,
+            published_relation,
+            ..
+        } = binding
+        else {
+            return false;
+        };
+        let matches = relations
+            .iter()
+            .enumerate()
+            .filter(|(_, relation)| *relation == &published_relation.relation)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if matches.len() != 1
+            || !matched_inputs.insert(matches[0])
+            || !matched_edges.insert(edge_id)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) async fn is_source_free_published_closure(
+    state: &ApiState,
+    root: &ActiveMaterializedView,
+) -> Result<bool, ApiError> {
+    is_source_free_published_closure_with_snapshot(state, root, None).await
+}
+
+pub(super) async fn is_source_free_published_closure_with_snapshot(
+    state: &ApiState,
+    root: &ActiveMaterializedView,
+    snapshot: Option<&ActiveViewReadSnapshot>,
+) -> Result<bool, ApiError> {
+    let Some(runtime) = root.runtime.as_ref() else {
+        return Ok(false);
+    };
+    if runtime.input_bindings.is_empty()
+        || runtime
+            .input_bindings
+            .iter()
+            .any(|input| !matches!(input, StandingInputBindingV1::PublishedView { .. }))
+        || view_admission::is_verified_source_free_plan(root)
+    {
+        return Ok(false);
+    }
+    if let Some(snapshot) = snapshot {
+        let closure = ActiveViewReadSnapshot::resolve_demand_closure(
+            state,
+            snapshot.registry_snapshot(),
+            &root.spec.view_id,
+            std::time::Duration::ZERO,
+        )
+        .await?;
+        Ok(source_free_published_closure_in_views(
+            root,
+            closure.views(),
+        ))
+    } else {
+        let views = list_active_from_meta(state).await?;
+        Ok(source_free_published_closure_in_views(root, &views))
+    }
+}
+
 impl ResolvedAdmissionInputV1 {
     pub(super) fn catalog(&self) -> Result<VelorixRelationCatalogV1, ApiError> {
         match self {
@@ -613,6 +768,8 @@ pub(super) async fn resolve_standing_inputs_for_view_request(
         for schema in &request.input_relations {
             refs.push((schema.relation_id.clone(), schema.relation_version.clone()));
         }
+    } else if !has_single_ref {
+        return Ok(Vec::new());
     } else if request.input_relation_id.trim().is_empty()
         || request.input_relation_version.trim().is_empty()
     {
@@ -643,7 +800,8 @@ pub(super) async fn resolve_standing_inputs_for_view_request(
             // A declared producer exposes its schema before it has checkpoint coverage.
             .filter(|active| {
                 standing_runtime_can_accept_incremental_ingest(active)
-                    || (state.authoritative_relation_ingest_enabled()
+                    || ((state.authoritative_relation_ingest_enabled()
+                        || source_free_published_closure_in_views(active, &active_views))
                         && view_has_backfill_required_lag(active))
             })
             .filter_map(|active| {
@@ -705,9 +863,6 @@ pub(super) async fn resolve_standing_inputs_for_view_request(
 pub(super) fn validate_resolved_input_scope(
     inputs: &[ResolvedAdmissionInputV1],
 ) -> Result<(), ApiError> {
-    if inputs.is_empty() {
-        return Err(ApiError::bad_request("view has no input relation"));
-    }
     let published_count = inputs
         .iter()
         .filter(|input| input.is_published_view())
@@ -1151,6 +1306,9 @@ pub(super) async fn published_input_history_roots(
             .as_ref()
             .ok_or_else(|| ApiError::bad_request("history root runtime binding missing"))?;
         if runtime.input_bindings.is_empty() {
+            if view_admission::is_verified_source_free_plan(producer) {
+                continue;
+            }
             return Err(ApiError::bad_request("history root input bindings missing"));
         }
         for input in &runtime.input_bindings {
@@ -2676,4 +2834,36 @@ async fn drain_published_view_dependencies_from_snapshot_skipping(
         }
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+mod source_free_fast_path_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unbound_and_source_bound_views_do_not_read_metadata() {
+        let (mut state, mut active) =
+            crate::materialized_output_pages::tests::public_native_fixture().await;
+        state.meta_store = None;
+        assert!(!is_source_free_published_closure(&state, &active)
+            .await
+            .unwrap());
+        let relation = active.spec.input_relations[0].clone();
+        active
+            .runtime
+            .as_mut()
+            .unwrap()
+            .input_bindings
+            .push(StandingInputBindingV1::Source {
+                relation,
+                relation_generation: 1,
+            });
+        assert!(!is_source_free_published_closure(&state, &active)
+            .await
+            .unwrap());
+        active.runtime = None;
+        assert!(!is_source_free_published_closure(&state, &active)
+            .await
+            .unwrap());
+    }
 }

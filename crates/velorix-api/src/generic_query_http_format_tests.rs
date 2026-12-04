@@ -116,11 +116,17 @@ async fn generic_fixture() -> (ApiState, Router, ObjectStoreAccessCounts) {
     }
     let group = "select key_col, sum(amount) as sum, count(*) as count from left_table where amount > 0 group by key_col";
     for (view_id, sql) in [
-        ("format_filter", "select key_col, amount from left_table where amount > 0"),
+        (
+            "format_filter",
+            "select key_col, amount from left_table where amount > 0",
+        ),
         ("format_group", group),
         ("format_template", group),
         ("format_capped", group),
-        ("format_join", "select a.key_col, sum(s.amount) as sum, count(*) as count from left_table s join right_table a on s.key_col = a.key_col group by a.key_col"),
+        (
+            "format_join",
+            "select a.key_col, sum(s.amount) as sum, count(*) as count from left_table s join right_table a on s.key_col = a.key_col group by a.key_col",
+        ),
     ] {
         let mut request = json!({"view_id":view_id,"sql":sql,
             "input_relation_id":"left_table","input_relation_version":"2026-08-14.v1",
@@ -133,12 +139,13 @@ async fn generic_fixture() -> (ApiState, Router, ObjectStoreAccessCounts) {
                 {"relation_id":"right_table","relation_version":"2026-08-14.v1"}]);
         }
         if view_id == "format_template" {
-            request["sql_template"] = json!("SELECT * FROM format_template WHERE key_col={{context.params.user}}");
+            request["sql_template"] =
+                json!("SELECT * FROM format_template WHERE key_col={{context.params.user}}");
             request["request"] = json!([{"fieldName":"user","fieldIn":"query","type":"string"}]);
         }
         let result = call_json(&router, Method::POST, "/v1/views", request).await;
         assert_eq!(result.0, StatusCode::CREATED, "{}", result.1);
-        assert_eq!(result.1["response_formats"], json!(["arrow","json"]));
+        assert_eq!(result.1["response_formats"], json!(["arrow", "json"]));
     }
     let result = call_json(&router, Method::POST, "/v1/relations/ingest", json!({"batches":[
         {"relation_id":"left_table","relation_version":"2026-08-14.v1","stream_id":"format-left_table",
@@ -223,7 +230,14 @@ async fn generic_http_formats_cover_materialized_filter_group_join_raw_and_templ
         "/v1/views/format_template/query?user=k1",
     ] {
         let arrow = wire_query(&router, Method::GET, uri, json!({}), None).await;
-        let json = wire_query(&router, Method::GET, uri, json!({}), Some("application/json")).await;
+        let json = wire_query(
+            &router,
+            Method::GET,
+            uri,
+            json!({}),
+            Some("application/json"),
+        )
+        .await;
         assert_eq!(wire_rows(&arrow).len(), 1);
         assert_eq!(wire_rows(&arrow), wire_rows(&json));
     }

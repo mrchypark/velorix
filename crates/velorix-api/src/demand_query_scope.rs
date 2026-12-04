@@ -26,7 +26,7 @@ pub(super) fn infer_scope(
     let SetExpr::Select(select) = query.body.as_ref() else {
         return None;
     };
-    if select.distinct.is_some()
+    if !matches!(select.distinct.as_ref(), None | Some(Distinct::All))
         || select.into.is_some()
         || select.top.is_some()
         || select.select_modifiers.is_some()
@@ -140,6 +140,7 @@ impl ScopeNormalizer<'_> {
             value,
             QueryBindValue::Utf8(_)
                 | QueryBindValue::Int64(_)
+                | QueryBindValue::UInt64(_)
                 | QueryBindValue::Boolean(_)
                 | QueryBindValue::Date(_)
                 | QueryBindValue::Time(_)
@@ -263,6 +264,30 @@ mod tests {
             Some("time_ns >= 10 AND label = 'a''b'".into())
         );
     }
+
+    #[test]
+    fn explicit_all_preserves_default_bounded_scope_and_distinct_stays_conservative() {
+        let default = infer_scope(
+            "SELECT * FROM measurements WHERE time_ns >= 10 AND time_ns < 20",
+            &[],
+            &schema(),
+        );
+        let all = infer_scope(
+            "SELECT ALL * FROM measurements WHERE time_ns >= 10 AND time_ns < 20",
+            &[],
+            &schema(),
+        );
+
+        assert_eq!(default.as_deref(), Some("time_ns >= 10 AND time_ns < 20"));
+        assert_eq!(all, default);
+        for sql in [
+            "SELECT DISTINCT * FROM measurements WHERE time_ns >= 10 AND time_ns < 20",
+            "SELECT DISTINCT ON (time_ns) * FROM measurements WHERE time_ns >= 10 AND time_ns < 20",
+        ] {
+            assert!(infer_scope(sql, &[], &schema()).is_none(), "{sql}");
+        }
+    }
+
     #[test]
     fn integral_float_bind_near_exact_integer_boundary_uses_full_closure() {
         assert!(infer_scope(
@@ -271,6 +296,18 @@ mod tests {
             &schema(),
         )
         .is_none());
+    }
+
+    #[test]
+    fn uint64_bind_is_rendered_as_an_exact_integer_literal() {
+        assert_eq!(
+            infer_scope(
+                "SELECT * FROM measurements WHERE time_ns = $1",
+                &[QueryBindValue::UInt64(u64::MAX)],
+                &schema()
+            ),
+            Some("time_ns = 18446744073709551615".into())
+        );
     }
 
     #[test]

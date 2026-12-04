@@ -58,18 +58,29 @@ async fn demand_scope_becomes_conservative_native_page_pruning_predicate() {
 
 #[tokio::test]
 async fn explicit_materialization_rejects_legacy_and_pinned_queries() {
-    let (mut state, _) = materialized_output_pages::tests::public_native_fixture().await;
+    let (mut state, active) = materialized_output_pages::tests::public_native_fixture().await;
     let mut request: QueryViewRequest = serde_json::from_value(json!({})).unwrap();
     state.relation_ingest_mode = RelationIngestMode::Legacy;
-    assert!(validate_explicit_materialization(&state, &request, false).is_ok());
-    let error = validate_explicit_materialization(&state, &request, true).unwrap_err();
+    assert!(
+        validate_explicit_materialization(&state, &active, &request, false, None)
+            .await
+            .is_ok()
+    );
+    let error = validate_explicit_materialization(&state, &active, &request, true, None)
+        .await
+        .unwrap_err();
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
     assert!(error.message.contains("authoritative"));
     state.relation_ingest_mode = RelationIngestMode::Authoritative;
-    assert!(validate_explicit_materialization(&state, &request, true).is_ok());
+    assert!(
+        validate_explicit_materialization(&state, &active, &request, true, None)
+            .await
+            .is_ok()
+    );
     request.epoch = Some(1);
     assert_eq!(
-        validate_explicit_materialization(&state, &request, true)
+        validate_explicit_materialization(&state, &active, &request, true, None)
+            .await
             .unwrap_err()
             .status,
         StatusCode::BAD_REQUEST
@@ -77,12 +88,17 @@ async fn explicit_materialization_rejects_legacy_and_pinned_queries() {
     request.epoch = None;
     request.page_token = Some("pinned-result".into());
     assert_eq!(
-        validate_explicit_materialization(&state, &request, true)
+        validate_explicit_materialization(&state, &active, &request, true, None)
+            .await
             .unwrap_err()
             .status,
         StatusCode::BAD_REQUEST
     );
-    assert!(validate_explicit_materialization(&state, &request, false).is_ok());
+    assert!(
+        validate_explicit_materialization(&state, &active, &request, false, None)
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]

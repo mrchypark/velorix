@@ -1047,3 +1047,1703 @@ async fn generic_api_admission_preserves_sql_paths_and_rejects_native_executions
         );
     }
 }
+
+#[tokio::test]
+async fn generic_dag_inference_uses_all_roots_with_runtime_capability_gate() {
+    fn catalog_for(name: &str) -> VelorixRelationCatalogV1 {
+        let mut catalog = default_scores_relation_catalog().unwrap();
+        catalog.relation_schema.relation_id = name.into();
+        catalog.relation_schema.relation_name = name.into();
+        catalog.datafusion_registration.name = name.into();
+        catalog.incremental_relation.relation_id = name.into();
+        let fingerprint = velorix_core::relation::SchemaFingerprintV1::for_relation_schema(
+            &catalog.relation_schema,
+        )
+        .unwrap();
+        catalog.schema_fingerprint = fingerprint.clone();
+        catalog.incremental_relation.schema_fingerprint = fingerprint;
+        catalog
+    }
+    let state = tests::test_api_state_with_store(
+        Arc::new(object_store::memory::InMemory::new()),
+        "generic-dag-infer-policy-closed",
+        false,
+    )
+    .await;
+    let factory = MaterializedViewRuntimeFactory;
+    let catalogs = [
+        catalog_for("scores_a"),
+        catalog_for("scores_b"),
+        catalog_for("scores_c"),
+        catalog_for("scores_d"),
+    ];
+    for count in [1usize, 2, 4] {
+        let inputs = &catalogs[..count];
+        let mut branches = inputs
+            .iter()
+            .map(|catalog| format!("SELECT score FROM {}", catalog.relation_schema.relation_id))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        if count == 1 {
+            branches.push_str(" UNION ALL SELECT score FROM scores_a");
+        }
+        let sql = format!("SELECT COUNT(*) AS n FROM ({branches})");
+        let schemas = factory
+            .output_schemas_for_view_request_with_catalogs("generic_test", &sql, inputs, "unused")
+            .unwrap()
+            .expect("generic output inference");
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(schemas[0].columns.len(), 1);
+        assert_eq!(schemas[0].columns[0].name, "n");
+        assert_eq!(schemas[0].columns[0].data_type, SqlDataType::Int64);
+        assert!(!schemas[0].columns[0].nullable);
+        assert!(schemas[0].primary_key.is_empty());
+        let plan = velorix_core::view_plan::generic_dag::lower_native_dag_to_logical_plan(
+            &sql,
+            inputs,
+            &schemas[0],
+        )
+        .unwrap();
+        validate_public_runtime_plan_admission(&state, &plan).unwrap();
+    }
+    for (predicate, expected) in [
+        (
+            "json_valid(user_id)",
+            "JSON has no bounded typed evaluation contract",
+        ),
+        (
+            "vx_clamp(score, 0, 1) > 0",
+            "UDF has no bounded typed evaluation contract",
+        ),
+    ] {
+        let sql = format!("SELECT COUNT(*) AS n FROM (SELECT score FROM scores_a WHERE {predicate} UNION ALL SELECT score FROM scores_a)");
+        let inputs = &catalogs[..1];
+        let schemas = factory
+            .output_schemas_for_view_request_with_catalogs("generic_test", &sql, inputs, "unused")
+            .unwrap()
+            .expect("generic output inference");
+        let plan = velorix_core::view_plan::generic_dag::lower_native_dag_to_logical_plan(
+            &sql,
+            inputs,
+            &schemas[0],
+        )
+        .unwrap();
+        let error = validate_public_runtime_plan_admission(&state, &plan).unwrap_err();
+        assert!(error.message.contains(expected), "{}", error.message);
+    }
+    let catalog = default_scores_relation_catalog().unwrap();
+    let legacy = factory
+        .output_schemas_for_view_request(
+            "legacy_projection",
+            "SELECT user_id, score FROM scores WHERE score > 0",
+            &catalog,
+            catalog.schema_fingerprint.as_str(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy[0].primary_key, vec!["user_id"]);
+    let mut legacy_plan = lower_materialized_view_runtime_sql_to_logical_plan(
+        "SELECT user_id, score FROM scores WHERE score > 0",
+        std::slice::from_ref(&catalog),
+        &legacy[0],
+    )
+    .unwrap();
+    while legacy_plan.input_relations.len() <= PUBLIC_1_0_MAX_JOIN_INPUT_RELATIONS {
+        legacy_plan
+            .input_relations
+            .push(legacy_plan.input_relations[0].clone());
+    }
+    let legacy_error = validate_public_runtime_plan_admission(&state, &legacy_plan).unwrap_err();
+    assert!(
+        legacy_error.message.contains("at most"),
+        "{}",
+        legacy_error.message
+    );
+    let legacy_multi = factory
+        .output_schemas_for_view_request_with_catalogs(
+            "legacy_projection",
+            "SELECT user_id, score FROM scores WHERE score > 0",
+            std::slice::from_ref(&catalog),
+            catalog.schema_fingerprint.as_str(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_multi, legacy);
+
+    let mut invalid = catalog.clone();
+    invalid.incremental_relation.relation_id = "wrong".into();
+    assert!(factory
+        .output_schemas_for_view_request_with_catalogs(
+            "bad",
+            "SELECT score FROM scores",
+            &[invalid],
+            "unused"
+        )
+        .is_err());
+    assert!(
+        infer_generic_dag_output_schema("bad", "SELECT (", std::slice::from_ref(&catalog)).is_err()
+    );
+    assert!(
+        infer_generic_dag_output_schema("bad", "SELECT 1", &[catalog])
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn public_native_dag_admits_integer_sum_and_rejects_float_sum() {
+    use futures::TryStreamExt;
+    use object_store::ObjectStore;
+    use tower::ServiceExt;
+    async fn post(router: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+    async fn demand(router: &Router, path: &str) -> (StatusCode, Value) {
+        for _ in 0..64 {
+            let response = post(router, path, json!({})).await;
+            if response.0 != StatusCode::ACCEPTED {
+                return response;
+            }
+            assert_eq!(
+                response.1["materialization"]["complete"], false,
+                "{response:?}"
+            );
+        }
+        panic!("demand did not complete: {path}");
+    }
+    let meta = Arc::new(tests::DurableCapabilityMetaStore::new(
+        velorix_control::meta_admin::InMemoryMetaStore::default(),
+    ));
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let state = tests::test_authoritative_api_state_with_store(
+        store.clone(),
+        "native-dag-public-admission",
+        meta.clone(),
+    )
+    .await;
+    let router = app(state.clone());
+    let catalog = default_scores_relation_catalog().unwrap();
+    let version = catalog.relation_schema.relation_version.clone();
+    let mut refs = Vec::new();
+    for name in ["four_a", "four_b", "four_c", "four_d"] {
+        let mut input = catalog.clone();
+        input.relation_schema.relation_id = name.into();
+        input.relation_schema.relation_name = name.into();
+        input.datafusion_registration.name = name.into();
+        input.incremental_relation.relation_id = name.into();
+        let fingerprint = velorix_core::relation::SchemaFingerprintV1::for_relation_schema(
+            &input.relation_schema,
+        )
+        .unwrap();
+        input.schema_fingerprint = fingerprint.clone();
+        input.incremental_relation.schema_fingerprint = fingerprint;
+        let registered = post(
+            &router,
+            "/v1/relations",
+            public_relation_registration(&input),
+        )
+        .await;
+        assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+        refs.push(json!({"relation_id":name,"relation_version":version}));
+    }
+    let four = post(&router, "/v1/views", json!({
+        "view_id":"dag_four_roots", "input_relation_refs":refs,
+        "sql":"SELECT COUNT(*) AS n FROM (SELECT score FROM four_a UNION ALL SELECT score FROM four_b UNION ALL SELECT score FROM four_c UNION ALL SELECT score FROM four_d)",
+        "response_formats":["json"]
+    })).await;
+    assert_eq!(four.0, StatusCode::CREATED, "{four:?}");
+    let four_active = tests::read_test_active_view(&state, "dag_four_roots")
+        .await
+        .unwrap();
+    assert_eq!(four_active.spec.input_relations.len(), 4);
+    let four_identity = active_standing_runtime_identity(&four_active).unwrap();
+    assert!(meta
+        .read_standing_runtime_checkpoint(
+            &four_identity.tenant_id,
+            &four_identity.program_id,
+            "dag_four_roots"
+        )
+        .await
+        .unwrap()
+        .is_none());
+    let four_rows = demand(&router, "/v1/views/dag_four_roots/query").await;
+    assert_eq!(four_rows.0, StatusCode::OK, "{four_rows:?}");
+    assert_eq!(four_rows.1["rows"], json!([{"n":0}]));
+    let registration = post(
+        &router,
+        "/v1/relations",
+        public_relation_registration(&catalog),
+    )
+    .await;
+    assert_eq!(registration.0, StatusCode::CREATED, "{registration:?}");
+    let sql =
+        "SELECT COUNT(*) AS n FROM (SELECT score FROM scores UNION ALL SELECT score FROM scores)";
+    let live = post(
+        &router,
+        "/v1/views",
+        json!({
+            "view_id":"dag_live", "input_relation_id":"scores", "input_relation_version":version,
+            "sql":sql, "response_formats":["json"]
+        }),
+    )
+    .await;
+    assert_eq!(live.0, StatusCode::CREATED, "{live:?}");
+    let empty = demand(&router, "/v1/views/dag_live/query").await;
+    assert_eq!(empty.0, StatusCode::OK, "{empty:?}");
+    assert_eq!(empty.1["rows"], json!([{"n":0}]));
+    let ingest = post(
+        &router,
+        "/v1/ingest",
+        json!({
+            "relation_id":"scores", "relation_version":version,
+            "stream_id":"scores-stream", "partition_id":0, "start_offset_inclusive":0,
+            "rows":[{"user_id":"before", "score":7}]
+        }),
+    )
+    .await;
+    assert_eq!(ingest.0, StatusCode::CREATED, "{ingest:?}");
+    let updated = demand(&router, "/v1/views/dag_live/query").await;
+    assert_eq!(updated.0, StatusCode::OK, "{updated:?}");
+    assert_eq!(updated.1["rows"], json!([{"n":2}]));
+    let created = post(
+        &router,
+        "/v1/views",
+        json!({
+            "view_id":"dag_count", "input_relation_id":"scores", "input_relation_version":version,
+            "sql":sql, "response_formats":["json"]
+        }),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{created:?}");
+    assert_eq!(created.1["coverage"]["state"], "backfill_required");
+    let active = tests::read_test_active_view(&state, "dag_count")
+        .await
+        .unwrap();
+    let identity = active_standing_runtime_identity(&active).unwrap();
+    assert!(
+        meta.read_standing_runtime_checkpoint(
+            &identity.tenant_id,
+            &identity.program_id,
+            "dag_count"
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "historical input must remain uncomputed at declaration"
+    );
+    assert_eq!(active.spec.sql, sql);
+    assert_eq!(active.spec.input_relations.len(), 1);
+    assert_eq!(active.spec.input_relations[0].relation_id, "scores");
+    let registered = read_relation_catalog(&state, "scores", &version)
+        .await
+        .unwrap();
+    assert_eq!(
+        active.spec.input_relations[0],
+        catalog_input_relation_schema(&registered).unwrap()
+    );
+    assert_eq!(active.spec.output_relations[0].columns[0].name, "n");
+    let first_demand = demand(&router, "/v1/views/dag_count/query").await;
+    assert_eq!(first_demand.0, StatusCode::OK, "{first_demand:?}");
+    assert_eq!(first_demand.1["rows"], json!([{"n":2}]));
+
+    let sum_sql =
+        "SELECT SUM(score) AS n FROM (SELECT score FROM scores UNION ALL SELECT score FROM scores)";
+    let sum = post(
+        &router,
+        "/v1/views",
+        json!({
+            "view_id":"dag_sum", "input_relation_id":"scores", "input_relation_version":version,
+            "sql":sum_sql, "response_formats":["json"]
+        }),
+    )
+    .await;
+    assert_eq!(sum.0, StatusCode::CREATED, "{sum:?}");
+    assert_eq!(sum.1["coverage"]["state"], "backfill_required");
+    let sum_active = tests::read_test_active_view(&state, "dag_sum")
+        .await
+        .unwrap();
+    assert_eq!(sum_active.spec.sql, sum_sql);
+    assert_eq!(sum_active.spec.input_relations.len(), 1);
+    assert_eq!(
+        sum_active.spec.input_relations[0],
+        catalog_input_relation_schema(&registered).unwrap()
+    );
+    assert!(sum_active.spec.output_relations[0].primary_key.is_empty());
+    let sum_identity = active_standing_runtime_identity(&sum_active).unwrap();
+    assert!(meta
+        .read_standing_runtime_checkpoint(
+            &sum_identity.tenant_id,
+            &sum_identity.program_id,
+            "dag_sum"
+        )
+        .await
+        .unwrap()
+        .is_none());
+    let first_sum = demand(&router, "/v1/views/dag_sum/query").await;
+    assert_eq!(first_sum.0, StatusCode::OK, "{first_sum:?}");
+    assert_eq!(first_sum.1["rows"], json!([{"n":14}]));
+    let next_ingest = post(
+        &router,
+        "/v1/ingest",
+        json!({
+            "relation_id":"scores", "relation_version":version,
+            "stream_id":"scores-stream", "partition_id":0, "start_offset_inclusive":1,
+            "rows":[{"user_id":"after", "score":8}]
+        }),
+    )
+    .await;
+    assert_eq!(next_ingest.0, StatusCode::CREATED, "{next_ingest:?}");
+    let next_sum = demand(&router, "/v1/views/dag_sum/query").await;
+    assert_eq!(next_sum.0, StatusCode::OK, "{next_sum:?}");
+    assert_eq!(next_sum.1["rows"], json!([{"n":30}]));
+
+    let before = tests::list_test_active_views(&state).await.unwrap().len();
+    let before_objects: Vec<_> = store.list(None).try_collect().await.unwrap();
+    let rejected = post(&router, "/v1/views", json!({
+        "view_id":"dag_sum_unsupported", "input_relation_id":"scores", "input_relation_version":version,
+        "sql":"SELECT SUM(CAST(score AS DOUBLE)) AS n FROM (SELECT score FROM scores UNION ALL SELECT score FROM scores)",
+        "response_formats":["json"]
+    })).await;
+    assert_eq!(rejected.0, StatusCode::BAD_REQUEST, "{rejected:?}");
+    assert_eq!(
+        rejected.1["error"],
+        "unsupported view SQL for materialized runtime `dag_sum_unsupported`"
+    );
+    assert_eq!(
+        tests::list_test_active_views(&state).await.unwrap().len(),
+        before
+    );
+    let after_objects: Vec<_> = store.list(None).try_collect().await.unwrap();
+    let mut before_paths: Vec<_> = before_objects
+        .into_iter()
+        .map(|object| object.location)
+        .collect();
+    let mut after_paths: Vec<_> = after_objects
+        .into_iter()
+        .map(|object| object.location)
+        .collect();
+    before_paths.sort();
+    after_paths.sort();
+    assert_eq!(before_paths, after_paths);
+    assert!(meta
+        .read_view_bootstrap("default", "dag_sum_unsupported", "dag_sum_unsupported")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(meta
+        .read_standing_runtime_owner("default", "dag_sum_unsupported", "dag_sum_unsupported")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(meta
+        .read_standing_runtime_checkpoint("default", "dag_sum_unsupported", "dag_sum_unsupported")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn public_native_dag_integer_avg_recovers_and_updates_exactly() {
+    use tower::ServiceExt;
+    use velorix_core::relation::*;
+
+    async fn post(router: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn demand_bits(router: &Router, expected: u64) {
+        for _ in 0..64 {
+            let response = post(router, "/v1/views/exact_avg/query", json!({})).await;
+            if response.0 == StatusCode::ACCEPTED {
+                assert_eq!(response.1["materialization"]["complete"], false);
+                continue;
+            }
+            assert_eq!(response.0, StatusCode::OK, "{response:?}");
+            let rows = response.1["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{response:?}");
+            assert_eq!(rows[0]["mean"].as_f64().unwrap().to_bits(), expected);
+            return;
+        }
+        panic!("demand did not complete");
+    }
+
+    let counts = tests::ObjectStoreAccessCounts::default();
+    let store = Arc::new(tests::CountingObjectStore::new(
+        Arc::new(object_store::memory::InMemory::new()),
+        counts.clone(),
+    ));
+    let meta = Arc::new(tests::DurableCapabilityMetaStore::new(
+        velorix_control::meta_admin::InMemoryMetaStore::default(),
+    ));
+    let state = tests::test_authoritative_api_state_with_store(
+        store.clone(),
+        "exact-avg-owner",
+        meta.clone(),
+    )
+    .await;
+    let router = app(state.clone());
+    let catalog = VelorixRelationCatalogV1::from_relation_schema(
+        VelorixRelationSchemaV1 {
+            relation_id: "measurements".into(),
+            relation_name: "measurements".into(),
+            relation_version: "v1".into(),
+            columns: vec![
+                RelationColumnV1 {
+                    column_id: "reading".into(),
+                    name: "reading".into(),
+                    logical_type: VelorixLogicalTypeV1::Int64,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+                    nullable: false,
+                    ordinal: 0,
+                    semantic_role: RelationSemanticRoleV1::Value,
+                },
+                RelationColumnV1 {
+                    column_id: "delta".into(),
+                    name: "delta".into(),
+                    logical_type: VelorixLogicalTypeV1::Int64,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+                    nullable: false,
+                    ordinal: 1,
+                    semantic_role: RelationSemanticRoleV1::Weight,
+                },
+            ],
+            primary_key_column_ids: Vec::new(),
+            weight_column_id: "delta".into(),
+            allowed_operations: vec![RelationOperationV1::Insert],
+            event_time_column_id: None,
+        },
+        CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+    )
+    .unwrap();
+    let registered = post(
+        &router,
+        "/v1/relations",
+        public_relation_registration(&catalog),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+    let sql = "SELECT AVG(reading) AS mean FROM (SELECT reading FROM measurements UNION ALL SELECT reading FROM measurements)";
+    let declared = post(&router, "/v1/views", json!({
+        "view_id":"exact_avg", "input_relation_id":"measurements", "input_relation_version":"v1",
+        "sql":sql, "response_formats":["json"]
+    })).await;
+    assert_eq!(declared.0, StatusCode::CREATED, "{declared:?}");
+    let active = tests::read_test_active_view(&state, "exact_avg")
+        .await
+        .unwrap();
+    assert_eq!(active.spec.sql, sql);
+    let plan = velorix_core::view_plan::lower_supported_sql_to_logical_plan(
+        sql,
+        std::slice::from_ref(&catalog),
+        &active.spec.output_relations[0],
+    )
+    .unwrap();
+    assert!(matches!(
+        plan.execution,
+        VelorixLogicalViewExecutionV1::NativeDag { .. }
+    ));
+    let first = post(
+        &router,
+        "/v1/ingest",
+        json!({
+            "relation_id":"measurements", "relation_version":"v1", "stream_id":"measurement-stream",
+            "partition_id":0, "start_offset_inclusive":0,
+            "rows":[{"reading":9007199254740992i64},{"reading":1},{"reading":-9007199254740992i64}]
+        }),
+    )
+    .await;
+    assert_eq!(first.0, StatusCode::CREATED, "{first:?}");
+    demand_bits(&router, 0x3fd5_5555_5555_5555).await;
+    let identity = active_standing_runtime_identity(&active).unwrap();
+    let checkpoint = meta
+        .read_standing_runtime_checkpoint(&identity.tenant_id, &identity.program_id, "exact_avg")
+        .await
+        .unwrap()
+        .expect("demand must publish a checkpoint");
+    let predecessor = meta
+        .read_standing_runtime_owner(&identity.tenant_id, &identity.program_id, "exact_avg")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(predecessor.owner_id, state.owner_id);
+    let old_token = standing_runtime_owner_token_from_claim(&predecessor);
+    let old_claim = meta
+        .renew_standing_runtime_owner(old_token.clone(), 5_000)
+        .await
+        .unwrap();
+    drop(router);
+    drop(state);
+    let restored = tests::test_authoritative_api_state_with_store(
+        store.clone(),
+        "exact-avg-owner",
+        meta.clone(),
+    )
+    .await;
+    assert_ne!(restored.owner_id, old_claim.owner_id);
+    counts.clear();
+    let router = app(restored.clone());
+    demand_bits(&router, 0x3fd5_5555_5555_5555).await;
+    assert!(counts
+        .get_paths()
+        .iter()
+        .any(|path| path == &checkpoint.checkpoint_key));
+    let recovered = meta
+        .read_standing_runtime_checkpoint(&identity.tenant_id, &identity.program_id, "exact_avg")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.checkpoint_key, checkpoint.checkpoint_key);
+    let appended = post(
+        &router,
+        "/v1/ingest",
+        json!({
+            "relation_id":"measurements", "relation_version":"v1", "stream_id":"measurement-stream",
+            "partition_id":0, "start_offset_inclusive":3, "rows":[{"reading":3}]
+        }),
+    )
+    .await;
+    assert_eq!(appended.0, StatusCode::CREATED, "{appended:?}");
+    let pending = post(&router, "/v1/views/exact_avg/query", json!({})).await;
+    assert_eq!(pending.0, StatusCode::ACCEPTED, "{pending:?}");
+    assert_eq!(
+        pending.1["materialization"]["status"],
+        "owner_unavailable_pending"
+    );
+    assert_eq!(
+        meta.read_standing_runtime_checkpoint(
+            &identity.tenant_id,
+            &identity.program_id,
+            "exact_avg"
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .checkpoint_key,
+        checkpoint.checkpoint_key
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(7), async {
+        loop {
+            if meta
+                .read_standing_runtime_owner(&identity.tenant_id, &identity.program_id, "exact_avg")
+                .await
+                .unwrap()
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("predecessor lease did not expire within the test bound");
+    assert!(matches!(
+        meta.renew_standing_runtime_owner(old_token, 30_000).await,
+        Err(MetaStoreError::StandingRuntimeOwnerMismatch)
+    ));
+    demand_bits(&router, 1.0f64.to_bits()).await;
+    let successor = meta
+        .read_standing_runtime_owner(&identity.tenant_id, &identity.program_id, "exact_avg")
+        .await
+        .unwrap()
+        .expect("public demand must acquire the expired lease");
+    assert_eq!(successor.owner_id, restored.owner_id);
+    assert_eq!(successor.owner_epoch, old_claim.owner_epoch + 1);
+    let updated = meta
+        .read_standing_runtime_checkpoint(&identity.tenant_id, &identity.program_id, "exact_avg")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(updated.checkpoint_key, checkpoint.checkpoint_key);
+    drop(router);
+    drop(restored);
+    let recovered_again =
+        tests::test_authoritative_api_state_with_store(store, "exact-avg-owner", meta.clone())
+            .await;
+    assert_ne!(recovered_again.owner_id, successor.owner_id);
+    counts.clear();
+    demand_bits(&app(recovered_again), 1.0f64.to_bits()).await;
+    assert!(counts
+        .get_paths()
+        .iter()
+        .any(|path| path == &updated.checkpoint_key));
+}
+
+#[tokio::test]
+async fn public_native_dag_float_median_arrow_append_and_fresh_state() {
+    use arrow::array::{Array, Float32Array, Float64Array, Int64Array};
+    use arrow::datatypes::DataType;
+    use tower::ServiceExt;
+    use velorix_core::relation::*;
+
+    async fn post(
+        router: &Router,
+        path: &str,
+        body: Value,
+        json_response: bool,
+    ) -> axum::response::Response {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json");
+        if json_response {
+            request = request.header(header::ACCEPT, "application/json");
+        }
+        router
+            .clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn check_arrow(router: &Router, is32: bool, expected: f64) {
+        for _ in 0..64 {
+            let response = post(router, "/v1/views/median_view/query", json!({}), false).await;
+            if response.status() == StatusCode::ACCEPTED {
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let pending: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(pending["materialization"]["complete"], false);
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "application/vnd.apache.arrow.stream"
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let mut reader =
+                arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
+                    .unwrap();
+            let schema = reader.schema();
+            assert_eq!(schema.fields().len(), 2);
+            assert_eq!(schema.field(0).name(), "bucket");
+            assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+            assert_eq!(schema.field(1).name(), "middle");
+            assert_eq!(
+                schema.field(1).data_type(),
+                if is32 {
+                    &DataType::Float32
+                } else {
+                    &DataType::Float64
+                }
+            );
+            assert!(schema.field(1).is_nullable());
+            let batches = reader.by_ref().collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(
+                batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+                1
+            );
+            let batch = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
+            let bucket = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert!(!bucket.is_null(0));
+            assert_eq!(bucket.value(0), 1);
+            let values = batch.column(1);
+            assert!(!values.is_null(0));
+            if is32 {
+                assert_eq!(
+                    values
+                        .as_any()
+                        .downcast_ref::<Float32Array>()
+                        .unwrap()
+                        .value(0)
+                        .to_bits(),
+                    (expected as f32).to_bits()
+                );
+            } else {
+                assert_eq!(
+                    values
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap()
+                        .value(0)
+                        .to_bits(),
+                    expected.to_bits()
+                );
+            }
+            return;
+        }
+        panic!("median demand did not complete");
+    }
+
+    for is32 in [true, false] {
+        let counts = tests::ObjectStoreAccessCounts::default();
+        let store = Arc::new(tests::CountingObjectStore::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            counts.clone(),
+        ));
+        let meta = Arc::new(tests::DurableCapabilityMetaStore::new(
+            velorix_control::meta_admin::InMemoryMetaStore::default(),
+        ));
+        let state = tests::test_authoritative_api_state_with_store(
+            store.clone(),
+            "median-source",
+            meta.clone(),
+        )
+        .await;
+        let router = app(state.clone());
+        let (logical, physical) = if is32 {
+            (VelorixLogicalTypeV1::Float32, ArrowPhysicalTypeV1::Float32)
+        } else {
+            (VelorixLogicalTypeV1::Float64, ArrowPhysicalTypeV1::Float64)
+        };
+        let columns = [
+            (
+                "bucket",
+                VelorixLogicalTypeV1::Int64,
+                ArrowPhysicalTypeV1::Int64,
+                RelationSemanticRoleV1::Value,
+            ),
+            ("value", logical, physical, RelationSemanticRoleV1::Value),
+            (
+                "weight",
+                VelorixLogicalTypeV1::Int64,
+                ArrowPhysicalTypeV1::Int64,
+                RelationSemanticRoleV1::Weight,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(
+            |(ordinal, (name, logical_type, physical_arrow_type, semantic_role))| {
+                RelationColumnV1 {
+                    column_id: name.into(),
+                    name: name.into(),
+                    logical_type,
+                    physical_arrow_type,
+                    nullable: false,
+                    ordinal: ordinal as u32,
+                    semantic_role,
+                }
+            },
+        )
+        .collect();
+        let catalog = VelorixRelationCatalogV1::from_relation_schema(
+            VelorixRelationSchemaV1 {
+                relation_id: "measurements".into(),
+                relation_name: "measurements".into(),
+                relation_version: "v1".into(),
+                columns,
+                primary_key_column_ids: vec![],
+                weight_column_id: "weight".into(),
+                allowed_operations: vec![RelationOperationV1::Insert],
+                event_time_column_id: None,
+            },
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap();
+        let registered = post(
+            &router,
+            "/v1/relations",
+            public_relation_registration(&catalog),
+            true,
+        )
+        .await;
+        assert_eq!(registered.status(), StatusCode::CREATED);
+        let initial = post(&router, "/v1/ingest", json!({
+            "relation_id":"measurements", "relation_version":"v1", "stream_id":"measurement-stream", "partition_id":0,
+            "start_offset_inclusive":0, "rows":[{"bucket":1,"value":1.0},{"bucket":1,"value":3.0},{"bucket":1,"value":5.0}]
+        }), true).await;
+        assert_eq!(initial.status(), StatusCode::CREATED);
+        let sql = "SELECT bucket, MEDIAN(value) AS middle FROM measurements GROUP BY bucket";
+        let declared = post(&router, "/v1/views", json!({"view_id":"median_view", "input_relation_id":"measurements", "input_relation_version":"v1", "sql":sql}), true).await;
+        assert_eq!(declared.status(), StatusCode::CREATED);
+        let declaration: Value = serde_json::from_slice(
+            &axum::body::to_bytes(declared.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(declaration["coverage"]["state"], "backfill_required");
+        let active = tests::read_test_active_view(&state, "median_view")
+            .await
+            .unwrap();
+        assert_eq!(active.spec.sql, sql);
+        let plan = velorix_core::view_plan::lower_supported_sql_to_logical_plan(
+            sql,
+            std::slice::from_ref(&catalog),
+            &active.spec.output_relations[0],
+        )
+        .unwrap();
+        assert!(matches!(
+            plan.execution,
+            VelorixLogicalViewExecutionV1::NativeDag { .. }
+        ));
+        let identity = active_standing_runtime_identity(&active).unwrap();
+        assert!(meta
+            .read_standing_runtime_checkpoint(
+                &identity.tenant_id,
+                &identity.program_id,
+                "median_view"
+            )
+            .await
+            .unwrap()
+            .is_none());
+        check_arrow(&router, is32, 3.0).await;
+        let first_checkpoint = meta
+            .read_standing_runtime_checkpoint(
+                &identity.tenant_id,
+                &identity.program_id,
+                "median_view",
+            )
+            .await
+            .unwrap()
+            .expect("initial demand must publish a checkpoint");
+        let append = post(&router, "/v1/ingest", json!({
+            "relation_id":"measurements", "relation_version":"v1", "stream_id":"measurement-stream", "partition_id":0,
+            "start_offset_inclusive":3, "rows":[{"bucket":1,"value":7.0}]
+        }), true).await;
+        assert_eq!(append.status(), StatusCode::CREATED);
+        check_arrow(&router, is32, 4.0).await;
+        let saved = meta
+            .read_standing_runtime_checkpoint(
+                &identity.tenant_id,
+                &identity.program_id,
+                "median_view",
+            )
+            .await
+            .unwrap()
+            .expect("checkpoint after demand");
+        assert_ne!(saved.checkpoint_key, first_checkpoint.checkpoint_key);
+        let original_owner = state.owner_id.clone();
+        drop(router);
+        drop(state);
+        let fresh =
+            tests::test_authoritative_api_state_with_store(store, "median-source", meta.clone())
+                .await;
+        assert_ne!(fresh.owner_id, original_owner);
+        counts.clear();
+        check_arrow(&app(fresh), is32, 4.0).await;
+        assert!(counts
+            .get_paths()
+            .iter()
+            .any(|path| path == &saved.checkpoint_key));
+        assert_eq!(
+            meta.read_standing_runtime_checkpoint(
+                &identity.tenant_id,
+                &identity.program_id,
+                "median_view"
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .checkpoint_key,
+            saved.checkpoint_key
+        );
+    }
+}
+
+#[test]
+fn public_integer_catalogs_bind_all_eight_arrow_widths() {
+    use arrow::datatypes::DataType;
+    use velorix_core::relation::{
+        ArrowPhysicalTypeV1 as Physical, VelorixLogicalTypeV1 as Logical,
+    };
+    for (logical, physical, arrow) in [
+        (Logical::Int8, Physical::Int8, DataType::Int8),
+        (Logical::Int16, Physical::Int16, DataType::Int16),
+        (Logical::Int32, Physical::Int32, DataType::Int32),
+        (Logical::Int64, Physical::Int64, DataType::Int64),
+        (Logical::UInt8, Physical::UInt8, DataType::UInt8),
+        (Logical::UInt16, Physical::UInt16, DataType::UInt16),
+        (Logical::UInt32, Physical::UInt32, DataType::UInt32),
+        (Logical::UInt64, Physical::UInt64, DataType::UInt64),
+    ] {
+        let mut fixture = default_scores_relation_catalog().unwrap();
+        fixture.relation_schema.columns[1].logical_type = logical;
+        fixture.relation_schema.columns[1].physical_arrow_type = physical.clone();
+        let payload = public_relation_registration(&fixture);
+        let public: PublicRelationCatalogV1 =
+            serde_json::from_value(payload["catalog"].clone()).unwrap();
+        let catalog = public.into_internal().unwrap();
+        let column = &catalog.relation_schema.columns[1];
+        assert_eq!(column.physical_arrow_type, physical);
+        let array = relation_json_column_to_arrow_array(column, &[json!({"score":7})]).unwrap();
+        assert_eq!(array.data_type(), &arrow);
+    }
+}
+
+#[tokio::test]
+async fn public_grouped_uint64_avg_uses_float64_arrow_and_rejects_sum() {
+    use arrow::array::{Array, Float64Array};
+    use arrow::datatypes::DataType;
+    use tower::ServiceExt;
+    use velorix_core::relation::{ArrowPhysicalTypeV1, SchemaFingerprintV1, VelorixLogicalTypeV1};
+
+    async fn post(
+        router: &Router,
+        path: &str,
+        body: Value,
+        json_response: bool,
+    ) -> axum::response::Response {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json");
+        if json_response {
+            request = request.header(header::ACCEPT, "application/json");
+        }
+        router
+            .clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    for nullable in [false, true] {
+        let meta = Arc::new(tests::DurableCapabilityMetaStore::new(
+            velorix_control::meta_admin::InMemoryMetaStore::default(),
+        ));
+        let state = tests::test_authoritative_api_state_with_store(
+            Arc::new(object_store::memory::InMemory::new()),
+            "uint64-avg-public",
+            meta.clone(),
+        )
+        .await;
+        let router = app(state.clone());
+        let mut catalog = default_scores_relation_catalog().unwrap();
+        let column = &mut catalog.relation_schema.columns[1];
+        column.logical_type = VelorixLogicalTypeV1::UInt64;
+        column.physical_arrow_type = ArrowPhysicalTypeV1::UInt64;
+        column.nullable = nullable;
+        let fingerprint =
+            SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+        catalog.schema_fingerprint = fingerprint.clone();
+        catalog.incremental_relation.schema_fingerprint = fingerprint;
+        let version = catalog.relation_schema.relation_version.clone();
+        let registered = post(
+            &router,
+            "/v1/relations",
+            public_relation_registration(&catalog),
+            true,
+        )
+        .await;
+        assert_eq!(registered.status(), StatusCode::CREATED);
+        let mut rows = vec![
+            json!({"user_id":"a","score":9223372036854775808u64}),
+            json!({"user_id":"a","score":0}),
+        ];
+        if nullable {
+            rows.push(json!({"user_id":"a","score":null}));
+        }
+        let input = post(&router, "/v1/ingest", json!({"relation_id":"scores", "relation_version":version,
+            "stream_id":"uint64-stream", "partition_id":0, "start_offset_inclusive":0, "rows":rows}), true).await;
+        assert_eq!(input.status(), StatusCode::CREATED);
+        let sql = "SELECT user_id, AVG(score) AS mean FROM scores GROUP BY user_id";
+        let created = post(
+            &router,
+            "/v1/views",
+            json!({"view_id":"uint64_mean", "input_relation_id":"scores",
+            "input_relation_version":version, "sql":sql}),
+            true,
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(created.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["coverage"]["state"], "backfill_required");
+        let active = tests::read_test_active_view(&state, "uint64_mean")
+            .await
+            .unwrap();
+        assert_eq!(active.spec.sql, sql);
+        assert_eq!(
+            active.spec.output_relations[0].columns[1].data_type,
+            SqlDataType::Float64
+        );
+        let registered = read_relation_catalog(&state, "scores", &version)
+            .await
+            .unwrap();
+        assert_eq!(
+            registered.relation_schema.columns[1].physical_arrow_type,
+            ArrowPhysicalTypeV1::UInt64
+        );
+        let plan = velorix_core::view_plan::lower_supported_sql_to_logical_plan(
+            sql,
+            std::slice::from_ref(&registered),
+            &active.spec.output_relations[0],
+        )
+        .unwrap();
+        assert!(matches!(
+            plan.execution,
+            VelorixLogicalViewExecutionV1::SingleKeySumCount { .. }
+        ));
+        let identity = active_standing_runtime_identity(&active).unwrap();
+        assert!(meta
+            .read_standing_runtime_checkpoint(
+                &identity.tenant_id,
+                &identity.program_id,
+                "uint64_mean"
+            )
+            .await
+            .unwrap()
+            .is_none());
+        let mut complete = false;
+        for _ in 0..64 {
+            let response = post(&router, "/v1/views/uint64_mean/query", json!({}), false).await;
+            if response.status() == StatusCode::ACCEPTED {
+                let body: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(body["materialization"]["complete"], false);
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "application/vnd.apache.arrow.stream"
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let reader =
+                arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
+                    .unwrap();
+            assert_eq!(reader.schema().field(1).data_type(), &DataType::Float64);
+            let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(
+                batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+                1
+            );
+            let batch = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
+            let average = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap();
+            assert!(!average.is_null(0));
+            assert_eq!(
+                average.value(0).to_bits(),
+                (4611686018427387904.0f64).to_bits()
+            );
+            complete = true;
+            break;
+        }
+        assert!(complete, "uint64 AVG demand did not complete");
+        for (view_id, sql) in [
+            ("uint64_filtered_mean", "SELECT user_id, AVG(score) FILTER (WHERE score > 0) AS mean FROM scores GROUP BY user_id"),
+            ("uint64_where_mean", "SELECT user_id, AVG(score) AS mean FROM scores WHERE score > 0 GROUP BY user_id"),
+        ] {
+            let response = post(&router, "/v1/views", json!({"view_id":view_id, "input_relation_id":"scores", "input_relation_version":version, "sql":sql, "response_formats":["json"]}), true).await;
+            assert_eq!(response.status(), StatusCode::CREATED, "{view_id}");
+            let mut observed = false;
+            for _ in 0..64 {
+                let response = post(&router, &format!("/v1/views/{view_id}/query"), json!({}), true).await;
+                let status = response.status();
+                let body: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+                if status == StatusCode::ACCEPTED {
+                    assert_eq!(body["materialization"]["complete"], false);
+                    continue;
+                }
+                assert_eq!(status, StatusCode::OK, "{view_id}: {body}");
+                let rows = body["rows"].as_array().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["mean"].as_f64().unwrap().to_bits(), 9_223_372_036_854_775_808_f64.to_bits());
+                observed = true;
+                break;
+            }
+            assert!(observed, "{view_id} demand did not complete");
+        }
+        let rejected = post(&router, "/v1/views", json!({"view_id":"uint64_sum", "input_relation_id":"scores",
+            "input_relation_version":version, "sql":"SELECT user_id, SUM(score) AS total FROM scores GROUP BY user_id"}), true).await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn public_filtered_join_empty_group_publishes_nullable_aggregates() {
+    use arrow::array::{Array, Int64Array, StringArray};
+    use futures::TryStreamExt;
+    use object_store::ObjectStore;
+    use tower::ServiceExt;
+    use velorix_core::relation::SchemaFingerprintV1;
+
+    async fn post(
+        router: &Router,
+        path: &str,
+        body: Value,
+        json_response: bool,
+    ) -> axum::response::Response {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json");
+        if json_response {
+            request = request.header(header::ACCEPT, "application/json");
+        }
+        router
+            .clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn assert_plain_sum(router: &Router) {
+        for _ in 0..64 {
+            let response = post(router, "/v1/views/plain_join_sum/query", json!({}), false).await;
+            if response.status() == StatusCode::ACCEPTED {
+                let body: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(body["materialization"]["complete"], false);
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "application/vnd.apache.arrow.stream"
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let reader =
+                arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
+                    .unwrap();
+            assert!(reader.schema().field(1).is_nullable());
+            assert!(!reader.schema().field(2).is_nullable());
+            let mut keys = Vec::new();
+            for batch in reader {
+                let batch = batch.unwrap();
+                let group = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let sum = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                let count = batch
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                for index in 0..batch.num_rows() {
+                    keys.push(group.value(index).to_string());
+                    assert!(sum.is_null(index));
+                    assert!(!count.is_null(index));
+                    assert_eq!(count.value(index), 1);
+                }
+            }
+            keys.sort();
+            assert_eq!(keys, vec!["a", "b"]);
+            return;
+        }
+        panic!("plain join SUM demand did not complete");
+    }
+
+    for nullable_input in [false, true] {
+        let meta = Arc::new(tests::DurableCapabilityMetaStore::new(
+            velorix_control::meta_admin::InMemoryMetaStore::default(),
+        ));
+        let counts = tests::ObjectStoreAccessCounts::default();
+        let store = Arc::new(tests::CountingObjectStore::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            counts.clone(),
+        ));
+        let state = tests::test_authoritative_api_state_with_store(
+            store.clone(),
+            "join-nullable-public",
+            meta.clone(),
+        )
+        .await;
+        let router = app(state.clone());
+        let catalog = default_scores_relation_catalog().unwrap();
+        let version = catalog.relation_schema.relation_version.clone();
+        for name in ["left_scores", "right_scores"] {
+            let mut input = catalog.clone();
+            input.relation_schema.relation_id = name.into();
+            input.relation_schema.relation_name = name.into();
+            input.relation_schema.columns[1].nullable = nullable_input && name == "left_scores";
+            input.datafusion_registration.name = name.into();
+            input.incremental_relation.relation_id = name.into();
+            let fingerprint =
+                SchemaFingerprintV1::for_relation_schema(&input.relation_schema).unwrap();
+            input.schema_fingerprint = fingerprint.clone();
+            input.incremental_relation.schema_fingerprint = fingerprint;
+            let registered = post(
+                &router,
+                "/v1/relations",
+                public_relation_registration(&input),
+                true,
+            )
+            .await;
+            assert_eq!(registered.status(), StatusCode::CREATED);
+            let score = if nullable_input && name == "left_scores" {
+                Value::Null
+            } else {
+                json!(7)
+            };
+            let ingested = post(
+                &router,
+                "/v1/ingest",
+                json!({"relation_id":name,"relation_version":version,
+            "stream_id":format!("{name}-stream"),"partition_id":0,"start_offset_inclusive":0,
+            "rows":[{"user_id":"a","score":score}]}),
+                true,
+            )
+            .await;
+            assert_eq!(ingested.status(), StatusCode::CREATED);
+        }
+        let mut before_objects: Vec<_> = store.list(None).try_collect().await.unwrap();
+        before_objects.sort_by(|left, right| left.location.cmp(&right.location));
+        let before_views = tests::list_test_active_views(&state).await.unwrap().len();
+        for (index, (join, alias)) in [
+            ("JOIN", "__velorix_left_join_group_row_count_v1"),
+            ("LEFT JOIN", "__VELORIX_LEFT_JOIN_GROUP_ROW_COUNT_V1"),
+            ("JOIN", "__velorix_sum_qualifying_count_v1:total"),
+            (
+                "LEFT JOIN",
+                "__velorix_single_key_sum_qualifying_count_v1:total",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let view_id = format!("reserved_alias_{index}");
+            let sql = format!("SELECT r.user_id, AVG(l.score) FILTER (WHERE l.score > 10) AS \"{alias}\" FROM left_scores l {join} right_scores r ON l.user_id = r.user_id GROUP BY r.user_id");
+            let rejected = post(&router, "/v1/views", json!({"view_id":view_id, "input_relation_refs":[
+                {"relation_id":"left_scores","relation_version":version}, {"relation_id":"right_scores","relation_version":version}], "sql":sql}), true).await;
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(rejected.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reserved for runtime bookkeeping"),
+                "{body}"
+            );
+            assert!(tests::read_test_active_view(&state, &view_id)
+                .await
+                .is_err());
+            assert!(meta
+                .read_view_bootstrap("default", &view_id, &view_id)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(meta
+                .read_standing_runtime_owner("default", &view_id, &view_id)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(meta
+                .read_standing_runtime_checkpoint("default", &view_id, &view_id)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        let mut after_objects: Vec<_> = store.list(None).try_collect().await.unwrap();
+        after_objects.sort_by(|left, right| left.location.cmp(&right.location));
+        assert_eq!(
+            before_objects
+                .iter()
+                .map(|item| &item.location)
+                .collect::<Vec<_>>(),
+            after_objects
+                .iter()
+                .map(|item| &item.location)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            tests::list_test_active_views(&state).await.unwrap().len(),
+            before_views
+        );
+        let filtered_sql = "SELECT r.user_id, SUM(l.score) FILTER (WHERE l.score > 10) AS total, MIN(l.score) FILTER (WHERE l.score > 10) AS low, MAX(l.score) FILTER (WHERE l.score > 10) AS high, AVG(l.score) FILTER (WHERE l.score > 10) AS mean, COUNT(*) AS n FROM left_scores l JOIN right_scores r ON l.user_id = r.user_id GROUP BY r.user_id";
+        let sql = if nullable_input {
+            filtered_sql.replace(" FILTER (WHERE l.score > 10)", "")
+        } else {
+            filtered_sql.to_string()
+        };
+        let created = post(&router, "/v1/views", json!({"view_id":"filtered_join", "input_relation_refs":[
+        {"relation_id":"left_scores","relation_version":version}, {"relation_id":"right_scores","relation_version":version}], "sql":sql}), true).await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let active = tests::read_test_active_view(&state, "filtered_join")
+            .await
+            .unwrap();
+        let columns = &active.spec.output_relations[0].columns;
+        assert_eq!(columns.len(), 6);
+        for column in &columns[1..5] {
+            assert!(column.nullable, "{}", column.name);
+        }
+        assert!(!columns[5].nullable);
+        let mut complete = false;
+        for _ in 0..64 {
+            let response = post(&router, "/v1/views/filtered_join/query", json!({}), false).await;
+            if response.status() == StatusCode::ACCEPTED {
+                let body: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(body["materialization"]["complete"], false);
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "application/vnd.apache.arrow.stream"
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let reader =
+                arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
+                    .unwrap();
+            for field in &reader.schema().fields()[1..5] {
+                assert!(field.is_nullable(), "{}", field.name());
+            }
+            assert!(!reader.schema().field(5).is_nullable());
+            let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(
+                batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+                1
+            );
+            let batch = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
+            for index in 1..5 {
+                assert!(batch.column(index).is_null(0));
+            }
+            let n = batch
+                .column(5)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert!(!n.is_null(0));
+            assert_eq!(n.value(0), 1);
+            complete = true;
+            break;
+        }
+        assert!(
+            complete,
+            "join demand did not complete; nullable input={nullable_input}"
+        );
+        if nullable_input {
+            let sql = "SELECT r.user_id, SUM(l.score) AS total, COUNT(*) AS n FROM left_scores l JOIN right_scores r ON l.user_id = r.user_id GROUP BY r.user_id";
+            let declared = post(&router, "/v1/views", json!({"view_id":"plain_join_sum", "input_relation_refs":[
+                {"relation_id":"left_scores","relation_version":version}, {"relation_id":"right_scores","relation_version":version}], "sql":sql}), true).await;
+            assert_eq!(declared.status(), StatusCode::CREATED);
+            for (name, score) in [("left_scores", Value::Null), ("right_scores", json!(7))] {
+                let input = post(&router, "/v1/ingest", json!({"relation_id":name,"relation_version":version,
+                    "stream_id":format!("{name}-stream"),"partition_id":0,"start_offset_inclusive":1,
+                    "rows":[{"user_id":"b","score":score}]}), true).await;
+                assert_eq!(input.status(), StatusCode::CREATED);
+            }
+            assert_plain_sum(&router).await;
+            let active = tests::read_test_active_view(&state, "plain_join_sum")
+                .await
+                .unwrap();
+            let identity = active_standing_runtime_identity(&active).unwrap();
+            let saved = meta
+                .read_standing_runtime_checkpoint(
+                    &identity.tenant_id,
+                    &identity.program_id,
+                    "plain_join_sum",
+                )
+                .await
+                .unwrap()
+                .expect("plain join checkpoint");
+            let old_owner = state.owner_id.clone();
+            drop(router);
+            drop(state);
+            let fresh = tests::test_authoritative_api_state_with_store(
+                store,
+                "join-nullable-public",
+                meta.clone(),
+            )
+            .await;
+            assert_ne!(fresh.owner_id, old_owner);
+            counts.clear();
+            assert_plain_sum(&app(fresh)).await;
+            assert!(counts
+                .get_paths()
+                .iter()
+                .any(|path| path == &saved.checkpoint_key));
+        }
+    }
+}
+
+#[tokio::test]
+async fn public_window_sum_keeps_empty_filtered_null_and_zero_groups_after_fresh_read() {
+    use tower::ServiceExt;
+    use velorix_core::relation::{
+        ArrowPhysicalTypeV1, RelationColumnV1, RelationSemanticRoleV1, SchemaFingerprintV1,
+        VelorixLogicalTypeV1,
+    };
+
+    async fn post(router: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+    async fn query(router: &Router) -> Value {
+        for _ in 0..64 {
+            let response = post(router, "/v1/views/window_sum/query", json!({})).await;
+            if response.0 == StatusCode::ACCEPTED {
+                assert_eq!(response.1["materialization"]["complete"], false);
+                continue;
+            }
+            assert_eq!(response.0, StatusCode::OK, "{response:?}");
+            return response.1["rows"].clone();
+        }
+        panic!("window demand did not complete");
+    }
+
+    let counts = tests::ObjectStoreAccessCounts::default();
+    let store = Arc::new(tests::CountingObjectStore::new(
+        Arc::new(object_store::memory::InMemory::new()),
+        counts.clone(),
+    ));
+    let meta = Arc::new(tests::DurableCapabilityMetaStore::new(
+        velorix_control::meta_admin::InMemoryMetaStore::default(),
+    ));
+    let state = tests::test_authoritative_api_state_with_store(
+        store.clone(),
+        "window-sum-source",
+        meta.clone(),
+    )
+    .await;
+    let router = app(state.clone());
+    let mut catalog = default_scores_relation_catalog().unwrap();
+    catalog.relation_schema.columns[1].nullable = true;
+    catalog.relation_schema.columns[2].ordinal = 3;
+    catalog.relation_schema.columns.insert(
+        2,
+        RelationColumnV1 {
+            column_id: "event_time".into(),
+            name: "event_time".into(),
+            logical_type: VelorixLogicalTypeV1::Int64,
+            physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+            nullable: false,
+            ordinal: 2,
+            semantic_role: RelationSemanticRoleV1::EventTime,
+        },
+    );
+    catalog.relation_schema.event_time_column_id = Some("event_time".into());
+    let fingerprint = SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+    catalog.schema_fingerprint = fingerprint.clone();
+    catalog.incremental_relation.schema_fingerprint = fingerprint;
+    let version = catalog.relation_schema.relation_version.clone();
+    let registered = post(
+        &router,
+        "/v1/relations",
+        public_relation_registration(&catalog),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+    let ingest = post(&router, "/v1/ingest", json!({"relation_id":"scores", "relation_version":version,
+        "stream_id":"window-stream", "partition_id":0, "start_offset_inclusive":0,
+        "event_time_watermark":{"event_time_column_id":"event_time","max_observed_event_time_ns":60000000000i64,"watermark_ns":60000000000i64},
+        "rows":[{"user_id":"filtered","score":42,"event_time":10000000000i64},
+                {"user_id":"nulls","score":null,"event_time":10000000000i64},
+                {"user_id":"zero","score":5,"event_time":10000000000i64},
+                {"user_id":"zero","score":-5,"event_time":10000000000i64},
+                {"user_id":"boundary","score":1,"event_time":60000000000i64}]})).await;
+    assert_eq!(ingest.0, StatusCode::CREATED, "{ingest:?}");
+    let sql = "SELECT user_id, window_start, window_end, SUM(score) FILTER (WHERE score != 42) AS total, COUNT(*) AS n, COUNT(*) FILTER (WHERE score != 42) AS selected FROM TUMBLE(scores, event_time, INTERVAL '60 seconds') GROUP BY user_id, window_start, window_end";
+    let created = post(
+        &router,
+        "/v1/views",
+        json!({"view_id":"window_sum", "input_relation_id":"scores",
+        "input_relation_version":version, "sql":sql, "response_formats":["json"]}),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{created:?}");
+    let active = tests::read_test_active_view(&state, "window_sum")
+        .await
+        .unwrap();
+    let columns = &active.spec.output_relations[0].columns;
+    let total = columns
+        .iter()
+        .find(|column| column.name == "total")
+        .unwrap();
+    assert!(total.nullable);
+    assert!(
+        !columns
+            .iter()
+            .find(|column| column.name == "n")
+            .unwrap()
+            .nullable
+    );
+    assert!(
+        !columns
+            .iter()
+            .find(|column| column.name == "selected")
+            .unwrap()
+            .nullable
+    );
+    let mut rows = query(&router).await.as_array().unwrap().clone();
+    rows.sort_by_key(Value::to_string);
+    let mut expected = vec![
+        json!({"user_id":"filtered","window_start":0,"window_end":60000000000i64,"total":null,"n":1,"selected":0}),
+        json!({"user_id":"nulls","window_start":0,"window_end":60000000000i64,"total":null,"n":1,"selected":0}),
+        json!({"user_id":"zero","window_start":0,"window_end":60000000000i64,"total":0,"n":2,"selected":2}),
+    ];
+    expected.sort_by_key(Value::to_string);
+    assert_eq!(rows, expected);
+    let identity = active_standing_runtime_identity(&active).unwrap();
+    let saved = meta
+        .read_standing_runtime_checkpoint(&identity.tenant_id, &identity.program_id, "window_sum")
+        .await
+        .unwrap()
+        .expect("demand checkpoint");
+    let old_owner = state.owner_id.clone();
+    drop(router);
+    drop(state);
+    let fresh =
+        tests::test_authoritative_api_state_with_store(store, "window-sum-source", meta.clone())
+            .await;
+    assert_ne!(fresh.owner_id, old_owner);
+    counts.clear();
+    let mut recovered = query(&app(fresh)).await.as_array().unwrap().clone();
+    recovered.sort_by_key(Value::to_string);
+    assert_eq!(recovered, expected);
+    assert!(counts
+        .get_paths()
+        .iter()
+        .any(|path| path == &saved.checkpoint_key));
+}
+
+#[tokio::test]
+async fn public_native_dag_legacy_declaration_rejects_before_bootstrap() {
+    use tower::ServiceExt;
+    async fn post(router: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+    let meta = Arc::new(velorix_control::meta_admin::InMemoryMetaStore::default());
+    let state = tests::with_initialized_active_view_meta_store(
+        tests::test_api_state_with_store(
+            Arc::new(object_store::memory::InMemory::new()),
+            "native-dag-legacy-reject",
+            false,
+        )
+        .await,
+        meta.clone(),
+    )
+    .await;
+    assert!(!state.authoritative_relation_ingest_enabled());
+    let router = app(state.clone());
+    let catalog = default_scores_relation_catalog().unwrap();
+    let registration = post(
+        &router,
+        "/v1/relations",
+        public_relation_registration(&catalog),
+    )
+    .await;
+    assert_eq!(registration.0, StatusCode::CREATED, "{registration:?}");
+    let before = tests::list_test_active_views(&state).await.unwrap().len();
+    let response = post(&router, "/v1/views", json!({
+        "view_id":"legacy_dag", "input_relation_id":"scores",
+        "input_relation_version":catalog.relation_schema.relation_version,
+        "sql":"SELECT COUNT(*) AS n FROM (SELECT score FROM scores UNION ALL SELECT score FROM scores)",
+        "response_formats":["json"]
+    })).await;
+    assert_eq!(response.0, StatusCode::BAD_REQUEST, "{response:?}");
+    assert!(
+        response
+            .1
+            .to_string()
+            .contains("native DAG declaration requires metadata-only demand materialization"),
+        "{response:?}"
+    );
+    assert_eq!(
+        tests::list_test_active_views(&state).await.unwrap().len(),
+        before
+    );
+    assert!(meta
+        .read_view_bootstrap("default", "legacy_dag", "legacy_dag")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(meta
+        .read_standing_runtime_checkpoint("default", "legacy_dag", "legacy_dag")
+        .await
+        .unwrap()
+        .is_none());
+}

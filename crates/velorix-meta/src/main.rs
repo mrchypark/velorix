@@ -1831,6 +1831,7 @@ fn smoke_checkpoint_pointer(
     )?
     .to_string();
     Ok(StandingRuntimeCheckpointPointer {
+        no_input_cut: None,
         tenant_id: tenant_id.to_string(),
         program_id: program_id.to_string(),
         view_id: view_id.to_string(),

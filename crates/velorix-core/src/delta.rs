@@ -356,12 +356,20 @@ impl TypedBinaryKey {
 /// This is equivalent to canonical_json() but produces bytes instead of strings,
 /// enabling O(1) comparison in BTreeMap without parsing.
 fn encode_json_ordered(value: &Value, buf: &mut Vec<u8>) {
+    encode_json_ordered_with_sql_equality(value, buf, false);
+}
+
+fn encode_json_ordered_with_sql_equality(value: &Value, buf: &mut Vec<u8>, sql: bool) {
     match value {
         Value::Null => buf.extend_from_slice(b"null"),
         Value::Bool(false) => buf.extend_from_slice(b"false"),
         Value::Bool(true) => buf.extend_from_slice(b"true"),
         Value::Number(n) => {
-            buf.extend_from_slice(n.to_string().as_bytes());
+            if sql && n.is_f64() && n.as_f64() == Some(0.0) {
+                buf.extend_from_slice(b"0.0");
+            } else {
+                buf.extend_from_slice(n.to_string().as_bytes());
+            }
         }
         Value::String(s) => {
             buf.push(b'"');
@@ -387,7 +395,7 @@ fn encode_json_ordered(value: &Value, buf: &mut Vec<u8>) {
                 if i > 0 {
                     buf.push(b',');
                 }
-                encode_json_ordered(item, buf);
+                encode_json_ordered_with_sql_equality(item, buf, sql);
             }
             buf.push(b']');
         }
@@ -403,7 +411,7 @@ fn encode_json_ordered(value: &Value, buf: &mut Vec<u8>) {
                 buf.extend_from_slice(key.as_bytes());
                 buf.push(b'"');
                 buf.push(b':');
-                encode_json_ordered(value, buf);
+                encode_json_ordered_with_sql_equality(value, buf, sql);
             }
             buf.push(b'}');
         }
@@ -418,6 +426,14 @@ pub fn encode_kv_ordered(key: &Value, value: &Value) -> TypedBinaryKey {
     let mut buf = Vec::with_capacity(64);
     encode_json_ordered(key, &mut buf);
     encode_json_ordered(value, &mut buf);
+    TypedBinaryKey(buf)
+}
+
+/// Encode SQL equality keys without changing the retained row values.
+pub fn encode_sql_kv_ordered(key: &Value, value: &Value) -> TypedBinaryKey {
+    let mut buf = Vec::with_capacity(64);
+    encode_json_ordered_with_sql_equality(key, &mut buf, true);
+    encode_json_ordered_with_sql_equality(value, &mut buf, true);
     TypedBinaryKey(buf)
 }
 
@@ -584,6 +600,24 @@ impl DeltaBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_equality_keys_normalize_zero_without_changing_row_encoding() {
+        let negative = serde_json::json!({"a": [-0.0]});
+        let positive = serde_json::json!({"a": [0.0]});
+        assert_ne!(
+            encode_kv_ordered(&negative, &Value::Null),
+            encode_kv_ordered(&positive, &Value::Null)
+        );
+        assert_eq!(
+            encode_sql_kv_ordered(&negative, &Value::Null),
+            encode_sql_kv_ordered(&positive, &Value::Null)
+        );
+        assert_ne!(
+            encode_sql_kv_ordered(&negative, &Value::Null),
+            encode_sql_kv_ordered(&serde_json::json!({"a": [1.0]}), &Value::Null)
+        );
+    }
     use proptest::prelude::*;
     use serde_json::{json, Value};
 

@@ -72,6 +72,7 @@ fn standing_runtime_checkpoint_pointer(
 ) -> StandingRuntimeCheckpointPointer {
     let hash = format!("{hash_seed:0<64}");
     StandingRuntimeCheckpointPointer {
+        no_input_cut: None,
         tenant_id: "tenant".to_string(),
         program_id: "program".to_string(),
         view_id: "view".to_string(),
@@ -718,4 +719,190 @@ async fn stale_partition_token_is_rejected_without_publishing_checkpoint() {
             .unwrap(),
         velorix_meta::PublishPartitionCheckpointPointerOutcome::Published
     );
+}
+
+#[tokio::test]
+async fn relation_reservation_takeover_is_fenced_and_preserves_committed_ranges() {
+    let directory = tempdir().unwrap();
+    let store = RhizaKvMetaStore::open_config(
+        rhizadb::Config::new(directory.path())
+            .node_id("retry-fence")
+            .local(),
+    )
+    .await
+    .unwrap();
+    let key = RelationPartitionAuthorityKey {
+        namespace: "default".into(),
+        relation_id: "orders".into(),
+        stream_id: "orders-stream".into(),
+        partition_id: 0,
+    };
+    let first = match store
+        .acquire_relation_partition_authority(AcquireRelationPartitionAuthorityRequest {
+            key: key.clone(),
+            owner_id: "writer".into(),
+            current_token: None,
+            ttl_ms: 30_000,
+        })
+        .await
+        .unwrap()
+    {
+        AcquireRelationPartitionAuthorityOutcome::Acquired(token) => token,
+        other => panic!("{other:?}"),
+    };
+    let committed = reservation();
+    assert_eq!(
+        store
+            .reserve_relation_authoritative_ingest_range(
+                ReserveRelationAuthoritativeIngestRangeRequest {
+                    reservation: committed.clone(),
+                    authority: first.clone(),
+                }
+            )
+            .await
+            .unwrap(),
+        ReserveIngestRangeOutcome::Reserved
+    );
+    assert_eq!(
+        store
+            .publish_relation_ingest_reservation(PublishRelationIngestReservationRequest {
+                reservation: committed.clone(),
+                authority: first.clone(),
+                request_id: "req".into(),
+                request_digest: "digest".into(),
+                object_key: "object".into(),
+                object_digest: "object-digest".into(),
+            })
+            .await
+            .unwrap(),
+        PublishIngestReservationOutcome::Committed
+    );
+    let mut uncommitted = committed.clone();
+    uncommitted.start_offset_inclusive = 10;
+    uncommitted.end_offset_exclusive = 20;
+    uncommitted.batch_key = "orders-batch-1".into();
+    assert_eq!(
+        store
+            .reserve_relation_authoritative_ingest_range(
+                ReserveRelationAuthoritativeIngestRangeRequest {
+                    reservation: uncommitted.clone(),
+                    authority: first.clone(),
+                }
+            )
+            .await
+            .unwrap(),
+        ReserveIngestRangeOutcome::Reserved
+    );
+    let next = match store
+        .reacquire_relation_partition_authority(AcquireRelationPartitionAuthorityRequest {
+            key,
+            owner_id: "writer".into(),
+            current_token: Some(first.clone()),
+            ttl_ms: 30_000,
+        })
+        .await
+        .unwrap()
+    {
+        AcquireRelationPartitionAuthorityOutcome::Acquired(token) => token,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(next.owner_epoch, first.owner_epoch + 1);
+    assert_eq!(
+        store
+            .reserve_relation_authoritative_ingest_range(
+                ReserveRelationAuthoritativeIngestRangeRequest {
+                    reservation: committed.clone(),
+                    authority: next.clone(),
+                },
+            )
+            .await
+            .unwrap(),
+        ReserveIngestRangeOutcome::Conflict,
+    );
+    assert_eq!(
+        store
+            .publish_relation_ingest_reservation(PublishRelationIngestReservationRequest {
+                reservation: committed.clone(),
+                authority: next.clone(),
+                request_id: "req".into(),
+                request_digest: "digest".into(),
+                object_key: "object".into(),
+                object_digest: "object-digest".into(),
+            })
+            .await
+            .unwrap(),
+        PublishIngestReservationOutcome::InvalidAuthority,
+    );
+    assert_eq!(
+        store
+            .reserve_relation_authoritative_ingest_range(
+                ReserveRelationAuthoritativeIngestRangeRequest {
+                    reservation: uncommitted.clone(),
+                    authority: first,
+                }
+            )
+            .await
+            .unwrap(),
+        ReserveIngestRangeOutcome::Conflict
+    );
+    let mut next_uncommitted = uncommitted;
+    next_uncommitted.writer_epoch = next.owner_epoch;
+    let mut changed = next_uncommitted.clone();
+    changed.payload_digest = "sha256:changed".into();
+    assert_eq!(
+        store
+            .reserve_relation_authoritative_ingest_range(
+                ReserveRelationAuthoritativeIngestRangeRequest {
+                    reservation: changed,
+                    authority: next.clone(),
+                }
+            )
+            .await
+            .unwrap(),
+        ReserveIngestRangeOutcome::Conflict
+    );
+    let mut next_committed = committed.clone();
+    next_committed.writer_epoch = next.owner_epoch;
+    assert_eq!(
+        store
+            .reserve_relation_authoritative_ingest_range(
+                ReserveRelationAuthoritativeIngestRangeRequest {
+                    reservation: next_committed,
+                    authority: next.clone(),
+                }
+            )
+            .await
+            .unwrap(),
+        ReserveIngestRangeOutcome::Conflict
+    );
+    assert_eq!(
+        store
+            .reserve_relation_authoritative_ingest_range(
+                ReserveRelationAuthoritativeIngestRangeRequest {
+                    reservation: next_uncommitted.clone(),
+                    authority: next.clone(),
+                }
+            )
+            .await
+            .unwrap(),
+        ReserveIngestRangeOutcome::Reserved
+    );
+    assert_eq!(
+        store
+            .reserve_relation_authoritative_ingest_range(
+                ReserveRelationAuthoritativeIngestRangeRequest {
+                    reservation: next_uncommitted,
+                    authority: next,
+                }
+            )
+            .await
+            .unwrap(),
+        ReserveIngestRangeOutcome::Duplicate
+    );
+    let persisted = store
+        .read_relation_authoritative_ingest_publication("req")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.reservation, committed);
 }

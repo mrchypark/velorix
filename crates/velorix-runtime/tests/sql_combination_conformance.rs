@@ -9,6 +9,192 @@ mod baseline {
         SchemaMismatch,
     }
 
+    async fn run_left_group_workload(
+        sql: &str,
+        phases: &[Phase],
+        all_catalogs: &[VelorixRelationCatalogV1],
+    ) -> Result<(), DynError> {
+        let catalogs = corpus_input_catalogs("inner_join", all_catalogs)?;
+        let mut output = output_schema("inner_join")?;
+        output.columns[0].nullable = catalogs
+            .iter()
+            .find(|catalog| catalog.relation_schema.relation_id == "customers")
+            .and_then(|catalog| {
+                catalog
+                    .relation_schema
+                    .columns
+                    .iter()
+                    .find(|column| column.column_id == "region")
+            })
+            .ok_or("missing customers.region schema")?
+            .nullable;
+        output.columns[1].nullable = true;
+        let plan = lower_corpus_sql(sql, &catalogs, &output)?;
+        let inputs = catalogs
+            .iter()
+            .map(catalog_input_relation_schema)
+            .collect::<Result<Vec<_>, _>>()?;
+        let identity = standing_identity("left_group", sql);
+        let mut runtime = create_standing_runtime_with_logical_plan_and_catalogs(
+            &identity,
+            &catalogs,
+            plan,
+            &inputs,
+            std::slice::from_ref(&output),
+        )?;
+        let mut source = SourceState::new();
+        for catalog in all_catalogs {
+            source.insert(catalog.relation_schema.relation_id.clone(), BTreeMap::new());
+        }
+        let mut offsets = catalogs
+            .iter()
+            .map(|catalog| (catalog.relation_schema.relation_id.clone(), 0_u64))
+            .collect::<BTreeMap<_, _>>();
+        let mut event_time = BTreeMap::new();
+        let mut verifier = FrontierConformanceVerifierV1::default();
+        let mut epoch = 0_u64;
+        for (index, phase) in phases.iter().enumerate() {
+            for change in &phase.events {
+                apply_source_change(&mut source, change)?;
+            }
+            let relevant = phase
+                .events
+                .iter()
+                .filter(|change| offsets.contains_key(&change.relation))
+                .cloned()
+                .collect::<Vec<_>>();
+            let observed_delta = if phase.name == "checkpoint_restart" {
+                runtime = restore_standing_runtime(runtime.checkpoint()?)?;
+                Vec::new()
+            } else if relevant.is_empty() {
+                Vec::new()
+            } else {
+                epoch += 1;
+                let batches = relation_input_batches(
+                    &catalogs,
+                    &relevant,
+                    &mut offsets,
+                    None,
+                    &mut event_time,
+                )?;
+                let commit = runtime.apply_changes(
+                    epoch,
+                    EpochIdempotencyKey::new(format!("left-group-{epoch}"))?,
+                    batches,
+                )?;
+                canonical_delta(&output, &commit.output_deltas[0].delta)?
+            };
+            verifier.verify_committed_frontier(CommittedFrontierEvidenceV1 {
+                frontier: index as u64 + 1,
+                oracle_snapshot: oracle_snapshot(sql, &catalogs, &source).await?,
+                observed_delta,
+                observed_snapshot: runtime_snapshot(
+                    runtime.as_ref(),
+                    &identity,
+                    "left_group",
+                    &output,
+                    epoch,
+                )?,
+            })?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn left_payload_group_matches_oracle_across_late_match_and_retraction() {
+        let phases: Vec<Phase> = serde_json::from_value(serde_json::json!([
+            {"name":"initial", "events":[
+                {"relation":"customers", "op":"insert", "after":{"customer_id":"c1", "region":"north"}},
+                {"relation":"customers", "op":"insert", "after":{"customer_id":"c2", "region":"north"}},
+                {"relation":"customers", "op":"insert", "after":{"customer_id":"c3", "region":"south"}}
+            ]},
+            {"name":"checkpoint_restart", "events":[]},
+            {"name":"late_match", "events":[
+                {"relation":"orders", "op":"insert", "after":{"order_id":"o1", "customer_id":"c1", "product_id":"p1", "amount":40, "event_time":"2026-08-09T00:00:00Z"}},
+                {"relation":"orders", "op":"insert", "after":{"order_id":"o2", "customer_id":"c1", "product_id":"p2", "amount":60, "event_time":"2026-08-09T00:01:00Z"}}
+            ]},
+            {"name":"checkpoint_restart", "events":[]},
+            {"name":"internal_retract", "events":[
+                {"relation":"orders", "op":"delete", "before":{"order_id":"o1", "customer_id":"c1", "product_id":"p1", "amount":40, "event_time":"2026-08-09T00:00:00Z"}},
+                {"relation":"orders", "op":"delete", "before":{"order_id":"o2", "customer_id":"c1", "product_id":"p2", "amount":60, "event_time":"2026-08-09T00:01:00Z"}}
+            ]},
+            {"name":"checkpoint_restart", "events":[]}
+        ])).unwrap();
+        let catalogs = corpus_catalogs().unwrap();
+        for predicate in ["TRUE", "o.amount >= 50", "c.region = 'north'"] {
+            let sql = format!("SELECT c.region, SUM(o.amount + 10) AS total FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id WHERE {predicate} GROUP BY c.region");
+            run_left_group_workload(&sql, &phases, &catalogs)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn nullable_left_payload_null_group_matches_oracle_through_retractions_and_restart() {
+        let phases: Vec<Phase> = serde_json::from_value(serde_json::json!([
+            {"name":"initial", "events":[
+                {"relation":"customers", "op":"insert", "after":{"customer_id":"c1", "region":null}},
+                {"relation":"customers", "op":"insert", "after":{"customer_id":"c2", "region":null}}
+            ]},
+            {"name":"checkpoint_restart", "events":[]},
+            {"name":"first_match", "events":[
+                {"relation":"orders", "op":"insert", "after":{"order_id":"o1", "customer_id":"c1", "product_id":"p1", "amount":40, "event_time":"2026-08-09T00:00:00Z"}}
+            ]},
+            {"name":"checkpoint_restart", "events":[]},
+            {"name":"delayed_match", "events":[
+                {"relation":"orders", "op":"insert", "after":{"order_id":"o2", "customer_id":"c2", "product_id":"p2", "amount":60, "event_time":"2026-08-09T00:01:00Z"}}
+            ]},
+            {"name":"checkpoint_restart", "events":[]},
+            {"name":"retract_first_match", "events":[
+                {"relation":"orders", "op":"delete", "before":{"order_id":"o1", "customer_id":"c1", "product_id":"p1", "amount":40, "event_time":"2026-08-09T00:00:00Z"}}
+            ]},
+            {"name":"retract_last_match", "events":[
+                {"relation":"orders", "op":"delete", "before":{"order_id":"o2", "customer_id":"c2", "product_id":"p2", "amount":60, "event_time":"2026-08-09T00:01:00Z"}}
+            ]},
+            {"name":"checkpoint_restart", "events":[]}
+        ])).unwrap();
+        let mut catalogs = corpus_catalogs().unwrap();
+        let customers = catalogs
+            .iter_mut()
+            .find(|catalog| catalog.relation_schema.relation_id == "customers")
+            .unwrap();
+        customers
+            .relation_schema
+            .columns
+            .iter_mut()
+            .find(|column| column.column_id == "region")
+            .unwrap()
+            .nullable = true;
+        let fingerprint =
+            SchemaFingerprintV1::for_relation_schema(&customers.relation_schema).unwrap();
+        customers.schema_fingerprint = fingerprint.clone();
+        customers.incremental_relation.schema_fingerprint = fingerprint;
+
+        let sql = "SELECT c.region, SUM(o.amount + 10) AS total FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id GROUP BY c.region";
+        run_left_group_workload(sql, &phases, &catalogs)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn left_payload_group_admission_rejects_unretained_or_incompatible_shapes() {
+        let catalogs = corpus_catalogs().unwrap();
+        let inputs = corpus_input_catalogs("inner_join", &catalogs).unwrap();
+        let plan = velorix_core::view_plan::validate_supported_join_view_sql(
+            "SELECT c.region, SUM(o.amount) AS total FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id GROUP BY c.region",
+            &inputs,
+        ).unwrap();
+        assert_eq!(plan.left_join_key_column_id, "customer_id");
+        assert_eq!(plan.group_key_column_id, "region");
+        assert_eq!(plan.sum_value_column_id, "region");
+        for sql in [
+            "SELECT o.product_id, SUM(o.amount) AS total FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id GROUP BY o.product_id",
+            "SELECT c.region, SUM(o.amount + c.customer_id) AS total FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id GROUP BY c.region",
+        ] {
+            assert!(velorix_core::view_plan::validate_supported_join_view_sql(sql, &inputs).is_err(), "{sql}");
+        }
+    }
+
     #[tokio::test]
     async fn epoch_sum_checks_the_final_group_value() {
         let max = serde_json::json!({"order_id":"max", "customer_id":"c1", "product_id":"p1", "amount":i64::MAX, "event_time":"2026-08-09T00:00:00Z"});
@@ -249,7 +435,7 @@ mod baseline {
                 "o.amount <> 30",
             ] {
                 for expression in ["o.amount", "o.amount + 10", "o.amount * 2", "o.amount - 10"] {
-                    cases.push((if join == "JOIN" { "inner_join" } else { "left_join" }, if join == "JOIN" { Expected::Passed } else { Expected::Unsupported }, format!("SELECT c.region, SUM({expression}) AS total FROM customers c {join} orders o ON c.customer_id = o.customer_id WHERE {predicate} GROUP BY c.region")));
+                    cases.push((if join == "JOIN" { "inner_join" } else { "left_join" }, Expected::Passed, format!("SELECT c.region, SUM({expression}) AS total FROM customers c {join} orders o ON c.customer_id = o.customer_id WHERE {predicate} GROUP BY c.region")));
                 }
             }
         }
@@ -267,7 +453,11 @@ mod baseline {
                 family
             };
             let inputs = corpus_input_catalogs(schema_family, &catalogs).unwrap();
-            let schema = output_schema(schema_family).unwrap();
+            let mut schema = output_schema(schema_family).unwrap();
+            if *family == "left_join" {
+                // An unmatched preserved row makes the right-side SUM NULL.
+                schema.columns[1].nullable = true;
+            }
             match lower_corpus_sql(sql, &inputs, &schema) {
                 Err(ViewPlanError::UnsupportedShape { reason }) => {
                     let mut unkeyed_schema = schema.clone();
@@ -322,6 +512,20 @@ mod baseline {
                 }
                 Ok(_) => {}
             }
+            if *family == "left_join" {
+                match run_left_group_workload(sql, &corpus.phases, &catalogs).await {
+                    Ok(()) => {
+                        passed += 1;
+                        family_counts.entry(family).or_default()[0] += 1;
+                        println!("{index:03} PASSED {sql}");
+                    }
+                    Err(error) => {
+                        family_counts.entry(family).or_default()[3] += 1;
+                        failures.push(format!("{index:03} execution {sql} :: {error}"));
+                    }
+                }
+                continue;
+            }
             let result: Result<CorrectnessStatusV2, DynError> = async {
                 let expected_final = oracle_snapshot(sql, &inputs, &source)
                     .await?
@@ -365,12 +569,12 @@ mod baseline {
         assert_eq!(family_counts.get("filter_project"), Some(&[30, 0, 0, 0]));
         assert_eq!(family_counts.get("aggregate"), Some(&[144, 0, 0, 0]));
         assert_eq!(family_counts.get("inner_join"), Some(&[20, 0, 0, 0]));
-        assert_eq!(family_counts.get("left_join"), Some(&[0, 20, 0, 0]));
+        assert_eq!(family_counts.get("left_join"), Some(&[20, 0, 0, 0]));
         assert!(
             failures.is_empty(),
             "{} combinations failed",
             failures.len()
         );
-        assert_eq!(passed, 194);
+        assert_eq!(passed, 214);
     }
 }

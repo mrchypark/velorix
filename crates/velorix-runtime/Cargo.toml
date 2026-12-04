@@ -12,6 +12,8 @@ bytes = { workspace = true }
 datafusion = { workspace = true }
 futures = { workspace = true }
 hex = "0.4"
+num-bigint = "=0.4.8"
+num-traits = "=0.2.19"
 object_store = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -28,6 +30,7 @@ name = "local_incremental"
 harness = false
 
 [dev-dependencies]
+bigdecimal = "=0.4.10"
 sqllogictest = "=0.29.1"
 async-trait = { workspace = true }
 bytes = { workspace = true }

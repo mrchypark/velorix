@@ -1,0 +1,5 @@
+# DataFusion 7d3835c71f30cbd3c3ae4041732267f1f453097a; path, bytes, SHA-256
+# testing gitlink 7df2b70baf4f081ebf8e0c6bd22745cf3cbfd824, blob e548b758bf54e6e3d9ba5734f18477fed17f63e5
+testing/data/csv/aggregate_test_100.csv	14673	7c11dc51ba127c6b2b368dcb2fe22aceefb9e412ce8735c39586d969de4a3c38
+# parquet-testing gitlink 107b36603e051aee26bd93e04b871034f6c756c0, blob a63f5dca7c3821909748f34752966a0d7e08d47f
+parquet-testing/data/alltypes_plain.parquet	1851	12a618d20a59ee0967fef45e7ec1ff6d451e724838edc1bbeac780ca15e8fcc4

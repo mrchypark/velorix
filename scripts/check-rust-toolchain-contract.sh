@@ -6,17 +6,15 @@ repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo_root"
 
 msrv=1.98.0
-build_toolchain=1.98.1
-builder_base='FROM rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922 AS builder'
+build_toolchain=1.100.1
+builder_base='FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS builder'
 
 test "$(sed -n 's/^rust-version = "\([^"]*\)"$/\1/p' Cargo.toml)" = "$msrv"
 test "$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)" = "$build_toolchain"
 
 for dockerfile in Dockerfile.api Dockerfile.all-in-one Dockerfile.meta Dockerfile.ingest-writer; do
     grep -Fqx "$builder_base" "$dockerfile"
-    grep -Fqx "RUN rustup toolchain install $build_toolchain --profile minimal --no-self-update \\" "$dockerfile"
-    grep -Fqx "    && rustup default $build_toolchain \\" "$dockerfile"
-    grep -Fqx "    && rustc --version | grep -Eq '^rustc 1\\.98\\.1 '" "$dockerfile"
+    grep -Fqx "RUN rustc --version | grep -Eq '^rustc 1\\.100\\.1 '" "$dockerfile"
 done
 
 toolchain_refs=$(find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) -exec \
@@ -31,11 +29,12 @@ if ! printf '%s\n' "$toolchain_refs" | awk -v build="$build_toolchain" -v minimu
     exit 1
 fi
 
-# Development validation is an additional, explicitly pinned build consumer.
+# Development validation and SQL inventory are explicitly pinned build consumers.
 # Keep the inventory count and its specific workflow assertion: a count alone
 # could pass if this consumer disappeared and an unrelated reference was added.
-test "$(printf '%s\n' "$toolchain_refs" | awk -v ref="dtolnay/rust-toolchain@$build_toolchain" '$0 == ref { count += 1 } END { print count + 0 }')" -eq 12
+test "$(printf '%s\n' "$toolchain_refs" | awk -v ref="dtolnay/rust-toolchain@$build_toolchain" '$0 == ref { count += 1 } END { print count + 0 }')" -eq 13
 grep -Fqx "        uses: dtolnay/rust-toolchain@$build_toolchain" .github/workflows/development-validation.yml
+grep -Fqx "        uses: dtolnay/rust-toolchain@$build_toolchain" .github/workflows/sql-corpus-inventory.yml
 test "$(printf '%s\n' "$toolchain_refs" | awk -v ref="dtolnay/rust-toolchain@$msrv" '$0 == ref { count += 1 } END { print count + 0 }')" -eq 1
 grep -Fqx "        uses: dtolnay/rust-toolchain@$msrv" .github/workflows/ci.yml
 

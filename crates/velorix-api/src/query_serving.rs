@@ -56,15 +56,23 @@ fn uses_demand_query(epoch: Option<u64>, token: Option<&str>) -> bool {
     token.map_or(epoch.is_none(), demand_pagination::is_continuation)
 }
 
-fn validate_explicit_materialization(
+async fn validate_explicit_materialization(
     state: &ApiState,
+    active: &ActiveMaterializedView,
     request: &QueryViewRequest,
     explicit: bool,
+    snapshot: Option<&ActiveViewReadSnapshot>,
 ) -> Result<(), ApiError> {
     if !explicit {
         return Ok(());
     }
-    if !state.authoritative_relation_ingest_enabled() {
+    if !state.authoritative_relation_ingest_enabled()
+        && !view_admission::is_verified_source_free_plan(active)
+        && !view_dependencies::is_source_free_published_closure_with_snapshot(
+            state, active, snapshot,
+        )
+        .await?
+    {
         return Err(ApiError::bad_request(
             "explicit materialization requires authoritative relation ingest",
         ));
@@ -136,7 +144,8 @@ pub(super) async fn query_view_rows_get(
         .collect();
     let (active, registry_snapshot) = ActiveViewReadSnapshot::load_one(&state, &view_id).await?;
     validate_direct_view_query_parameter_sources(&active, &parameters)?;
-    if ingest_epoch::is_demand_managed_view(&state, &active).await?
+    if ingest_epoch::is_demand_managed_view_with_snapshot(&state, &active, Some(&registry_snapshot))
+        .await?
         && uses_demand_query(
             page_request.committed_epoch,
             page_request.page_token.as_deref(),
@@ -187,7 +196,8 @@ pub(super) async fn query_view_output_rows_get(
         .map(|(name, value)| (name, Value::String(value)))
         .collect();
     let (active, registry_snapshot) = ActiveViewReadSnapshot::load_one(&state, &view_id).await?;
-    if ingest_epoch::is_demand_managed_view(&state, &active).await?
+    if ingest_epoch::is_demand_managed_view_with_snapshot(&state, &active, Some(&registry_snapshot))
+        .await?
         && uses_demand_query(
             page_request.committed_epoch,
             page_request.page_token.as_deref(),
@@ -287,7 +297,8 @@ pub(super) async fn query_view_api_get(
             }
         }
     }
-    if ingest_epoch::is_demand_managed_view(&state, &active).await?
+    if ingest_epoch::is_demand_managed_view_with_snapshot(&state, &active, Some(&registry_snapshot))
+        .await?
         && uses_demand_query(
             page_request.committed_epoch,
             page_request.page_token.as_deref(),
@@ -362,13 +373,26 @@ pub(super) async fn query_view_rows_post(
     let envelope: demand_materialization::DemandQueryRequest =
         serde_json::from_value(body).map_err(ApiError::bad_request)?;
     let request = envelope.query;
-    validate_explicit_materialization(&state, &request, explicit_materialization)?;
     let format = QueryResponseFormat::negotiate(&headers)?;
     let (active, registry_snapshot) = ActiveViewReadSnapshot::load_one(&state, &view_id).await?;
+    validate_explicit_materialization(
+        &state,
+        &active,
+        &request,
+        explicit_materialization,
+        Some(&registry_snapshot),
+    )
+    .await?;
     if request.sql.is_none() {
         validate_direct_view_query_parameter_sources(&active, &request.parameters)?;
     }
-    if (explicit_materialization || ingest_epoch::is_demand_managed_view(&state, &active).await?)
+    if (explicit_materialization
+        || ingest_epoch::is_demand_managed_view_with_snapshot(
+            &state,
+            &active,
+            Some(&registry_snapshot),
+        )
+        .await?)
         && uses_demand_query(request.epoch, request.page_token.as_deref())
     {
         return query_physical_demand(
@@ -615,7 +639,7 @@ async fn query_physical_demand(
         &request,
         demand.scope.as_ref().map(|scope| scope.predicate.as_str()),
         first_record,
-        query_policy.policy,
+        (query_policy.policy, &registry_snapshot),
     )
     .await?;
     view_dependencies::demand_stage("prepare_page", prepare_started.elapsed(), 0, 0, 0);
@@ -699,11 +723,24 @@ pub(super) async fn query_view_output_rows_post(
     let envelope: demand_materialization::DemandQueryRequest =
         serde_json::from_value(body).map_err(ApiError::bad_request)?;
     let request = envelope.query;
-    validate_explicit_materialization(&state, &request, explicit_materialization)?;
     let format = QueryResponseFormat::negotiate(&headers)?;
     let (active, registry_snapshot) = ActiveViewReadSnapshot::load_one(&state, &view_id).await?;
+    validate_explicit_materialization(
+        &state,
+        &active,
+        &request,
+        explicit_materialization,
+        Some(&registry_snapshot),
+    )
+    .await?;
     resolve_view_query_output_id(&active, Some(&output_id))?;
-    if (explicit_materialization || ingest_epoch::is_demand_managed_view(&state, &active).await?)
+    if (explicit_materialization
+        || ingest_epoch::is_demand_managed_view_with_snapshot(
+            &state,
+            &active,
+            Some(&registry_snapshot),
+        )
+        .await?)
         && uses_demand_query(request.epoch, request.page_token.as_deref())
     {
         return query_physical_demand(

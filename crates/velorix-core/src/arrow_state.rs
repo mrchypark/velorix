@@ -31,6 +31,7 @@ mod value;
 
 const FORMAT: &str = "velorix-runtime-arrow-v2";
 const MAX_DEPTH: usize = 128;
+const EXPANDED_NODE_BYTES: usize = 48;
 
 #[derive(Clone, Default)]
 pub struct ArrowState(Option<Arc<Inner>>);
@@ -181,7 +182,7 @@ fn flatten(
     }
     node.children = u32::try_from(children.len()).map_err(err)?;
     *size = size
-        .checked_add(48)
+        .checked_add(EXPANDED_NODE_BYTES)
         .and_then(|n| n.checked_add(node.text.as_ref().map_or(0, String::len)))
         .and_then(|n| n.checked_add(node.binary.as_ref().map_or(0, Vec::len)))
         .filter(|n| *n <= limit)
@@ -256,7 +257,7 @@ fn preflight(bytes: &[u8], limit: usize) -> Result<usize, StateError> {
                 .ok_or_else(|| err("batch frame"))?;
             let rows = usize::try_from(b.length()).map_err(err)?;
             if rows == 0
-                || rows > limit / 48
+                || rows > limit / EXPANDED_NODE_BYTES
                 || b.compression().is_none_or(|c| {
                     c.codec() != CompressionType::ZSTD
                         || c.method() != arrow::ipc::BodyCompressionMethod::BUFFER
@@ -474,7 +475,7 @@ impl ArrowState {
                 0
             };
             *size = size
-                .checked_add(48)
+                .checked_add(EXPANDED_NODE_BYTES)
                 .and_then(|n| n.checked_add(extra))
                 .filter(|n| *n <= limit)
                 .ok_or_else(|| err("runtime_checkpoint_bytes"))?;
@@ -630,6 +631,60 @@ impl ArrowState {
             })
             .transpose()
     }
+
+    /// Bound the selected subtree's expanded typed-tree bytes before decoding it.
+    /// This is a logical work/size limit, not a physical allocation or RSS cap.
+    pub fn field_bounded<T: DeserializeOwned>(
+        &self,
+        key: &str,
+        limit: usize,
+    ) -> Result<Option<T>, StateError> {
+        let Some(index) = self.field_index(key)? else {
+            return Ok(None);
+        };
+        let state = self.0.as_ref().ok_or_else(|| err("empty state"))?;
+        let text = state
+            .batch
+            .column(6)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| err("typed schema"))?;
+        let binary = state
+            .batch
+            .column(7)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .ok_or_else(|| err("typed schema"))?;
+        let end = state.ends[index];
+        let mut size = end
+            .checked_sub(index)
+            .and_then(|nodes| nodes.checked_mul(EXPANDED_NODE_BYTES))
+            .filter(|bytes| *bytes <= limit)
+            .ok_or_else(|| err("runtime_field_bytes"))?;
+        for row in index..end {
+            let text_bytes = if text.is_null(row) {
+                0
+            } else {
+                text.value_length(row) as usize
+            };
+            let binary_bytes = if binary.is_null(row) {
+                0
+            } else {
+                binary.value_length(row) as usize
+            };
+            size = size
+                .checked_add(text_bytes)
+                .and_then(|n| n.checked_add(binary_bytes))
+                .filter(|bytes| *bytes <= limit)
+                .ok_or_else(|| err("runtime_field_bytes"))?;
+        }
+        T::deserialize(deserializer::Deserializer {
+            state,
+            index,
+            key: false,
+        })
+        .map(Some)
+    }
 }
 pub fn to_state<T: Serialize + ?Sized>(value: &T) -> Result<ArrowState, StateError> {
     ArrowState::from_serializable(value)
@@ -641,6 +696,49 @@ pub fn from_state<T: DeserializeOwned>(state: &ArrowState) -> Result<T, StateErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_field_checks_before_deserialize_and_ignores_other_subtrees() {
+        use std::cell::Cell;
+        thread_local! { static CALLS: Cell<usize> = const { Cell::new(0) }; }
+        struct Observed(String);
+        impl<'de> Deserialize<'de> for Observed {
+            fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+                CALLS.with(|calls| calls.set(calls.get() + 1));
+                String::deserialize(de).map(Observed)
+            }
+        }
+        #[derive(Serialize)]
+        struct Fixture {
+            sources: Vec<String>,
+            output: String,
+        }
+        let value = Fixture {
+            sources: vec!["x".repeat(8192); 3],
+            output: "ok".into(),
+        };
+        let state = ArrowState::from_serializable(&value).unwrap();
+        let size = ArrowState::measure_serializable(&value.output, usize::MAX).unwrap();
+        assert!(state.len() > size);
+        CALLS.with(|calls| calls.set(0));
+        assert!(state.field_bounded::<Observed>("output", size - 1).is_err());
+        CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        assert_eq!(
+            state
+                .field_bounded::<Observed>("output", size)
+                .unwrap()
+                .unwrap()
+                .0,
+            "ok"
+        );
+        CALLS.with(|calls| assert_eq!(calls.get(), 1));
+        assert!(state.field_bounded::<Observed>("sources", size).is_err());
+        CALLS.with(|calls| assert_eq!(calls.get(), 1));
+        assert!(state
+            .field_bounded::<Observed>("missing", 0)
+            .unwrap()
+            .is_none());
+    }
 
     #[test]
     fn retained_allocation_weight_includes_arrow_arrays_indexes_and_encoded_capacity() {

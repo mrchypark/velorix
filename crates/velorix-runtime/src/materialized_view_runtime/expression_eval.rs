@@ -8,15 +8,23 @@
 use std::time::Duration;
 
 use velorix_core::view_plan::{
-    BuiltinScalarFunctionV1, RuntimeScalarTypeV1, ScalarLiteralV1, TypedExprKindV1,
-    TypedExprNodeV1, TypedExprProgramV1,
+    BuiltinScalarFunctionV1, BuiltinUdfIdentityV1, RuntimeScalarTypeV1, ScalarLiteralV1,
+    TypedExprKindV1, TypedExprNodeV1, TypedExprProgramV1,
 };
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RuntimeScalarValue {
     Null(RuntimeScalarTypeV1),
     Boolean(bool),
+    Int8(i8),
+    Int16(i16),
+    Int32(i32),
     Int64(i64),
+    UInt8(u8),
+    UInt16(u16),
+    UInt32(u32),
+    UInt64(u64),
+    Float32(f32),
     Float64(f64),
     Decimal128 { unscaled: i128, scale: i8 },
     Utf8(String),
@@ -29,7 +37,15 @@ impl RuntimeScalarValue {
         match self {
             RuntimeScalarValue::Null(data_type) => *data_type,
             RuntimeScalarValue::Boolean(_) => RuntimeScalarTypeV1::Boolean,
+            RuntimeScalarValue::Int8(_) => RuntimeScalarTypeV1::Int8,
+            RuntimeScalarValue::Int16(_) => RuntimeScalarTypeV1::Int16,
+            RuntimeScalarValue::Int32(_) => RuntimeScalarTypeV1::Int32,
             RuntimeScalarValue::Int64(_) => RuntimeScalarTypeV1::Int64,
+            RuntimeScalarValue::UInt8(_) => RuntimeScalarTypeV1::UInt8,
+            RuntimeScalarValue::UInt16(_) => RuntimeScalarTypeV1::UInt16,
+            RuntimeScalarValue::UInt32(_) => RuntimeScalarTypeV1::UInt32,
+            RuntimeScalarValue::UInt64(_) => RuntimeScalarTypeV1::UInt64,
+            RuntimeScalarValue::Float32(_) => RuntimeScalarTypeV1::Float32,
             RuntimeScalarValue::Float64(_) => RuntimeScalarTypeV1::Float64,
             RuntimeScalarValue::Decimal128 { scale, .. } => RuntimeScalarTypeV1::Decimal128 {
                 precision: 38,
@@ -66,67 +82,261 @@ pub fn evaluate_node(
     node: &TypedExprNodeV1,
     get_column: &dyn Fn(&str) -> Option<RuntimeScalarValue>,
 ) -> Result<RuntimeScalarValue, ExpressionEvaluationError> {
-    match &node.kind {
-        TypedExprKindV1::Column { column_id } => get_column(column_id)
-            .ok_or_else(|| ExpressionEvaluationError::MissingColumn(column_id.clone())),
-        TypedExprKindV1::Literal { value } => Ok(literal_value(value)),
-        TypedExprKindV1::Call { function, args } => {
-            if matches!(
-                function,
-                BuiltinScalarFunctionV1::CoalesceFloat64
-                    | BuiltinScalarFunctionV1::CoalesceInt64
-                    | BuiltinScalarFunctionV1::CoalesceUtf8
-                    | BuiltinScalarFunctionV1::CoalesceTimestampNanosecond
-                    | BuiltinScalarFunctionV1::CoalesceBoolean
-                    | BuiltinScalarFunctionV1::CoalesceDate32
-            ) {
-                for arg in args {
-                    let value = evaluate_node(arg, get_column)?;
-                    if !matches!(value, RuntimeScalarValue::Null(_)) {
-                        return if *function == BuiltinScalarFunctionV1::CoalesceFloat64 {
-                            Ok(RuntimeScalarValue::Float64(float_operand(
-                                &value, *function,
-                            )?))
-                        } else {
-                            Ok(value)
-                        };
+    evaluate_node_inner(node, get_column, None, &mut None)
+}
+
+pub(crate) fn evaluate_node_with_string_budget(
+    node: &TypedExprNodeV1,
+    get_column: &dyn Fn(&str) -> Option<RuntimeScalarValue>,
+    column_size: &dyn Fn(&str) -> Option<usize>,
+    remaining: &mut usize,
+) -> Result<RuntimeScalarValue, ExpressionEvaluationError> {
+    let mut budget = Some(*remaining);
+    let result = evaluate_node_inner(node, get_column, Some(column_size), &mut budget);
+    *remaining = budget.expect("budget present");
+    result
+}
+
+fn charge_string(
+    budget: &mut Option<usize>,
+    amount: usize,
+) -> Result<(), ExpressionEvaluationError> {
+    if let Some(remaining) = budget {
+        *remaining = remaining.checked_sub(amount).ok_or_else(|| {
+            ExpressionEvaluationError::Failed("typed expression string byte budget exceeded".into())
+        })?;
+    }
+    Ok(())
+}
+
+type ColumnStringSize<'a> = &'a dyn Fn(&str) -> Option<usize>;
+
+enum EvaluationTask<'a> {
+    Evaluate(&'a TypedExprNodeV1),
+    ApplyCall(BuiltinScalarFunctionV1, usize),
+    ApplyUdf(&'a BuiltinUdfIdentityV1, usize),
+    ResumeCoalesce(
+        BuiltinScalarFunctionV1,
+        RuntimeScalarTypeV1,
+        &'a [TypedExprNodeV1],
+        usize,
+    ),
+    ResumeCase(BuiltinScalarFunctionV1, &'a [TypedExprNodeV1], usize),
+    ApplyCase(BuiltinScalarFunctionV1),
+}
+
+fn evaluate_node_inner(
+    node: &TypedExprNodeV1,
+    get_column: &dyn Fn(&str) -> Option<RuntimeScalarValue>,
+    column_size: Option<ColumnStringSize<'_>>,
+    budget: &mut Option<usize>,
+) -> Result<RuntimeScalarValue, ExpressionEvaluationError> {
+    use BuiltinScalarFunctionV1 as F;
+
+    let mut tasks = vec![EvaluationTask::Evaluate(node)];
+    let mut values = Vec::new();
+    while let Some(task) = tasks.pop() {
+        match task {
+            EvaluationTask::Evaluate(node) => match &node.kind {
+                TypedExprKindV1::Column { column_id } => {
+                    if let Some(size) = column_size {
+                        let len = size(column_id).ok_or_else(|| {
+                            ExpressionEvaluationError::MissingColumn(column_id.clone())
+                        })?;
+                        charge_string(budget, len)?;
                     }
+                    values.push(get_column(column_id).ok_or_else(|| {
+                        ExpressionEvaluationError::MissingColumn(column_id.clone())
+                    })?);
                 }
-                return Ok(RuntimeScalarValue::Null(node.result_type));
-            }
-            if matches!(
-                function,
-                BuiltinScalarFunctionV1::CaseFloat64
-                    | BuiltinScalarFunctionV1::CaseTimestampNanosecond
-                    | BuiltinScalarFunctionV1::CaseBoolean
-            ) {
-                for pair in args[..args.len() - 1].as_chunks::<2>().0 {
+                TypedExprKindV1::Literal { value } => {
+                    if let ScalarLiteralV1::Utf8 { value } = value {
+                        charge_string(budget, value.len())?;
+                    }
+                    values.push(literal_value(value));
+                }
+                TypedExprKindV1::Call { function, args }
                     if matches!(
-                        evaluate_node(&pair[0], get_column)?,
-                        RuntimeScalarValue::Boolean(true)
-                    ) {
-                        return case_result(*function, evaluate_node(&pair[1], get_column)?);
+                        function,
+                        F::CoalesceFloat64
+                            | F::CoalesceScalar
+                            | F::CoalesceInt64
+                            | F::CoalesceUtf8
+                            | F::CoalesceTimestampNanosecond
+                            | F::CoalesceBoolean
+                            | F::CoalesceDate32
+                    ) =>
+                {
+                    if let Some(first) = args.first() {
+                        tasks.push(EvaluationTask::ResumeCoalesce(
+                            *function,
+                            node.result_type,
+                            args,
+                            1,
+                        ));
+                        tasks.push(EvaluationTask::Evaluate(first));
+                    } else {
+                        values.push(RuntimeScalarValue::Null(node.result_type));
                     }
                 }
-                return case_result(
-                    *function,
-                    evaluate_node(args.last().expect("validated CASE"), get_column)?,
-                );
+                TypedExprKindV1::Call { function, args }
+                    if matches!(
+                        function,
+                        F::CaseFloat64 | F::CaseTimestampNanosecond | F::CaseBoolean
+                    ) =>
+                {
+                    let first = args.first().expect("validated CASE");
+                    tasks.push(EvaluationTask::ResumeCase(*function, args, 0));
+                    tasks.push(EvaluationTask::Evaluate(first));
+                }
+                TypedExprKindV1::Call { function, args } => {
+                    if budget.is_some() && matches!(function, F::JsonValid | F::JsonExtractString) {
+                        return Err(ExpressionEvaluationError::Failed(
+                            "JSON evaluation has no bounded allocation contract".into(),
+                        ));
+                    }
+                    tasks.push(EvaluationTask::ApplyCall(*function, args.len()));
+                    tasks.extend(args.iter().rev().map(EvaluationTask::Evaluate));
+                }
+                TypedExprKindV1::UdfCall { identity, args } => {
+                    if budget.is_some() {
+                        return Err(ExpressionEvaluationError::Failed(
+                            "UDF evaluation has no bounded allocation contract".into(),
+                        ));
+                    }
+                    tasks.push(EvaluationTask::ApplyUdf(identity, args.len()));
+                    tasks.extend(args.iter().rev().map(EvaluationTask::Evaluate));
+                }
+            },
+            EvaluationTask::ApplyCall(function, count) => {
+                let args = values.split_off(values.len() - count);
+                let amount = preflight_string_call(function, &args, budget)?;
+                values.push(if budget.is_some() {
+                    evaluate_call_inner(function, &args, Some(amount))?
+                } else {
+                    evaluate_call(function, &args)?
+                });
             }
-            let mut values = Vec::with_capacity(args.len());
-            for arg in args {
-                values.push(evaluate_node(arg, get_column)?);
+            EvaluationTask::ApplyUdf(identity, count) => {
+                let args = values.split_off(values.len() - count);
+                values.push(evaluate_udf(identity, &args)?);
             }
-            evaluate_call(*function, &values)
-        }
-        TypedExprKindV1::UdfCall { identity, args } => {
-            let mut values = Vec::with_capacity(args.len());
-            for arg in args {
-                values.push(evaluate_node(arg, get_column)?);
+            EvaluationTask::ResumeCoalesce(function, result_type, args, next) => {
+                let value = values.pop().expect("evaluated COALESCE argument");
+                if !matches!(value, RuntimeScalarValue::Null(_)) {
+                    values.push(if function == F::CoalesceFloat64 {
+                        RuntimeScalarValue::Float64(float_operand(&value, function)?)
+                    } else {
+                        value
+                    });
+                } else if let Some(arg) = args.get(next) {
+                    tasks.push(EvaluationTask::ResumeCoalesce(
+                        function,
+                        result_type,
+                        args,
+                        next + 1,
+                    ));
+                    tasks.push(EvaluationTask::Evaluate(arg));
+                } else {
+                    values.push(RuntimeScalarValue::Null(result_type));
+                }
             }
-            evaluate_udf(identity, &values)
+            EvaluationTask::ResumeCase(function, args, condition) => {
+                let matches = matches!(values.pop(), Some(RuntimeScalarValue::Boolean(true)));
+                if matches {
+                    tasks.push(EvaluationTask::ApplyCase(function));
+                    tasks.push(EvaluationTask::Evaluate(&args[condition + 1]));
+                } else if condition + 2 < args.len() - 1 {
+                    tasks.push(EvaluationTask::ResumeCase(function, args, condition + 2));
+                    tasks.push(EvaluationTask::Evaluate(&args[condition + 2]));
+                } else {
+                    tasks.push(EvaluationTask::ApplyCase(function));
+                    tasks.push(EvaluationTask::Evaluate(
+                        args.last().expect("validated CASE"),
+                    ));
+                }
+            }
+            EvaluationTask::ApplyCase(function) => {
+                let value = values.pop().expect("evaluated CASE result");
+                values.push(case_result(function, value)?);
+            }
         }
     }
+    Ok(values.pop().expect("evaluated expression root"))
+}
+
+fn preflight_string_call(
+    function: BuiltinScalarFunctionV1,
+    args: &[RuntimeScalarValue],
+    budget: &mut Option<usize>,
+) -> Result<usize, ExpressionEvaluationError> {
+    use BuiltinScalarFunctionV1 as F;
+    use RuntimeScalarValue as V;
+    if budget.is_none() {
+        return Ok(0);
+    }
+    let overflow =
+        || ExpressionEvaluationError::Failed("typed expression string byte budget exceeded".into());
+    let len = |v: &V| if let V::Utf8(s) = v { s.len() } else { 0 };
+    let amount = match function {
+        F::JsonValid | F::JsonExtractString => {
+            return Err(ExpressionEvaluationError::Failed(
+                "JSON evaluation has no bounded allocation contract".into(),
+            ));
+        }
+        F::Concat => args
+            .iter()
+            .take_while(|arg| matches!(arg, V::Utf8(_)))
+            .try_fold(0usize, |n, v| n.checked_add(len(v)))
+            .ok_or_else(overflow)?,
+        F::Upper | F::Lower => match &args[0] {
+            V::Utf8(s) if function == F::Upper => s
+                .chars()
+                .flat_map(char::to_uppercase)
+                .try_fold(0usize, |n, c| n.checked_add(c.len_utf8()))
+                .ok_or_else(overflow)?,
+            V::Utf8(s) => s
+                .chars()
+                .flat_map(char::to_lowercase)
+                .try_fold(0usize, |n, c| n.checked_add(c.len_utf8()))
+                .ok_or_else(overflow)?,
+            _ => 0,
+        },
+        F::Substring => match &args[0] {
+            V::Utf8(s) => s
+                .chars()
+                .count()
+                .checked_mul(std::mem::size_of::<char>())
+                .and_then(|n| n.checked_add(s.len()))
+                .ok_or_else(overflow)?,
+            _ => 0,
+        },
+        F::Trim => len(&args[0]).checked_mul(2).ok_or_else(overflow)?,
+        F::NullIfUtf8 | F::NullIfInt64 => len(&args[0]),
+        F::Int64ToUtf8 => {
+            let value = match args[0] {
+                V::Int32(value) => Some(i64::from(value)),
+                V::Int64(value) => Some(value),
+                _ => None,
+            };
+            value.map_or(0, |value| {
+                value.unsigned_abs().checked_ilog10().unwrap_or(0) as usize
+                    + 1
+                    + usize::from(value < 0)
+            })
+        }
+        F::FormatTime => {
+            if matches!(args[0], V::TimestampNanosecond(_)) {
+                8
+            } else {
+                0
+            }
+        }
+        F::TryCastBoolean => len(&args[0]),
+        _ => 0,
+    };
+    charge_string(budget, amount)?;
+    Ok(amount)
 }
 
 fn case_result(
@@ -171,8 +381,17 @@ fn evaluate_call(
     function: BuiltinScalarFunctionV1,
     args: &[RuntimeScalarValue],
 ) -> Result<RuntimeScalarValue, ExpressionEvaluationError> {
+    evaluate_call_inner(function, args, None)
+}
+
+fn evaluate_call_inner(
+    function: BuiltinScalarFunctionV1,
+    args: &[RuntimeScalarValue],
+    precharged: Option<usize>,
+) -> Result<RuntimeScalarValue, ExpressionEvaluationError> {
     match function {
         BuiltinScalarFunctionV1::CoalesceUtf8
+        | BuiltinScalarFunctionV1::CoalesceScalar
         | BuiltinScalarFunctionV1::CoalesceTimestampNanosecond
         | BuiltinScalarFunctionV1::CoalesceBoolean
         | BuiltinScalarFunctionV1::CoalesceDate32 => Err(ExpressionEvaluationError::Failed(
@@ -191,7 +410,80 @@ fn evaluate_call(
             }
             _ => Ok(args[0].clone()),
         },
+        BuiltinScalarFunctionV1::NullIfUtf8 => match (&args[0], &args[1]) {
+            (RuntimeScalarValue::Null(_), _) => {
+                Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8))
+            }
+            (RuntimeScalarValue::Utf8(left), RuntimeScalarValue::Utf8(right)) if left == right => {
+                Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8))
+            }
+            (
+                RuntimeScalarValue::Utf8(left),
+                RuntimeScalarValue::Utf8(_) | RuntimeScalarValue::Null(_),
+            ) => Ok(RuntimeScalarValue::Utf8(left.clone())),
+            _ => Err(ExpressionEvaluationError::Failed(
+                "NULLIF requires Utf8 operands".into(),
+            )),
+        },
+        BuiltinScalarFunctionV1::AddInt32
+        | BuiltinScalarFunctionV1::SubtractInt32
+        | BuiltinScalarFunctionV1::MultiplyInt32
+        | BuiltinScalarFunctionV1::DivideInt32
+        | BuiltinScalarFunctionV1::ModuloInt32 => match (&args[0], &args[1]) {
+            (RuntimeScalarValue::Null(_), _) | (_, RuntimeScalarValue::Null(_)) => {
+                Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int32))
+            }
+            (RuntimeScalarValue::Int32(left), RuntimeScalarValue::Int32(right)) => {
+                let value = match function {
+                    BuiltinScalarFunctionV1::AddInt32 => left.checked_add(*right),
+                    BuiltinScalarFunctionV1::SubtractInt32 => left.checked_sub(*right),
+                    BuiltinScalarFunctionV1::MultiplyInt32 => left.checked_mul(*right),
+                    BuiltinScalarFunctionV1::DivideInt32 => left.checked_div(*right),
+                    BuiltinScalarFunctionV1::ModuloInt32 => left.checked_rem(*right),
+                    _ => unreachable!(),
+                };
+                value.map(RuntimeScalarValue::Int32).ok_or_else(|| {
+                    ExpressionEvaluationError::Failed(
+                        "Int32 arithmetic overflow or division by zero".into(),
+                    )
+                })
+            }
+            _ => Err(ExpressionEvaluationError::Failed(
+                "Int32 arithmetic requires Int32 operands".into(),
+            )),
+        },
+        BuiltinScalarFunctionV1::MultiplyInt64
+        | BuiltinScalarFunctionV1::DivideInt64
+        | BuiltinScalarFunctionV1::ModuloInt64 => match (&args[0], &args[1]) {
+            (RuntimeScalarValue::Null(_), _) | (_, RuntimeScalarValue::Null(_)) => {
+                Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64))
+            }
+            (RuntimeScalarValue::Int64(left), RuntimeScalarValue::Int64(right)) => {
+                let value = match function {
+                    BuiltinScalarFunctionV1::MultiplyInt64 => left.checked_mul(*right),
+                    BuiltinScalarFunctionV1::DivideInt64 => left.checked_div(*right),
+                    BuiltinScalarFunctionV1::ModuloInt64 => left.checked_rem(*right),
+                    _ => unreachable!(),
+                };
+                value.map(RuntimeScalarValue::Int64).ok_or_else(|| {
+                    ExpressionEvaluationError::Failed(
+                        "Int64 arithmetic overflow or division by zero".into(),
+                    )
+                })
+            }
+            _ => Err(ExpressionEvaluationError::Failed(
+                "Int64 arithmetic requires Int64 operands".into(),
+            )),
+        },
+        BuiltinScalarFunctionV1::Int32ToInt64 => match args[0] {
+            RuntimeScalarValue::Int32(value) => Ok(RuntimeScalarValue::Int64(i64::from(value))),
+            RuntimeScalarValue::Null(_) => Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64)),
+            _ => Err(ExpressionEvaluationError::Failed(
+                "integer widening requires Int32".into(),
+            )),
+        },
         BuiltinScalarFunctionV1::Int64ToUtf8 => match args[0] {
+            RuntimeScalarValue::Int32(value) => Ok(RuntimeScalarValue::Utf8(value.to_string())),
             RuntimeScalarValue::Int64(value) => Ok(RuntimeScalarValue::Utf8(value.to_string())),
             _ => Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8)),
         },
@@ -334,6 +626,33 @@ fn evaluate_call(
                 [RuntimeScalarValue::Utf8(left), RuntimeScalarValue::Utf8(right)] => {
                     left.cmp(right)
                 }
+                [RuntimeScalarValue::Int8(left), RuntimeScalarValue::Int8(right)] => {
+                    left.cmp(right)
+                }
+                [RuntimeScalarValue::Int16(left), RuntimeScalarValue::Int16(right)] => {
+                    left.cmp(right)
+                }
+                [RuntimeScalarValue::Int32(left), RuntimeScalarValue::Int32(right)] => {
+                    left.cmp(right)
+                }
+                [RuntimeScalarValue::UInt8(left), RuntimeScalarValue::UInt8(right)] => {
+                    left.cmp(right)
+                }
+                [RuntimeScalarValue::UInt16(left), RuntimeScalarValue::UInt16(right)] => {
+                    left.cmp(right)
+                }
+                [RuntimeScalarValue::UInt32(left), RuntimeScalarValue::UInt32(right)] => {
+                    left.cmp(right)
+                }
+                [RuntimeScalarValue::UInt64(left), RuntimeScalarValue::UInt64(right)] => {
+                    left.cmp(right)
+                }
+                [RuntimeScalarValue::Float32(left), RuntimeScalarValue::Float32(right)]
+                    if left.is_finite() && right.is_finite() =>
+                {
+                    left.partial_cmp(right)
+                        .ok_or(ExpressionEvaluationError::NonFiniteFloat)?
+                }
                 [RuntimeScalarValue::Int64(left), RuntimeScalarValue::Int64(right)]
                 | [RuntimeScalarValue::TimestampNanosecond(left), RuntimeScalarValue::TimestampNanosecond(right)] => {
                     left.cmp(right)
@@ -344,7 +663,7 @@ fn evaluate_call(
                 _ => {
                     return Err(ExpressionEvaluationError::Failed(
                         "comparison requires two scalars".into(),
-                    ))
+                    ));
                 }
             };
             Ok(RuntimeScalarValue::Boolean(match function {
@@ -418,7 +737,7 @@ fn evaluate_call(
                 _ => {
                     return Err(ExpressionEvaluationError::Failed(
                         "TIME_BUCKET unsupported timezone".into(),
-                    ))
+                    ));
                 }
             };
             let timestamp = i128::from(*timestamp);
@@ -472,7 +791,7 @@ fn evaluate_call(
                 _ => None,
             };
             Ok(match value.filter(|value| value.is_finite()) {
-                Some(value) => RuntimeScalarValue::Float64(canonicalize_float(value)),
+                Some(value) => RuntimeScalarValue::Float64(value),
                 None => RuntimeScalarValue::Null(RuntimeScalarTypeV1::Float64),
             })
         }
@@ -498,18 +817,18 @@ fn evaluate_call(
             }
         }
         BuiltinScalarFunctionV1::Concat => {
-            let mut out = String::new();
+            let mut out = precharged.map_or_else(String::new, String::with_capacity);
             for arg in args {
                 match arg {
                     RuntimeScalarValue::Utf8(value) => out.push_str(value),
                     RuntimeScalarValue::Null(_) => {
-                        return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8))
+                        return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8));
                     }
                     other => {
                         return Err(ExpressionEvaluationError::Failed(format!(
                             "CONCAT requires utf8 arguments, got {:?}",
                             other.data_type()
-                        )))
+                        )));
                     }
                 }
             }
@@ -528,18 +847,18 @@ fn evaluate_call(
                             return Err(ExpressionEvaluationError::Failed(format!(
                                 "SUBSTRING length must be int64 or null, got {:?}",
                                 other.data_type()
-                            )))
+                            )));
                         }
                     };
                     (value, start, length)
                 }
                 [RuntimeScalarValue::Null(_), ..] => {
-                    return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8))
+                    return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8));
                 }
                 _ => {
                     return Err(ExpressionEvaluationError::Failed(
                         "SUBSTRING requires (utf8, int64, [int64])".to_string(),
-                    ))
+                    ));
                 }
             };
             if *start <= 0 {
@@ -587,13 +906,13 @@ fn evaluate_call(
             let value = match &args[0] {
                 RuntimeScalarValue::Utf8(value) => value.clone(),
                 RuntimeScalarValue::Null(_) => {
-                    return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8))
+                    return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8));
                 }
                 other => {
                     return Err(ExpressionEvaluationError::Failed(format!(
                         "TRIM requires utf8, got {:?}",
                         other.data_type()
-                    )))
+                    )));
                 }
             };
             let trimmed = if args.len() > 1 {
@@ -602,13 +921,13 @@ fn evaluate_call(
                         value.trim_matches(|c| chars.contains(c)).to_string()
                     }
                     RuntimeScalarValue::Null(_) => {
-                        return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8))
+                        return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8));
                     }
                     other => {
                         return Err(ExpressionEvaluationError::Failed(format!(
                             "TRIM characters must be utf8, got {:?}",
                             other.data_type()
-                        )))
+                        )));
                     }
                 }
             } else {
@@ -618,9 +937,12 @@ fn evaluate_call(
         }
         BuiltinScalarFunctionV1::Length => match &args[0] {
             RuntimeScalarValue::Utf8(value) => {
-                Ok(RuntimeScalarValue::Int64(value.chars().count() as i64))
+                let length = i32::try_from(value.chars().count()).map_err(|_| {
+                    ExpressionEvaluationError::Failed("LENGTH exceeds Int32".into())
+                })?;
+                Ok(RuntimeScalarValue::Int32(length))
             }
-            RuntimeScalarValue::Null(_) => Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64)),
+            RuntimeScalarValue::Null(_) => Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int32)),
             other => Err(ExpressionEvaluationError::Failed(format!(
                 "LENGTH requires utf8, got {:?}",
                 other.data_type()
@@ -655,13 +977,13 @@ fn evaluate_call(
             let value = match &args[0] {
                 RuntimeScalarValue::Float64(value) => *value,
                 RuntimeScalarValue::Null(_) => {
-                    return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Float64))
+                    return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Float64));
                 }
                 other => {
                     return Err(ExpressionEvaluationError::Failed(format!(
                         "ROUND requires float64, got {:?}",
                         other.data_type()
-                    )))
+                    )));
                 }
             };
             if !value.is_finite() {
@@ -671,12 +993,12 @@ fn evaluate_call(
                 None => 0,
                 Some(RuntimeScalarValue::Int64(value)) => *value,
                 Some(RuntimeScalarValue::Null(_)) => {
-                    return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Float64))
+                    return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Float64));
                 }
                 _ => {
                     return Err(ExpressionEvaluationError::Failed(
                         "ROUND digits requires int64".into(),
-                    ))
+                    ));
                 }
             };
             if !(-308..=308).contains(&digits) {
@@ -689,12 +1011,13 @@ fn evaluate_call(
             if !result.is_finite() {
                 return Err(ExpressionEvaluationError::NonFiniteFloat);
             }
-            Ok(RuntimeScalarValue::Float64(canonicalize_float(result)))
+            Ok(RuntimeScalarValue::Float64(result))
         }
         BuiltinScalarFunctionV1::AddFloat64
         | BuiltinScalarFunctionV1::SubtractFloat64
         | BuiltinScalarFunctionV1::MultiplyFloat64
-        | BuiltinScalarFunctionV1::DivideFloat64 => {
+        | BuiltinScalarFunctionV1::DivideFloat64
+        | BuiltinScalarFunctionV1::ModuloFloat64 => {
             if args
                 .iter()
                 .any(|arg| matches!(arg, RuntimeScalarValue::Null(_)))
@@ -718,12 +1041,20 @@ fn evaluate_call(
                     }
                     left / right
                 }
+                BuiltinScalarFunctionV1::ModuloFloat64 => {
+                    if right == 0.0 {
+                        return Err(ExpressionEvaluationError::Failed(
+                            "float modulo by zero".to_string(),
+                        ));
+                    }
+                    left % right
+                }
                 _ => unreachable!(),
             };
             if !result.is_finite() {
                 return Err(ExpressionEvaluationError::NonFiniteFloat);
             }
-            Ok(RuntimeScalarValue::Float64(canonicalize_float(result)))
+            Ok(RuntimeScalarValue::Float64(result))
         }
         BuiltinScalarFunctionV1::GreatestFloat64 | BuiltinScalarFunctionV1::LeastFloat64 => {
             let mut best: Option<f64> = None;
@@ -750,7 +1081,7 @@ fn evaluate_call(
                         return Err(ExpressionEvaluationError::Failed(format!(
                             "GREATEST/LEAST requires float64, got {:?}",
                             other.data_type()
-                        )))
+                        )));
                     }
                 }
             }
@@ -764,26 +1095,26 @@ fn evaluate_call(
                 RuntimeScalarValue::Int64(value) => *value,
                 RuntimeScalarValue::TimestampNanosecond(value) => *value,
                 RuntimeScalarValue::Null(_) => {
-                    return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64))
+                    return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64));
                 }
                 other => {
                     return Err(ExpressionEvaluationError::Failed(format!(
                         "AGE_DAYS requires int64 or timestamp_nanosecond, got {:?}",
                         other.data_type()
-                    )))
+                    )));
                 }
             };
             let ts2 = match &args[1] {
                 RuntimeScalarValue::Int64(value) => *value,
                 RuntimeScalarValue::TimestampNanosecond(value) => *value,
                 RuntimeScalarValue::Null(_) => {
-                    return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64))
+                    return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64));
                 }
                 other => {
                     return Err(ExpressionEvaluationError::Failed(format!(
                         "AGE_DAYS requires int64 or timestamp_nanosecond, got {:?}",
                         other.data_type()
-                    )))
+                    )));
                 }
             };
             let diff_ns = ts1.saturating_sub(ts2);
@@ -812,14 +1143,6 @@ fn float_operand(
     }
 }
 
-fn canonicalize_float(value: f64) -> f64 {
-    if value == 0.0 {
-        0.0
-    } else {
-        value
-    }
-}
-
 fn unary_float(
     function: BuiltinScalarFunctionV1,
     arg: &RuntimeScalarValue,
@@ -827,13 +1150,13 @@ fn unary_float(
     let value = match arg {
         RuntimeScalarValue::Float64(value) => *value,
         RuntimeScalarValue::Null(_) => {
-            return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Float64))
+            return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Float64));
         }
         other => {
             return Err(ExpressionEvaluationError::Failed(format!(
                 "{function:?} requires float64, got {:?}",
                 other.data_type()
-            )))
+            )));
         }
     };
     if !value.is_finite() {
@@ -848,7 +1171,7 @@ fn unary_float(
     if !result.is_finite() {
         return Err(ExpressionEvaluationError::NonFiniteFloat);
     }
-    Ok(RuntimeScalarValue::Float64(canonicalize_float(result)))
+    Ok(RuntimeScalarValue::Float64(result))
 }
 
 fn round_half_away(value: f64) -> f64 {
@@ -867,13 +1190,13 @@ fn extract_part(
     let ts_ns = match arg {
         RuntimeScalarValue::TimestampNanosecond(ns) => *ns,
         RuntimeScalarValue::Null(_) => {
-            return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64))
+            return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64));
         }
         other => {
             return Err(ExpressionEvaluationError::Failed(format!(
                 "{function:?} requires timestamp_nanosecond, got {:?}",
                 other.data_type()
-            )))
+            )));
         }
     };
     let (year, month, day, hour, minute, second) = utc_gregorian(ts_ns)?;
@@ -930,13 +1253,13 @@ fn date_trunc(
         RuntimeScalarValue::Null(_) => {
             return Ok(RuntimeScalarValue::Null(
                 RuntimeScalarTypeV1::TimestampNanosecond,
-            ))
+            ));
         }
         other => {
             return Err(ExpressionEvaluationError::Failed(format!(
                 "{function:?} requires timestamp_nanosecond, got {:?}",
                 other.data_type()
-            )))
+            )));
         }
     };
     let days = ts_ns.div_euclid(86_400_000_000_000);
@@ -965,13 +1288,13 @@ fn timestamp_add_interval(
         RuntimeScalarValue::Null(_) => {
             return Ok(RuntimeScalarValue::Null(
                 RuntimeScalarTypeV1::TimestampNanosecond,
-            ))
+            ));
         }
         other => {
             return Err(ExpressionEvaluationError::Failed(format!(
                 "timestamp arithmetic requires timestamp_nanosecond, got {:?}",
                 other.data_type()
-            )))
+            )));
         }
     };
     let interval = match interval_ns {
@@ -979,13 +1302,13 @@ fn timestamp_add_interval(
         RuntimeScalarValue::Null(_) => {
             return Ok(RuntimeScalarValue::Null(
                 RuntimeScalarTypeV1::TimestampNanosecond,
-            ))
+            ));
         }
         other => {
             return Err(ExpressionEvaluationError::Failed(format!(
                 "timestamp arithmetic requires an int64 nanosecond interval, got {:?}",
                 other.data_type()
-            )))
+            )));
         }
     };
     let result = match function {
@@ -1011,25 +1334,25 @@ fn date_add_days(
     let date = match date {
         RuntimeScalarValue::Date32(days_since_epoch) => *days_since_epoch,
         RuntimeScalarValue::Null(_) => {
-            return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Date32))
+            return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Date32));
         }
         other => {
             return Err(ExpressionEvaluationError::Failed(format!(
                 "DATE + days requires date32, got {:?}",
                 other.data_type()
-            )))
+            )));
         }
     };
     let days = match days {
         RuntimeScalarValue::Int64(days) => *days,
         RuntimeScalarValue::Null(_) => {
-            return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Date32))
+            return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Date32));
         }
         other => {
             return Err(ExpressionEvaluationError::Failed(format!(
                 "DATE + days requires an int64 day count, got {:?}",
                 other.data_type()
-            )))
+            )));
         }
     };
     let result =
@@ -1076,13 +1399,13 @@ pub fn evaluate_udf(
             let value = match &args[0] {
                 RuntimeScalarValue::Utf8(value) => value,
                 RuntimeScalarValue::Null(_) => {
-                    return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64))
+                    return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64));
                 }
                 other => {
                     return Err(ExpressionEvaluationError::Failed(format!(
                         "vx_strlen requires utf8, got {:?}",
                         other.data_type()
-                    )))
+                    )));
                 }
             };
             Ok(RuntimeScalarValue::Int64(value.chars().count() as i64))
@@ -1091,13 +1414,13 @@ pub fn evaluate_udf(
             let value = match &args[0] {
                 RuntimeScalarValue::Int64(value) => *value,
                 RuntimeScalarValue::Null(_) => {
-                    return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64))
+                    return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64));
                 }
                 other => {
                     return Err(ExpressionEvaluationError::Failed(format!(
                         "vx_sign requires int64, got {:?}",
                         other.data_type()
-                    )))
+                    )));
                 }
             };
             Ok(RuntimeScalarValue::Int64(value.signum()))
@@ -1108,13 +1431,13 @@ pub fn evaluate_udf(
                 match arg {
                     RuntimeScalarValue::Int64(value) => values.push(*value),
                     RuntimeScalarValue::Null(_) => {
-                        return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64))
+                        return Ok(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64));
                     }
                     other => {
                         return Err(ExpressionEvaluationError::Failed(format!(
                             "vx_clamp requires int64, got {:?}",
                             other.data_type()
-                        )))
+                        )));
                     }
                 }
             }
@@ -1136,6 +1459,294 @@ pub fn evaluate_udf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn string_budget_limits_nested_concat_and_keeps_coalesce_lazy() {
+        let column = || TypedExprNodeV1 {
+            result_type: RuntimeScalarTypeV1::Utf8,
+            nullable: false,
+            kind: TypedExprKindV1::Column {
+                column_id: "v".into(),
+            },
+        };
+        let concat = |a, b| TypedExprNodeV1 {
+            result_type: RuntimeScalarTypeV1::Utf8,
+            nullable: false,
+            kind: TypedExprKindV1::Call {
+                function: BuiltinScalarFunctionV1::Concat,
+                args: vec![a, b],
+            },
+        };
+        let nested = concat(concat(column(), column()), concat(column(), column()));
+        let get = |_: &str| Some(RuntimeScalarValue::Utf8("ab".into()));
+        let size = |_: &str| Some(2);
+        let mut limited = 7;
+        assert!(evaluate_node_with_string_budget(&nested, &get, &size, &mut limited).is_err());
+        assert_eq!(limited, 3); // Inner CONCAT's four-byte result was never allocated.
+        assert_eq!(
+            evaluate_node(&nested, &get).unwrap(),
+            RuntimeScalarValue::Utf8("abababab".into())
+        );
+        assert_eq!(
+            evaluate_node_with_string_budget(&nested, &get, &size, &mut 24).unwrap(),
+            RuntimeScalarValue::Utf8("abababab".into())
+        );
+        let lazy = TypedExprNodeV1 {
+            result_type: RuntimeScalarTypeV1::Utf8,
+            nullable: false,
+            kind: TypedExprKindV1::Call {
+                function: BuiltinScalarFunctionV1::CoalesceUtf8,
+                args: vec![column(), nested],
+            },
+        };
+        assert_eq!(
+            evaluate_node_with_string_budget(&lazy, &get, &size, &mut 2).unwrap(),
+            RuntimeScalarValue::Utf8("ab".into())
+        );
+    }
+
+    #[test]
+    fn string_budget_rejects_json_before_accessing_arguments() {
+        let node = TypedExprNodeV1 {
+            result_type: RuntimeScalarTypeV1::Boolean,
+            nullable: true,
+            kind: TypedExprKindV1::Call {
+                function: BuiltinScalarFunctionV1::JsonValid,
+                args: vec![TypedExprNodeV1 {
+                    result_type: RuntimeScalarTypeV1::Utf8,
+                    nullable: false,
+                    kind: TypedExprKindV1::Column {
+                        column_id: "v".into(),
+                    },
+                }],
+            },
+        };
+        let get = |_: &str| -> Option<RuntimeScalarValue> { panic!("column accessed") };
+        let size = |_: &str| -> Option<usize> { panic!("size accessed") };
+        assert!(matches!(
+            evaluate_node_with_string_budget(&node, &get, &size, &mut 10),
+            Err(ExpressionEvaluationError::Failed(message)) if message.contains("JSON")
+        ));
+    }
+
+    #[test]
+    fn string_budget_precharges_columns_and_is_cumulative() {
+        use std::cell::Cell;
+        let node = TypedExprNodeV1 {
+            result_type: RuntimeScalarTypeV1::Utf8,
+            nullable: false,
+            kind: TypedExprKindV1::Column {
+                column_id: "v".into(),
+            },
+        };
+        let calls = Cell::new(0);
+        let get = |_: &str| {
+            calls.set(calls.get() + 1);
+            Some(RuntimeScalarValue::Utf8("ab".into()))
+        };
+        let size = |_: &str| Some(2);
+        let program = TypedExprProgramV1 {
+            encoding_version: 1,
+            root: node.clone(),
+        };
+        let compiled = crate::compiled_expression::CompiledTypedExpr::compile(&program).unwrap();
+        let mut remaining = 1;
+        assert!(compiled
+            .evaluate_with_string_budget(&get, &size, &mut remaining)
+            .is_err());
+        assert_eq!(calls.get(), 0);
+        remaining = 4;
+        evaluate_node_with_string_budget(&node, &get, &size, &mut remaining).unwrap();
+        evaluate_node_with_string_budget(&node, &get, &size, &mut remaining).unwrap();
+        assert_eq!(remaining, 0);
+        assert!(evaluate_node_with_string_budget(&node, &get, &size, &mut remaining).is_err());
+        remaining = 2;
+        assert!(evaluate_node_with_string_budget(&node, &get, &size, &mut remaining).is_ok());
+    }
+
+    #[test]
+    fn string_budget_cast_unicode_and_lazy_case() {
+        let literal = |value: &str| TypedExprNodeV1 {
+            result_type: RuntimeScalarTypeV1::Utf8,
+            nullable: false,
+            kind: TypedExprKindV1::Literal {
+                value: ScalarLiteralV1::Utf8 {
+                    value: value.into(),
+                },
+            },
+        };
+        let call = |function, result_type, args| TypedExprNodeV1 {
+            result_type,
+            nullable: false,
+            kind: TypedExprKindV1::Call { function, args },
+        };
+        let get = |_: &str| None;
+        let size = |_: &str| None;
+        for (function, input, expected, bytes) in [
+            (BuiltinScalarFunctionV1::Upper, "ß", "SS", 4),
+            (BuiltinScalarFunctionV1::Lower, "İ", "i\u{307}", 5),
+        ] {
+            let node = call(function, RuntimeScalarTypeV1::Utf8, vec![literal(input)]);
+            assert!(
+                evaluate_node_with_string_budget(&node, &get, &size, &mut (bytes - 1)).is_err()
+            );
+            let mut exact = bytes;
+            assert_eq!(
+                evaluate_node_with_string_budget(&node, &get, &size, &mut exact).unwrap(),
+                RuntimeScalarValue::Utf8(expected.into())
+            );
+        }
+        let number = TypedExprNodeV1 {
+            result_type: RuntimeScalarTypeV1::Int64,
+            nullable: false,
+            kind: TypedExprKindV1::Literal {
+                value: ScalarLiteralV1::Int64(-42),
+            },
+        };
+        let cast = call(
+            BuiltinScalarFunctionV1::Int64ToUtf8,
+            RuntimeScalarTypeV1::Utf8,
+            vec![number],
+        );
+        assert!(evaluate_node_with_string_budget(&cast, &get, &size, &mut 2).is_err());
+        assert_eq!(
+            evaluate_node_with_string_budget(&cast, &get, &size, &mut 3).unwrap(),
+            RuntimeScalarValue::Utf8("-42".into())
+        );
+        let boolean = |v| TypedExprNodeV1 {
+            result_type: RuntimeScalarTypeV1::Boolean,
+            nullable: false,
+            kind: TypedExprKindV1::Literal {
+                value: ScalarLiteralV1::Boolean(v),
+            },
+        };
+        let unused = call(
+            BuiltinScalarFunctionV1::IsNullScalar,
+            RuntimeScalarTypeV1::Boolean,
+            vec![literal("unaffordable")],
+        );
+        let case = call(
+            BuiltinScalarFunctionV1::CaseBoolean,
+            RuntimeScalarTypeV1::Boolean,
+            vec![boolean(true), boolean(true), unused],
+        );
+        assert_eq!(
+            evaluate_node_with_string_budget(&case, &get, &size, &mut 0).unwrap(),
+            RuntimeScalarValue::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn exact_numeric_comparison_null_and_coalesce() {
+        let cases = [
+            (
+                RuntimeScalarValue::Int8(i8::MIN),
+                RuntimeScalarValue::Int8(i8::MAX),
+            ),
+            (
+                RuntimeScalarValue::Int16(i16::MIN),
+                RuntimeScalarValue::Int16(i16::MAX),
+            ),
+            (
+                RuntimeScalarValue::Int32(i32::MIN),
+                RuntimeScalarValue::Int32(i32::MAX),
+            ),
+            (
+                RuntimeScalarValue::UInt8(0),
+                RuntimeScalarValue::UInt8(u8::MAX),
+            ),
+            (
+                RuntimeScalarValue::UInt16(0),
+                RuntimeScalarValue::UInt16(u16::MAX),
+            ),
+            (
+                RuntimeScalarValue::UInt32(0),
+                RuntimeScalarValue::UInt32(u32::MAX),
+            ),
+            (
+                RuntimeScalarValue::UInt64(u64::MAX - 1),
+                RuntimeScalarValue::UInt64(u64::MAX),
+            ),
+            (
+                RuntimeScalarValue::Float32(-f32::MAX),
+                RuntimeScalarValue::Float32(f32::MAX),
+            ),
+        ];
+        for (low, high) in cases {
+            let ty = low.data_type();
+            let col = |id: &str| TypedExprNodeV1 {
+                result_type: ty,
+                nullable: true,
+                kind: TypedExprKindV1::Column {
+                    column_id: id.into(),
+                },
+            };
+            let comparison = TypedExprProgramV1 {
+                encoding_version: 1,
+                root: TypedExprNodeV1 {
+                    result_type: RuntimeScalarTypeV1::Boolean,
+                    nullable: true,
+                    kind: TypedExprKindV1::Call {
+                        function: BuiltinScalarFunctionV1::LessScalar,
+                        args: vec![col("a"), col("b")],
+                    },
+                },
+            };
+            assert_eq!(
+                evaluate_typed_expr(&comparison, &|id| Some(if id == "a" {
+                    low.clone()
+                } else {
+                    high.clone()
+                }))
+                .unwrap(),
+                RuntimeScalarValue::Boolean(true)
+            );
+            assert_eq!(
+                evaluate_typed_expr(&comparison, &|_| Some(RuntimeScalarValue::Null(ty))).unwrap(),
+                RuntimeScalarValue::Null(RuntimeScalarTypeV1::Boolean)
+            );
+            let coalesce = TypedExprProgramV1 {
+                encoding_version: 1,
+                root: TypedExprNodeV1 {
+                    result_type: ty,
+                    nullable: true,
+                    kind: TypedExprKindV1::Call {
+                        function: BuiltinScalarFunctionV1::CoalesceScalar,
+                        args: vec![col("a"), col("b")],
+                    },
+                },
+            };
+            assert_eq!(
+                evaluate_typed_expr(&coalesce, &|id| Some(if id == "a" {
+                    RuntimeScalarValue::Null(ty)
+                } else {
+                    high.clone()
+                }))
+                .unwrap(),
+                high
+            );
+            let arithmetic = TypedExprProgramV1 {
+                encoding_version: 1,
+                root: TypedExprNodeV1 {
+                    result_type: RuntimeScalarTypeV1::Int64,
+                    nullable: true,
+                    kind: TypedExprKindV1::Call {
+                        function: BuiltinScalarFunctionV1::AddInt64,
+                        args: vec![col("a"), col("b")],
+                    },
+                },
+            };
+            assert!(arithmetic.validate().is_err());
+        }
+        assert!(evaluate_call(
+            BuiltinScalarFunctionV1::LessScalar,
+            &[
+                RuntimeScalarValue::Float32(f32::INFINITY),
+                RuntimeScalarValue::Float32(1.0)
+            ]
+        )
+        .is_err());
+    }
 
     #[test]
     fn substring_with_omitted_length_runs_validated_program() {

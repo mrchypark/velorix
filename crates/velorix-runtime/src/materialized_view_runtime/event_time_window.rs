@@ -736,6 +736,9 @@ impl TumblingEventTimeAggregateRuntime {
         {
             return Err(invalid_checkpoint());
         }
+        for row in payload.state.rows.values() {
+            validate_window_sum_counts(row, &payload.plan)?;
+        }
         if payload.deferred_demand.is_some()
             && stable_bytes_hash(state_payload.payload.as_bytes())
                 != checkpoint.state_root.content_hash
@@ -919,6 +922,7 @@ fn validate_correction_state_row(
     row: &TumblingWindowStateRow,
     plan: &SupportedTumblingWindowPlan,
 ) -> Result<(), StandingProgramRuntimeError> {
+    validate_window_sum_counts(row, plan)?;
     let bounds = window_key_bounds(key)?;
     if key != window_state_key(&row.group_key, row.window_start_ns, row.window_end_ns)
         || !fixed_window_assignments(plan, row.window_start_ns)?.contains(&bounds)
@@ -953,6 +957,35 @@ fn validate_correction_state_row(
         || row.avg_sums.keys().ne(row.avg_counts.keys())
     {
         return Err(invalid_checkpoint());
+    }
+    Ok(())
+}
+
+fn validate_window_sum_counts(
+    row: &TumblingWindowStateRow,
+    plan: &SupportedTumblingWindowPlan,
+) -> Result<(), StandingProgramRuntimeError> {
+    if row.net_count < 0 {
+        return Err(invalid_checkpoint());
+    }
+    for (id, count) in &row.sum_counts {
+        if *count < 0
+            || *count > row.net_count
+            || !plan.aggregate_outputs.iter().any(|output| {
+                output.output_column_id == *id
+                    && output.function == LogicalPlanAggregateFunctionV1::Sum
+            })
+            || (*count == 0 && row.values.get(id).copied().unwrap_or_default() != 0)
+        {
+            return Err(invalid_checkpoint());
+        }
+    }
+    for aggregate in &plan.aggregate_outputs {
+        if aggregate.function == LogicalPlanAggregateFunctionV1::Sum
+            && !row.sum_counts.contains_key(&aggregate.output_column_id)
+        {
+            return Err(invalid_checkpoint());
+        }
     }
     Ok(())
 }
@@ -1126,12 +1159,6 @@ impl StandingProgramRuntime for TumblingEventTimeAggregateRuntime {
                     )?;
                     if !tumbling_predicate_matches_row(
                         &self.plan.predicate_expr,
-                        &self.catalog,
-                        &self.plan,
-                        &group,
-                        amount,
-                        event,
-                    )? || !window_row_matches_any_aggregate_filter(
                         &self.catalog,
                         &self.plan,
                         &group,
@@ -1544,6 +1571,11 @@ impl StandingProgramRuntime for TumblingEventTimeAggregateRuntime {
                     advance_input_event_time_frontier(&mut next_event_time_frontiers, &input)?;
                 }
             }
+            for key in undo.rows.keys() {
+                if let Some(row) = self.state.rows.get(key) {
+                    validate_window_sum_counts(row, &self.plan)?;
+                }
+            }
             if let Some(pending) = &self.deferred_demand {
                 let mut candidate = pending.clone();
                 candidate.input_frontiers = next_frontiers.clone();
@@ -1750,7 +1782,7 @@ impl StandingProgramRuntime for TumblingEventTimeAggregateRuntime {
     }
 
     fn restore(checkpoint: RuntimeCheckpoint) -> Result<Self, StandingProgramRuntimeError> {
-        checkpoint.validate_identity(&checkpoint.identity)?;
+        validate_nonconstant_checkpoint_identity(&checkpoint)?;
         let payload = Self::restore_payload(&checkpoint)?;
         if payload.logical_epoch != checkpoint.logical_epoch
             || payload.input_frontiers != checkpoint.input_frontiers
@@ -2006,6 +2038,83 @@ mod tests {
         advance_input_event_time_frontier(&mut frontiers, &demand_input(runtime, 0, 1, watermark))
             .unwrap();
         frontiers
+    }
+
+    #[test]
+    fn window_sum_qualifying_count_tracks_zero_and_retractions() {
+        let runtime = demand_runtime();
+        let mut row = TumblingWindowStateRow {
+            group_key: Value::from(1),
+            window_start_ns: 0,
+            window_end_ns: 1_000_000_000,
+            net_count: 0,
+            sum_counts: BTreeMap::new(),
+            avg_sums: BTreeMap::new(),
+            avg_counts: BTreeMap::new(),
+            extrema_values: BTreeMap::new(),
+            values: BTreeMap::new(),
+        };
+        let aggregate = &runtime.plan.aggregate_outputs[0];
+        for (amount, weight) in [(Some(3), 1), (Some(-3), 1)] {
+            apply_window_row_update(
+                &mut row,
+                &runtime.catalog,
+                &runtime.plan,
+                &Value::from(1),
+                amount,
+                100,
+                weight,
+            )
+            .unwrap();
+        }
+        assert_eq!(row.sum_counts[&aggregate.output_column_id], 2);
+        assert_eq!(
+            tumbling_project_aggregate_value(&row, aggregate),
+            Value::from(0)
+        );
+        for (amount, weight) in [(Some(3), -1), (Some(-3), -1)] {
+            apply_window_row_update(
+                &mut row,
+                &runtime.catalog,
+                &runtime.plan,
+                &Value::from(1),
+                amount,
+                100,
+                weight,
+            )
+            .unwrap();
+        }
+        assert_eq!(row.sum_counts[&aggregate.output_column_id], 0);
+        assert_eq!(
+            tumbling_project_aggregate_value(&row, aggregate),
+            Value::Null
+        );
+        validate_window_sum_counts(&row, &runtime.plan).unwrap();
+        row.sum_counts.remove(&aggregate.output_column_id);
+        assert!(validate_window_sum_counts(&row, &runtime.plan).is_err());
+    }
+
+    #[test]
+    fn checkpoint_restore_rejects_missing_window_sum_count() {
+        let mut runtime = demand_runtime();
+        let input = demand_input(&runtime, 0, 7, 1_000_000_000);
+        runtime
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("window-count-corruption").unwrap(),
+                vec![input],
+            )
+            .unwrap();
+        runtime
+            .state
+            .rows
+            .values_mut()
+            .next()
+            .unwrap()
+            .sum_counts
+            .clear();
+        let checkpoint = runtime.checkpoint().unwrap();
+        assert!(TumblingEventTimeAggregateRuntime::restore(checkpoint).is_err());
     }
 
     #[test]

@@ -2119,6 +2119,7 @@ async fn spawn_authenticated_meta_service(token: &'static str) -> String {
 fn checkpoint_pointer(epoch: u64, hash_seed: &str) -> StandingRuntimeCheckpointPointer {
     let proto = proto_checkpoint_pointer(epoch, hash_seed);
     StandingRuntimeCheckpointPointer {
+        no_input_cut: None,
         tenant_id: proto.tenant_id,
         program_id: proto.program_id,
         view_id: proto.view_id,
@@ -2155,6 +2156,7 @@ fn proto_checkpoint_pointer(epoch: u64, hash_seed: &str) -> ProtoCheckpointPoint
         coverage_hash: String::new(),
         input_coverage_json: Vec::new(),
         published_input_bootstrap_json: Vec::new(),
+        no_input_cut_json: Vec::new(),
         previous_checkpoint_key: String::new(),
         previous_manifest_hash: String::new(),
     }

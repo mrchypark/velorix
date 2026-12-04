@@ -343,7 +343,7 @@ impl StandingProgramRuntime for LatestByKeyRuntime {
     }
 
     fn restore(checkpoint: RuntimeCheckpoint) -> Result<Self, StandingProgramRuntimeError> {
-        checkpoint.validate_identity(&checkpoint.identity)?;
+        validate_nonconstant_checkpoint_identity(&checkpoint)?;
         let payload = Self::restore_payload(&checkpoint)?;
         if payload.logical_epoch != checkpoint.logical_epoch
             || payload.input_frontiers != checkpoint.input_frontiers

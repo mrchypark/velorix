@@ -80,6 +80,79 @@ fn demand_body(scope: Option<&str>, rows: usize) -> Value {
     json!({"materialization":materialization})
 }
 
+#[tokio::test]
+async fn authoritative_default_and_bounded_demand_materialize_left_payload_group() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let meta = Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let state =
+        test_authoritative_api_state_with_store(store, "left-payload-demand-owner", meta).await;
+    assert!(!state.experimental_advanced_view_features);
+    let router = app(state.clone());
+    let mut accounts = test_accounts_catalog();
+    accounts
+        .relation_schema
+        .columns
+        .iter_mut()
+        .find(|column| column.column_id == "tier")
+        .unwrap()
+        .nullable = true;
+    let fingerprint = SchemaFingerprintV1::for_relation_schema(&accounts.relation_schema).unwrap();
+    accounts.schema_fingerprint = fingerprint.clone();
+    accounts.incremental_relation.schema_fingerprint = fingerprint;
+    for catalog in [accounts, test_scores_catalog()] {
+        let response = post(
+            &router,
+            "/v1/relations",
+            public_relation_registration(&catalog),
+        )
+        .await;
+        assert_eq!(response.0, StatusCode::CREATED, "{response:?}");
+    }
+    let initial = post(&router, "/v1/relations/accounts/ingest", json!({
+        "relation_version":"2026-05-24.v1", "stream_id":"demand-left-accounts", "partition_id":0, "start_offset_inclusive":0,
+        "rows":[{"account_id":"alice", "limit":100, "tier":"gold"}, {"account_id":"bob", "limit":50, "tier":"gold"}, {"account_id":"charlie", "limit":30, "tier":null}]
+    })).await;
+    assert_eq!(initial.0, StatusCode::CREATED, "{initial:?}");
+    let first = post(&router, "/v1/relations/scores/ingest", json!({
+        "relation_version":"2026-05-24.v1", "stream_id":"demand-left-scores", "partition_id":0, "start_offset_inclusive":0,
+        "rows":[{"user_id":"alice", "score":10}]
+    })).await;
+    assert_eq!(first.0, StatusCode::CREATED, "{first:?}");
+    declare(&router, "demand_left_group", &[("accounts", "2026-05-24.v1"), ("scores", "2026-05-24.v1")],
+        "select a.tier, sum(s.score + 1) as total, count(*) as all_rows, count(s.score) as matched_rows from accounts a left join scores s on a.account_id = s.user_id group by a.tier").await;
+    let active = tests::read_test_active_view(&state, "demand_left_group")
+        .await
+        .unwrap();
+    let schema = &active.spec.output_relations[0];
+    assert_eq!(schema.primary_key, vec!["tier"]);
+    assert_eq!(
+        schema
+            .columns
+            .iter()
+            .map(|column| column.nullable)
+            .collect::<Vec<_>>(),
+        vec![true, true, false, false]
+    );
+    let mut response = post(&router, "/v1/views/demand_left_group/query", json!({})).await;
+    for _ in 0..64 {
+        if response.0 != StatusCode::ACCEPTED {
+            break;
+        }
+        response = post(&router, "/v1/views/demand_left_group/query", json!({})).await;
+    }
+    assert_eq!(response.0, StatusCode::OK, "{response:?}");
+    let rows = response.1["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(&json!({"tier":"gold", "total":11, "all_rows":2, "matched_rows":1})));
+    assert!(rows.contains(&json!({"tier":null, "total":null, "all_rows":1, "matched_rows":0})));
+    let late = post(&router, "/v1/relations/scores/ingest", json!({"relation_version":"2026-05-24.v1", "stream_id":"demand-left-scores", "partition_id":0, "start_offset_inclusive":1, "rows":[{"user_id":"bob", "score":7}]})).await;
+    assert_eq!(late.0, StatusCode::CREATED, "{late:?}");
+    let rows = demand(&router, "demand_left_group", None, 64).await;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(&json!({"tier":"gold", "total":19, "all_rows":2, "matched_rows":2})));
+    assert!(rows.contains(&json!({"tier":null, "total":null, "all_rows":1, "matched_rows":0})));
+}
+
 async fn post(router: &Router, path: &str, body: Value) -> (StatusCode, Value) {
     call_json(router, Method::POST, path, body).await
 }
@@ -694,6 +767,286 @@ async fn checkpoint(state: &ApiState, view: &str) -> Option<StandingRuntimeCheck
     )
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn public_union_distinct_scoped_demand_reuses_checkpoint_after_restart_and_append() {
+    assert_public_scoped_demand_lifecycle(DemandLifecycleCase::PublicUnionDistinct).await;
+}
+
+#[tokio::test]
+async fn advanced_union_distinct_scoped_demand_reuses_checkpoint_after_restart_and_append() {
+    assert_public_scoped_demand_lifecycle(DemandLifecycleCase::AdvancedUnionDistinct).await;
+}
+
+#[tokio::test]
+async fn public_union_all_scoped_demand_reuses_checkpoint_after_restart_and_append() {
+    assert_public_scoped_demand_lifecycle(DemandLifecycleCase::PublicUnionAll).await;
+}
+
+#[tokio::test]
+async fn public_cte_derived_scoped_demand_recovers_checkpoint_in_fresh_state_and_appends() {
+    assert_public_scoped_demand_lifecycle(DemandLifecycleCase::CteDerived).await;
+}
+
+#[tokio::test]
+async fn public_computed_cte_scoped_demand_recovers_checkpoint_in_fresh_state_and_appends() {
+    assert_public_scoped_demand_lifecycle(DemandLifecycleCase::CteComputed).await;
+}
+
+#[derive(Clone, Copy)]
+enum DemandLifecycleCase {
+    PublicUnionDistinct,
+    AdvancedUnionDistinct,
+    PublicUnionAll,
+    CteDerived,
+    CteComputed,
+}
+
+async fn assert_public_scoped_demand_lifecycle(case: DemandLifecycleCase) {
+    let advanced = matches!(case, DemandLifecycleCase::AdvancedUnionDistinct);
+    let backend = Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    backend
+        .inner
+        .set_partition_authority_clock_for_test(0)
+        .await;
+    let counts = ObjectStoreAccessCounts::default();
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(
+        Arc::new(InMemory::new()),
+        counts.clone(),
+    ));
+    let meta: Arc<dyn MetaStore> = backend.clone();
+    let state =
+        test_authoritative_api_state_with_store(store.clone(), "union-demand-owner", meta.clone())
+            .await
+            .with_experimental_advanced_view_features(advanced);
+    assert_eq!(state.experimental_advanced_view_features, advanced);
+    let router = app(state.clone());
+    let mut schema = test_scores_catalog_with_nullable_score().relation_schema;
+    schema.primary_key_column_ids.clear();
+    schema.columns[0].semantic_role = RelationSemanticRoleV1::Value;
+    schema.allowed_operations = vec![RelationOperationV1::Insert];
+    let catalog = VelorixRelationCatalogV1::from_relation_schema(
+        schema,
+        CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+    )
+    .unwrap();
+    let registered = post(
+        &router,
+        "/v1/relations",
+        public_relation_registration(&catalog),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+    let (view, sql) = match case {
+        DemandLifecycleCase::PublicUnionAll => (
+            "public_union_all",
+            "select user_id, score from scores where score > 0 union all select user_id, score from scores where score >= 10",
+        ),
+        DemandLifecycleCase::PublicUnionDistinct | DemandLifecycleCase::AdvancedUnionDistinct => (
+            "public_union_distinct",
+            "SELECT user_id, score FROM scores WHERE score > 0 UNION DISTINCT SELECT user_id, score FROM scores WHERE score IS NULL",
+        ),
+        DemandLifecycleCase::CteDerived => (
+            "public_cte_derived",
+            "WITH selected AS (SELECT user_id AS person, score AS points FROM scores WHERE score IS NULL OR score > 0) SELECT d.person AS user_id, d.points + 0 AS score FROM (SELECT person, points FROM selected WHERE points IS NULL OR points >= 7) AS d WHERE d.points IS NULL OR d.points >= 7",
+        ),
+        DemandLifecycleCase::CteComputed => (
+            "public_cte_computed",
+            "WITH selected AS (SELECT user_id AS person, score + 2 AS points FROM scores WHERE score IS NULL OR score > 0) SELECT d.person AS user_id, d.points - 2 AS score FROM (SELECT person, points FROM selected WHERE points IS NULL OR points >= 9) AS d WHERE d.points IS NULL OR d.points >= 9",
+        ),
+    };
+    let declared = post(
+        &router,
+        "/v1/views",
+        json!({
+            "view_id": view,
+            "input_relation_refs": [{"relation_id":"scores", "relation_version":"2026-05-24.v1"}],
+            "sql":sql
+        }),
+    )
+    .await;
+    assert_eq!(declared.0, StatusCode::CREATED, "{declared:?}");
+    assert_eq!(declared.1["response_formats"], json!(["arrow", "json"]));
+    let active = tests::read_test_active_view(&state, view).await.unwrap();
+    assert!(active.spec.output_relations[0].primary_key.is_empty());
+    assert!(active.spec.output_relations[0].columns[1].nullable);
+    if matches!(
+        case,
+        DemandLifecycleCase::CteDerived | DemandLifecycleCase::CteComputed
+    ) {
+        let plan = velorix_core::view_plan::lower_supported_sql_to_logical_plan(
+            sql,
+            std::slice::from_ref(&catalog),
+            &active.spec.output_relations[0],
+        )
+        .unwrap();
+        assert_eq!(plan.view_sql, sql);
+        assert!(matches!(
+            plan.execution,
+            VelorixLogicalViewExecutionV1::TypedMap { .. }
+        ));
+        assert_eq!(
+            active_standing_runtime_identity(&active).unwrap().sql_hash,
+            stable_bytes_hash(sql.as_bytes())
+        );
+    }
+    assert!(checkpoint(&state, view).await.is_none());
+    ingest(
+        &router,
+        0,
+        json!([
+            {"user_id":"alice","score":10}, {"user_id":"alice","score":10},
+            {"user_id":"bob","score":null}, {"user_id":"bob","score":null},
+            {"user_id":"carol","score":7}, {"user_id":"zoe","score":9}
+        ]),
+    )
+    .await;
+    assert!(
+        checkpoint(&state, view).await.is_none(),
+        "declaration and ingest must not trigger backfill"
+    );
+    let scope = "user_id >= 'a' AND user_id <= 'm'";
+    let mut expected = match case {
+        DemandLifecycleCase::PublicUnionAll => vec![
+            json!({"user_id":"alice","score":10}),
+            json!({"user_id":"alice","score":10}),
+            json!({"user_id":"alice","score":10}),
+            json!({"user_id":"alice","score":10}),
+            json!({"user_id":"carol","score":7}),
+        ],
+        DemandLifecycleCase::PublicUnionDistinct | DemandLifecycleCase::AdvancedUnionDistinct => {
+            vec![
+                json!({"user_id":"alice","score":10}),
+                json!({"user_id":"bob","score":null}),
+                json!({"user_id":"carol","score":7}),
+            ]
+        }
+        DemandLifecycleCase::CteDerived | DemandLifecycleCase::CteComputed => vec![
+            json!({"user_id":"alice","score":10}),
+            json!({"user_id":"alice","score":10}),
+            json!({"user_id":"bob","score":null}),
+            json!({"user_id":"bob","score":null}),
+            json!({"user_id":"carol","score":7}),
+        ],
+    };
+    if matches!(
+        case,
+        DemandLifecycleCase::CteDerived | DemandLifecycleCase::CteComputed
+    ) {
+        expected.sort_by_key(Value::to_string);
+    }
+    assert_eq!(demand(&router, view, Some(scope), 64).await, expected);
+    let saved = checkpoint(&state, view).await.unwrap().checkpoint_key;
+    counts.clear();
+    assert_eq!(demand(&router, view, Some(scope), 64).await, expected);
+    assert_eq!(
+        checkpoint(&state, view).await.unwrap().checkpoint_key,
+        saved
+    );
+    assert!(
+        counts
+            .get_paths()
+            .iter()
+            .all(|path| !path.starts_with("v1/ingest-staging/")),
+        "requery read source: {:?}",
+        counts.get_paths()
+    );
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/views/{view}/query"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(demand_body(Some(scope), 64).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/vnd.apache.arrow.stream"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let batches = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let mut arrow_rows = crate::record_batches_to_json_rows(&batches).unwrap();
+    arrow_rows.sort_by_key(Value::to_string);
+    assert_eq!(arrow_rows, expected);
+
+    let owner = state.owner_id.clone();
+    drop(router);
+    drop(state);
+    backend
+        .inner
+        .set_partition_authority_clock_for_test(30_001)
+        .await;
+    let mut restored = test_authoritative_api_state_with_store(store, "union-demand-owner", meta)
+        .await
+        .with_experimental_advanced_view_features(advanced);
+    restored.owner_id = owner;
+    restored
+        .restore_standing_program_runtimes_from_active_views()
+        .await
+        .unwrap();
+    let router = app(restored.clone());
+    counts.clear();
+    assert_eq!(demand(&router, view, Some(scope), 64).await, expected);
+    assert!(
+        counts.get_paths().iter().any(|path| path == &saved),
+        "fresh state demand did not GET exact checkpoint: {:?}",
+        counts.get_paths()
+    );
+    assert!(
+        counts
+            .get_paths()
+            .iter()
+            .all(|path| !path.starts_with("v1/ingest-staging/")),
+        "recovered query read source: {:?}",
+        counts.get_paths()
+    );
+    assert_eq!(
+        checkpoint(&restored, view).await.unwrap().checkpoint_key,
+        saved
+    );
+    ingest(
+        &router,
+        6,
+        json!([
+            {"user_id":"alice","score":10}, {"user_id":"bob","score":null},
+            {"user_id":"dave","score":8}, {"user_id":"erin","score":-2}
+        ]),
+    )
+    .await;
+    let mut appended = expected;
+    match case {
+        DemandLifecycleCase::PublicUnionAll => {
+            appended.push(json!({"user_id":"alice","score":10}));
+            appended.push(json!({"user_id":"alice","score":10}));
+        }
+        DemandLifecycleCase::CteDerived | DemandLifecycleCase::CteComputed => {
+            appended.push(json!({"user_id":"alice","score":10}));
+            appended.push(json!({"user_id":"bob","score":null}));
+        }
+        DemandLifecycleCase::PublicUnionDistinct | DemandLifecycleCase::AdvancedUnionDistinct => {}
+    }
+    appended.push(json!({"user_id":"dave","score":8}));
+    appended.sort_by_key(Value::to_string);
+    assert_eq!(demand(&router, view, Some(scope), 64).await, appended);
+    let updated = checkpoint(&restored, view).await.unwrap().checkpoint_key;
+    assert_ne!(updated, saved);
+    assert_eq!(demand(&router, view, Some(scope), 64).await, appended);
+    assert_eq!(
+        checkpoint(&restored, view).await.unwrap().checkpoint_key,
+        updated
+    );
 }
 
 #[tokio::test]

@@ -404,6 +404,7 @@ message StandingRuntimeCheckpointPointer {
   string previous_checkpoint_key = 13;
   string previous_manifest_hash = 14;
   bytes published_input_bootstrap_json = 15;
+  bytes no_input_cut_json = 16;
 }
 
 message StandingRuntimeOwnerClaim {

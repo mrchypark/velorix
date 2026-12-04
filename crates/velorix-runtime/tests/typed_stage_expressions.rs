@@ -109,6 +109,181 @@ fn eval(expression: &str, x: V, y: V, payload: &str, ts: i64) -> V {
     .unwrap()
 }
 
+fn int32_program(expression: &str) -> velorix_core::view_plan::TypedExprProgramV1 {
+    let mut catalog = catalog();
+    for column in &mut catalog.relation_schema.columns {
+        if column.name == "x" || column.name == "y" {
+            column.logical_type = VelorixLogicalTypeV1::Int32;
+            column.physical_arrow_type = ArrowPhysicalTypeV1::Int32;
+        }
+    }
+    let fingerprint = SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+    catalog.schema_fingerprint = fingerprint.clone();
+    catalog.incremental_relation.schema_fingerprint = fingerprint;
+    let plan = velorix_core::view_plan::validate_supported_typed_map_sql(
+        &format!("SELECT {expression} AS result FROM events"),
+        &catalog,
+    )
+    .unwrap();
+    let program = plan.projection[0].clone();
+    let restored: velorix_core::view_plan::TypedExprProgramV1 =
+        serde_json::from_str(&serde_json::to_string(&program).unwrap()).unwrap();
+    restored.validate().unwrap();
+    assert_eq!(program, restored);
+    assert_eq!(
+        program.program_hash().unwrap(),
+        restored.program_hash().unwrap()
+    );
+    restored
+}
+
+#[test]
+fn int32_column_arithmetic_roundtrips_and_checks_edges() {
+    let mut forged = int32_program("x + y");
+    forged.root.result_type = RuntimeScalarTypeV1::Int64;
+    let decoded: velorix_core::view_plan::TypedExprProgramV1 =
+        serde_json::from_str(&serde_json::to_string(&forged).unwrap()).unwrap();
+    assert!(decoded.validate().is_err());
+    let mut temporal = int32_program("ts - ts");
+    if let velorix_core::view_plan::TypedExprKindV1::Call { args, .. } = &mut temporal.root.kind {
+        args[1].result_type = RuntimeScalarTypeV1::Int64;
+    } else {
+        panic!("timestamp difference must be a call");
+    }
+    assert!(
+        temporal.validate().is_err(),
+        "timestamp and integer subtraction must not mix"
+    );
+    for (sql, expected) in [
+        ("x + y", 9),
+        ("x - y", 5),
+        ("x * y", 14),
+        ("x / y", 3),
+        ("x % y", 1),
+    ] {
+        let program = int32_program(sql);
+        assert_eq!(program.root.result_type, RuntimeScalarTypeV1::Int32);
+        let run = |x: V, y: V| {
+            evaluate_typed_expr(&program, &|name| match name {
+                "x" => Some(x.clone()),
+                "y" => Some(y.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(run(V::Int32(7), V::Int32(2)).unwrap(), V::Int32(expected));
+        assert_eq!(
+            run(V::Null(RuntimeScalarTypeV1::Int32), V::Int32(2)).unwrap(),
+            V::Null(RuntimeScalarTypeV1::Int32)
+        );
+    }
+    for (sql, left, right) in [
+        ("x + y", i32::MAX, 1),
+        ("x - y", i32::MIN, 1),
+        ("x * y", i32::MAX, 2),
+        ("x / y", 1, 0),
+        ("x % y", 1, 0),
+        ("x / y", i32::MIN, -1),
+    ] {
+        let program = int32_program(sql);
+        assert!(
+            evaluate_typed_expr(&program, &|name| match name {
+                "x" => Some(V::Int32(left)),
+                "y" => Some(V::Int32(right)),
+                _ => None,
+            })
+            .is_err(),
+            "{sql}"
+        );
+    }
+    for (sql, expected) in [
+        ("x + 1", 8),
+        ("x - 1", 6),
+        ("x * 1", 7),
+        ("x / 1", 7),
+        ("x % 2", 1),
+    ] {
+        let program = int32_program(sql);
+        assert_eq!(program.root.result_type, RuntimeScalarTypeV1::Int64);
+        assert_eq!(
+            evaluate_typed_expr(&program, &|name| (name == "x").then_some(V::Int32(7))).unwrap(),
+            V::Int64(expected)
+        );
+    }
+    let mixed = int32_program("x + 0.5");
+    assert_eq!(mixed.root.result_type, RuntimeScalarTypeV1::Float64);
+    assert_eq!(
+        evaluate_typed_expr(&mixed, &|name| (name == "x").then_some(V::Int32(7))).unwrap(),
+        V::Float64(7.5)
+    );
+    assert_eq!(
+        eval(
+            "length(payload) - 1",
+            V::Float64(0.0),
+            V::Float64(0.0),
+            "abc",
+            0
+        ),
+        V::Int64(2)
+    );
+}
+
+#[tokio::test]
+async fn int32_column_arithmetic_matches_datafusion_oracle() {
+    use datafusion::scalar::ScalarValue;
+    let context = datafusion::prelude::SessionContext::new();
+    for (native, oracle) in [
+        ("x + y", "CAST(7 AS INT) + CAST(2 AS INT)"),
+        ("x - y", "CAST(7 AS INT) - CAST(2 AS INT)"),
+        ("x * y", "CAST(7 AS INT) * CAST(2 AS INT)"),
+        ("x / y", "CAST(7 AS INT) / CAST(2 AS INT)"),
+        ("x % y", "CAST(7 AS INT) % CAST(2 AS INT)"),
+        ("x + 1", "CAST(7 AS INT) + CAST(1 AS BIGINT)"),
+        ("x + 0.5", "CAST(7 AS INT) + CAST(0.5 AS DOUBLE)"),
+    ] {
+        let program = int32_program(native);
+        let actual = evaluate_typed_expr(&program, &|name| match name {
+            "x" => Some(V::Int32(7)),
+            "y" => Some(V::Int32(2)),
+            _ => None,
+        })
+        .unwrap();
+        let batches = context
+            .sql(&format!("SELECT {oracle} AS result"))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let scalar = ScalarValue::try_from_array(batches[0].column(0).as_ref(), 0).unwrap();
+        let expected = match scalar {
+            ScalarValue::Int32(Some(value)) => V::Int32(value),
+            ScalarValue::Int64(Some(value)) => V::Int64(value),
+            ScalarValue::Float64(Some(value)) => V::Float64(value),
+            other => panic!("unexpected oracle scalar {other:?}"),
+        };
+        assert_eq!(actual, expected, "{native}");
+    }
+    let program = int32_program("x + y");
+    let actual = evaluate_typed_expr(&program, &|name| match name {
+        "x" => Some(V::Null(RuntimeScalarTypeV1::Int32)),
+        "y" => Some(V::Int32(2)),
+        _ => None,
+    })
+    .unwrap();
+    let batches = context
+        .sql("SELECT CAST(NULL AS INT) + CAST(2 AS INT)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        ScalarValue::try_from_array(batches[0].column(0).as_ref(), 0).unwrap(),
+        ScalarValue::Int32(None)
+    );
+    assert_eq!(actual, V::Null(RuntimeScalarTypeV1::Int32));
+}
+
 #[test]
 fn nullable_boolean_and_lazy_case_use_shared_evaluation() {
     let null = V::Null(RuntimeScalarTypeV1::Float64);
@@ -222,6 +397,236 @@ fn temporal_aliases_round_at_microseconds_and_preserve_bucket_edges() {
         scalar("greatest(ts, ts - INTERVAL '1 second')", 0),
         V::TimestampNanosecond(0)
     );
+}
+
+#[test]
+fn string_length_returns_int32_and_preserves_unicode_and_nulls() {
+    for (function, text, expected) in [
+        ("length", "", 0),
+        ("char_length", "josé", 4),
+        ("character_length", "a\u{308}", 2),
+    ] {
+        let plan = validate_supported_filter_project_sql(
+            &format!("SELECT id, {function}(payload) AS result FROM events"),
+            &catalog(),
+        )
+        .unwrap();
+        let program = &plan.typed_value_columns[0].program;
+        assert_eq!(program.root.result_type, RuntimeScalarTypeV1::Int32);
+        assert_eq!(
+            evaluate_typed_expr(program, &|_| Some(V::Utf8(text.into()))).unwrap(),
+            V::Int32(expected)
+        );
+        assert_eq!(
+            evaluate_typed_expr(program, &|_| Some(V::Null(RuntimeScalarTypeV1::Utf8))).unwrap(),
+            V::Null(RuntimeScalarTypeV1::Int32)
+        );
+    }
+}
+
+#[test]
+fn int32_function_arguments_are_widened_to_their_declared_contract() {
+    let e = |sql: &str| eval(sql, V::Float64(0.0), V::Float64(0.0), "abc", 0);
+    assert_eq!(
+        e("SUBSTRING('abc' FROM length('abc') FOR 1)"),
+        V::Utf8("c".into())
+    );
+    assert_eq!(e("substr('abc', length('abc'), 1)"), V::Utf8("c".into()));
+    assert_eq!(
+        e("TO_TIMESTAMP(length('abc'))"),
+        V::TimestampNanosecond(3_000_000_000)
+    );
+    assert_eq!(e("TRY_CAST(length('abc') AS DOUBLE)"), V::Float64(3.0));
+    assert_eq!(e("TRY_CAST(length('abc') AS BOOLEAN)"), V::Boolean(true));
+    assert_eq!(
+        e("TO_TIMESTAMP(0) + length('x')"),
+        V::TimestampNanosecond(1)
+    );
+    assert_eq!(
+        e("TO_TIMESTAMP(0) - length('x')"),
+        V::TimestampNanosecond(-1)
+    );
+    assert_eq!(e("vx_sign(length('abc'))"), V::Int64(1));
+    assert_eq!(e("vx_clamp(length('abc'), 1, 2)"), V::Int64(2));
+    for expression in [
+        "TRY_CAST(length(payload) AS DOUBLE)",
+        "TO_TIMESTAMP(length(payload))",
+        "vx_sign(length(payload))",
+    ] {
+        let plan = validate_supported_filter_project_sql(
+            &format!("SELECT id, {expression} AS result FROM events"),
+            &catalog(),
+        )
+        .unwrap();
+        let program = &plan.typed_value_columns[0].program;
+        let value =
+            evaluate_typed_expr(program, &|_| Some(V::Null(RuntimeScalarTypeV1::Utf8))).unwrap();
+        assert!(matches!(value, V::Null(_)), "{expression}: {value:?}");
+    }
+}
+
+#[test]
+fn nested_coalesce_uses_native_typed_map_contract() {
+    let sql = "SELECT coalesce(length(payload), CAST(1 AS BIGINT)) AS result FROM events";
+    let plan = velorix_core::view_plan::validate_supported_typed_map_sql(sql, &catalog()).unwrap();
+    let program = &plan.projection[0];
+    assert_eq!(program.root.result_type, RuntimeScalarTypeV1::Int64);
+    assert_eq!(
+        evaluate_typed_expr(program, &|_| Some(V::Utf8("abc".into()))).unwrap(),
+        V::Int64(3)
+    );
+    assert_eq!(
+        evaluate_typed_expr(program, &|_| Some(V::Null(RuntimeScalarTypeV1::Utf8))).unwrap(),
+        V::Int64(1)
+    );
+    assert_eq!(
+        eval(
+            "coalesce(length(payload), CAST(1 AS BIGINT))",
+            V::Float64(0.0),
+            V::Float64(0.0),
+            "abc",
+            0
+        ),
+        V::Int64(3)
+    );
+}
+
+#[tokio::test]
+async fn source_free_typed_nulls_keep_oracle_types_and_values() {
+    use datafusion::scalar::ScalarValue;
+    let context = datafusion::prelude::SessionContext::new();
+    for (sql, expected) in [
+        (
+            "SELECT NULLIF(NULL, NULL)",
+            V::Null(RuntimeScalarTypeV1::Utf8),
+        ),
+        (
+            "SELECT NULLIF('a', 'a')",
+            V::Null(RuntimeScalarTypeV1::Utf8),
+        ),
+        ("SELECT NULLIF('a', 'b')", V::Utf8("a".into())),
+        ("SELECT NULLIF('a', NULL)", V::Utf8("a".into())),
+        (
+            "SELECT NULLIF(CAST(NULL AS VARCHAR), 'a')",
+            V::Null(RuntimeScalarTypeV1::Utf8),
+        ),
+        (
+            "SELECT NULLIF('a', CAST(NULL AS VARCHAR))",
+            V::Utf8("a".into()),
+        ),
+        ("SELECT NULL + NULL", V::Null(RuntimeScalarTypeV1::Int64)),
+        ("SELECT NULL - NULL", V::Null(RuntimeScalarTypeV1::Int64)),
+        ("SELECT NULL * NULL", V::Null(RuntimeScalarTypeV1::Int64)),
+        ("SELECT NULL / NULL", V::Null(RuntimeScalarTypeV1::Int64)),
+        ("SELECT NULL % NULL", V::Null(RuntimeScalarTypeV1::Int64)),
+        (
+            "SELECT COALESCE(length('a'), CAST(NULL AS BIGINT))",
+            V::Int64(1),
+        ),
+        ("SELECT COALESCE(CAST(NULL AS DOUBLE), 1)", V::Float64(1.0)),
+        (
+            "SELECT CASE WHEN true THEN CAST(NULL AS DOUBLE) ELSE CAST(NULL AS DOUBLE) END",
+            V::Null(RuntimeScalarTypeV1::Float64),
+        ),
+        (
+            "SELECT CASE WHEN true THEN NULL ELSE false END",
+            V::Null(RuntimeScalarTypeV1::Boolean),
+        ),
+        (
+            "SELECT NULLIF(CAST(NULL AS BIGINT), NULL)",
+            V::Null(RuntimeScalarTypeV1::Int64),
+        ),
+    ] {
+        let plan = velorix_core::view_plan::validate_supported_constant_sql(sql).unwrap();
+        let original = &plan.rows[0][0];
+        let restored: velorix_core::view_plan::TypedExprProgramV1 =
+            serde_json::from_str(&serde_json::to_string(original).unwrap()).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(
+            original.program_hash().unwrap(),
+            restored.program_hash().unwrap()
+        );
+        let native = evaluate_typed_expr(&restored, &|_| None).unwrap();
+        assert_eq!(native, expected, "{sql}");
+        let batches = context.sql(sql).await.unwrap().collect().await.unwrap();
+        let oracle = ScalarValue::try_from_array(batches[0].column(0).as_ref(), 0).unwrap();
+        let oracle_value = match oracle {
+            ScalarValue::Float64(Some(v)) => V::Float64(v),
+            ScalarValue::Float64(None) => V::Null(RuntimeScalarTypeV1::Float64),
+            ScalarValue::Int64(None) => V::Null(RuntimeScalarTypeV1::Int64),
+            ScalarValue::Int64(Some(v)) => V::Int64(v),
+            ScalarValue::Boolean(None) => V::Null(RuntimeScalarTypeV1::Boolean),
+            ScalarValue::Utf8View(None) | ScalarValue::Utf8(None) => {
+                V::Null(RuntimeScalarTypeV1::Utf8)
+            }
+            ScalarValue::Utf8View(Some(v)) | ScalarValue::Utf8(Some(v)) => V::Utf8(v),
+            other => panic!("unexpected oracle value {other:?} for {sql}"),
+        };
+        assert_eq!(native, oracle_value, "{sql}");
+    }
+}
+
+#[test]
+fn string_length_numeric_compositions_preserve_types_and_nulls() {
+    let e = |sql: &str| eval(sql, V::Float64(0.0), V::Float64(0.0), "abc", 0);
+    assert_eq!(e("length(payload) + 1"), V::Int64(4));
+    assert_eq!(e("length(payload) + length(payload)"), V::Int32(6));
+    assert_eq!(e("length(payload) > 0"), V::Boolean(true));
+    assert_eq!(e("CAST(length(payload) AS BIGINT)"), V::Int64(3));
+    assert_eq!(e("coalesce(length(payload), 0)"), V::Int64(3));
+    assert_eq!(
+        e("CASE WHEN length(payload) > 0 THEN 1.0 ELSE 0.0 END"),
+        V::Float64(1.0)
+    );
+    assert_eq!(
+        e("CASE WHEN true THEN length(payload) ELSE 0.0 END"),
+        V::Float64(3.0)
+    );
+    for (expression, expected) in [
+        ("length(payload) + 1", V::Null(RuntimeScalarTypeV1::Int64)),
+        ("length(payload) > 0", V::Null(RuntimeScalarTypeV1::Boolean)),
+        (
+            "CAST(length(payload) AS BIGINT)",
+            V::Null(RuntimeScalarTypeV1::Int64),
+        ),
+        ("coalesce(length(payload), 0)", V::Int64(0)),
+        (
+            "CASE WHEN true THEN length(payload) ELSE 0.0 END",
+            V::Null(RuntimeScalarTypeV1::Float64),
+        ),
+    ] {
+        let plan = validate_supported_filter_project_sql(
+            &format!("SELECT id, {expression} AS result FROM events"),
+            &catalog(),
+        )
+        .unwrap();
+        let program = &plan.typed_value_columns[0].program;
+        assert_eq!(
+            evaluate_typed_expr(program, &|_| Some(V::Null(RuntimeScalarTypeV1::Utf8))).unwrap(),
+            expected,
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn string_nullif_handles_equal_unequal_and_null_inputs() {
+    let sql = "SELECT NULLIF(payload, 'a') AS value FROM events";
+    let plan = velorix_core::view_plan::validate_supported_typed_map_sql(sql, &catalog()).unwrap();
+    let program = &plan.projection[0];
+    for (input, expected) in [
+        (V::Utf8("a".into()), V::Null(RuntimeScalarTypeV1::Utf8)),
+        (V::Utf8("b".into()), V::Utf8("b".into())),
+        (
+            V::Null(RuntimeScalarTypeV1::Utf8),
+            V::Null(RuntimeScalarTypeV1::Utf8),
+        ),
+    ] {
+        assert_eq!(
+            evaluate_typed_expr(program, &|_| Some(input.clone())).unwrap(),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -444,4 +849,39 @@ fn typed_map_coalesce_preserves_scalar_types_nulls_and_short_circuiting() {
         )
         .is_err());
     }
+}
+
+#[test]
+fn nested_typed_map_filters_short_circuit_between_stages() {
+    use velorix_core::view_plan::validate_supported_typed_map_sql;
+    let plan = validate_supported_typed_map_sql(
+        "WITH c AS (SELECT x, y FROM events WHERE x IS NOT NULL) SELECT y FROM c WHERE y > 0.0",
+        &catalog(),
+    )
+    .unwrap();
+    let predicate = plan.predicate.unwrap();
+    let result = evaluate_typed_expr(&predicate, &|name| match name {
+        "x" => Some(V::Null(RuntimeScalarTypeV1::Float64)),
+        "y" => panic!("outer filter must not evaluate for an excluded inner row"),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(result, V::Boolean(false));
+}
+
+#[test]
+fn computed_cte_column_is_not_evaluated_for_a_filtered_source_row() {
+    use velorix_core::view_plan::validate_supported_typed_map_sql;
+    let plan = validate_supported_typed_map_sql(
+        "WITH c AS (SELECT y + 1 AS computed FROM events WHERE x IS NOT NULL) SELECT computed FROM c WHERE computed > 1",
+        &catalog(),
+    ).unwrap();
+    let predicate = plan.predicate.unwrap();
+    let result = evaluate_typed_expr(&predicate, &|name| match name {
+        "x" => Some(V::Null(RuntimeScalarTypeV1::Float64)),
+        "y" => panic!("computed intermediate column evaluated for a filtered source row"),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(result, V::Boolean(false));
 }

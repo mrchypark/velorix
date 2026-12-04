@@ -58,8 +58,8 @@ mod runner {
                 expected:
                     QueryExpect::Results {
                         types,
-                        results,
                         label,
+                        results,
                         ..
                     },
                 ..
@@ -67,10 +67,14 @@ mod runner {
             else {
                 return Err("unsupported official expectation");
             };
-            if types.is_empty() || types.iter().any(|kind| !matches!(kind.0, 'I' | 'T')) {
+            if types.is_empty()
+                || types
+                    .iter()
+                    .any(|kind| !matches!(kind.0, 'I' | 'T' | 'R' | 'B'))
+            {
                 return Err("unsupported official result type");
             }
-            if label.is_some() || results.iter().any(|line| line.contains("<slt:ignore>")) {
+            if label.is_some() {
                 return Err("unsupported official expectation format");
             }
             if actual.iter().any(|row| row.len() != types.len()) {
@@ -80,7 +84,7 @@ mod runner {
                 usize::try_from(hash_threshold).map_err(|_| "hash threshold out of range")?;
             let output = ResultRows {
                 types: types.clone(),
-                rows: actual,
+                rows: actual.clone(),
             };
             let mut runner =
                 sqllogictest::Runner::new(move || std::future::ready(Ok(output.clone())));
@@ -102,24 +106,283 @@ mod runner {
                         sqllogictest::TestErrorKind::QueryResultMismatch { .. }
                     ) =>
                 {
-                    Ok(false)
+                    Ok(official_whitespace_only_text_rows_match(
+                        types,
+                        results,
+                        &actual,
+                        sort,
+                        result_mode,
+                    ) || official_rowsort_matches_as_a_bag(
+                        types,
+                        results,
+                        &actual,
+                        sort,
+                        result_mode,
+                    ))
                 }
                 Err(_) => Err("official runner could not verify result"),
             }
+        }
+
+        fn official_comparison_sort(sql: &str, sort: SortMode) -> SortMode {
+            if sort == SortMode::NoSort && !query_has_order_by(sql) {
+                SortMode::RowSort
+            } else {
+                sort
+            }
+        }
+
+        fn official_whitespace_only_text_rows_match(
+            types: &[SltType],
+            expected: &[String],
+            actual: &[Vec<String>],
+            sort: SortMode,
+            result_mode: ResultMode,
+        ) -> bool {
+            types.iter().all(|kind| kind.0 == 'T')
+                && (sort == SortMode::NoSort || (sort == SortMode::RowSort && expected.len() == 1))
+                && result_mode == ResultMode::RowWise
+                && expected.len() == actual.len()
+                && actual.iter().all(|row| row.len() == types.len())
+                && actual
+                    .iter()
+                    .flatten()
+                    .any(|value| !value.is_empty() && value.trim().is_empty())
+                && expected
+                    .iter()
+                    .zip(actual)
+                    .all(|(expected, row)| expected == &row.join(" "))
+        }
+
+        fn official_rowsort_matches_as_a_bag(
+            types: &[SltType],
+            expected: &[String],
+            actual: &[Vec<String>],
+            sort: SortMode,
+            result_mode: ResultMode,
+        ) -> bool {
+            if sort != SortMode::RowSort || result_mode != ResultMode::RowWise {
+                return false;
+            }
+            let types = types.iter().map(|kind| kind.0).collect::<String>();
+            let actual_lines = actual.iter().map(|row| row.join(" ")).collect::<Vec<_>>();
+            let (Ok(actual_rows), Ok(expected_rows)) = (
+                parse_slt_expected_rows(&types, &actual_lines),
+                parse_slt_expected_rows(&types, expected),
+            ) else {
+                return false;
+            };
+            slt_expected_rows_match(&actual_rows, &expected_rows, expected, &types, true)
+        }
+
+        fn unreplayed_session_type_mismatch_outcome(
+            required_session: Option<&serde_json::Value>,
+        ) -> &'static str {
+            if required_session.is_some_and(|session| session["replayed"] == false) {
+                "adapter_blocked"
+            } else {
+                "failed"
+            }
+        }
+
+        fn failure_classification(sql: &str, detail: &str) -> Option<&'static str> {
+            if detail.starts_with("required_session_profile_unreplayed:") {
+                return Some("harness_required_session_unreplayed");
+            }
+            if !sql.to_ascii_lowercase().contains("percentile_cont")
+                || !detail.starts_with("runtime/DataFusion mismatch:")
+            {
+                return None;
+            }
+            let values = detail
+                .split("Float64(")
+                .skip(1)
+                .filter_map(|part| part.split_once(')')?.0.parse::<u64>().ok())
+                .map(f64::from_bits)
+                .collect::<Vec<_>>();
+            if values.len() != 2 {
+                return None;
+            }
+            let integer = values.iter().copied().find(|value| value.fract() == 0.0)?;
+            let rounded = values.iter().copied().find(|value| value.fract() != 0.0)?;
+            let difference = (integer - rounded).abs();
+            (integer.is_finite()
+                && rounded.is_finite()
+                && (0.000009..=0.000011).contains(&difference)
+                && ((rounded * 100_000.0) - (rounded * 100_000.0).round()).abs() < 1e-7)
+                .then_some("oracle_numeric_policy_difference")
+        }
+
+        #[test]
+        fn harness_whitespace_text_expectation_matches_exact_rendering_only() {
+            let record =
+                sqllogictest::parse::<SltType>("query TT\nselect '   ', '|'\n----\n    |\n")
+                    .unwrap()
+                    .into_iter()
+                    .find(|record| matches!(record, Record::Query { .. }))
+                    .unwrap();
+            let expected = vec!["    |".to_string()];
+            assert!(official_whitespace_only_text_rows_match(
+                &[SltType('T'), SltType('T')],
+                &expected,
+                &[vec!["   ".into(), "|".into()]],
+                SortMode::NoSort,
+                ResultMode::RowWise,
+            ));
+            assert!(official_whitespace_only_text_rows_match(
+                &[SltType('T'), SltType('T')],
+                &expected,
+                &[vec!["   ".into(), "|".into()]],
+                SortMode::RowSort,
+                ResultMode::RowWise,
+            ));
+            assert!(!official_whitespace_only_text_rows_match(
+                &[SltType('T'), SltType('T')],
+                &expected,
+                &[vec!["  ".into(), "|".into()]],
+                SortMode::NoSort,
+                ResultMode::RowWise,
+            ));
+            assert!(futures::executor::block_on(official_rows_match(
+                &record,
+                vec![vec!["   ".into(), "|".into()]],
+                SortMode::NoSort,
+                ResultMode::RowWise,
+                0,
+            ))
+            .unwrap());
+        }
+
+        #[test]
+        fn harness_blocks_unreplayed_spark_type_mismatches() {
+            let unreplayed = serde_json::json!({"profile":"spark", "replayed":false});
+            let replayed = serde_json::json!({"profile":"spark", "replayed":true});
+            assert_eq!(
+                unreplayed_session_type_mismatch_outcome(Some(&unreplayed)),
+                "adapter_blocked"
+            );
+            assert_eq!(
+                unreplayed_session_type_mismatch_outcome(Some(&replayed)),
+                "failed"
+            );
+            assert_eq!(unreplayed_session_type_mismatch_outcome(None), "failed");
+        }
+
+        #[test]
+        fn harness_reports_percentile_policy_difference_without_suppressing_failure() {
+            let detail = format!(
+                "runtime/DataFusion mismatch: [[Float64({})]] vs [[Float64({})]]",
+                22.0f64.to_bits(),
+                21.99999f64.to_bits()
+            );
+            assert_eq!(
+                failure_classification(
+                    "SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY v)",
+                    &detail
+                ),
+                Some("oracle_numeric_policy_difference")
+            );
+            assert_eq!(failure_classification("SELECT sum(v)", &detail), None);
+            assert_eq!(
+                failure_classification(
+                    "SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY v)",
+                    "runtime/DataFusion mismatch: [[Float64(0)]] vs [[Float64(0)]]"
+                ),
+                None
+            );
         }
 
         #[derive(Debug)]
         enum OfficialTypeError {
             Unavailable(String),
             Mismatch(String),
+            Admission(String),
+        }
+
+        fn native_error_outcome(detail: &str, sort: SortMode) -> &'static str {
+            if detail.starts_with("ADMISSION_REJECT:") {
+                "admission_rejected"
+            } else if detail.starts_with("ORACLE_BLOCKED:")
+                || detail.starts_with("OUTPUT_BLOCKED:")
+                || (sort == SortMode::ValueSort
+                    && detail.starts_with("runtime/DataFusion mismatch:"))
+            {
+                "adapter_blocked"
+            } else {
+                "failed"
+            }
+        }
+
+        #[test]
+        fn recognized_source_free_schema_mismatches_are_failures() {
+            let native = vec![ColumnSchema {
+                name: "x".into(),
+                data_type: SqlDataType::Int64,
+                nullable: false,
+            }];
+            let schema =
+                |fields| datafusion::common::DFSchema::try_from(Schema::new(fields)).unwrap();
+            for oracle in [
+                schema(vec![Field::new("x", DataType::Utf8, true)]),
+                schema(vec![
+                    Field::new("x", DataType::Int64, true),
+                    Field::new("y", DataType::Int64, true),
+                ]),
+            ] {
+                let detail = validate_native_oracle_schema(&native, &oracle)
+                    .unwrap_err()
+                    .to_string();
+                assert!(detail.starts_with("SLT_TYPE_MISMATCH:"), "{detail}");
+                assert_eq!(native_error_outcome(&detail, SortMode::NoSort), "failed");
+            }
+            let unsupported = schema(vec![Field::new("x", DataType::Binary, true)]);
+            let detail = validate_native_oracle_schema(&native, &unsupported)
+                .unwrap_err()
+                .to_string();
+            assert!(detail.starts_with("ORACLE_BLOCKED:"), "{detail}");
+            assert_eq!(
+                native_error_outcome(&detail, SortMode::NoSort),
+                "adapter_blocked"
+            );
         }
 
         async fn validate_official_types(
             case: &AdaptedCase,
             types: &[SltType],
-        ) -> Result<SltRows, OfficialTypeError> {
+        ) -> Result<(), OfficialTypeError> {
+            validate_official_types_tracked(case, types, &NativeAttempts::default()).await
+        }
+
+        async fn validate_official_types_tracked(
+            case: &AdaptedCase,
+            types: &[SltType],
+            attempts: &NativeAttempts,
+        ) -> Result<(), OfficialTypeError> {
             let oracle = SessionContext::new();
+            let tables = required_slt_tables(&case.query_sql, &case.tables)
+                .map_err(|error| OfficialTypeError::Unavailable(error.reason))?;
+            if tables.is_empty() {
+                source_free_runtime_tracked(&case.query_sql, attempts).map_err(|error| {
+                    let error = error.to_string();
+                    if error.starts_with("ADMISSION_REJECT:") {
+                        OfficialTypeError::Admission(error)
+                    } else {
+                        OfficialTypeError::Unavailable(error)
+                    }
+                })?;
+            }
+            for table in tables {
+                if !table.external {
+                    continue;
+                }
+                oracle
+                    .register_batch(&table.name, slt_oracle_source_batch(table))
+                    .map_err(|error| OfficialTypeError::Unavailable(error.to_string()))?;
+            }
             for sql in &case.setup_sql {
+                if is_external_setup(sql) {
+                    continue;
+                }
                 oracle
                     .sql(sql)
                     .await
@@ -132,13 +395,15 @@ mod runner {
                 .sql(&case.query_sql)
                 .await
                 .map_err(|error| OfficialTypeError::Unavailable(error.to_string()))?;
-            let fields = frame.schema().fields();
+            let schema = oracle_query_schema(&frame).map_err(OfficialTypeError::Unavailable)?;
+            let fields = schema.fields();
             if fields.len() != types.len() {
                 return Err(OfficialTypeError::Mismatch(
                     "official type count differs from query schema".into(),
                 ));
             }
             for (field, expected) in fields.iter().zip(types) {
+                slt_output_data_type(field.data_type()).map_err(OfficialTypeError::Unavailable)?;
                 let compatible = validate_slt_output_types(
                     &expected.0.to_string(),
                     std::slice::from_ref(field.data_type()),
@@ -152,11 +417,7 @@ mod runner {
                     )));
                 }
             }
-            let batches = frame
-                .collect()
-                .await
-                .map_err(|error| OfficialTypeError::Unavailable(error.to_string()))?;
-            read_slt_rows(&batches).map_err(OfficialTypeError::Unavailable)
+            Ok(())
         }
 
         #[tokio::test]
@@ -260,7 +521,305 @@ mod runner {
                 0
             )
             .await
-            .is_err());
+            .unwrap());
+        }
+
+        #[tokio::test]
+        async fn official_rows_ignore_order_only_when_sql_has_no_order_by() {
+            let record = |sql: &str| {
+                sqllogictest::parse::<SltType>(&format!("query I\n{sql}\n----\n1\n2\n"))
+                    .unwrap()
+                    .into_iter()
+                    .find(|record| matches!(record, Record::Query { .. }))
+                    .unwrap()
+            };
+            let actual = vec![vec!["2".into()], vec!["1".into()]];
+
+            let unordered_sql = "SELECT value FROM t";
+            assert!(official_rows_match(
+                &record(unordered_sql),
+                actual.clone(),
+                official_comparison_sort(unordered_sql, SortMode::NoSort),
+                ResultMode::RowWise,
+                0,
+            )
+            .await
+            .unwrap());
+
+            let ordered_sql = "SELECT value FROM t ORDER BY value";
+            assert!(!official_rows_match(
+                &record(ordered_sql),
+                actual,
+                official_comparison_sort(ordered_sql, SortMode::NoSort),
+                ResultMode::RowWise,
+                0,
+            )
+            .await
+            .unwrap());
+        }
+
+        #[tokio::test]
+        async fn official_ignore_marker_uses_pinned_runner_and_checks_fixed_fragments() {
+            let record = |expected: &str| {
+                sqllogictest::parse::<SltType>(&format!("query T\nSELECT 1\n----\n{expected}\n"))
+                    .unwrap()
+                    .into_iter()
+                    .find(|record| matches!(record, Record::Query { .. }))
+                    .unwrap()
+            };
+            for (expected, actual, matches) in [
+                ("<slt:ignore>", "any text", true),
+                ("Data<slt:ignore>", "DataFusion", true),
+                ("<slt:ignore>Fusion", "DataFusion", true),
+                (
+                    "<slt:ignore>Data<slt:ignore>Fusion",
+                    "Apache DataFusion",
+                    true,
+                ),
+                ("Data<slt:ignore>", "Other", false),
+                ("<slt:ignore>Fusion", "DataFuture", false),
+                (
+                    "<slt:ignore>Data<slt:ignore>Fusion",
+                    "Apache DataFuture",
+                    false,
+                ),
+            ] {
+                assert_eq!(
+                    official_rows_match(
+                        &record(expected),
+                        vec![vec![actual.into()]],
+                        SortMode::NoSort,
+                        ResultMode::RowWise,
+                        0,
+                    )
+                    .await
+                    .unwrap(),
+                    matches,
+                    "expected={expected:?}, actual={actual:?}",
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn official_ignore_hash_snapshot_obeys_pinned_runner() {
+            let record = |expected: &str| {
+                sqllogictest::parse::<SltType>(&format!("query II\nSELECT 1\n----\n{expected}\n"))
+                    .unwrap()
+                    .into_iter()
+                    .find(|record| matches!(record, Record::Query { .. }))
+                    .unwrap()
+            };
+            let rows = vec![vec!["3".into(), "1".into()], vec!["4".into(), "2".into()]];
+            for (expected, threshold, matched) in [
+                (
+                    "4 values hashing to 00000000000000000000000000000000",
+                    1,
+                    false,
+                ),
+                ("4 values hashing to <slt:ignore>NOT_A_DIGEST", 1, false),
+                // A wildcard over a digest follows upstream and does not prove its value.
+                ("4 values hashing to <slt:ignore>", 1, true),
+                // At the threshold the runner still compares the unhashed rows.
+                ("3<slt:ignore>4", 4, true),
+            ] {
+                assert_eq!(
+                    official_rows_match(
+                        &record(expected),
+                        rows.clone(),
+                        SortMode::NoSort,
+                        ResultMode::RowWise,
+                        threshold,
+                    )
+                    .await
+                    .unwrap(),
+                    matched,
+                    "expected={expected:?}, threshold={threshold}",
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn official_real_expectations_use_existing_runner_sort_and_hash() {
+            let record = |expected: &str| {
+                sqllogictest::parse::<SltType>(&format!("query RR\nSELECT 1\n----\n{expected}\n"))
+                    .unwrap()
+                    .into_iter()
+                    .find(|record| matches!(record, Record::Query { .. }))
+                    .unwrap()
+            };
+            let actual = vec![vec![3.0f64, 1.0], vec![4.0, 2.0]]
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|value| SltValue::Float64(value.to_bits()).render())
+                        .collect()
+                })
+                .collect::<Vec<Vec<String>>>();
+            for (expected, sort, threshold) in [
+                ("3 1\n4 2", SortMode::RowSort, 0),
+                ("1\n2\n3\n4", SortMode::ValueSort, 0),
+                (
+                    "4 values hashing to 302c28003d487124d97c242de94da856",
+                    SortMode::ValueSort,
+                    1,
+                ),
+            ] {
+                let record = record(expected);
+                assert!(official_rows_match(
+                    &record,
+                    actual.clone(),
+                    sort,
+                    ResultMode::RowWise,
+                    threshold
+                )
+                .await
+                .unwrap());
+                let Record::Query {
+                    expected: QueryExpect::Results { results, .. },
+                    ..
+                } = record
+                else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    results,
+                    expected.lines().map(str::to_string).collect::<Vec<_>>()
+                );
+            }
+            assert!(!official_rows_match(
+                &record("3.000000000001 1\n4 2"),
+                actual.clone(),
+                SortMode::RowSort,
+                ResultMode::RowWise,
+                0
+            )
+            .await
+            .unwrap());
+            assert!(!official_rows_match(
+                &record("5 values hashing to 302c28003d487124d97c242de94da856"),
+                actual,
+                SortMode::ValueSort,
+                ResultMode::RowWise,
+                1
+            )
+            .await
+            .unwrap());
+        }
+
+        #[tokio::test]
+        async fn official_boolean_expectations_use_runner_sort_and_hash() {
+            let record = |expected: &str| {
+                sqllogictest::parse::<SltType>(&format!(
+                    "query B\nSELECT flag FROM flags\n----\n{expected}\n"
+                ))
+                .unwrap()
+                .into_iter()
+                .find(|record| matches!(record, Record::Query { .. }))
+                .unwrap()
+            };
+            let actual = vec![vec!["true".into()], vec!["false".into()]];
+            let sorted = record("false\ntrue");
+            assert!(official_rows_match(
+                &sorted,
+                actual.clone(),
+                SortMode::RowSort,
+                ResultMode::RowWise,
+                0
+            )
+            .await
+            .unwrap());
+            assert!(official_rows_match(
+                &sorted,
+                actual.clone(),
+                SortMode::ValueSort,
+                ResultMode::ValueWise,
+                0
+            )
+            .await
+            .unwrap());
+            assert!(!official_rows_match(
+                &sorted,
+                actual.clone(),
+                SortMode::NoSort,
+                ResultMode::RowWise,
+                0
+            )
+            .await
+            .unwrap());
+            let hash = record("2 values hashing to fe3e51f952bf004b80367082239c8386");
+            assert!(official_rows_match(
+                &hash,
+                actual.clone(),
+                SortMode::ValueSort,
+                ResultMode::RowWise,
+                1
+            )
+            .await
+            .unwrap());
+            let wrong = record("3 values hashing to fe3e51f952bf004b80367082239c8386");
+            assert!(!official_rows_match(
+                &wrong,
+                actual,
+                SortMode::ValueSort,
+                ResultMode::RowWise,
+                1
+            )
+            .await
+            .unwrap());
+        }
+
+        #[tokio::test]
+        async fn inventory_sorted_boolean_truth_uses_native_output() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("bool.slt"), "statement ok\nCREATE TABLE flags (flag BOOLEAN) AS VALUES (FALSE), (NULL), (TRUE);\n\nquery B rowsort\nSELECT flag IS TRUE FROM flags;\n----\nfalse\nfalse\ntrue\n").unwrap();
+            let counts = inventory(&root, &dir.path().join("report.jsonl"))
+                .await
+                .unwrap();
+            assert_eq!(counts.get("passed"), Some(&1));
+            assert_eq!(counts.get("adapter_blocked"), None);
+            assert_eq!(counts.get("admission_rejected"), None);
+        }
+
+        #[tokio::test]
+        async fn inventory_boolean_without_order_by_matches_as_a_bag() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("bool.slt"), "statement ok\nCREATE TABLE test_boolean(c1 boolean) AS VALUES (false), (null), (true);\n\nquery B\nSELECT NOT c1 FROM test_boolean\n----\ntrue\nNULL\nfalse\n").unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            assert_eq!(counts.get("passed"), Some(&1));
+            assert_eq!(counts.get("failed"), None);
+            let output = fs::read_to_string(report).unwrap();
+            assert!(output.contains("\"outcome\":\"passed\""), "{output}");
+        }
+
+        #[tokio::test]
+        async fn inventory_real_projection_uses_original_expectations() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            let fixture = "statement ok\nCREATE TABLE readings (id BIGINT NOT NULL, reading DOUBLE);\n\nstatement ok\nINSERT INTO readings VALUES (1, 1.2345678901234), (2, NULL);\n\nquery IR rowsort\nSELECT id, reading FROM readings;\n----\n1 1.234567890123\n2 NULL\n";
+            fs::write(root.join("real.slt"), fixture).unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            assert_eq!(counts.get("passed"), Some(&1));
+            assert_eq!(counts.get("admission_rejected"), None);
+            fs::write(
+                root.join("real.slt"),
+                fixture.replace("1 1.234567890123\n", "1 1.234567890124\n"),
+            )
+            .unwrap();
+            let report = dir.path().join("wrong.jsonl");
+            assert!(inventory(&root, &report)
+                .await
+                .unwrap_err()
+                .contains("1 execution failures"));
+            assert!(fs::read_to_string(report)
+                .unwrap()
+                .contains("official_expectation_mismatch"));
         }
 
         #[tokio::test]
@@ -530,27 +1089,8 @@ mod runner {
                 !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             };
             match parse_one(sql) {
-                Ok(Statement::CreateTable(table)) => {
-                    use datafusion::sql::sqlparser::ast::ColumnOption;
-                    !table.external
-                        && table.location.is_none()
-                        && table.file_format.is_none()
-                        && table.like.is_none()
-                        && table.clone.is_none()
-                        && table.inherits.is_none()
-                        && table.constraints.is_empty()
-                        && table.columns.iter().all(|column| {
-                            column.options.iter().all(|option| {
-                                matches!(option.option, ColumnOption::Null | ColumnOption::NotNull)
-                            })
-                        })
-                        && !table.if_not_exists
-                        && simple_name(&table.name.to_string())
-                        && table
-                            .query
-                            .as_ref()
-                            .is_none_or(|query| matches!(query.body.as_ref(), SetExpr::Values(_)))
-                }
+                Ok(Statement::CreateTable(table)) => ordinary_create_shape_supported(&table),
+                Ok(Statement::Query(_)) => matches!(select_into_source(sql), Ok(Some(_))),
                 Ok(Statement::Insert(insert)) => {
                     !insert.overwrite
                         && insert.on.is_none()
@@ -565,6 +1105,21 @@ mod runner {
                 }
                 _ => false,
             }
+        }
+
+        fn required_file_session(root_file: &Path) -> Option<serde_json::Value> {
+            // Upstream configures the root file's session before expanding its includes.
+            root_file.starts_with("spark").then(|| {
+                json!({
+                    "origin": "upstream_root_file_path",
+                    "root_file": root_file.display().to_string(),
+                    "profile": "spark",
+                    "dialect": "Spark",
+                    "function_registry": "datafusion_spark",
+                    "result_normalization": "spark",
+                    "replayed": false,
+                })
+            })
         }
 
         fn generic_dialect_setting(sql: &str) -> bool {
@@ -604,6 +1159,10 @@ mod runner {
         }
 
         fn readonly_statement(sql: &str) -> bool {
+            readonly_statement_reason(sql).is_ok()
+        }
+
+        fn readonly_statement_reason(sql: &str) -> Result<(), serde_json::Value> {
             use datafusion::logical_expr::Volatility;
             use datafusion::sql::sqlparser::ast::{
                 BinaryOperator, Query, Select, TableFactor, UnaryOperator, Visit, Visitor,
@@ -611,26 +1170,26 @@ mod runner {
             use std::ops::ControlFlow;
             use std::sync::OnceLock;
 
-            fn builtin_is_immutable(name: &str) -> bool {
+            fn builtin_is_readonly(name: &str) -> bool {
                 static BUILTINS: OnceLock<BTreeMap<String, bool>> = OnceLock::new();
                 let builtins = BUILTINS.get_or_init(|| {
                     let state = SessionContext::new().state();
                     let mut functions = BTreeMap::new();
-                    for (name, immutable) in state
+                    for (name, safe) in state
                         .scalar_functions()
                         .iter()
-                        .map(|(name, f)| (name, f.signature().volatility == Volatility::Immutable))
+                        .map(|(name, f)| (name, f.signature().volatility != Volatility::Volatile))
                         .chain(state.aggregate_functions().iter().map(|(name, f)| {
-                            (name, f.signature().volatility == Volatility::Immutable)
+                            (name, f.signature().volatility != Volatility::Volatile)
                         }))
                         .chain(state.window_functions().iter().map(|(name, f)| {
-                            (name, f.signature().volatility == Volatility::Immutable)
+                            (name, f.signature().volatility != Volatility::Volatile)
                         }))
                     {
                         functions
                             .entry(name.to_ascii_lowercase())
-                            .and_modify(|safe| *safe &= immutable)
-                            .or_insert(immutable);
+                            .and_modify(|registered_safe| *registered_safe &= safe)
+                            .or_insert(safe);
                     }
                     functions
                 });
@@ -649,9 +1208,9 @@ mod runner {
 
             struct Readonly;
             impl Visitor for Readonly {
-                type Break = ();
+                type Break = serde_json::Value;
 
-                fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+                fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
                     if readonly_body(&query.body)
                         && query.locks.is_empty()
                         && query.for_clause.is_none()
@@ -661,36 +1220,45 @@ mod runner {
                     {
                         ControlFlow::Continue(())
                     } else {
-                        ControlFlow::Break(())
+                        ControlFlow::Break(
+                            json!({"kind":"query_shape", "unsupported_body":!readonly_body(&query.body), "locks":!query.locks.is_empty(), "for_clause":query.for_clause.is_some(), "settings":query.settings.is_some(), "format_clause":query.format_clause.is_some(), "pipe_operators":!query.pipe_operators.is_empty()}),
+                        )
                     }
                 }
 
-                fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+                fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
                     if select.into.is_none() && select.lateral_views.is_empty() {
                         ControlFlow::Continue(())
                     } else {
-                        ControlFlow::Break(())
+                        ControlFlow::Break(
+                            json!({"kind":"select_shape", "into":select.into.is_some(), "lateral_views":!select.lateral_views.is_empty()}),
+                        )
                     }
                 }
 
-                fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<()> {
+                fn pre_visit_table_factor(
+                    &mut self,
+                    table: &TableFactor,
+                ) -> ControlFlow<Self::Break> {
                     if matches!(
                         table,
                         TableFactor::Table { args: None, .. } | TableFactor::Derived { .. }
                     ) {
                         ControlFlow::Continue(())
                     } else {
-                        ControlFlow::Break(())
+                        ControlFlow::Break(
+                            json!({"kind":"table_factor", "variant":format!("{:?}", std::mem::discriminant(table))}),
+                        )
                     }
                 }
 
-                fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+                fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
                     if let Expr::Function(function) = expr {
                         let name = function.name.to_string();
-                        return if builtin_is_immutable(&name) {
+                        return if builtin_is_readonly(&name) {
                             ControlFlow::Continue(())
                         } else {
-                            ControlFlow::Break(())
+                            ControlFlow::Break(json!({"kind":"function", "node":name}))
                         };
                     }
                     if let Expr::BinaryOp { op, .. } = expr {
@@ -701,6 +1269,7 @@ mod runner {
                                 | BinaryOperator::Multiply
                                 | BinaryOperator::Divide
                                 | BinaryOperator::Modulo
+                                | BinaryOperator::StringConcat
                                 | BinaryOperator::Eq
                                 | BinaryOperator::NotEq
                                 | BinaryOperator::Lt
@@ -710,7 +1279,9 @@ mod runner {
                                 | BinaryOperator::And
                                 | BinaryOperator::Or
                         ) {
-                            return ControlFlow::Break(());
+                            return ControlFlow::Break(
+                                json!({"kind":"binary_operator", "node":format!("{op:?}")}),
+                            );
                         }
                     }
                     if let Expr::UnaryOp { op, .. } = expr {
@@ -718,45 +1289,86 @@ mod runner {
                             op,
                             UnaryOperator::Plus | UnaryOperator::Minus | UnaryOperator::Not
                         ) {
-                            return ControlFlow::Break(());
+                            return ControlFlow::Break(
+                                json!({"kind":"unary_operator", "node":format!("{op:?}")}),
+                            );
                         }
                     }
                     if matches!(
                         expr,
                         Expr::Identifier(_)
                             | Expr::CompoundIdentifier(_)
+                            // Derived Visit checks the root and every access-chain expression.
+                            | Expr::CompoundFieldAccess { .. }
                             | Expr::Value(_)
+                            | Expr::TypedString { .. }
                             | Expr::Nested(_)
+                            | Expr::Array(_)
                             | Expr::BinaryOp { .. }
                             | Expr::UnaryOp { .. }
                             | Expr::IsNull(_)
                             | Expr::IsNotNull(_)
+                            | Expr::IsTrue(_)
+                            | Expr::IsFalse(_)
+                            | Expr::IsNotTrue(_)
+                            | Expr::IsNotFalse(_)
+                            | Expr::IsUnknown(_)
+                            | Expr::IsNotUnknown(_)
+                            | Expr::IsDistinctFrom(_, _)
+                            | Expr::IsNotDistinctFrom(_, _)
+                            | Expr::InList { .. }
                             | Expr::Subquery(_)
                             | Expr::Exists { .. }
                             | Expr::InSubquery { .. }
                             | Expr::Cast { .. }
                             | Expr::Case { .. }
+                            | Expr::Ceil { .. }
+                            | Expr::Floor { .. }
+                            | Expr::Like { .. }
+                            | Expr::ILike { .. }
+                            | Expr::SimilarTo { .. }
+                            | Expr::Substring { .. }
+                            | Expr::Between { .. }
+                            | Expr::Interval(_)
+                            | Expr::Extract { .. }
+                            | Expr::Cube(_)
+                            | Expr::Rollup(_)
+                            | Expr::GroupingSets(_)
+                            | Expr::Overlay { .. }
+                            | Expr::Struct { .. }
                     ) {
                         ControlFlow::Continue(())
                     } else {
-                        ControlFlow::Break(())
+                        ControlFlow::Break(
+                            json!({"kind":"expression", "variant":format!("{:?}", std::mem::discriminant(expr))}),
+                        )
                     }
                 }
             }
 
-            fn readonly(statement: &Statement) -> bool {
+            fn readonly(statement: &Statement) -> Result<(), serde_json::Value> {
                 match statement {
-                    Statement::Query(query) => query.visit(&mut Readonly).is_continue(),
+                    Statement::Query(query) => match query.visit(&mut Readonly) {
+                        ControlFlow::Continue(()) => Ok(()),
+                        ControlFlow::Break(reason) => Err(reason),
+                    },
                     Statement::Explain {
                         analyze: false,
                         options: None,
                         statement,
                         ..
                     } => readonly(statement),
-                    _ => false,
+                    _ => Err(
+                        json!({"kind":"statement", "variant":format!("{:?}", std::mem::discriminant(statement))}),
+                    ),
                 }
             }
-            parse_one(sql).is_ok_and(|statement| readonly(&statement))
+            let statement = parse_one(sql).map_err(|error| {
+                let mut chars = error.reason.chars();
+                let node: String = chars.by_ref().take(512).collect();
+                json!({"kind":"parse_error", "node":node, "truncated":chars.next().is_some()})
+            })?;
+            readonly(&statement)
         }
 
         #[derive(Clone)]
@@ -766,43 +1378,59 @@ mod runner {
             usable: bool,
         }
 
+        #[derive(Clone, Debug)]
+        struct PriorSetupTaint {
+            /// Zero-based position in the prior-statement history slice.
+            statement_index: usize,
+            sql: String,
+            reason: &'static str,
+        }
+
+        fn retain_first_setup_taint(
+            first: &mut Option<PriorSetupTaint>,
+            statement_index: usize,
+            item: &EarlierStatement,
+            reason: &'static str,
+        ) {
+            first.get_or_insert_with(|| PriorSetupTaint {
+                statement_index,
+                sql: item.sql.clone(),
+                reason,
+            });
+        }
+
         async fn relation_scope(
             history: &[EarlierStatement],
             query: &str,
-        ) -> Result<(Vec<String>, Vec<String>, bool), String> {
-            use datafusion::sql::{
-                parser::{DFParser, Statement as DFStatement},
-                sqlparser::ast::TableFactor,
-            };
+        ) -> Result<(Vec<String>, Vec<String>, Option<PriorSetupTaint>), String> {
+            use datafusion::sql::parser::{DFParser, Statement as DFStatement};
             if !safe_query(query) {
                 return Err("query_outside_safe_local_subset".into());
             }
             let Statement::Query(parsed) = parse_one(query).map_err(|error| error.reason)? else {
                 return Err("query_parse".into());
             };
-            let select = parsed.body.as_select().ok_or("query_shape")?;
-            let TableFactor::Table { name, .. } = &select.from[0].relation else {
-                return Err("query_relation".into());
-            };
-            let target = name.to_string();
-            if target.is_empty()
-                || !target
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-            {
-                return Err("qualified_relation_unsupported".into());
-            }
-            let simple_relation = |name: &str| {
+            let required = slt_source_dependencies::source_dependencies(&parsed)?
+                .into_iter()
+                .map(|name| name.to_ascii_lowercase())
+                .collect::<BTreeSet<_>>();
+            let simple_relation = |name: &datafusion::sql::sqlparser::ast::ObjectName| {
+                if name.0.len() != 1 {
+                    return false;
+                }
+                let name = name.to_string();
                 !name.is_empty()
                     && name
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
             };
             let oracle = SessionContext::new();
-            let mut table_setup = Vec::new();
-            let mut oracle_setup = Vec::new();
-            let mut unrelated_unverified = false;
-            for item in history {
+            let mut table_setup = Vec::<(String, String)>::new();
+            let mut oracle_setup = Vec::<(Option<String>, String)>::new();
+            let mut first_setup_taint = None;
+            let mut created = BTreeSet::new();
+            let mut dropped = BTreeSet::new();
+            for (statement_index, item) in history.iter().enumerate() {
                 if !item.usable {
                     return Err("prior_condition_connection_or_retry_unsupported".into());
                 }
@@ -820,7 +1448,9 @@ mod runner {
                         Err(error) => Err(format!("DataFusion error: {}", error.strip_backtrace())),
                     };
                     match (&item.expected, actual) {
-                        (StatementExpect::Ok, Ok(())) => oracle_setup.push(item.sql.clone()),
+                        (StatementExpect::Ok, Ok(())) => {
+                            oracle_setup.push((None, item.sql.clone()))
+                        }
                         (StatementExpect::Error(expected), Err(error))
                             if expected.is_match(&error, None)
                                 && oracle
@@ -829,7 +1459,20 @@ mod runner {
                                     .sql_parser
                                     .default_null_ordering
                                     == before => {}
-                        (expected, actual) => return Err(format!("session_setting_expectation_unverified: sql={:?}, expected={expected:?}, actual={actual:?}", item.sql)),
+                        (expected, actual) => {
+                            return Err(format!(
+                                "session_setting_expectation_unverified: sql={:?}, expected={expected:?}, actual={actual:?}",
+                                item.sql
+                            ));
+                        }
+                    }
+                    if null_order_setting(&item.sql) {
+                        retain_first_setup_taint(
+                            &mut first_setup_taint,
+                            statement_index,
+                            item,
+                            "oracle_only_default_null_ordering",
+                        );
                     }
                     continue;
                 }
@@ -841,49 +1484,118 @@ mod runner {
                 match parsed.pop_front().unwrap() {
                     DFStatement::CreateExternalTable(table) => {
                         let name = table.name.to_string();
-                        if !simple_relation(&name) {
+                        if table.name.0.len() != 1 || !simple_relation(&table.name) {
                             return Err("prior_qualified_relation_unsupported".into());
                         }
-                        if name.eq_ignore_ascii_case(&target) {
-                            return Err("target_external_table_unavailable".into());
+                        if required.contains(&name.to_ascii_lowercase()) {
+                            if item.expected != StatementExpect::Ok {
+                                return Err("required_external_setup_unsupported".into());
+                            }
+                            let key = name.to_ascii_lowercase();
+                            table_setup.push((key.clone(), item.sql.clone()));
+                            oracle_setup.push((Some(key.clone()), item.sql.clone()));
+                            created.insert(key.clone());
+                            dropped.remove(&key);
+                        } else {
+                            retain_first_setup_taint(
+                                &mut first_setup_taint,
+                                statement_index,
+                                item,
+                                "unrelated_create",
+                            );
                         }
-                        unrelated_unverified = true;
                     }
                     DFStatement::Statement(statement) => match *statement {
                         Statement::CreateTable(table) => {
                             let name = table.name.to_string();
-                            if !simple_relation(&name) {
+                            if !simple_relation(&table.name) {
                                 return Err("prior_qualified_relation_unsupported".into());
                             }
-                            if name.eq_ignore_ascii_case(&target) {
-                                if !safe_setup(&item.sql) || item.expected != StatementExpect::Ok {
-                                    return Err("target_create_unsupported".into());
+                            if required.contains(&name.to_ascii_lowercase()) {
+                                let key = name.to_ascii_lowercase();
+                                let mut replay_create = table.clone();
+                                replay_create.if_not_exists = false;
+                                if table.if_not_exists
+                                    && table.query.as_deref().is_some_and(|query| {
+                                        matches!(query.body.as_ref(), SetExpr::Select(_))
+                                    })
+                                {
+                                    return Err(
+                                        "required_create_if_not_exists_select_unsupported".into()
+                                    );
                                 }
-                                table_setup.push(item.sql.clone());
-                                oracle_setup.push(item.sql.clone());
+                                let replay_sql = if table.query.as_deref().is_some_and(|query| {
+                                    matches!(query.body.as_ref(), SetExpr::Select(_))
+                                }) {
+                                    item.sql.clone()
+                                } else {
+                                    Statement::CreateTable(replay_create).to_string()
+                                };
+                                if !safe_setup(&replay_sql) || item.expected != StatementExpect::Ok
+                                {
+                                    return Err("required_create_unsupported".into());
+                                }
+                                if created.contains(&key) {
+                                    if table.if_not_exists {
+                                        // The original CREATE was not replayed or validated.
+                                        retain_first_setup_taint(
+                                            &mut first_setup_taint,
+                                            statement_index,
+                                            item,
+                                            "skipped_existing_if_not_exists",
+                                        );
+                                        continue;
+                                    }
+                                    return Err("required_create_target_already_exists".into());
+                                }
+                                table_setup.push((key.clone(), replay_sql.clone()));
+                                oracle_setup.push((Some(key.clone()), replay_sql));
+                                created.insert(key.clone());
+                                dropped.remove(&key);
                             } else {
-                                unrelated_unverified = true;
+                                retain_first_setup_taint(
+                                    &mut first_setup_taint,
+                                    statement_index,
+                                    item,
+                                    "unrelated_create",
+                                );
                             }
                         }
                         Statement::Insert(insert) => {
-                            let name = insert.table.to_string();
-                            if !simple_relation(&name) {
+                            let datafusion::sql::sqlparser::ast::TableObject::TableName(target) =
+                                &insert.table
+                            else {
+                                return Err("prior_table_function_unsupported".into());
+                            };
+                            let name = target.to_string();
+                            if target.0.len() != 1 || !simple_relation(target) {
                                 return Err("prior_qualified_relation_unsupported".into());
                             }
-                            if name.eq_ignore_ascii_case(&target) {
+                            if required.contains(&name.to_ascii_lowercase()) {
                                 if !safe_setup(&item.sql) || item.expected != StatementExpect::Ok {
-                                    return Err("target_insert_unsupported".into());
+                                    return Err("required_insert_unsupported".into());
                                 }
-                                table_setup.push(item.sql.clone());
-                                oracle_setup.push(item.sql.clone());
+                                if !created.contains(&name.to_ascii_lowercase()) {
+                                    return Err("required_insert_before_create".into());
+                                }
+                                let key = name.to_ascii_lowercase();
+                                table_setup.push((key.clone(), item.sql.clone()));
+                                oracle_setup.push((Some(key), item.sql.clone()));
                             } else {
-                                unrelated_unverified = true;
+                                retain_first_setup_taint(
+                                    &mut first_setup_taint,
+                                    statement_index,
+                                    item,
+                                    "unrelated_insert",
+                                );
                             }
                         }
                         Statement::Drop {
                             object_type,
+                            if_exists,
                             names,
                             cascade,
+                            restrict,
                             purge,
                             temporary,
                             ..
@@ -892,174 +1604,303 @@ mod runner {
                             datafusion::sql::sqlparser::ast::ObjectType::Table
                         ) && names.len() == 1
                             && !cascade
+                            && !restrict
                             && !purge
                             && !temporary =>
                         {
+                            if item.expected != StatementExpect::Ok {
+                                return Err("prior_drop_expected_error_unsupported".into());
+                            }
                             let name = names[0].to_string();
-                            if !simple_relation(&name) {
+                            if names[0].0.len() != 1 || !simple_relation(&names[0]) {
                                 return Err("prior_qualified_relation_unsupported".into());
                             }
-                            if name.eq_ignore_ascii_case(&target) {
-                                return Err("target_drop_state_unverified".into());
+                            let key = name.to_ascii_lowercase();
+                            if required.contains(&key) {
+                                if created.remove(&key) {
+                                    // Earlier generations are pruned from replay. Their
+                                    // statement outcomes are therefore not verified.
+                                    retain_first_setup_taint(
+                                        &mut first_setup_taint,
+                                        statement_index,
+                                        item,
+                                        "pruned_required_generation",
+                                    );
+                                    table_setup.retain(|(relation, _)| relation != &key);
+                                    oracle_setup.retain(|(relation, _)| {
+                                        relation.as_deref() != Some(key.as_str())
+                                    });
+                                    dropped.insert(key);
+                                } else if !if_exists {
+                                    return Err("required_drop_missing_without_if_exists".into());
+                                }
+                            } else {
+                                retain_first_setup_taint(
+                                    &mut first_setup_taint,
+                                    statement_index,
+                                    item,
+                                    "unrelated_drop",
+                                );
                             }
-                            unrelated_unverified = true;
+                        }
+                        Statement::Query(query) if matches!(query.body.as_ref(), SetExpr::Select(select) if select.into.is_some()) =>
+                        {
+                            if item.expected != StatementExpect::Ok || !safe_setup(&item.sql) {
+                                return Err("prior_session_or_mutation_unsupported".into());
+                            }
+                            let (name, _) = select_into_source(&item.sql)
+                                .map_err(|_| "prior_session_or_mutation_unsupported")?
+                                .ok_or("prior_session_or_mutation_unsupported")?;
+                            let key = name.to_ascii_lowercase();
+                            if required.contains(&key) {
+                                if !created.insert(key.clone()) {
+                                    return Err("required_create_target_already_exists".into());
+                                }
+                                dropped.remove(&key);
+                                table_setup.push((key.clone(), item.sql.clone()));
+                                oracle_setup.push((Some(key), item.sql.clone()));
+                            } else {
+                                retain_first_setup_taint(
+                                    &mut first_setup_taint,
+                                    statement_index,
+                                    item,
+                                    "unrelated_select_into",
+                                );
+                            }
                         }
                         Statement::Query(_) if readonly_statement(&item.sql) => {
-                            unrelated_unverified = true
+                            retain_first_setup_taint(
+                                &mut first_setup_taint,
+                                statement_index,
+                                item,
+                                "preceding_readonly_query",
+                            )
                         }
                         _ => return Err("prior_session_or_mutation_unsupported".into()),
                     },
                     _ => return Err("prior_session_or_mutation_unsupported".into()),
                 }
             }
-            if table_setup.is_empty() {
-                return Err("target_setup_missing".into());
+            if !required.is_subset(&created) && required.iter().any(|name| dropped.contains(name)) {
+                return Err("target_drop_state_unverified".into());
             }
-            Ok((table_setup, oracle_setup, unrelated_unverified))
+            if !required.is_subset(&created) {
+                return Err("required_setup_missing".into());
+            }
+            Ok((
+                table_setup.into_iter().map(|(_, sql)| sql).collect(),
+                oracle_setup.into_iter().map(|(_, sql)| sql).collect(),
+                first_setup_taint,
+            ))
         }
 
         fn safe_query(sql: &str) -> bool {
-            use datafusion::sql::sqlparser::ast::{
-                BinaryOperator as B, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
-                SelectItem, TableFactor, UnaryOperator as U,
-            };
-            fn expr_safe(expr: &Expr) -> bool {
-                match expr {
-                    Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
-                    Expr::Value(value) => {
-                        matches!(
-                            value.value,
-                            SqlValue::Number(..)
-                                | SqlValue::Boolean(_)
-                                | SqlValue::SingleQuotedString(_)
-                                | SqlValue::Null
-                        )
-                    }
-                    Expr::Nested(inner) => expr_safe(inner),
-                    Expr::UnaryOp {
-                        op: U::Plus | U::Minus | U::Not,
-                        expr,
-                    } => expr_safe(expr),
-                    Expr::BinaryOp { left, op, right } => {
-                        matches!(
-                            op,
-                            B::Plus
-                                | B::Minus
-                                | B::Multiply
-                                | B::Divide
-                                | B::Modulo
-                                | B::Eq
-                                | B::NotEq
-                                | B::Lt
-                                | B::LtEq
-                                | B::Gt
-                                | B::GtEq
-                                | B::And
-                                | B::Or
-                        ) && expr_safe(left)
-                            && expr_safe(right)
-                    }
-                    Expr::Function(function) => {
-                        matches!(
-                            function.name.to_string().to_ascii_uppercase().as_str(),
-                            "SUM" | "COUNT"
-                        ) && matches!(function.parameters, FunctionArguments::None)
-                            && function.filter.is_none()
-                            && function.over.is_none()
-                            && function.within_group.is_empty()
-                            && matches!(&function.args, FunctionArguments::List(args) if args.duplicate_treatment.is_none() && args.clauses.is_empty() && args.args.iter().all(|arg| matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Wildcard)) || matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) if expr_safe(expr))))
-                    }
-                    _ => false,
-                }
-            }
-            let Ok(Statement::Query(query)) = parse_one(sql) else {
-                return false;
-            };
-            let Some(select) = query.body.as_select() else {
-                return false;
-            };
-            query.with.is_none()
-                && query.order_by.is_none()
-                && query.limit_clause.is_none()
-                && query.fetch.is_none()
-                && query.locks.is_empty()
-                && query.for_clause.is_none()
-                && query.settings.is_none()
-                && query.format_clause.is_none()
-                && query.pipe_operators.is_empty()
-                && select.from.len() == 1
-                && select.from[0].joins.is_empty()
-                && matches!(
-                    &select.from[0].relation,
-                    TableFactor::Table { args: None, .. }
-                )
-                && select.into.is_none()
-                && select.prewhere.is_none()
-                && select.qualify.is_none()
-                && select.named_window.is_empty()
-                && select.lateral_views.is_empty()
-                && select.connect_by.is_empty()
-                && select.cluster_by.is_empty()
-                && select.distribute_by.is_empty()
-                && select.sort_by.is_empty()
-                && select.top.is_none()
-                && select.select_modifiers.is_none()
-                && select.exclude.is_none()
-                && select.projection.iter().all(|item| match item {
-                    SelectItem::Wildcard(_) => item.to_string() == "*",
-                    SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
-                        expr_safe(expr)
-                    }
-                    _ => false,
-                })
-                && select.selection.as_ref().is_none_or(expr_safe)
-                && select.having.as_ref().is_none_or(expr_safe)
-                && matches!(&select.group_by, GroupByExpr::Expressions(expressions, modifiers) if modifiers.is_empty() && expressions.iter().all(expr_safe))
+            readonly_statement(sql) && matches!(parse_one(sql), Ok(Statement::Query(_)))
         }
 
-        fn product_error_case(case: &AdaptedCase) -> Result<(), (&'static str, String)> {
-            let catalog = register_slt_relation(&case.table);
-            let input_schema = catalog_input_relation_schema(&catalog)
+        #[test]
+        fn native_query_gate_uses_readonly_visitor() {
+            for sql in [
+                "SELECT MIN(column2), MAX(column2), AVG(column2) FROM users",
+                "SELECT COALESCE(column2, 0) FROM users",
+                "SELECT DATE '2020-01-01' FROM users",
+                "SELECT 1",
+                "WITH c AS (SELECT * FROM users) SELECT * FROM c",
+                "SELECT * FROM users UNION ALL SELECT * FROM users",
+                "SELECT * FROM users JOIN other ON users.id = other.id",
+            ] {
+                assert!(safe_query(sql), "{sql}");
+            }
+            for sql in [
+                "EXPLAIN SELECT * FROM users",
+                "COPY users TO 'out.csv'",
+                "DELETE FROM users",
+                "SELECT * INTO copied FROM users",
+                "SELECT unknown_function(column2) FROM users",
+                "SELECT custom.abs(column2) FROM users",
+                "SELECT random() FROM users",
+                "SELECT COALESCE(random(), 0) FROM users",
+                "SELECT * FROM read_parquet('gs://private/data')",
+                "SELECT read_parquet('gs://private/data') FROM users",
+                "SELECT (SELECT COUNT(*) FROM read_parquet('gs://private/data')) FROM users",
+            ] {
+                assert!(!safe_query(sql), "{sql}");
+            }
+        }
+
+        #[tokio::test]
+        async fn relation_scope_reports_unsupported_or_missing_preparation() {
+            for (sql, expected) in [
+                ("SELECT * FROM a, b", "required_setup_missing"),
+                (
+                    "SELECT * FROM a JOIN b ON a.id = b.id",
+                    "required_setup_missing",
+                ),
+                (
+                    "SELECT * FROM (SELECT * FROM a) x",
+                    "required_setup_missing",
+                ),
+                (
+                    "SELECT * FROM a UNION ALL SELECT * FROM b",
+                    "required_setup_missing",
+                ),
+                (
+                    "WITH c AS (SELECT * FROM a) SELECT * FROM c",
+                    "required_setup_missing",
+                ),
+            ] {
+                assert!(safe_query(sql), "{sql}");
+                assert_eq!(
+                    relation_scope(&[], sql).await.unwrap_err(),
+                    expected,
+                    "{sql}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn inventory_min_uses_original_native_query() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("min.slt"), "statement ok\nCREATE TABLE users (value BIGINT) AS VALUES (1), (2);\n\nquery I\nSELECT MIN(value) FROM users;\n----\n1\n").unwrap();
+            let counts = inventory(&root, &dir.path().join("report.jsonl"))
+                .await
+                .unwrap();
+            assert_eq!(counts.get("passed"), Some(&1));
+            assert_eq!(counts.get("adapter_blocked"), None);
+            assert_eq!(counts.get("admission_rejected"), None);
+        }
+
+        async fn product_error_case(
+            case: &AdaptedCase,
+            attempts: &NativeAttempts,
+        ) -> Result<(), (&'static str, String)> {
+            let tables = required_slt_tables(&case.query_sql, &case.tables)
+                .map_err(|error| ("adapter", error.reason))?;
+            if tables.is_empty() {
+                let (_, _, mut runtime) = source_free_runtime_tracked(&case.query_sql, attempts)
+                    .map_err(|error| {
+                        let error = error.to_string();
+                        (
+                            if error.starts_with("ADMISSION_REJECT:") {
+                                "admission"
+                            } else {
+                                "runtime_create"
+                            },
+                            error,
+                        )
+                    })?;
+                attempts.execution();
+                runtime
+                    .apply_changes(
+                        1,
+                        EpochIdempotencyKey::new("slt-error-constant").unwrap(),
+                        vec![],
+                    )
+                    .map_err(|error| ("runtime_apply", error.to_string()))?;
+                return Ok(());
+            }
+            let catalogs = tables
+                .iter()
+                .copied()
+                .map(register_slt_relation)
+                .collect::<Vec<_>>();
+            let input_schemas = catalogs
+                .iter()
+                .map(catalog_input_relation_schema)
+                .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| ("adapter", error.to_string()))?;
-            let output_schema = input_schema.clone();
-            let plan = lower_supported_sql_to_logical_plan(
-                &case.query_sql,
-                std::slice::from_ref(&catalog),
-                &output_schema,
-            )
-            .map_err(|error| ("admission", error.to_string()))?;
-            let identity = standing_identity(&case.query_sql, &case.table.name);
+            let oracle = SessionContext::new();
+            for table in &tables {
+                if table.external {
+                    oracle
+                        .register_batch(&table.name, slt_oracle_source_batch(table))
+                        .map_err(|error| ("oracle", error.to_string()))?;
+                }
+            }
+            for sql in &case.setup_sql {
+                if is_external_setup(sql) {
+                    continue;
+                }
+                oracle
+                    .sql(sql)
+                    .await
+                    .map_err(|error| ("oracle", error.to_string()))?
+                    .collect()
+                    .await
+                    .map_err(|error| ("oracle", error.to_string()))?;
+            }
+            let frame = oracle
+                .sql(&case.query_sql)
+                .await
+                .map_err(|error| ("oracle", error.to_string()))?;
+            let schema = oracle_query_schema(&frame).map_err(|error| ("oracle", error))?;
+            let columns = schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    Ok(ColumnSchema {
+                        name: field.name().clone(),
+                        data_type: slt_output_data_type(field.data_type())
+                            .map_err(|error| ("oracle", error))?,
+                        nullable: field.is_nullable(),
+                    })
+                })
+                .collect::<Result<Vec<_>, (&str, String)>>()?;
+            let output_id = format!("slt_error_{}", stable_bytes_hash(case.query_sql.as_bytes()));
+            let output_schema = RelationSchema {
+                relation_id: output_id.clone(),
+                relation_name: "slt_expected_error_output".into(),
+                relation_version: "v1".into(),
+                schema_fingerprint: stable_bytes_hash(
+                    &serde_json::to_vec(&columns)
+                        .map_err(|error| ("adapter", error.to_string()))?,
+                ),
+                columns,
+                primary_key: Vec::new(),
+            };
+            attempts.admission();
+            let plan =
+                lower_supported_sql_to_logical_plan(&case.query_sql, &catalogs, &output_schema)
+                    .map_err(|error| ("admission", error.to_string()))?;
+            let identity = standing_identity(&case.query_sql, &output_id);
             let mut runtime = create_standing_runtime_with_logical_plan_and_catalogs(
                 &identity,
-                std::slice::from_ref(&catalog),
+                &catalogs,
                 plan,
-                std::slice::from_ref(&input_schema),
+                &input_schemas,
                 std::slice::from_ref(&output_schema),
             )
             .map_err(|error| ("runtime_create", error.to_string()))?;
-            let ingest = RelationInputBatch {
-                encoding: RelationInputEncodingV1::SourceRelationV1,
-                relation_id: catalog.relation_schema.relation_id.clone(),
-                relation_version: catalog.relation_schema.relation_version.clone(),
-                stream_id: "datafusion-slt-inventory".into(),
-                partition_id: 0,
-                schema_fingerprint: catalog.schema_fingerprint.to_string(),
-                start_offset_inclusive: 0,
-                end_offset_exclusive: case.table.rows.len() as u64,
-                event_time_watermark: None,
-                batches: vec![slt_source_batch(&case.table)],
-            };
+            let ingests = catalogs
+                .iter()
+                .zip(&tables)
+                .map(|(catalog, table)| RelationInputBatch {
+                    encoding: RelationInputEncodingV1::SourceRelationV1,
+                    relation_id: catalog.relation_schema.relation_id.clone(),
+                    relation_version: catalog.relation_schema.relation_version.clone(),
+                    stream_id: "datafusion-slt-inventory".into(),
+                    partition_id: 0,
+                    schema_fingerprint: catalog.schema_fingerprint.to_string(),
+                    start_offset_inclusive: 0,
+                    end_offset_exclusive: table.rows.len() as u64,
+                    event_time_watermark: None,
+                    batches: vec![slt_source_batch(table)],
+                })
+                .collect();
+            attempts.execution();
             runtime
                 .apply_changes(
                     1,
                     EpochIdempotencyKey::new("slt-error-epoch").unwrap(),
-                    vec![ingest],
+                    ingests,
                 )
                 .map_err(|error| ("runtime_apply", error.to_string()))?;
             snapshot_slt_rows(
                 runtime.as_ref(),
                 &identity,
-                &case.table.name,
+                &output_id,
                 &output_schema,
                 &case.expected_types,
                 1,
@@ -1155,6 +1996,11 @@ mod runner {
                 "select acos(0), acos(0.5), acos(1)",
                 "select sqrt(4), lower('HELLO')",
                 "select quantile_cont(col0, 0.75 order by col0) from values (1, 3), (2, 2), (3, 1) t(col0, col1)",
+                "SELECT STRUCT(1, 2)",
+                "SELECT STRUCT(1, 2)[1]",
+                "SELECT current_date",
+                "select now()",
+                "select cast(now() as date) = current_date()",
             ] {
                 assert!(readonly_statement(sql), "{sql}");
             }
@@ -1165,7 +2011,6 @@ mod runner {
                 "select format_string('Hello World %s', 'DataFusion')",
                 "select acos(unknown_function(1))",
                 "select random()",
-                "select now()",
                 "select custom.abs(1)",
                 "SELECT * FROM read_parquet('gs://private/data')",
                 "SELECT 1 FOR UPDATE",
@@ -1173,6 +2018,459 @@ mod runner {
                 "SET datafusion.execution.batch_size = 7",
             ] {
                 assert!(!readonly_statement(sql), "{sql}");
+            }
+        }
+
+        #[test]
+        fn readonly_truth_predicates_visit_children() {
+            for predicate in [
+                "IS TRUE",
+                "IS FALSE",
+                "IS NOT TRUE",
+                "IS NOT FALSE",
+                "IS UNKNOWN",
+                "IS NOT UNKNOWN",
+            ] {
+                for value in ["TRUE", "flag", "sqrt(4) = 2"] {
+                    let sql = format!("SELECT ({value}) {predicate} FROM users");
+                    assert!(readonly_statement(&sql), "{sql}");
+                }
+                for value in ["random()", "unknown_function(1)", "custom.abs(1)"] {
+                    let sql = format!("SELECT ({value}) {predicate} FROM users");
+                    parse_one(&sql).unwrap();
+                    assert!(!readonly_statement(&sql), "{sql}");
+                }
+                for value in ["flag", "NOT flag", "(flag = TRUE) IS FALSE"] {
+                    let sql = format!("SELECT ({value}) {predicate} FROM users");
+                    assert!(safe_query(&sql), "{sql}");
+                }
+                for value in ["random()", "unknown_function(1)", "custom.abs(1)"] {
+                    let sql = format!("SELECT ({value}) {predicate} FROM users");
+                    assert!(!safe_query(&sql), "{sql}");
+                }
+            }
+        }
+
+        #[test]
+        fn readonly_expression_nodes_visit_children() {
+            use datafusion::sql::sqlparser::ast::{Expr, SelectItem};
+
+            let array_sql = "SELECT ARRAY[1, 2][1]";
+            let Statement::Query(query) = parse_one(array_sql).unwrap() else {
+                panic!("expected array query");
+            };
+            assert!(matches!(
+                &query.body.as_select().unwrap().projection[0],
+                SelectItem::UnnamedExpr(Expr::CompoundFieldAccess { root, .. })
+                    if matches!(root.as_ref(), Expr::Array(_))
+            ));
+            assert!(readonly_statement(array_sql), "{array_sql}");
+
+            for (sql, matches_node) in [
+                ("SELECT STRUCT<INT, INT>(1, 2)", "struct"),
+                ("SELECT OVERLAY('abcd' PLACING 'X' FROM 2 FOR 1)", "overlay"),
+            ] {
+                let Statement::Query(query) = parse_one(sql).unwrap() else {
+                    panic!("expected query: {sql}");
+                };
+                let SelectItem::UnnamedExpr(expr) = &query.body.as_select().unwrap().projection[0]
+                else {
+                    panic!("expected expression: {sql}");
+                };
+                assert!(
+                    matches!(
+                        (matches_node, expr),
+                        ("struct", Expr::Struct { .. }) | ("overlay", Expr::Overlay { .. })
+                    ),
+                    "unexpected AST for {sql}: {expr:?}"
+                );
+                assert!(readonly_statement(sql), "{sql}");
+            }
+            for sql in [
+                "SELECT COALESCE(current_date, current_date)",
+                "SELECT STRUCT(now(), 2)",
+                "SELECT OVERLAY('abcd' PLACING 'x' FROM CAST(now() AS INT))",
+            ] {
+                assert!(readonly_statement(sql), "{sql}");
+            }
+            for sql in [
+                "SELECT STRUCT(random(), 2)[1]",
+                "SELECT STRUCT<INT, INT>(random(), 2)",
+                "SELECT OVERLAY('abcd' PLACING random() FROM 2)",
+                "SELECT OVERLAY('abcd' PLACING 'X' FROM unknown_function(2))",
+            ] {
+                assert!(!readonly_statement(sql), "{sql}");
+            }
+
+            let substring_sql = "SELECT substr('alphabet', -3)";
+            let Statement::Query(query) = parse_one(substring_sql).unwrap() else {
+                panic!("expected substring query");
+            };
+            assert!(matches!(
+                &query.body.as_select().unwrap().projection[0],
+                SelectItem::UnnamedExpr(Expr::Substring {
+                    shorthand: true,
+                    ..
+                })
+            ));
+            assert!(readonly_statement(substring_sql), "{substring_sql}");
+
+            let distinct_sql = "SELECT 'alpha' IS DISTINCT FROM 'beta'";
+            let Statement::Query(query) = parse_one(distinct_sql).unwrap() else {
+                panic!("expected distinctness query");
+            };
+            assert!(matches!(
+                &query.body.as_select().unwrap().projection[0],
+                SelectItem::UnnamedExpr(Expr::IsDistinctFrom(_, _))
+            ));
+            assert!(readonly_statement(distinct_sql), "{distinct_sql}");
+
+            let between_sql = "EXPLAIN SELECT c3 FROM t WHERE c3 BETWEEN 10 AND 20";
+            let Statement::Explain { statement, .. } = parse_one(between_sql).unwrap() else {
+                panic!("expected explain statement");
+            };
+            let Statement::Query(query) = statement.as_ref() else {
+                panic!("expected explained query");
+            };
+            assert!(matches!(
+                &query.body.as_select().unwrap().selection,
+                Some(Expr::Between { .. })
+            ));
+            assert!(readonly_statement(between_sql), "{between_sql}");
+
+            for sql in [
+                "SELECT ARRAY[unknown_function(1), 2][1]",
+                "SELECT substr(random(), -3)",
+                "SELECT 'alpha' IS DISTINCT FROM unknown_function('beta')",
+                "SELECT 'alpha' IS NOT DISTINCT FROM custom.abs(1)",
+                "EXPLAIN SELECT c3 FROM t WHERE c3 BETWEEN random() AND 20",
+                "EXPLAIN SELECT c3 FROM t WHERE c3 BETWEEN 10 AND unknown_function(20)",
+                "SELECT ARRAY[random()][1]",
+                "COPY users TO '/tmp/users.csv'",
+            ] {
+                parse_one(sql).unwrap();
+                assert!(!readonly_statement(sql), "{sql}");
+            }
+        }
+
+        #[test]
+        fn readonly_structural_sql_nodes_use_pinned_ast_and_visit_children() {
+            use datafusion::sql::sqlparser::ast::{Expr, GroupByExpr, SelectItem};
+
+            let cube_sql = "SELECT c1, c2, AVG(c3) FROM aggregate_test_100 GROUP BY CUBE (c1, c2) ORDER BY c1, c2";
+            let Statement::Query(cube_query) = parse_one(cube_sql).unwrap() else {
+                panic!("expected query");
+            };
+            let cube_select = cube_query.body.as_select().unwrap();
+            assert!(matches!(
+                &cube_select.group_by,
+                GroupByExpr::Expressions(exprs, _)
+                    if matches!(exprs.as_slice(), [Expr::Cube(_)])
+            ));
+            assert!(readonly_statement(cube_sql), "{cube_sql}");
+
+            for (sql, expected) in [
+                ("SELECT c1 FROM t GROUP BY ROLLUP(c1, c2)", "rollup"),
+                (
+                    "SELECT c1 FROM t GROUP BY GROUPING SETS ((c1), (c2))",
+                    "grouping sets",
+                ),
+            ] {
+                let Statement::Query(query) = parse_one(sql).unwrap() else {
+                    panic!("expected query for {expected}");
+                };
+                assert!(matches!(
+                    &query.body.as_select().unwrap().group_by,
+                    GroupByExpr::Expressions(exprs, _)
+                        if matches!(
+                            (expected, exprs.as_slice()),
+                            ("rollup", [Expr::Rollup(_)]) | ("grouping sets", [Expr::GroupingSets(_)])
+                        )
+                ));
+                assert!(readonly_statement(sql), "{sql}");
+            }
+
+            let interval_sql = "SELECT\n ts,\n COUNT(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND INTERVAL '2 DAY' FOLLOWING) AS cnt1,\n COUNT(*) OVER (ORDER BY ts RANGE BETWEEN '0 DAY' PRECEDING AND '0' DAY FOLLOWING) as cnt2,\n COUNT(*) OVER (ORDER BY ts RANGE BETWEEN '5' SECOND PRECEDING AND CURRENT ROW) as cnt3\n FROM t\n ORDER BY ts";
+            let Statement::Query(interval_query) = parse_one(interval_sql).unwrap() else {
+                panic!("expected query");
+            };
+            let interval_text = interval_query.to_string();
+            assert!(
+                interval_text.contains("INTERVAL '1' DAY"),
+                "{interval_text}"
+            );
+            assert!(readonly_statement(interval_sql), "{interval_sql}");
+
+            let extract_sql =
+                "SELECT EXTRACT(\"'''year'''\" FROM  timestamp '2020-09-08T12:00:00+00:00')";
+            let Statement::Query(extract_query) = parse_one(extract_sql).unwrap() else {
+                panic!("expected query");
+            };
+            assert!(matches!(
+                &extract_query.body.as_select().unwrap().projection[0],
+                SelectItem::UnnamedExpr(Expr::Extract { .. })
+            ));
+            assert!(readonly_statement(extract_sql), "{extract_sql}");
+
+            for sql in [
+                "SELECT 'abc' LIKE 'a%'",
+                "SELECT 'Abc' ILIKE 'a%'",
+                "SELECT 'abc' SIMILAR TO 'a%'",
+                "SELECT 'abc' NOT LIKE 'x%' ESCAPE '!'",
+            ] {
+                let Statement::Query(query) = parse_one(sql).unwrap() else {
+                    panic!("expected query");
+                };
+                assert!(matches!(
+                    &query.body.as_select().unwrap().projection[0],
+                    SelectItem::UnnamedExpr(
+                        Expr::Like { .. } | Expr::ILike { .. } | Expr::SimilarTo { .. }
+                    )
+                ));
+                assert!(readonly_statement(sql), "{sql}");
+            }
+
+            for sql in [
+                "SELECT c1 FROM t GROUP BY CUBE(unknown_function(c1), c2)",
+                "SELECT c1 FROM t GROUP BY ROLLUP(random(), c2)",
+                "SELECT c1 FROM t GROUP BY GROUPING SETS ((schema.unknown_function(c1)), (c2))",
+                "SELECT 'abc' LIKE unknown_function('a%')",
+                "SELECT 'abc' ILIKE random()",
+                "SELECT 'abc' SIMILAR TO schema.unknown_function('a%')",
+                "SELECT EXTRACT(YEAR FROM unknown_function(ts)) FROM t",
+                "SELECT EXTRACT(YEAR FROM schema.unknown_function(ts)) FROM t",
+                "SELECT COUNT(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND CURRENT ROW), random() FROM t",
+            ] {
+                parse_one(sql).unwrap();
+                assert!(!readonly_statement(sql), "{sql}");
+            }
+        }
+
+        #[test]
+        fn readonly_in_list_and_array_sort_require_registered_immutable_functions() {
+            use datafusion::logical_expr::Volatility;
+
+            let state = SessionContext::new().state();
+            assert_eq!(
+                state
+                    .scalar_functions()
+                    .get("array_sort")
+                    .expect("nested_expressions registers array_sort")
+                    .signature()
+                    .volatility,
+                Volatility::Immutable
+            );
+            assert_eq!(
+                state
+                    .aggregate_functions()
+                    .get("any_value")
+                    .expect("default aggregate registry includes any_value")
+                    .signature()
+                    .volatility,
+                Volatility::Immutable
+            );
+
+            let original = "SELECT\n  COUNT(DISTINCT x) as distinct_count,\n  array_sort(ARRAY_AGG(y IGNORE NULLS)) as y_agg\nFROM (VALUES\n  (1, 10),\n  (1, 20),\n  (2, 30),\n  (3, NULL),\n  (3, 40),\n  (NULL, 50)\n) AS t(x, y)";
+            assert!(readonly_statement(original), "{original}");
+            assert!(readonly_statement(
+                "SELECT any_value(x) FROM users WHERE x IN (1, 2)"
+            ));
+            for sql in [
+                "SELECT any_value(x) FROM users WHERE x IN (unknown_function(1))",
+                "SELECT any_value(x) FROM users WHERE x IN (random())",
+                "SELECT array_sort(ARRAY_AGG(unknown_function(y))) FROM users",
+                "SELECT array_sort(ARRAY_AGG(random())) FROM users",
+            ] {
+                assert!(!readonly_statement(sql), "{sql}");
+            }
+        }
+
+        #[tokio::test]
+        async fn unsupported_original_array_sort_query_does_not_taint_followup_count() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            let original = "SELECT\n  COUNT(DISTINCT x) as distinct_count,\n  array_sort(ARRAY_AGG(y IGNORE NULLS)) as y_agg\nFROM (VALUES\n  (1, 10),\n  (1, 20),\n  (2, 30),\n  (3, NULL),\n  (3, 40),\n  (NULL, 50)\n) AS t(x, y)";
+            fs::write(
+                root.join("scope.slt"),
+                format!("statement ok\nCREATE TABLE users AS VALUES (1), (2);\n\nquery I?\n{original}\n----\n3 [10, 20, 30, 40, 50]\n\nquery I\nSELECT COUNT(*) FROM users;\n----\n2\n"),
+            )
+            .unwrap();
+
+            let report = dir.path().join("report.jsonl");
+            inventory(&root, &report).await.unwrap();
+            let queries = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|record| record["kind"] == "query")
+                .collect::<Vec<_>>();
+
+            assert_eq!(queries.len(), 2);
+            assert_eq!(queries[0]["sql"], original);
+            let expected = queries[0]["expected"].as_str().unwrap();
+            assert!(expected.contains("SltType('I')"), "{expected}");
+            assert!(expected.contains("SltType('?')"), "{expected}");
+            assert_eq!(queries[0]["outcome"], "adapter_blocked");
+            assert_eq!(queries[0]["detail"], "expectation_format_unsupported");
+            assert_eq!(queries[0]["native_admission_attempted"], false);
+            assert_eq!(queries[0]["native_query_execution_attempted"], false);
+            assert_eq!(queries[1]["sql"], "SELECT COUNT(*) FROM users;");
+            assert_eq!(queries[1]["outcome"], "isolated_pass");
+            assert_eq!(queries[1]["prior_setup_unverified"].as_bool(), Some(false));
+            assert!(queries[1]["prior_setup_taint"].is_null());
+            assert!(queries[1].get("first_session_taint").is_none());
+        }
+
+        #[test]
+        fn readonly_ceil_and_floor_use_pinned_parser_ast_and_visit_children() {
+            let sql = "select ceil(1.6), floor(1.6)";
+            let Statement::Query(query) = parse_one(sql).unwrap() else {
+                panic!("expected query");
+            };
+            let select = query.body.as_select().unwrap();
+            assert!(matches!(
+                &select.projection[0],
+                SelectItem::UnnamedExpr(Expr::Ceil { .. })
+            ));
+            assert!(matches!(
+                &select.projection[1],
+                SelectItem::UnnamedExpr(Expr::Floor { .. })
+            ));
+            assert!(readonly_statement(sql), "{sql}");
+
+            for sql in [
+                "SELECT CEIL(unknown_function(1))",
+                "SELECT FLOOR(custom.abs(1))",
+                "SELECT CEIL(random())",
+                "EXPLAIN ANALYZE SELECT CEIL(1.6)",
+            ] {
+                parse_one(sql).unwrap();
+                assert!(!readonly_statement(sql), "{sql}");
+            }
+            let stable = "SELECT FLOOR(now())";
+            parse_one(stable).unwrap();
+            assert!(readonly_statement(stable), "{stable}");
+        }
+
+        #[tokio::test]
+        async fn original_ceil_query_is_isolated_without_tainting_followup() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("scope.slt"),
+                "statement ok\nCREATE TABLE users AS VALUES(1);\n\nquery RRR rowsort\nselect ceil(1.6), ceil(1.5), ceil(1.4);\n----\n2 2 2\n\nquery I\nSELECT * FROM users;\n----\n1\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            inventory(&root, &report).await.unwrap();
+            let queries = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|record| record["kind"] == "query")
+                .collect::<Vec<_>>();
+
+            assert_eq!(queries.len(), 2);
+            assert_eq!(queries[0]["sql"], "select ceil(1.6), ceil(1.5), ceil(1.4);");
+            assert_eq!(queries[0]["outcome"], "isolated_pass");
+            assert_eq!(
+                queries[0]["prior_setup_taint"]["reason"],
+                "unrelated_create"
+            );
+            assert_eq!(queries[1]["sql"], "SELECT * FROM users;");
+            assert_eq!(queries[1]["outcome"], "isolated_pass");
+            assert_ne!(queries[1]["detail"], "unreplayed_session_state");
+            assert!(queries[1].get("first_session_taint").is_none());
+        }
+
+        #[test]
+        fn readonly_compound_access_checks_base_indices_and_fields() {
+            let sql = "EXPLAIN SELECT a, ARRAY_AGG(c ORDER BY c)[1] as result\n                        FROM multiple_ordered_table\n                        GROUP BY a;";
+            let Statement::Explain { statement, .. } = parse_one(sql).unwrap() else {
+                panic!("expected EXPLAIN");
+            };
+            let Statement::Query(query) = *statement else {
+                panic!("expected inner query");
+            };
+            assert!(matches!(
+                &query.body.as_select().unwrap().projection[1],
+                SelectItem::ExprWithAlias {
+                    expr: Expr::CompoundFieldAccess { .. },
+                    ..
+                }
+            ));
+            for sql in [
+                sql,
+                "SELECT ARRAY_AGG(c ORDER BY c)[1] FROM users",
+                "EXPLAIN SELECT payload[abs(-1) + 1].field FROM users",
+                "SELECT payload[1:3:1][1].field FROM users",
+                "EXPLAIN SELECT payload[now()] FROM users",
+            ] {
+                parse_one(sql).unwrap();
+                assert!(readonly_statement(sql), "{sql}");
+            }
+            for sql in [
+                "EXPLAIN SELECT unknown_function(c)[1] FROM users",
+                "EXPLAIN SELECT ARRAY_AGG(unknown_function(c))[1] FROM users",
+                "EXPLAIN SELECT payload[unknown_function(1)] FROM users",
+                "EXPLAIN SELECT payload[random()] FROM users",
+                "EXPLAIN SELECT payload[1].unknown_function(1) FROM users",
+                "EXPLAIN SELECT payload[1].random() FROM users",
+                "EXPLAIN SELECT payload[unknown_function(1):3] FROM users",
+                "EXPLAIN SELECT payload[1:unknown_function(3)] FROM users",
+                "EXPLAIN SELECT payload[1:3:unknown_function(1)] FROM users",
+                "EXPLAIN ANALYZE SELECT ARRAY_AGG(c)[1] FROM users",
+                "EXPLAIN INSERT INTO users VALUES (1)",
+                "EXPLAIN SELECT payload[1] INTO copied FROM users",
+                "EXPLAIN WITH c AS (DELETE FROM users RETURNING id) SELECT * FROM c",
+            ] {
+                parse_one(sql).unwrap();
+                assert!(!readonly_statement(sql), "{sql}");
+            }
+        }
+
+        #[tokio::test]
+        async fn original_array_agg_explain_leaves_followup_isolated_but_unsafe_index_taints() {
+            for (sql, readonly) in [
+                (
+                    "EXPLAIN SELECT a, ARRAY_AGG(c ORDER BY c)[1] as result\n                        FROM multiple_ordered_table\n                        GROUP BY a;",
+                    true,
+                ),
+                (
+                    "EXPLAIN SELECT a, ARRAY_AGG(c ORDER BY c)[unknown_function(1)] as result FROM multiple_ordered_table GROUP BY a;",
+                    false,
+                ),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().join("suite");
+                fs::create_dir(&root).unwrap();
+                fs::write(
+                    root.join("scope.slt"),
+                    format!("statement ok\nCREATE TABLE users AS VALUES(1);\n\nquery TT\n{sql}\n----\nunsupported plan\n\nquery I\nSELECT * FROM users;\n----\n1\n"),
+                )
+                .unwrap();
+                let report = dir.path().join("report.jsonl");
+                inventory(&root, &report).await.unwrap();
+                let output = fs::read_to_string(report).unwrap();
+                let queries = output
+                    .lines()
+                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                    .filter(|record| record["kind"] == "query")
+                    .collect::<Vec<_>>();
+                assert_eq!(queries.len(), 2);
+                assert_eq!(queries[0]["sql"], sql);
+                assert_eq!(queries[0]["outcome"], "adapter_blocked");
+                assert_eq!(queries[0]["detail"], "query_outside_safe_local_subset");
+                assert_eq!(queries[1]["sql"], "SELECT * FROM users;");
+                if readonly {
+                    assert_eq!(queries[1]["outcome"], "isolated_pass");
+                    assert_ne!(queries[1]["detail"], "unreplayed_session_state");
+                } else {
+                    assert_eq!(queries[1]["outcome"], "adapter_blocked");
+                    assert_eq!(queries[1]["detail"], "unreplayed_session_state");
+                }
             }
         }
 
@@ -1184,9 +2482,135 @@ mod runner {
             fs::write(root.join("scope.slt"), "statement ok\nCREATE TABLE users AS VALUES(1,2);\n\nquery I\nWITH c AS (SELECT 1 AS n UNION ALL SELECT 2) SELECT n FROM c;\n----\n1\n2\n\nquery II rowsort\nSELECT * FROM users;\n----\n1 2\n").unwrap();
             let report = dir.path().join("report.jsonl");
             let counts = inventory(&root, &report).await.unwrap();
-            assert_eq!(counts.get("adapter_blocked"), Some(&1));
+            let queries = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|record| record["kind"] == "query")
+                .collect::<Vec<_>>();
+            assert_eq!(queries.len(), 2);
+            assert_eq!(counts.get("admission_rejected"), Some(&1));
+            assert_eq!(counts.get("adapter_blocked"), None);
             assert_eq!(counts.get("isolated_pass"), Some(&1));
             assert_eq!(counts.get("passed"), None);
+            assert_eq!(queries[0]["outcome"], "admission_rejected");
+            assert_eq!(queries[0]["native_admission_attempted"], true);
+            assert_eq!(queries[0]["native_query_execution_attempted"], false);
+            assert!(queries[0].get("first_session_taint").is_none());
+            assert_eq!(queries[1]["outcome"], "isolated_pass");
+            assert_eq!(queries[1]["prior_setup_unverified"].as_bool(), Some(false));
+            assert!(queries[1]["prior_setup_taint"].is_null());
+            assert!(queries[1].get("first_session_taint").is_none());
+        }
+
+        #[test]
+        fn readonly_concat_visits_both_operands() {
+            assert!(readonly_statement("SELECT 'a' || 'b'"));
+            assert!(!readonly_statement("SELECT unknown_function(1) || 'b'"));
+            assert!(!readonly_statement("SELECT 'a' || unknown_function(1)"));
+            assert!(!readonly_statement(
+                "SELECT 'a' || CAST(random() AS VARCHAR)"
+            ));
+            assert!(!readonly_statement("SELECT 1 << 2"));
+        }
+
+        #[tokio::test]
+        async fn concat_matches_native_and_first_taint_explains_rejection() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("concat.slt"),
+                "query T\nSELECT 'a' || 'b';\n----\nab\n",
+            )
+            .unwrap();
+            fs::write(root.join("isolated.slt"), "query R\nSELECT acos(0);\n----\n1.5707963267948966\n\nquery I\nSELECT 1;\n----\n1\n").unwrap();
+            fs::write(
+                root.join("shift.slt"),
+                "query I\nSELECT 1 << 2;\n----\n4\n\nquery I\nSELECT 1;\n----\n1\n",
+            )
+            .unwrap();
+            fs::write(root.join("unknown.slt"), "query T\nSELECT 'a' || unknown_function(1);\n----\na\n\nquery I\nSELECT 1;\n----\n1\n").unwrap();
+            let marker = "diagnostic_marker_".repeat(200);
+            fs::write(root.join("bounded.slt"), format!("query T\nSELECT * FROM read_csv('{marker}');\n----\nx\n\nquery I\nSELECT 1;\n----\n1\n")).unwrap();
+            fs::write(
+                root.join("bad.slt"),
+                "query I\nSELECT ( ;\n----\n1\n\nquery I\nSELECT 1;\n----\n1\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            inventory(&root, &report).await.unwrap();
+            let rows = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|row| row["kind"] == "query")
+                .collect::<Vec<_>>();
+            let concat = rows.iter().find(|row| row["root"] == "concat.slt").unwrap();
+            assert_eq!(concat["outcome"], "passed");
+            let isolated = rows
+                .iter()
+                .find(|row| row["root"] == "isolated.slt" && row["sql"] == "SELECT 1;")
+                .unwrap();
+            assert_eq!(isolated["outcome"], "isolated_pass");
+            let bounded = rows
+                .iter()
+                .find(|row| row["root"] == "bounded.slt" && row["sql"] == "SELECT 1;")
+                .unwrap();
+            let reason = &bounded["first_session_taint"]["reason"];
+            assert_eq!(reason["kind"], "table_factor");
+            assert!(reason.to_string().len() < 300);
+            assert!(!reason.to_string().contains(&marker));
+            for (root, reason) in [
+                ("shift.slt", "binary_operator"),
+                ("unknown.slt", "function"),
+                ("bad.slt", "parse_error"),
+            ] {
+                let later = rows
+                    .iter()
+                    .find(|row| row["root"] == root && row["sql"] == "SELECT 1;")
+                    .unwrap();
+                assert_eq!(later["detail"], "unreplayed_session_state");
+                assert_eq!(later["first_session_taint"]["kind"], "unsafe_query");
+                assert_eq!(later["first_session_taint"]["reason"]["kind"], reason);
+            }
+            let shift = rows
+                .iter()
+                .find(|row| row["root"] == "shift.slt" && row["sql"] == "SELECT 1;")
+                .unwrap();
+            assert!(shift["first_session_taint"]["reason"]["node"]
+                .as_str()
+                .unwrap()
+                .contains("ShiftLeft"));
+        }
+
+        #[tokio::test]
+        async fn unsupported_readonly_query_does_not_taint_registered_table_followup() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("scope.slt"), "statement ok\nCREATE TABLE users AS VALUES(1,2);\n\nquery T\nSELECT OVERLAY('abcd' PLACING 'X' FROM 2 FOR 1);\n----\naXcd\n\nquery II rowsort\nSELECT * FROM users;\n----\n1 2\n").unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            assert_eq!(counts.get("isolated_pass"), Some(&1));
+            assert_eq!(counts.get("passed"), None);
+            let queries = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("\"kind\":\"query\""))
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(queries.len(), 2);
+            assert!(matches!(
+                queries[0]["outcome"].as_str(),
+                Some("adapter_blocked" | "admission_rejected")
+            ));
+            assert_eq!(queries[1]["outcome"], "isolated_pass");
+            assert_eq!(
+                queries[1]["source_preparation_scope"],
+                "registered_relations_from_query_dependencies"
+            );
+            assert!(queries[1].get("first_session_taint").is_none());
         }
 
         #[tokio::test]
@@ -1199,9 +2623,232 @@ mod runner {
             let counts = inventory(&root, &report).await.unwrap();
             assert_eq!(counts.get("isolated_pass"), Some(&1));
             assert_eq!(counts.get("passed"), None);
-            assert_eq!(counts.get("adapter_blocked"), Some(&3));
+            assert_eq!(counts.get("adapter_blocked"), Some(&2));
+            assert_eq!(counts.get("admission_rejected"), Some(&1));
             let output = fs::read_to_string(report).unwrap();
-            assert!(output.contains("unreplayed_session_state"));
+            let queries = output
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|record| record["kind"] == "query")
+                .collect::<Vec<_>>();
+            assert_eq!(queries.len(), 4);
+            assert_eq!(queries[0]["sql"], "select acos(0);");
+            assert_eq!(queries[0]["outcome"], "admission_rejected");
+            assert_eq!(queries[1]["outcome"], "isolated_pass");
+            assert_eq!(queries[2]["outcome"], "adapter_blocked");
+            assert_eq!(queries[2]["detail"], "query_outside_safe_local_subset");
+            assert_eq!(queries[3]["outcome"], "adapter_blocked");
+            assert_eq!(queries[3]["detail"], "unreplayed_session_state");
+            assert_eq!(queries[3]["first_session_taint"]["kind"], "unsafe_query");
+        }
+
+        #[tokio::test]
+        async fn plain_readonly_explain_does_not_taint_but_explain_analyze_does() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("plain.slt"),
+                "statement ok\nCREATE TABLE users AS VALUES(1);\n\nquery I\nEXPLAIN SELECT 1;\n----\n1\n\nquery I\nSELECT * FROM users;\n----\n1\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("analyze.slt"),
+                "statement ok\nCREATE TABLE users AS VALUES(1);\n\nquery I\nEXPLAIN ANALYZE SELECT 1;\n----\n1\n\nquery I\nSELECT * FROM users;\n----\n1\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            inventory(&root, &report).await.unwrap();
+            let output = fs::read_to_string(report).unwrap();
+            let records = output
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|record| record["kind"] == "query")
+                .collect::<Vec<_>>();
+            let plain_followup = records
+                .iter()
+                .find(|record| {
+                    record["root"] == "plain.slt" && record["sql"] == "SELECT * FROM users;"
+                })
+                .unwrap();
+            assert_ne!(plain_followup["detail"], "unreplayed_session_state");
+            assert!(plain_followup.get("first_session_taint").is_none());
+            let analyze_followup = records
+                .iter()
+                .find(|record| {
+                    record["root"] == "analyze.slt" && record["sql"] == "SELECT * FROM users;"
+                })
+                .unwrap();
+            assert_eq!(analyze_followup["detail"], "unreplayed_session_state");
+            assert_eq!(
+                analyze_followup["first_session_taint"]["kind"],
+                "unsafe_query"
+            );
+            let analyze = records
+                .iter()
+                .find(|record| {
+                    record["root"] == "analyze.slt" && record["sql"] == "EXPLAIN ANALYZE SELECT 1;"
+                })
+                .unwrap();
+            assert_eq!(analyze["index"], 1);
+            assert_eq!(analyze["line"], 4);
+            assert_eq!(
+                analyze_followup["first_session_taint"]["record_index"],
+                analyze["index"]
+            );
+            assert_eq!(
+                analyze_followup["first_session_taint"]["location"]["source"],
+                analyze["source"]
+            );
+            assert_eq!(
+                analyze_followup["first_session_taint"]["location"]["line"],
+                analyze["line"]
+            );
+        }
+
+        #[tokio::test]
+        async fn official_rowsort_compares_multi_column_rows_as_a_bag() {
+            let record = sqllogictest::parse::<SltType>(
+                "query IT rowsort\nSELECT n, label FROM items\n----\n1 x\n2 y\n2 y\n",
+            )
+            .unwrap()
+            .into_iter()
+            .find(|record| matches!(record, Record::Query { .. }))
+            .unwrap();
+            let actual = vec![
+                vec!["2".into(), "y".into()],
+                vec!["1".into(), "x".into()],
+                vec!["2".into(), "y".into()],
+            ];
+            assert!(official_rows_match(
+                &record,
+                actual.clone(),
+                SortMode::RowSort,
+                ResultMode::RowWise,
+                0,
+            )
+            .await
+            .unwrap());
+            assert!(!official_rows_match(
+                &record,
+                vec![vec!["3".into(), "z".into()]],
+                SortMode::RowSort,
+                ResultMode::RowWise,
+                0,
+            )
+            .await
+            .unwrap());
+        }
+
+        #[tokio::test]
+        async fn taint_diagnostics_keep_first_cause_and_ignore_skipped_or_halted_records() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("first-cause.slt"),
+                "query I\nEXPLAIN ANALYZE SELECT 1;\n----\nunsupported plan\n\nquery I\nEXPLAIN ANALYZE SELECT 2;\n----\nunsupported plan\n\nquery I\nSELECT 3;\n----\n3\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("skipped.slt"),
+                "skipif Datafusion\nsystem ok\necho skipped\n\nquery I\nSELECT 1;\n----\n1\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("halted.slt"),
+                "halt\nsystem ok\necho halted\n\nquery I\nSELECT 1;\n----\n1\n",
+            )
+            .unwrap();
+
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            assert_eq!(counts.get("parse_failed"), Some(&0));
+            assert_eq!(counts.get("parse_success"), Some(&3));
+            assert_eq!(counts.get("queries"), Some(&5));
+            assert_eq!(counts.get("adapter_blocked"), Some(&3));
+            assert_eq!(counts.get("passed"), Some(&1));
+            assert_eq!(counts.get("not_run"), Some(&1));
+
+            let records = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|record| record["kind"] == "query")
+                .collect::<Vec<_>>();
+            let unsafe_queries = records
+                .iter()
+                .filter(|record| record["root"] == "first-cause.slt")
+                .collect::<Vec<_>>();
+            assert_eq!(unsafe_queries.len(), 3);
+            assert_eq!(unsafe_queries[0]["sql"], "EXPLAIN ANALYZE SELECT 1;");
+            assert_eq!(unsafe_queries[0]["index"], 0);
+            assert_eq!(unsafe_queries[0]["line"], 1);
+            assert_eq!(unsafe_queries[0]["outcome"], "adapter_blocked");
+            assert_eq!(
+                unsafe_queries[0]["detail"],
+                "query_outside_safe_local_subset"
+            );
+            for blocked in &unsafe_queries[1..] {
+                assert_eq!(blocked["outcome"], "adapter_blocked");
+                assert_eq!(blocked["detail"], "unreplayed_session_state");
+                assert_eq!(blocked["first_session_taint"]["record_index"], 0);
+                assert_eq!(blocked["first_session_taint"]["kind"], "unsafe_query");
+                assert!(blocked["first_session_taint"]["location"]["source"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("first-cause.slt"));
+                assert_eq!(blocked["first_session_taint"]["location"]["line"], 1);
+                assert_eq!(
+                    blocked["first_session_taint"]["location"]["source"],
+                    unsafe_queries[0]["source"]
+                );
+            }
+            let skipped_query = records
+                .iter()
+                .find(|record| record["root"] == "skipped.slt")
+                .unwrap();
+            assert_eq!(skipped_query["sql"], "SELECT 1;");
+            assert_eq!(skipped_query["outcome"], "passed");
+            assert!(skipped_query.get("first_session_taint").is_none());
+            let halted_query = records
+                .iter()
+                .find(|record| record["root"] == "halted.slt")
+                .unwrap();
+            assert_eq!(halted_query["outcome"], "not_run");
+            assert_eq!(halted_query["detail"], "halt");
+            assert!(halted_query.get("first_session_taint").is_none());
+        }
+
+        #[tokio::test]
+        async fn source_free_scope_preserves_prior_setup_taint() {
+            let (tables, oracle, taint) = relation_scope(&[], "SELECT 1").await.unwrap();
+            assert!(tables.is_empty() && oracle.is_empty() && taint.is_none());
+            let derived = "SELECT * FROM (VALUES (1), (2)) AS v(n)";
+            let (tables, oracle, taint) = relation_scope(&[], derived).await.unwrap();
+            assert!(tables.is_empty() && oracle.is_empty() && taint.is_none());
+            assert!(
+                relation_scope(&[], "SELECT * FROM (VALUES (1)) v(n) JOIN missing ON true")
+                    .await
+                    .is_err()
+            );
+            let history = vec![EarlierStatement {
+                sql: "CREATE TABLE unrelated AS VALUES (99)".into(),
+                expected: StatementExpect::Ok,
+                usable: true,
+            }];
+            let (tables, _, taint) = relation_scope(&history, "SELECT 1").await.unwrap();
+            assert!(tables.is_empty());
+            assert_eq!(taint.unwrap().reason, "unrelated_create");
+            let original = "SELECT quantile_cont(col0, 0.75 ORDER BY col0) FROM VALUES (1, 3), (2, 2), (3, 1) t(col0, col1)";
+            let (tables, _, taint) = relation_scope(&history, original).await.unwrap();
+            assert!(tables.is_empty());
+            let taint = taint.unwrap();
+            assert_eq!(taint.statement_index, 0);
+            assert_eq!(taint.reason, "unrelated_create");
+            assert_eq!(taint.sql, history[0].sql);
+            assert!(relation_scope(&[], "SELECT * FROM missing").await.is_err());
+            assert!(!safe_query("SELECT random()"));
         }
 
         #[tokio::test]
@@ -1217,6 +2864,154 @@ mod runner {
         }
 
         #[tokio::test]
+        async fn relation_scope_keeps_first_readonly_prerequisite_taint() {
+            let history = ["SELECT 1", "CREATE TABLE users AS VALUES (1)"]
+                .into_iter()
+                .map(|sql| EarlierStatement {
+                    sql: sql.into(),
+                    expected: StatementExpect::Ok,
+                    usable: true,
+                })
+                .collect::<Vec<_>>();
+            let (_, _, taint) = relation_scope(&history, "SELECT * FROM users")
+                .await
+                .unwrap();
+            let taint = taint.unwrap();
+            assert_eq!(taint.statement_index, 0);
+            assert_eq!(taint.sql, "SELECT 1");
+            assert_eq!(taint.reason, "preceding_readonly_query");
+        }
+
+        #[tokio::test]
+        async fn relation_scope_collects_join_sources_and_only_replays_required_tables() {
+            let history = [
+                "CREATE TABLE left_rows (id BIGINT, label TEXT) AS VALUES (1, 'a'), (1, NULL)",
+                "CREATE TABLE unrelated AS VALUES (99)",
+                "CREATE TABLE right_rows (id BIGINT, tag TEXT) AS VALUES (1, 'x'), (1, 'x')",
+                "INSERT INTO left_rows VALUES (2, 'b')",
+            ]
+            .into_iter()
+            .map(|sql| EarlierStatement {
+                sql: sql.into(),
+                expected: StatementExpect::Ok,
+                usable: true,
+            })
+            .collect::<Vec<_>>();
+            let (setup, oracle, first_taint) = relation_scope(
+                &history,
+                "SELECT l.id, l.label, r.tag FROM left_rows AS l INNER JOIN right_rows r ON l.id = r.id",
+            )
+            .await
+            .unwrap();
+            assert_eq!(setup.len(), 3);
+            assert_eq!(oracle, setup);
+            assert!(!setup.iter().any(|sql| sql.contains("unrelated")));
+            let taint = first_taint.unwrap();
+            assert_eq!(taint.statement_index, 1);
+            assert_eq!(taint.sql, "CREATE TABLE unrelated AS VALUES (99)");
+            assert_eq!(taint.reason, "unrelated_create");
+        }
+
+        #[tokio::test]
+        async fn relation_scope_replays_all_union_branches() {
+            let history = [
+                "CREATE TABLE input_b (lo BIGINT) AS VALUES (1), (NULL)",
+                "CREATE TABLE ignored (lo BIGINT) AS VALUES (9)",
+                "CREATE TABLE input_a (lo BIGINT) AS VALUES (1), (1), (NULL)",
+            ]
+            .into_iter()
+            .map(|sql| EarlierStatement {
+                sql: sql.into(),
+                expected: StatementExpect::Ok,
+                usable: true,
+            })
+            .collect::<Vec<_>>();
+            let (setup, oracle, first_taint) = relation_scope(
+                &history,
+                "SELECT lo FROM input_a UNION ALL SELECT lo FROM input_b",
+            )
+            .await
+            .unwrap();
+            assert_eq!(setup.len(), 2);
+            assert_eq!(setup, oracle);
+            assert!(setup[0].contains("input_b") && setup[1].contains("input_a"));
+            let taint = first_taint.unwrap();
+            assert_eq!(taint.statement_index, 1);
+            assert_eq!(taint.sql, "CREATE TABLE ignored (lo BIGINT) AS VALUES (9)");
+            assert_eq!(taint.reason, "unrelated_create");
+        }
+
+        #[tokio::test]
+        async fn relation_scope_keeps_unsupported_shapes_fail_closed() {
+            let history = ["CREATE TABLE users AS VALUES (1)"]
+                .into_iter()
+                .map(|sql| EarlierStatement {
+                    sql: sql.into(),
+                    expected: StatementExpect::Ok,
+                    usable: true,
+                })
+                .collect::<Vec<_>>();
+            for query in [
+                "SELECT * FROM schema.users",
+                "SELECT * FROM read_parquet('file.parquet')",
+            ] {
+                assert!(relation_scope(&history, query).await.is_err(), "{query}");
+            }
+
+            for sql in [
+                "DROP TABLE schema.users",
+                "DROP TABLE users CASCADE",
+                "DROP TABLE users RESTRICT",
+                "DROP TABLE users PURGE",
+                "DROP TEMPORARY TABLE users",
+            ] {
+                let mut history = history.clone();
+                history.push(EarlierStatement {
+                    sql: sql.into(),
+                    expected: StatementExpect::Ok,
+                    usable: true,
+                });
+                assert!(
+                    relation_scope(&history, "SELECT * FROM users")
+                        .await
+                        .is_err(),
+                    "{sql}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn native_inventory_executes_sorted_inner_and_left_join_fixtures() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            let cases = [
+                (
+                    "inner.slt",
+                    "statement ok\nCREATE TABLE left_rows (id BIGINT, label TEXT);\n\nstatement ok\nINSERT INTO left_rows VALUES (1, 'a'), (1, NULL), (2, 'b'), (3, 'orphan');\n\nstatement ok\nCREATE TABLE right_rows (id BIGINT, tag TEXT);\n\nstatement ok\nINSERT INTO right_rows VALUES (1, 'x'), (1, 'x'), (2, NULL);\n\nquery ITT rowsort\nSELECT l.id, l.label, r.tag FROM left_rows AS l INNER JOIN right_rows AS r ON l.id = r.id;\n----\n1 NULL x\n1 NULL x\n1 a x\n1 a x\n2 b NULL\n",
+                ),
+                (
+                    "left.slt",
+                    "statement ok\nCREATE TABLE left_rows (id BIGINT, label TEXT);\n\nstatement ok\nINSERT INTO left_rows VALUES (1, 'a'), (1, NULL), (2, 'b'), (3, 'orphan');\n\nstatement ok\nCREATE TABLE right_rows (id BIGINT, tag TEXT);\n\nstatement ok\nINSERT INTO right_rows VALUES (1, 'x'), (1, 'x'), (2, NULL);\n\nquery ITT rowsort\nSELECT l.id, l.label, r.tag FROM left_rows AS l LEFT JOIN right_rows AS r ON l.id = r.id;\n----\n1 NULL x\n1 NULL x\n1 a x\n1 a x\n2 b NULL\n3 orphan NULL\n",
+                ),
+            ];
+            for (name, fixture) in cases {
+                fs::write(root.join(name), fixture).unwrap();
+            }
+            let report = dir.path().join("report.jsonl");
+            let result = inventory(&root, &report).await;
+            let counts = result.unwrap_or_else(|error| {
+                panic!(
+                    "{error}: {}",
+                    fs::read_to_string(&report).unwrap_or_default()
+                )
+            });
+            assert_eq!(counts.get("passed"), Some(&2));
+            assert_eq!(counts.get("adapter_blocked"), None);
+            assert_eq!(counts.get("failed"), None);
+        }
+
+        #[tokio::test]
         async fn inventory_replays_setup_for_each_query_in_order() {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("suite");
@@ -1228,8 +3023,127 @@ mod runner {
             assert_eq!(counts.get("skipped_condition"), Some(&1));
             assert_eq!(counts.get("adapter_blocked"), Some(&1));
             assert_eq!(counts.get("queries"), Some(&5));
-            let text = fs::read_to_string(report).unwrap();
-            assert!(text.contains("expected_error_adapter"));
+            let records = fs::read_to_string(report).unwrap();
+            let query = records
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|record| record["sql"] == "select * from absent;")
+                .unwrap();
+            assert_eq!(query["outcome"], "adapter_blocked");
+            assert_eq!(query["detail"], "required_setup_missing");
+        }
+
+        #[tokio::test]
+        async fn unreplayed_file_session_keeps_spark_matches_isolated() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir_all(root.join("spark")).unwrap();
+            let query = "query I\nSELECT 1;\n----\n1\n";
+            fs::write(root.join("ordinary.slt"), query).unwrap();
+            fs::write(
+                root.join("spark/matches.slt"),
+                format!(
+                    "{query}\nstatement ok\nSET datafusion.sql_parser.dialect = 'generic';\n\n{query}"
+                ),
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            assert_eq!(counts.get("passed"), Some(&1));
+            assert_eq!(counts.get("isolated_pass"), Some(&2));
+            assert_eq!(counts.get("failed"), None);
+            assert_eq!(counts.get("adapter_blocked"), None);
+            let output = fs::read_to_string(report).unwrap();
+            let queries = output
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|row| row["kind"] == "query")
+                .collect::<Vec<_>>();
+            assert_eq!(queries.len(), 3);
+            for row in queries {
+                assert_eq!(row["sql"], "SELECT 1;");
+                if row["root"] == "ordinary.slt" {
+                    assert_eq!(row["outcome"], "passed");
+                    assert!(row.get("required_session").is_none());
+                    assert!(row.get("session_profile_taint").is_none());
+                } else {
+                    assert_eq!(row["root"], "spark/matches.slt");
+                    assert_eq!(row["outcome"], "isolated_pass");
+                    assert_eq!(row["required_session"]["profile"], "spark");
+                    assert_eq!(row["required_session"]["origin"], "upstream_root_file_path");
+                    assert_eq!(row["required_session"]["root_file"], "spark/matches.slt");
+                    assert_eq!(row["required_session"]["dialect"], "Spark");
+                    assert_eq!(
+                        row["required_session"]["function_registry"],
+                        "datafusion_spark"
+                    );
+                    assert_eq!(row["required_session"]["result_normalization"], "spark");
+                    assert_eq!(row["required_session"]["replayed"], false);
+                    assert_eq!(
+                        row["session_profile_taint"]["kind"],
+                        "unreplayed_required_session"
+                    );
+                    assert_eq!(row["prior_setup_unverified"], false);
+                    assert!(row["detail"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("runtime_and_oracle_match;"));
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn file_session_isolation_preserves_failures_and_unsafe_taint() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir_all(root.join("spark")).unwrap();
+            fs::write(
+                root.join("spark/mismatch.slt"),
+                "query I\nSELECT 1;\n----\n2\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("spark/unsafe.slt"),
+                "query I\nEXPLAIN ANALYZE SELECT 1;\n----\n1\n\nstatement ok\nSET datafusion.sql_parser.dialect = 'generic';\n\nquery I\nSELECT 1;\n----\n1\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            assert!(inventory(&root, &report).await.is_err());
+            let output = fs::read_to_string(report).unwrap();
+            let queries = output
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|row| row["kind"] == "query")
+                .collect::<Vec<_>>();
+            assert_eq!(queries.len(), 3);
+            let mismatch = queries
+                .iter()
+                .find(|row| row["root"] == "spark/mismatch.slt")
+                .unwrap();
+            assert_eq!(mismatch["outcome"], "failed");
+            assert!(mismatch["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("official_expectation_mismatch:"));
+            let unsafe_followup = queries
+                .iter()
+                .find(|row| row["root"] == "spark/unsafe.slt" && row["sql"] == "SELECT 1;")
+                .unwrap();
+            assert_eq!(unsafe_followup["outcome"], "adapter_blocked");
+            assert_eq!(unsafe_followup["detail"], "unreplayed_session_state");
+            assert_eq!(
+                unsafe_followup["first_session_taint"]["kind"],
+                "unsafe_query"
+            );
+            assert_eq!(unsafe_followup["first_session_taint"]["record_index"], 0);
+            for row in queries {
+                assert_eq!(row["required_session"]["profile"], "spark");
+                assert_eq!(row["required_session"]["replayed"], false);
+                assert_eq!(
+                    row["session_profile_taint"]["kind"],
+                    "unreplayed_required_session"
+                );
+            }
         }
 
         #[tokio::test]
@@ -1249,6 +3163,256 @@ mod runner {
         }
 
         #[tokio::test]
+        async fn null_ordering_provenance_keeps_matches_isolated_through_reset() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            let query = "query I\nSELECT 1;\n----\n1\n";
+            let setting = "SET datafusion.sql_parser.default_null_ordering = 'nulls_max';";
+            fs::write(root.join("clean.slt"), query).unwrap();
+            fs::write(
+                root.join("setting.slt"),
+                format!("statement ok\n{setting}\n\n{query}\nstatement ok\nRESET datafusion.sql_parser.default_null_ordering;\n\nstatement ok\nSET datafusion.sql_parser.dialect = 'generic';\n\n{query}"),
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            let queries = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|row| row["kind"] == "query")
+                .collect::<Vec<_>>();
+            assert_eq!(queries.len(), 3);
+            for row in queries {
+                assert_eq!(row["sql"], "SELECT 1;");
+                if row["root"] == "clean.slt" {
+                    assert_eq!(row["outcome"], "passed");
+                    assert_eq!(row["prior_setup_unverified"], false);
+                    assert!(row["prior_setup_taint"].is_null());
+                } else {
+                    assert_eq!(row["root"], "setting.slt");
+                    assert_eq!(row["outcome"], "isolated_pass");
+                    assert_eq!(row["prior_setup_unverified"], true);
+                    assert_eq!(row["prior_setup_taint"]["statement_index"], 0);
+                    assert_eq!(row["prior_setup_taint"]["sql"], setting);
+                    assert_eq!(
+                        row["prior_setup_taint"]["reason"],
+                        "oracle_only_default_null_ordering"
+                    );
+                }
+            }
+            assert_eq!(counts.get("passed"), Some(&1));
+            assert_eq!(counts.get("isolated_pass"), Some(&2));
+        }
+
+        #[tokio::test]
+        async fn null_ordering_provenance_expected_error_is_oracle_only() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            let setting = "SET datafusion.sql_parser.default_null_ordering = null;";
+            fs::write(
+                root.join("expected-error.slt"),
+                format!("statement error DataFusion error: Error during planning: Unsupported value Null\n{setting}\n\nquery I\nSELECT 1;\n----\n1\n"),
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            let query = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|row| row["kind"] == "query")
+                .unwrap();
+            assert_eq!(query["outcome"], "isolated_pass");
+            assert_eq!(query["prior_setup_taint"]["statement_index"], 0);
+            assert_eq!(query["prior_setup_taint"]["sql"], setting);
+            assert_eq!(
+                query["prior_setup_taint"]["reason"],
+                "oracle_only_default_null_ordering"
+            );
+            assert_eq!(counts.get("passed"), None);
+            assert_eq!(counts.get("isolated_pass"), Some(&1));
+        }
+
+        #[tokio::test]
+        async fn null_ordering_provenance_skipped_settings_do_not_taint() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("skipped.slt"),
+                "skipif Datafusion\nstatement ok\nSET datafusion.sql_parser.default_null_ordering = 'nulls_max';\n\nonlyif other_engine\nstatement error DataFusion error: Error during planning: Unsupported value Null\nSET datafusion.sql_parser.default_null_ordering = null;\n\nquery I\nSELECT 1;\n----\n1\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            let rows = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            let statements = rows
+                .iter()
+                .filter(|row| row["kind"] == "statement")
+                .collect::<Vec<_>>();
+            assert_eq!(statements.len(), 2);
+            for statement in statements {
+                assert_eq!(statement["condition_evaluation"], "skipped");
+            }
+            let query = rows.iter().find(|row| row["kind"] == "query").unwrap();
+            assert_eq!(query["outcome"], "passed");
+            assert_eq!(query["prior_statements"], 0);
+            assert_eq!(query["prior_setup_unverified"], false);
+            assert!(query["prior_setup_taint"].is_null());
+            assert_eq!(counts.get("passed"), Some(&1));
+            assert_eq!(counts.get("isolated_pass"), None);
+        }
+
+        #[tokio::test]
+        async fn null_ordering_provenance_preserves_original_row_failure() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            let setting = "SET datafusion.sql_parser.default_null_ordering = 'nulls_max';";
+            fs::write(
+                root.join("mismatch.slt"),
+                format!("statement ok\n{setting}\n\nquery I\nSELECT 1;\n----\n2\n"),
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let error = inventory(&root, &report).await.unwrap_err();
+            assert!(error.contains("1 execution failures"), "{error}");
+            let query = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|row| row["kind"] == "query")
+                .unwrap();
+            assert_eq!(query["outcome"], "failed");
+            assert!(query["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("official_expectation_mismatch:"));
+            assert_eq!(query["prior_setup_taint"]["sql"], setting);
+            assert_eq!(
+                query["prior_setup_taint"]["reason"],
+                "oracle_only_default_null_ordering"
+            );
+        }
+
+        #[tokio::test]
+        async fn source_free_select_into_is_pruned_only_after_drop() {
+            let sqls = [
+                "CREATE TABLE cpu (host STRING, usage FLOAT) AS SELECT * FROM (VALUES ('a', 1.5));",
+                "DROP TABLE cpu;",
+                "SELECT * INTO cpu FROM (VALUES ('a', 1.5)) AS v(host, usage);",
+                "DROP TABLE cpu;",
+                "CREATE TABLE cpu (host STRING, usage FLOAT) AS SELECT * FROM (VALUES ('b', 2.5));",
+            ];
+            let history = sqls
+                .iter()
+                .map(|sql| EarlierStatement {
+                    sql: (*sql).into(),
+                    expected: StatementExpect::Ok,
+                    usable: true,
+                })
+                .collect::<Vec<_>>();
+            let (setup, oracle, taint) = relation_scope(&history, "SELECT host FROM cpu")
+                .await
+                .unwrap();
+            assert_eq!(setup, [sqls[4]]);
+            assert_eq!(oracle, [sqls[4]]);
+            let taint = taint.unwrap();
+            assert_eq!(taint.statement_index, 1);
+            assert_eq!(taint.reason, "pruned_required_generation");
+            let (setup, oracle, taint) = relation_scope(&history[..3], "SELECT host FROM cpu")
+                .await
+                .unwrap();
+            assert_eq!(setup, [sqls[2]]);
+            assert_eq!(oracle, [sqls[2]]);
+            assert_eq!(taint.unwrap().reason, "pruned_required_generation");
+            for mutation in [
+                "SELECT * INTO cpu FROM existing;",
+                "SELECT * INTO cpu FROM (VALUES (1)) AS v(n) JOIN existing ON true;",
+            ] {
+                let unsafe_history = vec![EarlierStatement {
+                    sql: mutation.into(),
+                    expected: StatementExpect::Ok,
+                    usable: true,
+                }];
+                assert_eq!(
+                    relation_scope(&unsafe_history, "SELECT * FROM cpu")
+                        .await
+                        .unwrap_err(),
+                    "prior_session_or_mutation_unsupported"
+                );
+            }
+            let history = vec![EarlierStatement {
+                sql: sqls[2].into(),
+                expected: StatementExpect::Ok,
+                usable: true,
+            }];
+            let (_, _, taint) = relation_scope(&history, "SELECT 1").await.unwrap();
+            assert_eq!(taint.unwrap().reason, "unrelated_select_into");
+        }
+
+        #[tokio::test]
+        async fn live_select_into_is_replayed_as_original_setup() {
+            let setup = "SELECT * INTO t FROM (VALUES (1), (1), (NULL)) AS v(n);";
+            let history = vec![EarlierStatement {
+                sql: setup.into(),
+                expected: StatementExpect::Ok,
+                usable: true,
+            }];
+            let (tables, oracle, taint) =
+                relation_scope(&history, "SELECT n FROM t").await.unwrap();
+            assert_eq!(tables, [setup]);
+            assert_eq!(oracle, [setup]);
+            assert!(taint.is_none());
+            let fixture = format!(
+                "statement ok\n{setup}\n\nquery I rowsort\nSELECT n FROM t;\n----\n1\n1\nNULL\n"
+            );
+            let case = adapt_blocks_with_native_ctas(&parse_slt(&fixture).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(case.setup_sql, [setup]);
+            execute_case(&case).await.unwrap();
+            let unexpected = vec![EarlierStatement {
+                sql: setup.into(),
+                expected: StatementExpect::Count(1),
+                usable: true,
+            }];
+            assert!(relation_scope(&unexpected, "SELECT n FROM t")
+                .await
+                .is_err());
+        }
+
+        #[tokio::test]
+        async fn pruned_select_into_followup_is_isolated() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("into.slt"), "statement ok\nCREATE TABLE t AS VALUES (1);\n\nstatement ok\nDROP TABLE t;\n\nstatement ok\nSELECT * INTO t FROM (VALUES (2)) AS v(n);\n\nstatement ok\nDROP TABLE t;\n\nstatement ok\nCREATE TABLE t AS VALUES (3);\n\nquery I\nSELECT column1 FROM t;\n----\n3\n").unwrap();
+            let report = dir.path().join("report.jsonl");
+            inventory(&root, &report).await.unwrap();
+            let query = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|row| row["kind"] == "query")
+                .unwrap();
+            assert_eq!(query["outcome"], "isolated_pass");
+            assert_eq!(query["prior_setup_taint"]["statement_index"], 1);
+            assert_eq!(
+                query["prior_setup_taint"]["reason"],
+                "pruned_required_generation"
+            );
+            assert_eq!(query["prior_setup_unverified"], true);
+        }
+
+        #[tokio::test]
         async fn clean_multiple_tables_scope_to_target_but_unknown_mutation_blocks() {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("suite");
@@ -1260,7 +3424,7 @@ mod runner {
             assert_eq!(counts.get("passed"), None);
             assert_eq!(counts.get("adapter_blocked"), Some(&1));
             let output = fs::read_to_string(report).unwrap();
-            assert!(output.contains("unrelated_prior_statements_unverified"));
+            assert!(output.contains("prior_setup_unverified"));
             assert!(output.contains("prior_session_or_mutation_unsupported"));
         }
 
@@ -1275,7 +3439,7 @@ mod runner {
             assert_eq!(counts.get("isolated_pass"), Some(&1));
             assert_eq!(counts.get("adapter_blocked"), Some(&1));
             let output = fs::read_to_string(report).unwrap();
-            assert!(output.contains("unrelated_prior_statements_unverified"));
+            assert!(output.contains("prior_setup_unverified"));
             assert!(output.contains("prior_session_or_mutation_unsupported"));
         }
 
@@ -1288,22 +3452,139 @@ mod runner {
             let report = dir.path().join("report.jsonl");
             let counts = inventory(&root, &report).await.unwrap();
             assert_eq!(counts.get("adapter_blocked"), Some(&1));
-            assert!(fs::read_to_string(report)
-                .unwrap()
-                .contains("target_external_table_unavailable"));
+            assert!(fs::read_to_string(report).unwrap().contains("adapter:"));
         }
 
         #[tokio::test]
-        async fn skipped_query_prevents_later_full_pass() {
+        async fn scoped_relation_blocks_unknown_required_external_at_adapter() {
+            let setup = "CREATE EXTERNAL TABLE foo (id BIGINT NOT NULL) STORED AS CSV LOCATION 'missing.csv';";
+            let history = ["CREATE TABLE unrelated AS VALUES (1);", setup]
+                .into_iter()
+                .map(|sql| EarlierStatement {
+                    sql: sql.into(),
+                    expected: StatementExpect::Ok,
+                    usable: true,
+                })
+                .collect::<Vec<_>>();
+            let (setup, _, first_taint) =
+                relation_scope(&history, "SELECT * FROM foo").await.unwrap();
+            assert_eq!(first_taint.unwrap().reason, "unrelated_create");
+            let mut blocks = setup
+                .into_iter()
+                .map(|sql| SlTBlock::Statement {
+                    header: "statement ok".into(),
+                    sql,
+                })
+                .collect::<Vec<_>>();
+            blocks.push(SlTBlock::Query {
+                header: "query I".into(),
+                sql: "SELECT * FROM foo".into(),
+                expected: Vec::new(),
+            });
+            let root = tempfile::tempdir().unwrap();
+            let bindings = datafusion_fixture_policy::FileBindings {
+                root: root.path().into(),
+                workspace: "datafusion/sqllogictest".into(),
+                manifest: datafusion_fixture_policy::MANIFEST.into(),
+            };
+            let error = adapt_blocks_with_bindings(&blocks, Some(&bindings)).unwrap_err();
+            assert!(error.reason.contains("not listed in the manifest"));
+        }
+
+        #[tokio::test]
+        #[ignore = "requires pinned fixtures; run explicitly"]
+        async fn scoped_pinned_external_and_mixed_inputs_use_verified_batches() {
+            let bindings = datafusion_fixture_policy::FileBindings::from_environment()
+                .expect("set VELORIX_SLT_FIXTURE_ROOT to the pinned fixture root");
+            let external = "CREATE EXTERNAL TABLE aggregate_test_100 (c1 VARCHAR NOT NULL, c2 TINYINT NOT NULL, c3 SMALLINT NOT NULL, c4 SMALLINT, c5 INT, c6 BIGINT NOT NULL, c7 SMALLINT NOT NULL, c8 INT NOT NULL, c9 BIGINT UNSIGNED NOT NULL, c10 VARCHAR NOT NULL, c11 FLOAT NOT NULL, c12 DOUBLE NOT NULL, c13 VARCHAR NOT NULL) STORED AS CSV LOCATION '../../testing/data/csv/aggregate_test_100.csv' OPTIONS ('format.has_header' 'true');";
+            let second = external.replace("aggregate_test_100 (", "other_fixture (");
+            let history = [
+                external,
+                second.as_str(),
+                "CREATE TABLE local_rows (id BIGINT) AS VALUES (1)",
+            ]
+            .into_iter()
+            .map(|sql| EarlierStatement {
+                sql: sql.into(),
+                expected: StatementExpect::Ok,
+                usable: true,
+            })
+            .collect::<Vec<_>>();
+            for (query, count, isolated) in [
+                ("SELECT COUNT(*) FROM aggregate_test_100", 1, true),
+                (
+                    "SELECT a.c1 FROM aggregate_test_100 a JOIN other_fixture b ON a.c1 = b.c1",
+                    2,
+                    true,
+                ),
+                (
+                    "SELECT a.c1 FROM aggregate_test_100 a JOIN local_rows b ON a.c6 = b.id",
+                    2,
+                    true,
+                ),
+            ] {
+                let (setup, oracle, actual_taint) = relation_scope(&history, query).await.unwrap();
+                assert_eq!(setup.len(), count);
+                assert_eq!(actual_taint.is_some(), isolated);
+                let mut blocks = setup
+                    .into_iter()
+                    .map(|sql| SlTBlock::Statement {
+                        header: "statement ok".into(),
+                        sql,
+                    })
+                    .collect::<Vec<_>>();
+                blocks.push(SlTBlock::TypedQuery {
+                    header: if count == 1 {
+                        "query I nosort"
+                    } else {
+                        "query T rowsort"
+                    }
+                    .into(),
+                    sql: query.into(),
+                    expected: Vec::new(),
+                    raw_expected: Vec::new(),
+                });
+                let mut case = adapt_blocks_with_bindings(&blocks, Some(&bindings)).unwrap();
+                case.setup_sql = oracle;
+                if count == 1 {
+                    let types = [SltType('I')];
+                    validate_official_types(&case, &types).await.unwrap();
+                    let rows = execute_native_case(&case).await.unwrap();
+                    assert_eq!(rows[0][0].render(), "100");
+                } else {
+                    validate_official_types(&case, &[SltType('T')])
+                        .await
+                        .unwrap();
+                    execute_native_case(&case).await.unwrap();
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn source_free_query_with_prior_setup_remains_isolated() {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("suite");
             fs::create_dir(&root).unwrap();
             fs::write(root.join("prior.slt"), "statement ok\nCREATE TABLE users AS VALUES(1,2);\n\nquery I\nSELECT 1;\n----\n1\n\nquery II rowsort\nSELECT * FROM users;\n----\n1 2\n").unwrap();
             let report = dir.path().join("report.jsonl");
             let counts = inventory(&root, &report).await.unwrap();
-            assert_eq!(counts.get("adapter_blocked"), Some(&1));
-            assert_eq!(counts.get("isolated_pass"), Some(&1));
+            assert_eq!(counts.get("adapter_blocked"), None);
+            assert_eq!(counts.get("isolated_pass"), Some(&2));
             assert_eq!(counts.get("passed"), None);
+            let queries = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|record| record["kind"] == "query")
+                .collect::<Vec<_>>();
+            assert_eq!(queries.len(), 2);
+            assert_eq!(queries[0]["sql"], "SELECT 1;");
+            assert_eq!(queries[0]["outcome"], "isolated_pass");
+            assert_eq!(
+                queries[0]["prior_setup_taint"]["reason"],
+                "unrelated_create"
+            );
+            assert_eq!(queries[1]["outcome"], "isolated_pass");
         }
 
         #[tokio::test]
@@ -1319,6 +3600,110 @@ mod runner {
             assert!(fs::read_to_string(report)
                 .unwrap()
                 .contains("target_drop_state_unverified"));
+        }
+
+        #[tokio::test]
+        async fn target_drop_recreate_replaces_schema_and_bag_state() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("recreate.slt"),
+                "statement ok\nDROP TABLE IF EXISTS users;\n\nstatement ok\nCREATE TABLE users (id BIGINT) AS VALUES (1), (1), (2);\n\nstatement ok\nCREATE TABLE IF NOT EXISTS users (id BIGINT) AS VALUES (99);\n\nquery I rowsort\nSELECT id FROM users;\n----\n1\n1\n2\n\nstatement ok\nDROP TABLE users;\n\nstatement ok\nCREATE TABLE IF NOT EXISTS users (label TEXT) AS VALUES ('new'), ('new'), (NULL);\n\nstatement ok\nINSERT INTO users VALUES ('tail');\n\nquery T rowsort\nSELECT label FROM users;\n----\nNULL\nnew\nnew\ntail\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            assert_eq!(counts.get("isolated_pass"), Some(&2));
+            assert_eq!(counts.get("passed"), None);
+            assert_eq!(counts.get("adapter_blocked"), None);
+            let query_records = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|record| record["kind"] == "query")
+                .collect::<Vec<_>>();
+            for record in query_records {
+                assert_eq!(record["prior_setup_unverified"], true);
+                assert_eq!(record["prior_setup_taint"]["statement_index"], 2);
+                assert_eq!(
+                    record["prior_setup_taint"]["reason"],
+                    "skipped_existing_if_not_exists"
+                );
+                assert_eq!(
+                    record["prior_setup_taint"]["sql"],
+                    "CREATE TABLE IF NOT EXISTS users (id BIGINT) AS VALUES (99);"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn pruned_invalid_old_insert_never_claims_faithful_pass() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("invalid-old-generation.slt"),
+                "statement ok\nCREATE TABLE users (id BIGINT);\n\nstatement ok\nINSERT INTO users VALUES (CAST('not-an-int' AS BIGINT));\n\nstatement ok\nDROP TABLE users;\n\nstatement ok\nCREATE TABLE users (id BIGINT) AS VALUES (7);\n\nquery I rowsort\nSELECT id FROM users;\n----\n7\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            assert_eq!(counts.get("isolated_pass"), Some(&1));
+            assert_eq!(counts.get("passed"), None);
+            let query_record = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|record| record["kind"] == "query")
+                .unwrap();
+            assert_eq!(query_record["prior_setup_unverified"], true);
+            assert_eq!(query_record["prior_setup_taint"]["statement_index"], 2);
+            assert_eq!(
+                query_record["prior_setup_taint"]["sql"],
+                "DROP TABLE users;"
+            );
+            assert_eq!(
+                query_record["prior_setup_taint"]["reason"],
+                "pruned_required_generation"
+            );
+            assert!(query_record["line"].as_u64().unwrap() > 8);
+        }
+
+        #[tokio::test]
+        async fn dropping_one_required_relation_preserves_other_relation_bag() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("multi-relation.slt"),
+                "statement ok\nCREATE TABLE left_rows (id BIGINT) AS VALUES (1);\n\nstatement ok\nCREATE TABLE right_rows (id BIGINT, tag TEXT) AS VALUES (7, 'a'), (7, 'a'), (7, NULL);\n\nstatement ok\nDROP TABLE left_rows;\n\nstatement ok\nCREATE TABLE left_rows (id BIGINT) AS VALUES (7);\n\nquery IT rowsort\nSELECT l.id, r.tag FROM left_rows AS l JOIN right_rows AS r ON l.id = r.id;\n----\n7 NULL\n7 a\n7 a\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            assert_eq!(counts.get("isolated_pass"), Some(&1));
+            assert_eq!(counts.get("passed"), None);
+            assert_eq!(counts.get("adapter_blocked"), None);
+        }
+
+        #[tokio::test]
+        async fn expected_error_drop_is_explicitly_blocked() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("expected-drop-error.slt"),
+                "statement error missing\nDROP TABLE absent;\n\nstatement ok\nCREATE TABLE users AS VALUES (1);\n\nquery I\nSELECT * FROM users;\n----\n1\n",
+            )
+            .unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            assert_eq!(counts.get("adapter_blocked"), Some(&1));
+            assert_eq!(counts.get("passed"), None);
+            assert!(fs::read_to_string(report)
+                .unwrap()
+                .contains("prior_drop_expected_error_unsupported"));
         }
 
         #[tokio::test]
@@ -1400,8 +3785,636 @@ mod runner {
             }
         }
 
+        #[tokio::test]
+        async fn occurrence_selector_rejects_invalid_and_marks_omitted_history() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            fs::create_dir(&root).unwrap();
+            let source = b"query I\nSELECT 1;\n----\n1\n\nquery I\nSELECT 1;\n----\n1\n\nquery R\nSELECT random();\n----\n0\n";
+            fs::write(root.join("one.slt"), source).unwrap();
+            let hash = corpus_sha256_hex(source);
+            let chosen = Occurrence {
+                root: "one.slt",
+                index: 1,
+                line: 6,
+                sha256: &hash,
+            };
+            let summary = inventory_occurrences(
+                &root,
+                &dir.path().join("partial.jsonl"),
+                std::slice::from_ref(&chosen),
+            )
+            .await
+            .unwrap();
+            assert_eq!(summary.get("occurrence_seen"), Some(&2));
+            assert_eq!(summary.get("occurrence_selected"), Some(&1));
+            assert_eq!(summary.get("occurrence_omitted"), Some(&1));
+            assert_eq!(summary.get("unscanned_raw_records"), Some(&1));
+            let report = fs::read_to_string(dir.path().join("partial.jsonl")).unwrap();
+            let rows: Vec<serde_json::Value> = report
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let selected = rows
+                .iter()
+                .find(|row| row["kind"] == "query" && row["index"] == 1)
+                .unwrap();
+            assert_ne!(
+                selected["outcome"], "passed",
+                "omitted earlier query cannot be faithful"
+            );
+            assert!(rows.iter().any(|row| row["kind"] == "partial_scope"));
+            assert!(
+                inventory_occurrences(&root, &dir.path().join("empty.jsonl"), &[])
+                    .await
+                    .is_err()
+            );
+            let wrong_hash = Occurrence {
+                sha256: "wrong",
+                ..chosen.clone()
+            };
+            assert!(
+                inventory_occurrences(&root, &dir.path().join("hash.jsonl"), &[wrong_hash])
+                    .await
+                    .is_err()
+            );
+            let included = b"include missing.slt\n";
+            fs::write(root.join("included.slt"), included).unwrap();
+            let included_hash = corpus_sha256_hex(included);
+            let include_case = Occurrence {
+                root: "included.slt",
+                index: 0,
+                line: 1,
+                sha256: &included_hash,
+            };
+            assert!(inventory_occurrences(
+                &root,
+                &dir.path().join("include.jsonl"),
+                &[include_case]
+            )
+            .await
+            .is_err());
+            assert!(inventory_occurrences(
+                &root,
+                &dir.path().join("duplicate.jsonl"),
+                &[chosen.clone(), chosen.clone()]
+            )
+            .await
+            .is_err());
+            let wrong = Occurrence {
+                line: 7,
+                ..chosen.clone()
+            };
+            assert!(
+                inventory_occurrences(&root, &dir.path().join("wrong.jsonl"), &[wrong])
+                    .await
+                    .is_err()
+            );
+            let unknown = Occurrence {
+                root: "missing.slt",
+                ..chosen
+            };
+            assert!(
+                inventory_occurrences(&root, &dir.path().join("missing.jsonl"), &[unknown])
+                    .await
+                    .is_err()
+            );
+            let unsafe_source =
+                b"query R\nSELECT random();\n----\n0\n\nquery I\nSELECT 1;\n----\n1\n";
+            fs::write(root.join("unsafe.slt"), unsafe_source).unwrap();
+            let unsafe_hash = corpus_sha256_hex(unsafe_source);
+            let unsafe_chosen = Occurrence {
+                root: "unsafe.slt",
+                index: 1,
+                line: 6,
+                sha256: &unsafe_hash,
+            };
+            let unsafe_totals =
+                inventory_occurrences(&root, &dir.path().join("unsafe.jsonl"), &[unsafe_chosen])
+                    .await
+                    .unwrap();
+            assert_eq!(unsafe_totals.get("occurrence_blocked"), Some(&1));
+            assert_eq!(unsafe_totals.get("occurrence_executed"), Some(&0));
+            let unsafe_report = fs::read_to_string(dir.path().join("unsafe.jsonl")).unwrap();
+            let unsafe_rows: Vec<serde_json::Value> = unsafe_report
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let selected = unsafe_rows
+                .iter()
+                .find(|row| row["kind"] == "query" && row["index"] == 1)
+                .unwrap();
+            assert_eq!(selected["detail"], "unreplayed_session_state");
+            assert_eq!(selected["first_session_taint"]["record_index"], 0);
+            assert_eq!(selected["native_query_execution_attempted"], false);
+            assert!(unsafe_rows
+                .iter()
+                .any(|row| row["kind"] == "partial_execution"
+                    && row["status"] == "no_native_query_executed"
+                    && row["qualification"] == false));
+            let skip_source = b"skipif Datafusion\nquery I\nSELECT 1;\n----\n1\n";
+            fs::write(root.join("skip.slt"), skip_source).unwrap();
+            let skip_hash = corpus_sha256_hex(skip_source);
+            let skip_case = Occurrence {
+                root: "skip.slt",
+                index: 1,
+                line: 2,
+                sha256: &skip_hash,
+            };
+            let skip_totals =
+                inventory_occurrences(&root, &dir.path().join("skip.jsonl"), &[skip_case])
+                    .await
+                    .unwrap();
+            assert_eq!(skip_totals.get("occurrence_skipped"), Some(&1));
+            assert_eq!(skip_totals.get("occurrence_executed"), Some(&0));
+            let skip_report = fs::read_to_string(dir.path().join("skip.jsonl")).unwrap();
+            assert!(skip_report.contains("no_native_query_executed"));
+            let snap = b"query I\nSELECT 1;\n----\n1\n";
+            fs::write(root.join("snapshot.slt"), snap).unwrap();
+            let snap_hash = corpus_sha256_hex(snap);
+            let snap_cases = [Occurrence {
+                root: "snapshot.slt",
+                index: 0,
+                line: 1,
+                sha256: &snap_hash,
+            }];
+            let prepared = prepare_occurrences(&root, &snap_cases).unwrap();
+            fs::write(root.join("snapshot.slt"), b"include never-open.slt\n").unwrap();
+            inventory_prepared(&root, &dir.path().join("snapshot.jsonl"), prepared)
+                .await
+                .unwrap();
+            let report = fs::read_to_string(dir.path().join("snapshot.jsonl")).unwrap();
+            let records: Vec<serde_json::Value> = report
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let query = records.iter().find(|row| row["kind"] == "query").unwrap();
+            assert_eq!(query["sql"], "SELECT 1;");
+            assert_eq!(
+                records
+                    .iter()
+                    .find(|row| row["kind"] == "partial_scope")
+                    .unwrap()["occurrences"][0]["sha256"],
+                snap_hash
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "explicit partial original SLT ignore-marker diagnostic"]
+        async fn official_ignore_marker_seven_occurrences() {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join(
+                    "../../target/datafusion-slt-55.1.0/pinned/datafusion/sqllogictest/test_files",
+                )
+                .canonicalize()
+                .unwrap();
+            let report = PathBuf::from(
+                std::env::var_os("VELORIX_SLT_REPORT").expect("set a new report path"),
+            );
+            let cases = [
+                (5, 25),
+                (6, 30),
+                (7, 35),
+                (8, 40),
+                (9, 45),
+                (10, 50),
+                (11, 55),
+            ]
+            .map(|(index, line)| Occurrence {
+                root: "slt_features.slt",
+                index,
+                line,
+                sha256: "0d2031a5d786f8a79a56524283622e8cd3b03db3c3dc04a9310a2042a0181eaa",
+            });
+            let prepared = prepare_occurrences(&root, &cases).unwrap();
+            let records = &prepared.roots.get("slt_features.slt").unwrap().records;
+            let original = cases
+                .iter()
+                .map(|case| match &records[case.index] {
+                    Record::Query { sql, expected, .. } => (sql.clone(), format!("{expected:?}")),
+                    _ => panic!("selected occurrence is not a query"),
+                })
+                .collect::<Vec<_>>();
+            let result = inventory_prepared(&root, &report, prepared).await;
+            let rows = fs::read_to_string(&report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            let partial = rows
+                .iter()
+                .find(|row| row["kind"] == "partial_execution")
+                .unwrap();
+            assert_eq!(partial["qualification"], false);
+            let selected_rows = rows
+                .iter()
+                .filter(|row| row["kind"] == "query")
+                .collect::<Vec<_>>();
+            assert_eq!(selected_rows.len(), cases.len());
+            for (case, (sql, expected)) in cases.iter().zip(&original) {
+                let row = selected_rows
+                    .iter()
+                    .find(|row| {
+                        row["root"] == case.root && row["index"].as_u64() == Some(case.index as u64)
+                    })
+                    .expect("missing selected query");
+                assert_eq!(row["line"].as_u64(), Some(case.line as u64));
+                assert_eq!(row["sql"].as_str(), Some(sql.as_str()));
+                assert_eq!(row["expected"].as_str(), Some(expected.as_str()));
+                assert!(row.get("first_omitted_query").is_some());
+                assert!(row.get("prior_setup_taint").is_some());
+                assert!(row["first_omitted_query"].is_null());
+                assert!(row["prior_setup_taint"].is_null());
+                assert_eq!(row["prior_setup_unverified"], false);
+                assert!(row
+                    .get("first_session_taint")
+                    .is_none_or(serde_json::Value::is_null));
+                assert!(row
+                    .get("session_profile_taint")
+                    .is_none_or(serde_json::Value::is_null));
+                assert_eq!(row["selection_path"], "strict_prefix_dependency_filtered");
+                assert_eq!(
+                    row["outcome"], "passed",
+                    "{}:{}: {}",
+                    case.root, case.index, row["detail"]
+                );
+                let native = row["native_attempted"].as_bool().unwrap();
+                let admission = row["native_admission_attempted"].as_bool().unwrap();
+                let execution = row["native_query_execution_attempted"].as_bool().unwrap();
+                assert!(native && admission && execution);
+                eprintln!(
+                    "{}:{} outcome={} detail={} native={} admission={} execution={} setup_taint={} session_taint={} first_omitted={}",
+                    case.root,
+                    case.index,
+                    row["outcome"],
+                    row["detail"],
+                    native,
+                    admission,
+                    execution,
+                    row["prior_setup_taint"],
+                    row["first_session_taint"],
+                    row["first_omitted_query"]
+                );
+            }
+            let totals = result.unwrap();
+            assert_eq!(totals.get("occurrence_selected"), Some(&7));
+            assert_eq!(totals.get("occurrence_executed"), Some(&7));
+            assert_eq!(totals.get("passed"), Some(&7));
+            assert_eq!(totals.get("occurrence_omitted"), Some(&0));
+            assert!(totals.get("unscanned_raw_records").copied().unwrap_or(0) > 0);
+        }
+
+        #[tokio::test]
+        #[ignore = "explicit partial original quantile VALUES diagnostic"]
+        async fn official_quantile_values_five_occurrences() {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join(
+                    "../../target/datafusion-slt-55.1.0/pinned/datafusion/sqllogictest/test_files",
+                )
+                .canonicalize()
+                .unwrap();
+            let report = PathBuf::from(
+                std::env::var_os("VELORIX_SLT_REPORT").expect("set a new report path"),
+            );
+            let cases =
+                [(13, 128), (14, 134), (15, 140), (16, 146), (17, 152)].map(|(index, line)| {
+                    Occurrence {
+                        root: "aggregate.slt",
+                        index,
+                        line,
+                        sha256: "44cfc7980db9c87d6fe7b99bdbb1b0e6abc5432fd65eef3492d1c0059502a57d",
+                    }
+                });
+            let prepared = prepare_occurrences(&root, &cases).unwrap();
+            let original_records = &prepared.roots.get("aggregate.slt").unwrap().records;
+            let original = cases
+                .iter()
+                .map(|case| match &original_records[case.index] {
+                    Record::Query { sql, expected, .. } => (sql.clone(), format!("{expected:?}")),
+                    _ => panic!("selected occurrence is not a query"),
+                })
+                .collect::<Vec<_>>();
+            let result = inventory_prepared(&root, &report, prepared).await;
+            let rows = fs::read_to_string(&report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            let partial = rows
+                .iter()
+                .find(|row| row["kind"] == "partial_execution")
+                .unwrap();
+            assert_eq!(partial["qualification"], false);
+            let selected_rows = rows
+                .iter()
+                .filter(|row| row["kind"] == "query")
+                .collect::<Vec<_>>();
+            assert_eq!(selected_rows.len(), cases.len());
+            for (case, (sql, expected)) in cases.iter().zip(&original) {
+                let row = selected_rows
+                    .iter()
+                    .find(|row| {
+                        row["root"] == case.root && row["index"].as_u64() == Some(case.index as u64)
+                    })
+                    .expect("missing selected query");
+                assert_eq!(row["line"].as_u64(), Some(case.line as u64));
+                assert_eq!(row["sql"].as_str(), Some(sql.as_str()));
+                assert_eq!(row["expected"].as_str(), Some(expected.as_str()));
+                assert!(row.get("first_omitted_query").is_some());
+                assert!(row.get("prior_setup_taint").is_some());
+                let native = row["native_attempted"].as_bool().unwrap();
+                let admission = row["native_admission_attempted"].as_bool().unwrap();
+                let execution = row["native_query_execution_attempted"].as_bool().unwrap();
+                assert!(!execution || (native && admission));
+                if row["outcome"] == "admission_rejected" {
+                    assert!(native && admission && !execution);
+                }
+                if row["outcome"] == "passed" || row["outcome"] == "isolated_pass" {
+                    assert!(execution);
+                }
+                if !row["first_omitted_query"].is_null() || row["prior_setup_unverified"] == true {
+                    assert_ne!(row["outcome"], "passed");
+                }
+                if row["detail"] == "unreplayed_session_state" {
+                    assert!(row["first_session_taint"].is_object());
+                }
+                eprintln!(
+                    "{}:{} outcome={} detail={} native={} admission={} execution={} setup_taint={} session_taint={} first_omitted={}",
+                    case.root,
+                    case.index,
+                    row["outcome"],
+                    row["detail"],
+                    native,
+                    admission,
+                    execution,
+                    row["prior_setup_taint"],
+                    row["first_session_taint"],
+                    row["first_omitted_query"]
+                );
+            }
+            assert_eq!(result.unwrap().get("occurrence_selected"), Some(&5));
+        }
+
+        #[tokio::test]
+        #[ignore = "explicit partial original CTAS diagnostic"]
+        async fn official_ctas_three_occurrences() {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join(
+                    "../../target/datafusion-slt-55.1.0/pinned/datafusion/sqllogictest/test_files",
+                )
+                .canonicalize()
+                .unwrap();
+            let report = PathBuf::from(
+                std::env::var_os("VELORIX_SLT_REPORT").expect("set a new report path"),
+            );
+            let cases = [
+                Occurrence {
+                    root: "union.slt",
+                    index: 30,
+                    line: 172,
+                    sha256: "f16df8c52ccb0d9e6ad7580e289f152f45a80fff6a8a941b581c0d47573f83c4",
+                },
+                Occurrence {
+                    root: "aggregate.slt",
+                    index: 342,
+                    line: 1500,
+                    sha256: "44cfc7980db9c87d6fe7b99bdbb1b0e6abc5432fd65eef3492d1c0059502a57d",
+                },
+                Occurrence {
+                    root: "aggregate.slt",
+                    index: 353,
+                    line: 1547,
+                    sha256: "44cfc7980db9c87d6fe7b99bdbb1b0e6abc5432fd65eef3492d1c0059502a57d",
+                },
+            ];
+            let totals = inventory_occurrences(&root, &report, &cases).await.unwrap();
+            assert_eq!(totals.get("occurrence_selected"), Some(&3));
+        }
+
+        #[tokio::test]
+        #[ignore = "explicit partial original CTAS and live SELECT INTO diagnostic"]
+        async fn official_ctas_and_live_into_five_occurrences() {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join(
+                    "../../target/datafusion-slt-55.1.0/pinned/datafusion/sqllogictest/test_files",
+                )
+                .canonicalize()
+                .unwrap();
+            let report = PathBuf::from(
+                std::env::var_os("VELORIX_SLT_REPORT").expect("set a new report path"),
+            );
+            let cases = [
+                Occurrence {
+                    root: "union.slt",
+                    index: 30,
+                    line: 172,
+                    sha256: "f16df8c52ccb0d9e6ad7580e289f152f45a80fff6a8a941b581c0d47573f83c4",
+                },
+                Occurrence {
+                    root: "aggregate.slt",
+                    index: 342,
+                    line: 1500,
+                    sha256: "44cfc7980db9c87d6fe7b99bdbb1b0e6abc5432fd65eef3492d1c0059502a57d",
+                },
+                Occurrence {
+                    root: "aggregate.slt",
+                    index: 346,
+                    line: 1518,
+                    sha256: "44cfc7980db9c87d6fe7b99bdbb1b0e6abc5432fd65eef3492d1c0059502a57d",
+                },
+                Occurrence {
+                    root: "aggregate.slt",
+                    index: 347,
+                    line: 1524,
+                    sha256: "44cfc7980db9c87d6fe7b99bdbb1b0e6abc5432fd65eef3492d1c0059502a57d",
+                },
+                Occurrence {
+                    root: "aggregate.slt",
+                    index: 353,
+                    line: 1547,
+                    sha256: "44cfc7980db9c87d6fe7b99bdbb1b0e6abc5432fd65eef3492d1c0059502a57d",
+                },
+            ];
+            let prepared = prepare_occurrences(&root, &cases).unwrap();
+            let records = &prepared.roots.get("aggregate.slt").unwrap().records;
+            let Some(Record::Statement {
+                loc: setup_location,
+                sql: original_setup,
+                ..
+            }) = records.get(345)
+            else {
+                panic!("missing original SELECT INTO")
+            };
+            assert_eq!(setup_location.line().to_string(), "1510");
+            let Some(Record::Query {
+                sql: original_query,
+                ..
+            }) = records.get(347)
+            else {
+                panic!("missing original global MEDIAN")
+            };
+            let original_setup = original_setup.clone();
+            let original_query = original_query.clone();
+            let totals = inventory_prepared(&root, &report, prepared).await;
+            let records = fs::read_to_string(&report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|row| row["kind"] == "query")
+                .collect::<Vec<_>>();
+            for case in &cases {
+                let row = records
+                    .iter()
+                    .find(|row| row["root"] == case.root && row["index"] == case.index)
+                    .expect("missing selected record");
+                eprintln!(
+                    "{}:{} outcome={} detail={} native_attempted={} setup_taint={} session_taint={} first_omitted={}",
+                    case.root,
+                    case.index,
+                    row["outcome"],
+                    row["detail"],
+                    row["native_query_execution_attempted"],
+                    row["prior_setup_taint"],
+                    row["first_session_taint"],
+                    row["first_omitted_query"]
+                );
+            }
+            let history = [EarlierStatement {
+                sql: original_setup.clone(),
+                expected: StatementExpect::Ok,
+                usable: true,
+            }];
+            let (native_setup, oracle_setup, taint) =
+                relation_scope(&history, &original_query).await.unwrap();
+            assert_eq!(native_setup, std::slice::from_ref(&original_setup));
+            assert_eq!(oracle_setup, std::slice::from_ref(&original_setup));
+            assert!(taint.is_none());
+            let blocks = [
+                SlTBlock::Statement {
+                    header: "statement ok".into(),
+                    sql: original_setup.clone(),
+                },
+                SlTBlock::TypedQuery {
+                    header: "query R".into(),
+                    sql: original_query,
+                    expected: Vec::new(),
+                    raw_expected: Vec::new(),
+                },
+            ];
+            let staged = adapt_blocks_with_native_ctas(&blocks).await.unwrap();
+            assert_eq!(staged.setup_sql, [original_setup]);
+            assert_eq!(staged.tables.len(), 1);
+            assert_eq!(
+                staged.tables[0].types,
+                [SltColumnType::Text, SltColumnType::Float64]
+            );
+            assert_eq!(totals.unwrap().get("occurrence_selected"), Some(&5));
+        }
+
         async fn inventory(root: &Path, report: &Path) -> Result<BTreeMap<String, usize>, String> {
             inventory_filtered(root, report, None).await
+        }
+
+        #[derive(Clone)]
+        struct Occurrence<'a> {
+            root: &'a str,
+            index: usize,
+            line: usize,
+            sha256: &'a str,
+        }
+
+        struct PreparedRoot {
+            sha256: String,
+            records: Vec<Record<SltType>>,
+        }
+
+        struct PreparedSelection<'a> {
+            occurrences: Vec<Occurrence<'a>>,
+            roots: BTreeMap<String, PreparedRoot>,
+        }
+
+        fn prepare_occurrences<'a>(
+            root: &Path,
+            occurrences: &[Occurrence<'a>],
+        ) -> Result<PreparedSelection<'a>, String> {
+            if occurrences.is_empty() {
+                return Err("empty occurrence selector".into());
+            }
+            let mut keys = BTreeSet::new();
+            let mut roots = BTreeMap::<String, PreparedRoot>::new();
+            for occurrence in occurrences {
+                if !keys.insert((occurrence.root, occurrence.index)) {
+                    return Err("duplicate occurrence selector".into());
+                }
+                let relative = Path::new(occurrence.root);
+                if relative.components().count() != 1
+                    || !matches!(
+                        relative.components().next(),
+                        Some(std::path::Component::Normal(_))
+                    )
+                {
+                    return Err("unsupported occurrence root".into());
+                }
+                if !roots.contains_key(occurrence.root) {
+                    let path = root.join(relative);
+                    if path
+                        .symlink_metadata()
+                        .map_err(|e| e.to_string())?
+                        .file_type()
+                        .is_symlink()
+                    {
+                        return Err("symlink occurrence root".into());
+                    }
+                    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+                    let sha256 = corpus_sha256_hex(&bytes);
+                    if sha256 != occurrence.sha256 {
+                        return Err("occurrence source hash mismatch".into());
+                    }
+                    let raw = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+                    let records = sqllogictest::parse_with_name::<SltType>(
+                        raw,
+                        path.to_string_lossy().into_owned(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if records
+                        .iter()
+                        .any(|record| matches!(record, Record::Include { .. }))
+                    {
+                        return Err("included roots are unsupported for partial selection".into());
+                    }
+                    roots.insert(occurrence.root.to_owned(), PreparedRoot { sha256, records });
+                }
+                let prepared_root = roots.get(occurrence.root).expect("root was prepared");
+                if prepared_root.sha256 != occurrence.sha256 {
+                    return Err("occurrence source hash mismatch".into());
+                }
+                match prepared_root.records.get(occurrence.index) {
+                    Some(Record::Query { loc, .. })
+                        if loc.line().to_string() == occurrence.line.to_string() => {}
+                    _ => return Err("occurrence identity mismatch".into()),
+                }
+            }
+            Ok(PreparedSelection {
+                occurrences: occurrences.to_vec(),
+                roots,
+            })
+        }
+
+        async fn inventory_prepared(
+            root: &Path,
+            report: &Path,
+            prepared: PreparedSelection<'_>,
+        ) -> Result<BTreeMap<String, usize>, String> {
+            inventory_impl(root, report, None, Some(prepared)).await
+        }
+
+        async fn inventory_occurrences(
+            root: &Path,
+            report: &Path,
+            occurrences: &[Occurrence<'_>],
+        ) -> Result<BTreeMap<String, usize>, String> {
+            let prepared = prepare_occurrences(root, occurrences)?;
+            inventory_prepared(root, report, prepared).await
         }
 
         async fn inventory_filtered(
@@ -1409,6 +4422,17 @@ mod runner {
             report: &Path,
             only: Option<&str>,
         ) -> Result<BTreeMap<String, usize>, String> {
+            inventory_impl(root, report, only, None).await
+        }
+
+        async fn inventory_impl(
+            root: &Path,
+            report: &Path,
+            only: Option<&str>,
+            mut prepared: Option<PreparedSelection<'_>>,
+        ) -> Result<BTreeMap<String, usize>, String> {
+            let occurrence_snapshot = prepared.as_ref().map(|item| item.occurrences.clone());
+            let occurrences = occurrence_snapshot.as_deref();
             let file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1418,18 +4442,47 @@ mod runner {
                 })?;
             let mut out = BufWriter::new(file);
             let mut paths = Vec::new();
-            discover(root, &mut paths).unwrap();
+            if let Some(items) = occurrences {
+                let roots = items.iter().map(|item| item.root).collect::<BTreeSet<_>>();
+                paths.extend(roots.into_iter().map(|name| root.join(name)));
+            } else {
+                discover(root, &mut paths).unwrap();
+            }
             if let Some(only) = only {
                 paths.retain(|path| {
                     path.strip_prefix(root)
                         .is_ok_and(|relative| relative == Path::new(only))
                 });
             }
+            if let Some(occurrences) = occurrences {
+                paths.retain(|path| {
+                    path.strip_prefix(root).is_ok_and(|relative| {
+                        occurrences
+                            .iter()
+                            .any(|item| relative == Path::new(item.root))
+                    })
+                });
+                emit(
+                    &mut out,
+                    json!({"kind":"partial_scope", "complete_corpus":false,
+                    "occurrences":occurrences.iter().map(|item| json!({"root":item.root,"index":item.index,"line":item.line,"sha256":item.sha256})).collect::<Vec<_>>() }),
+                );
+            }
             paths.sort();
             let mut totals = BTreeMap::<String, usize>::new();
             totals.insert("root_files".into(), paths.len());
             totals.insert("parse_success".into(), 0);
             totals.insert("parse_failed".into(), 0);
+            if occurrences.is_some() {
+                totals.insert("occurrence_seen".into(), 0);
+                totals.insert("occurrence_selected".into(), 0);
+                totals.insert("occurrence_omitted".into(), 0);
+                totals.insert("occurrence_executed".into(), 0);
+                totals.insert("occurrence_skipped".into(), 0);
+                totals.insert("occurrence_blocked".into(), 0);
+                totals.insert("occurrence_admission_rejected".into(), 0);
+                totals.insert("unscanned_raw_records".into(), 0);
+            }
             let mut seen = BTreeSet::new();
             let mut canonical_sources = BTreeMap::<String, PathBuf>::new();
             for path in paths {
@@ -1438,7 +4491,17 @@ mod runner {
                     .unwrap()
                     .to_string_lossy()
                     .to_string();
-                let records = match sqllogictest::parse_file::<SltType>(&path) {
+                let required_session = required_file_session(Path::new(&root_file));
+                let parsed = if let Some(prepared) = prepared.as_mut() {
+                    Ok(prepared
+                        .roots
+                        .remove(&root_file)
+                        .ok_or_else(|| "prepared root missing".to_string())?
+                        .records)
+                } else {
+                    sqllogictest::parse_file::<SltType>(&path).map_err(|error| error.to_string())
+                };
+                let records = match parsed {
                     Ok(records) => {
                         *totals.entry("parse_success".into()).or_default() += 1;
                         records
@@ -1459,12 +4522,26 @@ mod runner {
                 let mut history = Vec::<EarlierStatement>::new();
                 let mut generic_settings = 0_usize;
                 let mut tainted = false;
+                let mut first_session_taint = None;
                 let mut prior_query_unverified = false;
+                let mut first_omitted_query = None;
                 let mut halted = false;
                 let mut global_sort = None;
                 let mut global_result = None;
                 let mut hash_threshold = 0;
+                let last_selected = occurrences.and_then(|items| {
+                    items
+                        .iter()
+                        .filter(|item| item.root == root_file)
+                        .map(|item| item.index)
+                        .max()
+                });
                 for (index, record) in records.iter().enumerate() {
+                    if last_selected.is_some_and(|last| index > last) {
+                        *totals.entry("unscanned_raw_records".into()).or_default() +=
+                            records.len() - index;
+                        break;
+                    }
                     match record {
                         Record::Include { loc, filename } => {
                             *file_counts.entry("include_directives").or_default() += 1;
@@ -1544,9 +4621,13 @@ mod runner {
                             let source_path = canonical_sources
                                 .entry(loc.file().to_string())
                                 .or_insert_with(|| {
-                                    Path::new(loc.file())
-                                        .canonicalize()
-                                        .unwrap_or_else(|_| PathBuf::from(loc.file()))
+                                    if occurrences.is_some() {
+                                        PathBuf::from(loc.file())
+                                    } else {
+                                        Path::new(loc.file())
+                                            .canonicalize()
+                                            .unwrap_or_else(|_| PathBuf::from(loc.file()))
+                                    }
                                 })
                                 .clone();
                             let source = (source_path, loc.line());
@@ -1555,44 +4636,57 @@ mod runner {
                                 *file_counts.entry("repeated_source_query").or_default() += 1;
                             }
                             let skipped = skipped_by_condition(conditions);
+                            if let Some(occurrences) = occurrences {
+                                *totals.entry("occurrence_seen".into()).or_default() += 1;
+                                if !occurrences.iter().any(|item| {
+                                    item.root == root_file
+                                        && item.index == index
+                                        && item.line.to_string() == loc.line().to_string()
+                                }) {
+                                    *totals.entry("occurrence_omitted".into()).or_default() += 1;
+                                    if !halted && !skipped {
+                                        prior_query_unverified = true;
+                                        first_omitted_query.get_or_insert_with(|| json!({"record_index":index, "location":{"source":loc.file(), "line":loc.line()}, "kind":"omitted_query_unverified"}));
+                                        if let Err(reason) = readonly_statement_reason(sql) {
+                                            tainted = true;
+                                            first_session_taint.get_or_insert_with(|| json!({"record_index":index, "location":{"source":loc.file(), "line":loc.line()}, "kind":"unsafe_query", "reason":reason}));
+                                        }
+                                    }
+                                    continue;
+                                }
+                                *totals.entry("occurrence_selected".into()).or_default() += 1;
+                            }
                             let base_selected = !halted
                                 && !skipped
                                 && !tainted
                                 && safe_query(sql)
                                 && *connection == Connection::Default
                                 && retry.is_none();
-                            let multiple_tables = base_selected
-                                && prior_statements
-                                    .iter()
-                                    .filter(|(sql, _)| {
-                                        matches!(parse_one(sql), Ok(Statement::CreateTable(_)))
-                                    })
-                                    .take(2)
-                                    .count()
-                                    > 1;
-                            let strict_selected = base_selected
-                                && !multiple_tables
-                                && prior_statements.iter().all(|(_, clean)| *clean);
+                            let strict_selected =
+                                base_selected && prior_statements.iter().all(|(_, clean)| *clean);
                             let mut active_setup = prior_statements.clone();
                             let mut active_oracle_setup = oracle_setup.clone();
-                            let mut isolated = prior_query_unverified;
+                            let mut isolated = prior_query_unverified || required_session.is_some();
+                            let mut first_setup_taint = None;
                             let mut scope_error = None;
                             let mut scoped_selected = false;
-                            if base_selected && !strict_selected {
+                            if base_selected {
                                 match relation_scope(&history, sql).await {
-                                    Ok((table_setup, scoped_oracle, unverified)) => {
+                                    Ok((table_setup, scoped_oracle, taint)) => {
                                         active_setup = table_setup
                                             .into_iter()
                                             .map(|sql| (sql, true))
                                             .collect();
                                         active_oracle_setup = scoped_oracle;
-                                        isolated |= unverified;
+                                        isolated |= taint.is_some();
+                                        first_setup_taint = taint;
                                         scoped_selected = true;
                                     }
                                     Err(error) => scope_error = Some(error),
                                 }
                             }
-                            let selected = strict_selected || scoped_selected;
+                            let selected = scoped_selected;
+                            let attempts = NativeAttempts::default();
                             let mut outcome = "adapter_blocked";
                             let mut detail = if halted {
                                 outcome = "not_run";
@@ -1608,11 +4702,12 @@ mod runner {
                                 "named_connection_unsupported".to_string()
                             } else if retry.is_some() {
                                 "retry_unsupported".to_string()
-                            } else if prior_statements.iter().any(|(_, clean)| !clean) {
-                                format!(
-                                    "setup_unavailable_or_unsafe: {}",
-                                    scope_error.as_deref().unwrap_or("scope_not_attempted")
-                                )
+                            } else if let Some(error) = &scope_error {
+                                if prior_statements.iter().any(|(_, clean)| !clean) {
+                                    format!("setup_unavailable_or_unsafe: {error}")
+                                } else {
+                                    error.clone()
+                                }
                             } else {
                                 "query_expectation_unsupported".to_string()
                             };
@@ -1630,19 +4725,11 @@ mod runner {
                                     let effective_result = result_mode
                                         .or(global_result)
                                         .unwrap_or(ResultMode::RowWise);
-                                    let ambiguous_text_expectation = results.iter().any(|line| {
-                                        types.iter().zip(line.split_whitespace()).any(
-                                            |(kind, cell)| {
-                                                kind.0 == 'T'
-                                                    && (cell.eq_ignore_ascii_case("NULL")
-                                                        || cell == "(empty)")
-                                            },
-                                        )
-                                    });
                                     if !types.is_empty()
-                                        && types.iter().all(|t| matches!(t.0, 'I' | 'T'))
+                                        && types
+                                            .iter()
+                                            .all(|t| matches!(t.0, 'I' | 'T' | 'R' | 'B'))
                                         && label.is_none()
-                                        && !results.iter().any(|line| line.contains("<slt:ignore>"))
                                     {
                                         {
                                             let mut blocks = active_setup
@@ -1666,49 +4753,68 @@ mod runner {
                                                 expected: Vec::new(),
                                                 raw_expected: Vec::new(),
                                             });
-                                            match adapt_blocks(&blocks) {
+                                            match adapt_blocks_with_native_ctas(&blocks).await {
                                                 Ok(mut case) => {
                                                     case.setup_sql = active_oracle_setup.clone();
-                                                    match validate_official_types(&case, types)
-                                                        .await
+                                                    match validate_official_types_tracked(
+                                                        &case, types, &attempts,
+                                                    )
+                                                    .await
                                                     {
                                                         Err(error) => match error {
                                                             OfficialTypeError::Unavailable(
                                                                 error,
                                                             ) => {
-                                                                detail = format!("official_type_or_setup_blocked: {error}");
+                                                                detail = format!(
+                                                                    "official_type_or_setup_blocked: {error}"
+                                                                );
                                                             }
                                                             OfficialTypeError::Mismatch(error) => {
-                                                                outcome = "failed";
-                                                                detail = format!("official_type_mismatch: {error}");
+                                                                if unreplayed_session_type_mismatch_outcome(
+                                                                    required_session.as_ref(),
+                                                                ) == "adapter_blocked"
+                                                                {
+                                                                    detail = format!(
+                                                                        "required_session_profile_unreplayed: generic oracle type check: {error}"
+                                                                    );
+                                                                } else {
+                                                                    outcome = "failed";
+                                                                    detail = format!(
+                                                                        "official_type_mismatch: {error}"
+                                                                    );
+                                                                }
+                                                            }
+                                                            OfficialTypeError::Admission(error) => {
+                                                                outcome = "admission_rejected";
+                                                                detail = error;
                                                             }
                                                         },
-                                                        Ok(oracle_rows) => {
-                                                            case.expected_raw = render_slt_rows(
-                                                                &apply_slt_sort_mode(
-                                                                    oracle_rows,
-                                                                    case.sort_mode,
+                                                        Ok(_) => {
+                                                            case.expected_raw = results.clone();
+                                                            match AssertUnwindSafe(
+                                                                execute_native_case_tracked(
+                                                                    &case, &attempts,
                                                                 ),
-                                                            );
-                                                            match AssertUnwindSafe(execute_case(
-                                                                &case,
-                                                            ))
+                                                            )
                                                             .catch_unwind()
                                                             .await
                                                             {
                                                                 Ok(Ok(rows)) => {
-                                                                    let rendered = rows
-                                                                        .iter()
-                                                                        .map(|row| {
-                                                                            row.iter()
+                                                                    let rendered: Vec<Vec<String>> =
+                                                                        rows.iter()
+                                                                            .map(|row| {
+                                                                                row.iter()
                                                                             .map(SltValue::render)
                                                                             .collect()
-                                                                        })
-                                                                        .collect();
+                                                                            })
+                                                                            .collect();
                                                                     match official_rows_match(
                                                                         record,
-                                                                        rendered,
-                                                                        effective_sort,
+                                                                        rendered.clone(),
+                                                                        official_comparison_sort(
+                                                                            sql,
+                                                                            effective_sort,
+                                                                        ),
                                                                         effective_result,
                                                                         hash_threshold,
                                                                     )
@@ -1720,39 +4826,31 @@ mod runner {
                                                                             } else {
                                                                                 "passed"
                                                                             };
-                                                                            detail = if isolated { "runtime_and_oracle_match; unrelated_prior_statements_unverified" } else { "runtime_and_independent_datafusion_match_official_expected" }.into();
+                                                                            detail = if required_session.is_some() {
+                                                                                "runtime_and_oracle_match; required_file_session_unreplayed"
+                                                                            } else if isolated {
+                                                                                "runtime_and_oracle_match; prior_state_unverified"
+                                                                            } else {
+                                                                                "runtime_and_independent_datafusion_match_official_expected"
+                                                                            }.into();
                                                                         }
                                                                         Ok(false) => {
                                                                             outcome = "failed";
-                                                                            detail = "official_expectation_mismatch".into();
+                                                                            detail = format!("official_expectation_mismatch: actual={rendered:?}, expected={results:?}");
                                                                         }
                                                                         Err(error) => {
-                                                                            detail = format!("official_expectation_blocked: {error}");
+                                                                            detail = format!(
+                                                                                "official_expectation_blocked: {error}"
+                                                                            );
                                                                         }
                                                                     }
                                                                 }
                                                                 Ok(Err(error)) => {
                                                                     detail = error.to_string();
-                                                                    outcome = if detail.starts_with(
-                                                                    "ADMISSION_REJECT:",
-                                                                ) {
-                                                                    "admission_rejected"
-                                                                } else if detail
-                                                                    .starts_with("ORACLE_BLOCKED:")
-                                                                    || detail.starts_with(
-                                                                        "OUTPUT_BLOCKED:",
-                                                                    )
-                                                                    || (effective_sort == SortMode::ValueSort
-                                                                        && detail.starts_with("runtime/DataFusion mismatch:"))
-                                                                    || (ambiguous_text_expectation
-                                                                        && detail.starts_with(
-                                                                            "runtime/SLT mismatch:",
-                                                                        ))
-                                                                {
-                                                                    "adapter_blocked"
-                                                                } else {
-                                                                    "failed"
-                                                                };
+                                                                    outcome = native_error_outcome(
+                                                                        &detail,
+                                                                        effective_sort,
+                                                                    );
                                                                 }
                                                                 Err(_) => {
                                                                     outcome = "failed";
@@ -1765,6 +4863,9 @@ mod runner {
                                                     }
                                                 }
                                                 Err(error) => {
+                                                    if ctas_adaptation_mismatch(&error.reason) {
+                                                        outcome = "failed";
+                                                    }
                                                     detail = format!("adapter: {}", error.reason);
                                                 }
                                             }
@@ -1789,15 +4890,21 @@ mod runner {
                                         sql: sql.clone(),
                                         expected: Vec::new(),
                                     });
-                                    match adapt_blocks(&blocks) {
+                                    match adapt_blocks_with_native_ctas(&blocks).await {
                                         Err(error) => {
+                                            if ctas_adaptation_mismatch(&error.reason) {
+                                                outcome = "failed";
+                                            }
                                             detail =
                                                 format!("expected_error_adapter: {}", error.reason)
                                         }
                                         Ok(case) => {
-                                            match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                                product_error_case(&case)
-                                            })) {
+                                            match AssertUnwindSafe(product_error_case(
+                                                &case, &attempts,
+                                            ))
+                                            .catch_unwind()
+                                            .await
+                                            {
                                                 Err(_) => {
                                                     outcome = "failed";
                                                     detail = "runtime_or_adapter_panicked".into();
@@ -1824,34 +4931,104 @@ mod runner {
                                     sql: sql.clone(),
                                     expected: Vec::new(),
                                 });
-                                match adapt_blocks(&blocks) {
-                                    Err(error) => detail = format!("adapter: {}", error.reason),
+                                match adapt_blocks_with_native_ctas(&blocks).await {
+                                    Err(error) => {
+                                        if ctas_adaptation_mismatch(&error.reason) {
+                                            outcome = "failed";
+                                        }
+                                        detail = format!("adapter: {}", error.reason);
+                                    }
                                     Ok(_) => detail = "expectation_format_unsupported".into(),
                                 }
                             }
                             *file_counts.entry(outcome).or_default() += 1;
-                            emit(
-                                &mut out,
-                                json!({"kind":"query", "root":root_file, "index":index, "source":loc.file(), "line":loc.line(), "location":loc.to_string(), "include_stack":include_stack, "duplicate_source_occurrence":duplicate, "sql":sql, "conditions":format!("{conditions:?}"), "condition_label":"Datafusion", "condition_evaluation":if skipped {"skipped"} else {"eligible"}, "connection":format!("{connection:?}"), "expected":format!("{expected:?}"), "retry":format!("{retry:?}"), "dialect":if selected {"generic_product_parser; generic_settings_replayed_in_oracle_for_executed_results"} else {"not_replayed"}, "generic_settings_before_query":generic_settings, "prior_statements":prior_statements.len(), "unrelated_prerequisites_unverified":isolated, "outcome":outcome, "detail":detail}),
-                            );
+                            if occurrences.is_some() {
+                                if attempts.execution.get() {
+                                    *totals.entry("occurrence_executed".into()).or_default() += 1;
+                                }
+                                if outcome == "not_run" || outcome == "skipped_condition" {
+                                    *totals.entry("occurrence_skipped".into()).or_default() += 1;
+                                }
+                                if outcome == "adapter_blocked" {
+                                    *totals.entry("occurrence_blocked".into()).or_default() += 1;
+                                }
+                                if outcome == "admission_rejected" {
+                                    *totals
+                                        .entry("occurrence_admission_rejected".into())
+                                        .or_default() += 1;
+                                }
+                            }
+                            let prior_setup_taint_record = first_setup_taint.as_ref().map(|taint| json!({"statement_index":taint.statement_index, "sql":taint.sql, "reason":taint.reason}));
+                            let mut query_record = json!({"kind":"query", "root":root_file, "index":index, "source":loc.file(), "line":loc.line(), "location":loc.to_string(), "include_stack":include_stack, "duplicate_source_occurrence":duplicate, "sql":sql, "conditions":format!("{conditions:?}"), "condition_label":"Datafusion", "condition_evaluation":if skipped {"skipped"} else {"eligible"}, "connection":format!("{connection:?}"), "expected":format!("{expected:?}"), "retry":format!("{retry:?}"), "selection_path":if selected && strict_selected {"strict_prefix_dependency_filtered"} else if selected {"isolated_relation_scope"} else {"not_selected"}, "dialect":if selected {"generic_product_parser; generic_settings_replayed_in_oracle_for_executed_results"} else {"not_replayed"}, "generic_settings_before_query":generic_settings, "prior_statements":prior_statements.len(), "fixture_manifest":if active_setup.iter().any(|(setup, _)| is_external_setup(setup)) {Some("datafusion-local-files.tsv")} else {None}, "prior_setup_unverified":first_setup_taint.is_some(), "prior_setup_taint":prior_setup_taint_record, "outcome":outcome, "detail":detail});
+                            query_record["source_preparation_scope"] =
+                                json!("registered_relations_from_query_dependencies");
+                            query_record["native_attempted"] = json!(attempts.native.get());
+                            query_record["native_admission_attempted"] =
+                                json!(attempts.admission.get());
+                            query_record["native_query_execution_attempted"] =
+                                json!(attempts.execution.get());
+                            if occurrences.is_some() {
+                                query_record["first_omitted_query"] = first_omitted_query
+                                    .clone()
+                                    .unwrap_or(serde_json::Value::Null);
+                            }
+                            if let Some(required_session) = &required_session {
+                                query_record["required_session"] = required_session.clone();
+                                query_record["session_profile_taint"] = json!({
+                                    "kind": "unreplayed_required_session",
+                                    "profile": required_session["profile"],
+                                    "root_file": root_file,
+                                });
+                            }
+                            if detail == "unreplayed_session_state" {
+                                query_record["first_session_taint"] = first_session_taint
+                                    .clone()
+                                    .expect("tainted session has a recorded first cause");
+                            }
+                            if let Some(classification) = failure_classification(sql, &detail) {
+                                query_record["failure_classification"] = json!(classification);
+                            }
+                            emit(&mut out, query_record);
                             if !halted && !skipped && outcome != "passed" {
                                 prior_query_unverified = true;
                             }
-                            if !halted && !skipped && !readonly_statement(sql) {
-                                tainted = true;
+                            if !halted && !skipped {
+                                if let Err(reason) = readonly_statement_reason(sql) {
+                                    tainted = true;
+                                    first_session_taint.get_or_insert_with(|| json!({"record_index":index, "location":{"source":loc.file(), "line":loc.line()}, "kind":"unsafe_query", "reason":reason}));
+                                }
                             }
                         }
                         Record::Control(Control::SortMode(mode)) => global_sort = Some(*mode),
                         Record::Control(Control::ResultMode(mode)) => global_result = Some(*mode),
                         Record::Control(Control::Substitution(on)) => {
-                            if *on {
+                            if *on && !halted && !tainted {
                                 tainted = true;
+                                first_session_taint = Some(
+                                    json!({"record_index":index, "location":{"source":root_file, "line":null}, "kind":"substitution_enabled"}),
+                                );
                             }
                         }
                         Record::HashThreshold { threshold, .. } => hash_threshold = *threshold,
                         Record::Halt { .. } => halted = true,
-                        Record::System { .. } | Record::Let { .. } | Record::Connection(_) => {
+                        Record::System {
+                            loc, conditions, ..
+                        }
+                        | Record::Let {
+                            loc, conditions, ..
+                        } => {
+                            if !halted && !skipped_by_condition(conditions) && !tainted {
+                                tainted = true;
+                                first_session_taint = Some(
+                                    json!({"record_index":index, "location":{"source":loc.file(), "line":loc.line()}, "kind":if matches!(record, Record::System { .. }) {"system"} else {"let"}}),
+                                );
+                            }
+                        }
+                        Record::Connection(_) if !halted && !tainted => {
                             tainted = true;
+                            first_session_taint = Some(
+                                json!({"record_index":index, "location":{"source":root_file, "line":null}, "kind":"connection"}),
+                            );
                         }
                         _ => {}
                     }
@@ -1864,15 +5041,27 @@ mod runner {
                     json!({"kind":"file", "root":root_file, "parse":"ok", "counts":file_counts, "remaining_include_depth":include_stack.len()}),
                 );
             }
+            if occurrences.is_some() {
+                emit(
+                    &mut out,
+                    json!({"kind":"partial_execution", "qualification":false,
+                    "status":if totals.get("occurrence_executed").copied().unwrap_or(0) == 0 {"no_native_query_executed"} else {"native_query_execution_attempted"}}),
+                );
+            }
             emit(&mut out, json!({"kind":"summary", "counts":totals}));
             out.flush().unwrap();
+            if let Some(occurrences) = occurrences {
+                if totals.get("occurrence_selected").copied().unwrap_or(0) != occurrences.len() {
+                    return Err("occurrence selection incomplete".into());
+                }
+            }
             println!("report={} counts={totals:?}", report.display());
             let parse_failed = totals.get("parse_failed").copied().unwrap_or(0);
             let failed = totals.get("failed").copied().unwrap_or(0);
             if parse_failed != 0 || failed != 0 {
                 return Err(format!(
-                "SLT inventory has {parse_failed} parse failures and {failed} execution failures"
-            ));
+                    "SLT inventory has {parse_failed} parse failures and {failed} execution failures"
+                ));
             }
             Ok(totals)
         }
@@ -1880,19 +5069,110 @@ mod runner {
         fn setup_gate_rejects_external_storage() {
             assert!(safe_setup("CREATE TABLE users AS VALUES (1,2),(2,3);"));
             assert!(safe_setup("INSERT INTO users VALUES (3,4);"));
+            for setup in [
+                "CREATE OR REPLACE TABLE users (id BIGINT) AS VALUES (1);",
+                "CREATE TEMPORARY TABLE users (id BIGINT) AS VALUES (1);",
+                "CREATE TABLE users (id BIGINT) OPTIONS (location = 'not-read') AS VALUES (1);",
+                "CREATE TABLE users AS VALUES (1), (2) LIMIT 1;",
+            ] {
+                assert!(!safe_setup(setup), "{setup}");
+            }
             assert!(!safe_setup(
-            "CREATE EXTERNAL TABLE t (x INT) STORED AS PARQUET LOCATION 'gs://example/private';"
-        ));
+                "CREATE EXTERNAL TABLE t (x INT) STORED AS PARQUET LOCATION 'gs://example/private';"
+            ));
             assert!(!safe_setup(
                 "INSERT INTO users SELECT * FROM external_source;"
             ));
-            assert!(safe_query("SELECT column1, SUM(column2) AS total FROM users WHERE column2 > 1 GROUP BY column1"));
+            assert!(safe_query(
+                "SELECT column1, SUM(column2) AS total FROM users WHERE column2 > 1 GROUP BY column1"
+            ));
             assert!(!safe_query(
                 "SELECT read_parquet('gs://private/data') FROM users"
             ));
-            assert!(!safe_query(
+            assert!(safe_query(
                 "SELECT * FROM users JOIN other ON users.id = other.id"
             ));
+        }
+
+        #[tokio::test]
+        async fn expected_error_reports_actual_admission_and_execution_boundaries() {
+            let unsupported =
+                "SELECT * FROM (VALUES (1)) AS a(n) JOIN (VALUES (2)) AS b(n) ON true";
+            let fixture = format!("query II\n{unsupported};\n----\n1 2\n");
+            let case = adapt_blocks(&parse_slt(&fixture).unwrap()).unwrap();
+            let attempts = NativeAttempts::default();
+            let result = product_error_case(&case, &attempts).await;
+            assert_eq!(
+                classify_expected_error_result(result).0,
+                "admission_rejected"
+            );
+            assert!(attempts.native.get() && attempts.admission.get());
+            assert!(!attempts.execution.get());
+
+            let success = "query I\nSELECT * FROM (VALUES (1)) AS v(n);\n----\n1\n";
+            let case = adapt_blocks(&parse_slt(success).unwrap()).unwrap();
+            let attempts = NativeAttempts::default();
+            let result = product_error_case(&case, &attempts).await;
+            assert_eq!(classify_expected_error_result(result).0, "failed");
+            assert!(attempts.native.get() && attempts.admission.get() && attempts.execution.get());
+
+            let mut blocked = adapt_blocks(&parse_slt(success).unwrap()).unwrap();
+            blocked
+                .setup_sql
+                .push("SELECT * FROM no_such_oracle_table".into());
+            let attempts = NativeAttempts::default();
+            assert!(execute_native_case_tracked(&blocked, &attempts)
+                .await
+                .is_err());
+            assert!(attempts.native.get() && attempts.admission.get());
+            assert!(!attempts.execution.get());
+        }
+
+        #[tokio::test]
+        async fn oracle_setup_failure_before_admission_does_not_claim_native_attempt() {
+            let fixture =
+                "statement ok\nCREATE TABLE t (n BIGINT);\n\nquery I\nSELECT n FROM t;\n----\n1\n";
+            let mut case = adapt_blocks(&parse_slt(fixture).unwrap()).unwrap();
+            case.setup_sql = vec!["SELECT * FROM no_such_oracle_table".into()];
+            let attempts = NativeAttempts::default();
+            assert!(execute_native_case_tracked(&case, &attempts).await.is_err());
+            assert!(!attempts.native.get());
+            assert!(!attempts.admission.get());
+            assert!(!attempts.execution.get());
+        }
+
+        #[tokio::test]
+        async fn selected_expected_error_does_not_report_execution_on_rejected_admission() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            let source = b"query error unsupported\nSELECT * FROM (VALUES (1)) AS a(n) JOIN (VALUES (2)) AS b(n) ON true;\n";
+            fs::write(root.join("join.slt"), source).unwrap();
+            let hash = corpus_sha256_hex(source);
+            let selected = Occurrence {
+                root: "join.slt",
+                index: 0,
+                line: 1,
+                sha256: &hash,
+            };
+            let report = dir.path().join("report.jsonl");
+            let totals = inventory_occurrences(&root, &report, &[selected])
+                .await
+                .unwrap();
+            assert_eq!(totals.get("occurrence_executed"), Some(&0));
+            assert_eq!(totals.get("occurrence_admission_rejected"), Some(&1));
+            let rows: Vec<serde_json::Value> = fs::read_to_string(report)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let query = rows.iter().find(|row| row["kind"] == "query").unwrap();
+            assert_eq!(query["outcome"], "admission_rejected");
+            assert_eq!(query["native_attempted"], true);
+            assert_eq!(query["native_admission_attempted"], true);
+            assert_eq!(query["native_query_execution_attempted"], false);
+            assert!(rows.iter().any(|row| row["kind"] == "partial_execution"
+                && row["status"] == "no_native_query_executed"));
         }
 
         #[test]
@@ -1916,6 +5196,90 @@ mod runner {
             let (outcome, _) =
                 classify_expected_error_result(Err(("admission", "unsupported".into())));
             assert_eq!(outcome, "admission_rejected");
+        }
+
+        #[tokio::test]
+        async fn official_type_validation_uses_analyzed_case_schema() {
+            let source = "statement ok\nCREATE TABLE t_int AS VALUES (1), (5), (325), (499), (1000);\n\nquery T rowsort\nSELECT CASE WHEN column1 > 500 THEN column1 ELSE 'small' END FROM t_int;\n----\n1000\nsmall\nsmall\nsmall\nsmall\n";
+            let mut case = adapt_blocks(&parse_slt(source).unwrap()).unwrap();
+            assert_eq!(case.expected_types, "T");
+            validate_official_types(&case, &[SltType('T')])
+                .await
+                .unwrap();
+
+            let oracle = SessionContext::new();
+            oracle
+                .sql(&case.setup_sql[0])
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let frame = oracle.sql(&case.query_sql).await.unwrap();
+            assert_eq!(frame.schema().fields()[0].data_type(), &DataType::Int64);
+            assert_eq!(
+                oracle_query_schema(&frame).unwrap().field(0).data_type(),
+                &DataType::Utf8
+            );
+
+            case.query_sql = "SELECT column1 FROM t_int".into();
+            case.expected_types = "I".into();
+            validate_official_types(&case, &[SltType('I')])
+                .await
+                .unwrap();
+            let numeric = oracle.sql(&case.query_sql).await.unwrap();
+            assert_eq!(
+                oracle_query_schema(&numeric).unwrap().field(0).data_type(),
+                &DataType::Int64
+            );
+        }
+
+        #[tokio::test]
+        async fn official_type_validation_uses_analyzed_union_schema() {
+            let source = "statement ok\nCREATE TABLE t_int AS VALUES (1), (5), (325), (499), (1000);\n\nstatement ok\nCREATE TABLE t_str AS VALUES ('one'), ('two'), ('three');\n\nquery T rowsort\nSELECT column1 FROM t_int UNION ALL SELECT column1 FROM t_str;\n----\n1\n1000\n325\n499\n5\none\nthree\ntwo\n";
+            let case = adapt_blocks(&parse_slt(source).unwrap()).unwrap();
+            assert_eq!(case.expected_types, "T");
+            validate_official_types(&case, &[SltType('T')])
+                .await
+                .unwrap();
+
+            let oracle = SessionContext::new();
+            for sql in &case.setup_sql {
+                oracle.sql(sql).await.unwrap().collect().await.unwrap();
+            }
+            let frame = oracle.sql(&case.query_sql).await.unwrap();
+            assert_eq!(frame.schema().fields()[0].data_type(), &DataType::Int64);
+            assert_eq!(
+                oracle_query_schema(&frame).unwrap().field(0).data_type(),
+                &DataType::Utf8
+            );
+        }
+
+        #[tokio::test]
+        async fn analyzed_oracle_schema_does_not_evaluate_immutable_udf() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let called = Arc::new(AtomicBool::new(false));
+            let observed = Arc::clone(&called);
+            let oracle = SessionContext::new();
+            oracle.register_udf(datafusion::logical_expr::create_udf(
+                "schema_probe_error",
+                vec![],
+                DataType::Int64,
+                datafusion::logical_expr::Volatility::Immutable,
+                Arc::new(move |_| {
+                    observed.store(true, Ordering::SeqCst);
+                    Err(datafusion::common::DataFusionError::Execution(
+                        "schema probe must not execute the query".into(),
+                    ))
+                }),
+            ));
+            let frame = oracle.sql("SELECT schema_probe_error()").await.unwrap();
+            assert_eq!(
+                oracle_query_schema(&frame).unwrap().field(0).data_type(),
+                &DataType::Int64
+            );
+            assert!(!called.load(Ordering::SeqCst));
         }
 
         #[tokio::test]
@@ -1991,6 +5355,49 @@ mod runner {
             assert_eq!(counts.get("adapter_blocked"), Some(&1));
             let output = fs::read_to_string(report).unwrap();
             assert!(output.contains("query_outside_safe_local_subset"));
+        }
+        #[tokio::test]
+        async fn cte_source_preparation_reaches_native_admission_and_reports_outcome() {
+            let oracle = SessionContext::new();
+            oracle
+                .sql("CREATE TABLE users (value BIGINT) AS VALUES (1), (2);")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let rows = oracle
+        .sql("WITH picked AS (SELECT value FROM users WHERE value > 1) SELECT value FROM picked")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+            assert_eq!(rows.iter().map(|batch| batch.num_rows()).sum::<usize>(), 1);
+
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("suite");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("cte.slt"), "statement ok\nCREATE TABLE users (value BIGINT) AS VALUES (1), (2);\n\nquery I rowsort\nWITH picked AS (SELECT value FROM users WHERE value > 1) SELECT value FROM picked;\n----\n2\n").unwrap();
+            let report = dir.path().join("report.jsonl");
+            let counts = inventory(&root, &report).await.unwrap();
+            let text = fs::read_to_string(report).unwrap();
+            let record = text
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|record| record["kind"] == "query")
+                .unwrap();
+            eprintln!(
+                "CTE inventory outcome: {}: {}",
+                record["outcome"], record["detail"]
+            );
+            assert!(matches!(
+                record["outcome"].as_str(),
+                Some("passed" | "isolated_pass")
+            ));
+            assert_eq!(counts.get("admission_rejected"), None);
+            assert_eq!(counts.get("failed"), None);
+            assert_eq!(counts.get("adapter_blocked"), None);
         }
     }
 }

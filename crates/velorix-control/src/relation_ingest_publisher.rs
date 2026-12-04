@@ -428,6 +428,58 @@ impl RelationIngestPublisher {
                         )),
                     });
                 }
+                // Reservation identity includes the writer epoch. A restart
+                // may therefore collide with an already committed, identical
+                // immutable request from an older epoch. Do not adopt an
+                // uncommitted reservation or relax the fencing epoch.
+                if let Some(publication) = self
+                    .meta
+                    .read_relation_authoritative_ingest_publication(&request_id)
+                    .await?
+                {
+                    let mut original_reservation = reservation.clone();
+                    original_reservation.writer_epoch = publication.reservation.writer_epoch;
+                    if publication.reservation == original_reservation
+                        && publication.reservation.writer_epoch < authority.owner_epoch
+                        && publication.authority_key == authority.key
+                        && publication.request_id == request_id
+                        && publication.request_digest == request_digest
+                        && publication.object_key == staging_key.as_str()
+                        && publication.object_digest == payload_digest
+                    {
+                        let committed = self
+                            .ingest_log
+                            .read_staging(&publication.object_key, &publication.object_digest)
+                            .await?;
+                        if committed != payload {
+                            return Err(RelationIngestPublisherError::PublicationMismatch {
+                                request_id,
+                            });
+                        }
+                        if self
+                            .meta
+                            .read_relation_partition_authority(&authority.key)
+                            .await?
+                            .as_ref()
+                            != Some(&authority)
+                        {
+                            self.session.clear(&mut token);
+                            return Err(RelationIngestPublisherError::AuthorityLost {
+                                source: Box::new(MetaStoreError::UnsupportedCapability(
+                                    "stale_relation_authority",
+                                )),
+                            });
+                        }
+                        return Ok(PublishedRelationIngest {
+                            reservation: publication.reservation,
+                            request_id: publication.request_id,
+                            request_digest: publication.request_digest,
+                            object_key: staging_key,
+                            object_digest: publication.object_digest,
+                            outcome: PublishIngestReservationOutcome::Duplicate,
+                        });
+                    }
+                }
                 return Err(RelationIngestPublisherError::RangeConflict {
                     reservation: Box::new(reservation),
                 });

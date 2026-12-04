@@ -664,7 +664,9 @@ fn output_column_value_array(
     }
 }
 
-fn arrow_data_type(data_type: &SqlDataType) -> Result<DataType, StandingProgramRuntimeError> {
+pub(super) fn arrow_data_type(
+    data_type: &SqlDataType,
+) -> Result<DataType, StandingProgramRuntimeError> {
     match data_type {
         SqlDataType::Utf8 | SqlDataType::Char { .. } | SqlDataType::Uuid => Ok(DataType::Utf8),
         SqlDataType::Int8 => Ok(DataType::Int8),
@@ -1010,6 +1012,23 @@ mod bag_page_tests {
             key: DeltaKey::from_json(json!({"date": 1_234_567_890_123_i64})),
             value: DeltaValue::from_json(json!({"power": power})),
             weight,
+        }
+    }
+
+    #[test]
+    fn nullable_group_key_values_remain_null_in_arrow_output() {
+        for (data_type, value) in [
+            (SqlDataType::Utf8, json!("north")),
+            (SqlDataType::Int64, json!(42)),
+        ] {
+            let column = ColumnSchema {
+                name: "group_key".into(),
+                data_type,
+                nullable: true,
+            };
+            let array = output_column_value_array(&column, &[Value::Null, value]).unwrap();
+            assert!(array.is_null(0));
+            assert!(!array.is_null(1));
         }
     }
 

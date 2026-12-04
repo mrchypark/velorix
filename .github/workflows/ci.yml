@@ -24,8 +24,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.98.1
-        uses: dtolnay/rust-toolchain@1.98.1
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt
 
@@ -105,8 +105,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.98.1
-        uses: dtolnay/rust-toolchain@1.98.1
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
 
@@ -123,8 +123,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.98.1
-        uses: dtolnay/rust-toolchain@1.98.1
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2
@@ -141,8 +141,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.98.1
-        uses: dtolnay/rust-toolchain@1.98.1
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
 
@@ -201,8 +201,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.98.1
-        uses: dtolnay/rust-toolchain@1.98.1
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
@@ -242,8 +242,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.98.1
-        uses: dtolnay/rust-toolchain@1.98.1
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2

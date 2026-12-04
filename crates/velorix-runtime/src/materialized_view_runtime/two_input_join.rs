@@ -24,10 +24,1661 @@ pub struct TwoInputJoinRuntime {
     applied_epochs: BTreeMap<String, LogicalEpoch>,
 }
 
+pub(super) fn public_join_delta(
+    delta: &DeltaBatch,
+    plan: &SupportedJoinViewPlan,
+) -> Result<DeltaBatch, StandingProgramRuntimeError> {
+    let outputs = supported_join_view_plan_aggregate_outputs(plan);
+    project_aggregate_delta_outputs(delta.clone(), &outputs)?
+        .net_rows()
+        .map(DeltaBatch::from_records)
+        .map_err(|_| invalid_runtime_state())
+}
+
 #[cfg(test)]
 mod checkpoint_row_cost_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn public_delta_omits_hidden_group_state_and_cancels_metadata_only_changes() {
+        let plan: SupportedJoinViewPlan = serde_json::from_value(json!({
+            "left_input_relation_id":"orders", "right_input_relation_id":"customers", "join_kind":"full",
+            "left_join_key_column_id":"customer_id", "right_join_key_column_id":"customer_id",
+            "group_key_relation_id":"orders", "group_key_column_id":"customer_id",
+            "sum_value_relation_id":"orders", "sum_value_column_id":"amount", "right_value_column_id":"region"
+        })).unwrap();
+        let before = json!({"sum": 9, "count": 1, "__velorix_left_join_group_row_count_v1": 1, (sum_qualifying_count_key("sum")): 1});
+        let after = json!({"sum": 9, "count": 1, "__velorix_left_join_group_row_count_v1": 2, (sum_qualifying_count_key("sum")): 2});
+        let row = |value, weight| {
+            DeltaRecord::new(
+                DeltaKey::from_json(json!("a")),
+                DeltaValue::from_json(value),
+                weight,
+            )
+        };
+        let delta = DeltaBatch::from_records(vec![row(before, -1), row(after, 1)]);
+        assert!(public_join_delta(&delta, &plan)
+            .unwrap()
+            .records()
+            .is_empty());
+        let visible = public_join_delta(&DeltaBatch::from_records(vec![row(json!({"sum":9,"count":1,"__velorix_left_join_group_row_count_v1":1,(sum_qualifying_count_key("sum")):1}),1)]), &plan).unwrap();
+        assert_eq!(
+            visible.records()[0].value.as_json(),
+            &json!({"sum":9,"count":1})
+        );
+        let null_sum = json!({"sum":0,"count":1,"__velorix_left_join_group_row_count_v1":1,(sum_qualifying_count_key("sum")):0});
+        let zero_sum = json!({"sum":0,"count":1,"__velorix_left_join_group_row_count_v1":1,(sum_qualifying_count_key("sum")):1});
+        for (old, new, old_value, new_value) in [
+            (&null_sum, &zero_sum, Value::Null, json!(0)),
+            (&zero_sum, &null_sum, json!(0), Value::Null),
+        ] {
+            let raw = DeltaBatch::from_records(vec![row(old.clone(), -1), row(new.clone(), 1)]);
+            let projected = public_join_delta(&raw, &plan).unwrap();
+            assert_eq!(projected.records().len(), 2);
+            assert!(projected.records().iter().any(
+                |r| r.weight == -1 && r.value.as_json() == &json!({"sum":old_value,"count":1})
+            ));
+            assert!(
+                projected
+                    .records()
+                    .iter()
+                    .any(|r| r.weight == 1
+                        && r.value.as_json() == &json!({"sum":new_value,"count":1}))
+            );
+        }
+        let mut avg_plan = plan.clone();
+        avg_plan.aggregate_outputs = vec![SupportedAggregateOutput {
+            function: LogicalPlanAggregateFunctionV1::Avg,
+            input_column_id: Some("amount".into()),
+            input_relation_side: Some(SupportedAggregateInputRelationSide::Left),
+            input_expression: None,
+            output_column_id: "mean".into(),
+        }];
+        let avg = row(
+            json!({"mean":{"kind":FILTERED_INTEGER_AVG_STATE_KIND,"sum":"1","count":"3"},"__velorix_left_join_group_row_count_v1":3}),
+            1,
+        );
+        let projected = public_join_delta(&DeltaBatch::from_records(vec![avg]), &avg_plan).unwrap();
+        assert_eq!(
+            projected.records()[0].value.as_json()["mean"]
+                .as_f64()
+                .unwrap()
+                .to_bits(),
+            (1.0_f64 / 3.0).to_bits()
+        );
+    }
+
+    #[test]
+    fn factory_count_only_zero_group_survives_restore_and_retraction() {
+        use arrow::{
+            array::{Int64Array, StringArray},
+            datatypes::{DataType, Field, Schema},
+            record_batch::RecordBatch,
+        };
+        use std::sync::Arc;
+        use velorix_core::{
+            relation::{
+                RelationOperationV1, VelorixLogicalTypeV1, VelorixRelationSchemaV1,
+                CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID,
+            },
+            standing_program::{BuiltinRuntimeIdentity, NativeCodePolicy},
+            view_contract::ColumnSchema,
+        };
+        let catalog = |relation: &str, key: &str, value: &str, nullable: bool| {
+            let column =
+                |name: &str, ordinal, logical, physical, role, nullable| RelationColumnV1 {
+                    column_id: name.into(),
+                    name: name.into(),
+                    ordinal,
+                    logical_type: logical,
+                    physical_arrow_type: physical,
+                    nullable,
+                    semantic_role: role,
+                };
+            VelorixRelationCatalogV1::from_relation_schema(
+                VelorixRelationSchemaV1 {
+                    relation_id: relation.into(),
+                    relation_name: relation.into(),
+                    relation_version: "v1".into(),
+                    columns: vec![
+                        column(
+                            key,
+                            0,
+                            VelorixLogicalTypeV1::Utf8,
+                            ArrowPhysicalTypeV1::Utf8,
+                            RelationSemanticRoleV1::PrimaryKey,
+                            false,
+                        ),
+                        column(
+                            value,
+                            1,
+                            VelorixLogicalTypeV1::Int64,
+                            ArrowPhysicalTypeV1::Int64,
+                            RelationSemanticRoleV1::Value,
+                            nullable,
+                        ),
+                        column(
+                            "delta",
+                            2,
+                            VelorixLogicalTypeV1::Int64,
+                            ArrowPhysicalTypeV1::Int64,
+                            RelationSemanticRoleV1::Weight,
+                            false,
+                        ),
+                    ],
+                    primary_key_column_ids: vec![key.into()],
+                    weight_column_id: "delta".into(),
+                    allowed_operations: vec![RelationOperationV1::Insert],
+                    event_time_column_id: None,
+                },
+                CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+            )
+            .unwrap()
+        };
+        let left = catalog("scores", "user_id", "score", true);
+        let right = catalog("accounts", "account_id", "amount", false);
+        let catalogs = vec![left.clone(), right.clone()];
+        let schemas = catalogs
+            .iter()
+            .map(|catalog| catalog_input_relation_schema(catalog).unwrap())
+            .collect::<Vec<_>>();
+        for (filtered, value) in [(true, Some(0)), (false, None)] {
+            let sql = if filtered {
+                "select a.account_id, count(*) filter (where s.score > 0) as n from scores s join accounts a on s.user_id = a.account_id group by a.account_id"
+            } else {
+                "select a.account_id, count(s.score) as n from scores s join accounts a on s.user_id = a.account_id group by a.account_id"
+            };
+            let output = RelationSchema {
+                relation_id: "view".into(),
+                relation_name: "view".into(),
+                relation_version: "v1".into(),
+                schema_fingerprint: "view-schema".into(),
+                primary_key: vec!["account_id".into()],
+                columns: vec![
+                    ColumnSchema {
+                        name: "account_id".into(),
+                        data_type: SqlDataType::Utf8,
+                        nullable: false,
+                    },
+                    ColumnSchema {
+                        name: "n".into(),
+                        data_type: SqlDataType::Int64,
+                        nullable: false,
+                    },
+                ],
+            };
+            let plan = lower_supported_sql_to_logical_plan(sql, &catalogs, &output).unwrap();
+            let VelorixLogicalViewExecutionV1::TwoInputJoinSumCount { plan } = &plan.execution
+            else {
+                panic!("COUNT test must use join runtime")
+            };
+            if filtered {
+                assert!(
+                    plan.aggregate_filter_exprs.contains_key("n"),
+                    "Core must preserve COUNT FILTER"
+                );
+            }
+            let identity = StandingProgramIdentity {
+                tenant_id: "tenant".into(),
+                program_id: "join-count".into(),
+                view_ids: vec!["view".into()],
+                sql_hash: stable_bytes_hash(sql.as_bytes()),
+                input_catalog_hash: format!("sha256:{}", "1".repeat(64)),
+                output_schema_hash: format!("sha256:{}", "2".repeat(64)),
+                planner_identity: "velorix-logical-view-planner@1".into(),
+                builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+                    name: CRATE_NAME.into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                }],
+                runtime_capabilities: vec!["materialized-view-runtime-v1".into()],
+                runtime_compatibility: "velorix-materialized-view-runtime-v1".into(),
+                checkpoint_codec_identity: "velorix-materialized-view-state-v1".into(),
+                native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+            };
+            let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+                &identity,
+                &catalogs,
+                sql,
+                &schemas,
+                &[output],
+            )
+            .unwrap();
+            let input = |catalog: &VelorixRelationCatalogV1,
+                         key: &str,
+                         column: &str,
+                         nullable,
+                         start,
+                         end,
+                         value: Option<i64>,
+                         weight| {
+                let batch = RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![
+                        Field::new(key, DataType::Utf8, false),
+                        Field::new(column, DataType::Int64, nullable),
+                        Field::new("delta", DataType::Int64, false),
+                    ])),
+                    vec![
+                        Arc::new(StringArray::from(vec!["alice"])),
+                        Arc::new(Int64Array::from(vec![value])),
+                        Arc::new(Int64Array::from(vec![weight])),
+                    ],
+                )
+                .unwrap();
+                RelationInputBatch::source_relation(
+                    catalog.relation_schema.relation_id.clone(),
+                    "v1".into(),
+                    format!("{}-stream", catalog.relation_schema.relation_id),
+                    0,
+                    catalog.schema_fingerprint.to_string(),
+                    start,
+                    end,
+                    None,
+                    vec![batch],
+                )
+            };
+            let commit = runtime
+                .apply_changes(
+                    1,
+                    EpochIdempotencyKey::new("count-initial").unwrap(),
+                    vec![
+                        input(&left, "user_id", "score", true, 0, 1, value, 2),
+                        input(&right, "account_id", "amount", false, 0, 1, Some(1), 1),
+                    ],
+                )
+                .unwrap();
+            let check = |commit: &EpochCommit| {
+                let batch = &commit.output_batches[0].batches[0];
+                assert_eq!(batch.num_rows(), 1);
+                let count = batch
+                    .column_by_name("n")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                assert_eq!(count.value(0), 0);
+                assert!(!batch.schema().field_with_name("n").unwrap().is_nullable());
+            };
+            check(&commit);
+            runtime = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+            let page = runtime
+                .materialized_view_page(
+                    ScopedViewId {
+                        tenant_id: "tenant".into(),
+                        program_id: "join-count".into(),
+                        view_id: "view".into(),
+                    },
+                    SnapshotPageRequest {
+                        committed_epoch: Some(1),
+                        page_token: None,
+                        max_rows: None,
+                    },
+                )
+                .unwrap();
+            assert_eq!(page.batches[0].num_rows(), 1);
+            let count = page.batches[0]
+                .column_by_name("n")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(count.value(0), 0);
+            let commit = runtime
+                .apply_changes(
+                    2,
+                    EpochIdempotencyKey::new("count-retract").unwrap(),
+                    vec![input(&left, "user_id", "score", true, 1, 2, value, -1)],
+                )
+                .unwrap();
+            check(&commit);
+        }
+    }
+
+    #[test]
+    fn join_runtime_rejects_tampered_group_counts_and_continues_after_restore() {
+        use arrow::{
+            array::{Float64Array, Int64Array, StringArray},
+            datatypes::{DataType, Field, Schema},
+            record_batch::RecordBatch,
+        };
+        use std::sync::Arc;
+        use velorix_core::{
+            relation::{
+                RelationOperationV1, VelorixLogicalTypeV1, VelorixRelationSchemaV1,
+                CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID,
+            },
+            standing_program::{BuiltinRuntimeIdentity, NativeCodePolicy},
+            view_contract::ColumnSchema,
+        };
+        let catalog = |relation: &str, key: &str, value: &str| {
+            let column = |name: &str, ordinal, logical, physical, role| RelationColumnV1 {
+                column_id: name.into(),
+                name: name.into(),
+                ordinal,
+                logical_type: logical,
+                physical_arrow_type: physical,
+                nullable: false,
+                semantic_role: role,
+            };
+            VelorixRelationCatalogV1::from_relation_schema(
+                VelorixRelationSchemaV1 {
+                    relation_id: relation.into(),
+                    relation_name: relation.into(),
+                    relation_version: "v1".into(),
+                    columns: vec![
+                        column(
+                            key,
+                            0,
+                            VelorixLogicalTypeV1::Utf8,
+                            ArrowPhysicalTypeV1::Utf8,
+                            RelationSemanticRoleV1::PrimaryKey,
+                        ),
+                        column(
+                            value,
+                            1,
+                            VelorixLogicalTypeV1::Int64,
+                            ArrowPhysicalTypeV1::Int64,
+                            RelationSemanticRoleV1::Value,
+                        ),
+                        column(
+                            "delta",
+                            2,
+                            VelorixLogicalTypeV1::Int64,
+                            ArrowPhysicalTypeV1::Int64,
+                            RelationSemanticRoleV1::Weight,
+                        ),
+                    ],
+                    primary_key_column_ids: vec![key.into()],
+                    weight_column_id: "delta".into(),
+                    allowed_operations: vec![RelationOperationV1::Insert],
+                    event_time_column_id: None,
+                },
+                CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+            )
+            .unwrap()
+        };
+        let left = catalog("scores", "user_id", "score");
+        let right = catalog("accounts", "account_id", "amount");
+        let catalogs = vec![left.clone(), right.clone()];
+        let sql = "select a.account_id, avg(s.score) filter (where s.score > 0) as mean from scores s join accounts a on s.user_id = a.account_id where a.amount > 0 group by a.account_id";
+        let output = RelationSchema {
+            relation_id: "view".into(),
+            relation_name: "view".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: "view-schema".into(),
+            primary_key: vec!["account_id".into()],
+            columns: vec![
+                ColumnSchema {
+                    name: "account_id".into(),
+                    data_type: SqlDataType::Utf8,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "mean".into(),
+                    data_type: SqlDataType::Float64,
+                    nullable: true,
+                },
+            ],
+        };
+        let identity = StandingProgramIdentity {
+            tenant_id: "tenant".into(),
+            program_id: "join".into(),
+            view_ids: vec!["view".into()],
+            sql_hash: stable_bytes_hash(sql.as_bytes()),
+            input_catalog_hash: format!("sha256:{}", "1".repeat(64)),
+            output_schema_hash: format!("sha256:{}", "2".repeat(64)),
+            planner_identity: "velorix-logical-view-planner@1".into(),
+            builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+                name: CRATE_NAME.into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+            }],
+            runtime_capabilities: vec!["materialized-view-runtime-v1".into()],
+            runtime_compatibility: "velorix-materialized-view-runtime-v1".into(),
+            checkpoint_codec_identity: "velorix-materialized-view-state-v1".into(),
+            native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+        };
+        let inputs = catalogs
+            .iter()
+            .map(|catalog| catalog_input_relation_schema(catalog).unwrap())
+            .collect::<Vec<_>>();
+        let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+            &identity,
+            &catalogs,
+            sql,
+            &inputs,
+            std::slice::from_ref(&output),
+        )
+        .unwrap();
+        let input = |catalog: &VelorixRelationCatalogV1,
+                     key: &str,
+                     value: &str,
+                     start,
+                     end,
+                     ids: Vec<&str>,
+                     values: Vec<i64>,
+                     weights: Vec<i64>| {
+            let batch = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new(key, DataType::Utf8, false),
+                    Field::new(value, DataType::Int64, false),
+                    Field::new("delta", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(ids)),
+                    Arc::new(Int64Array::from(values)),
+                    Arc::new(Int64Array::from(weights)),
+                ],
+            )
+            .unwrap();
+            RelationInputBatch::source_relation(
+                catalog.relation_schema.relation_id.clone(),
+                "v1".into(),
+                format!("{}-stream", catalog.relation_schema.relation_id),
+                0,
+                catalog.schema_fingerprint.to_string(),
+                start,
+                end,
+                None,
+                vec![batch],
+            )
+        };
+        let logical =
+            lower_supported_join_view_sql_to_logical_plan(sql, &catalogs, &output).unwrap();
+        let mut reference =
+            create_common_dag_reference_standing_runtime_with_logical_plan_and_catalogs(
+                &identity,
+                &catalogs,
+                logical,
+                &inputs,
+                std::slice::from_ref(&output),
+            )
+            .unwrap();
+        reference
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("reference-initial").unwrap(),
+                vec![
+                    input(
+                        &left,
+                        "user_id",
+                        "score",
+                        0,
+                        1,
+                        vec!["alice"],
+                        vec![5],
+                        vec![1],
+                    ),
+                    input(
+                        &right,
+                        "account_id",
+                        "amount",
+                        0,
+                        1,
+                        vec!["alice"],
+                        vec![1],
+                        vec![1],
+                    ),
+                ],
+            )
+            .unwrap();
+        let reference_checkpoint = reference.checkpoint().unwrap();
+        assert!(restore_standing_runtime(reference_checkpoint.clone()).is_ok());
+        let small_budget = RuntimeResourceLimits {
+            max_expansion_rows: 1,
+            ..RuntimeResourceLimits::default()
+        };
+        assert!(
+            restore_standing_runtime_with_limits(reference_checkpoint.clone(), small_budget)
+                .is_err()
+        );
+        let original: JoinCheckpointPayload = velorix_core::arrow_state::from_state(
+            &reference_checkpoint.state_payload.as_ref().unwrap().payload,
+        )
+        .unwrap();
+        for corruption in [
+            "group_count",
+            "aggregate",
+            "avg_invalid_state",
+            "avg_exceeds_group",
+            "published",
+            "epoch",
+        ] {
+            let mut bad = original.clone();
+            let graph = bad.comparison_graph.as_mut().unwrap();
+            if corruption == "epoch" {
+                graph.logical_epoch += 1;
+            } else if corruption == "published" {
+                let node = graph
+                    .operators
+                    .iter_mut()
+                    .find(|node| node.node_id == "publish")
+                    .unwrap();
+                let NativeOperatorStateV1::Binary { right_state, .. } = &mut node.state else {
+                    panic!("publisher state")
+                };
+                *right_state = DeltaBatch::default();
+                bad.published_output = Some(DeltaBatch::default());
+            } else {
+                let node = graph
+                    .operators
+                    .iter_mut()
+                    .find(|node| node.node_id == "aggregate")
+                    .unwrap();
+                let NativeOperatorStateV1::Unary { state } = &mut node.state else {
+                    panic!("aggregate state")
+                };
+                let mut rows = state.records().to_vec();
+                let mut fields = rows[0].value.as_json().as_object().unwrap().clone();
+                if corruption == "group_count" {
+                    fields.insert(left_join_group_row_count_key().into(), json!(99));
+                } else if corruption == "avg_invalid_state" {
+                    fields
+                        .get_mut("mean")
+                        .unwrap()
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("count".into(), json!("0"));
+                } else if corruption == "avg_exceeds_group" {
+                    fields
+                        .get_mut("mean")
+                        .unwrap()
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("count".into(), json!("2"));
+                } else {
+                    fields.remove("mean");
+                }
+                rows[0].value = DeltaValue::from_json(Value::Object(fields));
+                *state = DeltaBatch::from_records(rows);
+                let changed = state.clone();
+                let publisher = graph
+                    .operators
+                    .iter_mut()
+                    .find(|node| node.node_id == "publish")
+                    .unwrap();
+                let NativeOperatorStateV1::Binary {
+                    left_state,
+                    right_state,
+                } = &mut publisher.state
+                else {
+                    panic!("publisher state")
+                };
+                *left_state = changed.clone();
+                if corruption == "avg_invalid_state"
+                    || corruption == "avg_exceeds_group"
+                    || corruption == "group_count"
+                {
+                    *right_state = changed.clone();
+                    bad.published_output = Some(changed);
+                }
+            }
+            let state = velorix_core::arrow_state::to_state(&bad).unwrap();
+            let mut tampered = reference_checkpoint.clone();
+            tampered.state_root.content_hash = stable_bytes_hash(state.as_bytes());
+            tampered.state_payload.as_mut().unwrap().payload = state;
+            assert!(restore_standing_runtime(tampered).is_err(), "{corruption}");
+        }
+        let narrow_sql = "select s.user_id as account_id, sum(s.score) as sum, count(*) as count from scores s left join accounts a on s.user_id = a.account_id group by s.user_id";
+        let mut narrow_identity = identity.clone();
+        narrow_identity.sql_hash = stable_bytes_hash(narrow_sql.as_bytes());
+        let mut narrow_output = output.clone();
+        narrow_output.columns.truncate(1);
+        for name in ["sum", "count"] {
+            narrow_output.columns.push(ColumnSchema {
+                name: name.into(),
+                data_type: SqlDataType::Int64,
+                nullable: false,
+            });
+        }
+        let mut narrow = create_standing_runtime_with_sql_and_catalogs(
+            &narrow_identity,
+            &catalogs,
+            narrow_sql,
+            &inputs,
+            &[narrow_output],
+        )
+        .unwrap();
+        narrow
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("narrow-initial").unwrap(),
+                vec![
+                    input(
+                        &left,
+                        "user_id",
+                        "score",
+                        0,
+                        1,
+                        vec!["alice"],
+                        vec![5],
+                        vec![1],
+                    ),
+                    input(
+                        &right,
+                        "account_id",
+                        "amount",
+                        0,
+                        1,
+                        vec!["alice"],
+                        vec![1],
+                        vec![1],
+                    ),
+                ],
+            )
+            .unwrap();
+        let narrow_checkpoint = narrow.checkpoint().unwrap();
+        assert!(restore_standing_runtime(narrow_checkpoint.clone()).is_ok());
+        assert!(
+            restore_standing_runtime_with_limits(narrow_checkpoint.clone(), small_budget).is_err()
+        );
+        let mut narrow_payload: JoinCheckpointPayload = velorix_core::arrow_state::from_state(
+            &narrow_checkpoint.state_payload.as_ref().unwrap().payload,
+        )
+        .unwrap();
+        assert!(narrow_left_count_tracks_group_rows(&narrow_payload.plan, &catalogs).unwrap());
+        let mut count_column_plan = narrow_payload.plan.clone();
+        count_column_plan.aggregate_outputs =
+            supported_join_view_plan_aggregate_outputs(&count_column_plan);
+        count_column_plan.aggregate_outputs[1].input_column_id = Some("score".into());
+        assert!(!narrow_left_count_tracks_group_rows(&count_column_plan, &catalogs).unwrap());
+        let mut rows = narrow_payload.filtered_aggregate_state.records().to_vec();
+        let mut fields = rows[0].value.as_json().as_object().unwrap().clone();
+        fields.insert("count".into(), json!(99));
+        rows[0].value = DeltaValue::from_json(Value::Object(fields));
+        narrow_payload.filtered_aggregate_state = DeltaBatch::from_records(rows);
+        narrow_payload.published_output = Some(narrow_payload.filtered_aggregate_state.clone());
+        let state = velorix_core::arrow_state::to_state(&narrow_payload).unwrap();
+        let mut tampered = narrow_checkpoint;
+        tampered.state_root.content_hash = stable_bytes_hash(state.as_bytes());
+        tampered.state_payload.as_mut().unwrap().payload = state;
+        assert!(restore_standing_runtime(tampered).is_err());
+        runtime
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("join-initial").unwrap(),
+                vec![
+                    input(
+                        &left,
+                        "user_id",
+                        "score",
+                        0,
+                        4,
+                        vec!["alice", "alice", "alice", "bob"],
+                        vec![5, 7, 0, 9],
+                        vec![1, 1, 1, 1],
+                    ),
+                    input(
+                        &right,
+                        "account_id",
+                        "amount",
+                        0,
+                        2,
+                        vec!["alice", "bob"],
+                        vec![1, -1],
+                        vec![1, 1],
+                    ),
+                ],
+            )
+            .unwrap();
+        let checkpoint = runtime.checkpoint().unwrap();
+        let decoded: JoinCheckpointPayload = velorix_core::arrow_state::from_state(
+            &checkpoint.state_payload.as_ref().unwrap().payload,
+        )
+        .unwrap();
+        let mut sum_plan = decoded.plan.clone();
+        let mut sum_output = sum_plan.aggregate_outputs[0].clone();
+        sum_output.function = LogicalPlanAggregateFunctionV1::Sum;
+        sum_output.output_column_id = "total".into();
+        sum_plan.aggregate_outputs.push(sum_output);
+        let mut sum_rows = decoded.filtered_aggregate_state.net_rows().unwrap();
+        let mut fields = sum_rows[0].value.as_json().as_object().unwrap().clone();
+        fields.insert("total".into(), json!(0));
+        fields.insert(sum_qualifying_count_key("total"), json!(0));
+        sum_rows[0].value = DeltaValue::from_json(Value::Object(fields));
+        let check_sum = |rows: &[DeltaRecord]| {
+            validate_join_group_counts(
+                &decoded.left_state,
+                &decoded.right_state,
+                &DeltaBatch::from_records(rows.to_vec()),
+                &sum_plan,
+                &catalogs,
+                RuntimeResourceLimits::default(),
+            )
+        };
+        assert!(check_sum(&sum_rows).is_ok());
+        for bad in [None, Some(json!(-1)), Some(json!(4))] {
+            let mut rows = sum_rows.clone();
+            let mut fields = rows[0].value.as_json().as_object().unwrap().clone();
+            if let Some(bad) = bad {
+                fields.insert(sum_qualifying_count_key("total"), bad);
+            } else {
+                fields.remove(&sum_qualifying_count_key("total"));
+            }
+            rows[0].value = DeltaValue::from_json(Value::Object(fields));
+            assert!(check_sum(&rows).is_err());
+        }
+        let mut sum_only = sum_plan.clone();
+        sum_only.aggregate_outputs = vec![sum_plan.aggregate_outputs.last().unwrap().clone()];
+        sum_only.aggregate_filter_exprs.clear();
+        sum_only.group_key_column_id = "amount".into();
+        for (physical, good, bad) in [
+            (ArrowPhysicalTypeV1::Int64, json!(0), json!(9)),
+            (
+                ArrowPhysicalTypeV1::Float64,
+                json!({"sum":-0.0,"count":0}),
+                json!({"sum":9.0,"count":0}),
+            ),
+            (
+                ArrowPhysicalTypeV1::Decimal128 {
+                    precision: 10,
+                    scale: 2,
+                },
+                json!({"sum":"0.00","count":0}),
+                json!({"sum":"9.00","count":0}),
+            ),
+        ] {
+            let mut typed_catalogs = catalogs.clone();
+            typed_catalogs[0]
+                .relation_schema
+                .columns
+                .iter_mut()
+                .find(|column| column.column_id == "score")
+                .unwrap()
+                .physical_arrow_type = physical;
+            for (value, valid) in [(good, true), (bad, false)] {
+                let mut rows = sum_rows.clone();
+                rows[0].key = DeltaKey::from_json(json!(1));
+                let mut fields = rows[0].value.as_json().as_object().unwrap().clone();
+                fields.insert("total".into(), value);
+                rows[0].value = DeltaValue::from_json(Value::Object(fields));
+                assert_eq!(
+                    validate_join_group_counts(
+                        &decoded.left_state,
+                        &decoded.right_state,
+                        &DeltaBatch::from_records(rows),
+                        &sum_only,
+                        &typed_catalogs,
+                        RuntimeResourceLimits::default(),
+                    )
+                    .is_ok(),
+                    valid
+                );
+            }
+        }
+        for (physical, value, qualifying, valid) in [
+            (
+                ArrowPhysicalTypeV1::Int64,
+                json!({"sum":0,"count":0}),
+                0,
+                false,
+            ),
+            (
+                ArrowPhysicalTypeV1::Int64,
+                json!({"sum":9,"count":1}),
+                1,
+                false,
+            ),
+            (ArrowPhysicalTypeV1::Int64, json!(9), 1, true),
+            (ArrowPhysicalTypeV1::Float64, json!(0), 0, true),
+            (ArrowPhysicalTypeV1::Float64, json!(9), 1, false),
+            (
+                ArrowPhysicalTypeV1::Decimal128 {
+                    precision: 10,
+                    scale: 2,
+                },
+                json!(0),
+                0,
+                true,
+            ),
+            (
+                ArrowPhysicalTypeV1::Decimal128 {
+                    precision: 10,
+                    scale: 2,
+                },
+                json!(9),
+                1,
+                false,
+            ),
+        ] {
+            let mut typed_catalogs = catalogs.clone();
+            typed_catalogs[0]
+                .relation_schema
+                .columns
+                .iter_mut()
+                .find(|column| column.column_id == "score")
+                .unwrap()
+                .physical_arrow_type = physical;
+            let mut rows = sum_rows.clone();
+            rows[0].key = DeltaKey::from_json(json!(1));
+            let mut fields = rows[0].value.as_json().as_object().unwrap().clone();
+            fields.insert("total".into(), value);
+            fields.insert(sum_qualifying_count_key("total"), json!(qualifying));
+            rows[0].value = DeltaValue::from_json(Value::Object(fields));
+            assert_eq!(
+                validate_join_group_counts(
+                    &decoded.left_state,
+                    &decoded.right_state,
+                    &DeltaBatch::from_records(rows),
+                    &sum_only,
+                    &typed_catalogs,
+                    RuntimeResourceLimits::default(),
+                )
+                .is_ok(),
+                valid
+            );
+        }
+        for (physical, input_value) in [
+            (ArrowPhysicalTypeV1::Float64, json!(3.5)),
+            (
+                ArrowPhysicalTypeV1::Decimal128 {
+                    precision: 10,
+                    scale: 2,
+                },
+                json!("3.50"),
+            ),
+        ] {
+            let mut typed_catalogs = catalogs.clone();
+            let score = typed_catalogs[0]
+                .relation_schema
+                .columns
+                .iter_mut()
+                .find(|column| column.column_id == "score")
+                .unwrap();
+            score.physical_arrow_type = physical;
+            score.nullable = true;
+            let mut filtered = sum_only.clone();
+            filtered.aggregate_filter_exprs.insert(
+                "total".into(),
+                JoinPredicateExpr::Atom {
+                    predicate: JoinRowPredicate {
+                        relation_id: "scores".into(),
+                        predicate: RowPredicate {
+                            column_id: "score".into(),
+                            op: PredicateOp::IsNotNull,
+                            literal: Value::Null,
+                        },
+                    },
+                },
+            );
+            let key = DeltaKey::from_json(json!("alice"));
+            let right_value = DeltaValue::from_json(json!(1));
+            let make_joined = |left: Value| {
+                DeltaRecord::new(
+                    key.clone(),
+                    join_output_value(&DeltaValue::from_json(left), &right_value).unwrap(),
+                    1,
+                )
+            };
+            let (empty, _) = apply_filtered_join_aggregate_delta(
+                &DeltaBatch::default(),
+                &DeltaBatch::from_records([make_joined(Value::Null)]),
+                &filtered,
+                &typed_catalogs,
+            )
+            .unwrap();
+            let arrow = velorix_core::arrow_state::to_state(&empty).unwrap();
+            let restored: DeltaBatch = velorix_core::arrow_state::from_state(&arrow).unwrap();
+            let left = DeltaBatch::from_records([DeltaRecord::new(
+                key.clone(),
+                DeltaValue::from_json(Value::Null),
+                1,
+            )]);
+            let right =
+                DeltaBatch::from_records([DeltaRecord::new(key.clone(), right_value.clone(), 1)]);
+            validate_join_group_counts(
+                &left,
+                &right,
+                &restored,
+                &filtered,
+                &typed_catalogs,
+                RuntimeResourceLimits::default(),
+            )
+            .unwrap();
+            let (updated, _) = apply_filtered_join_aggregate_delta(
+                &restored,
+                &DeltaBatch::from_records([make_joined(input_value.clone())]),
+                &filtered,
+                &typed_catalogs,
+            )
+            .unwrap();
+            let left_after = DeltaBatch::from_records([
+                DeltaRecord::new(key.clone(), DeltaValue::from_json(Value::Null), 1),
+                DeltaRecord::new(key.clone(), DeltaValue::from_json(input_value), 1),
+            ]);
+            validate_join_group_counts(
+                &left_after,
+                &right,
+                &updated,
+                &filtered,
+                &typed_catalogs,
+                RuntimeResourceLimits::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                updated.records()[0].value.as_json()[sum_qualifying_count_key("total")],
+                json!(1)
+            );
+        }
+        let mut float = Map::new();
+        float.insert("total".into(), zeroed_filtered_avg_value());
+        for amount in [0.1, 0.2] {
+            update_filtered_avg_value(&mut float, "total", amount, 1).unwrap();
+        }
+        for amount in [0.1, 0.2] {
+            update_filtered_avg_value(&mut float, "total", amount, -1).unwrap();
+        }
+        assert_eq!(float["total"]["count"], json!(0));
+        assert_eq!(float["total"]["sum"].as_f64(), Some(0.0));
+        let mut decimal = Map::new();
+        decimal.insert("total".into(), json!(0));
+        update_filtered_decimal_sum(&mut decimal, "total", &[(json!("3.50"), 1)], 10, 2).unwrap();
+        update_filtered_decimal_sum(&mut decimal, "total", &[(json!("3.50"), -1)], 10, 2).unwrap();
+        assert_eq!(decimal["total"], json!({"sum":"0.00","count":0}));
+        let mut transition_plan = sum_plan.clone();
+        transition_plan.aggregate_outputs = vec![
+            transition_plan.aggregate_outputs.last().unwrap().clone(),
+            SupportedAggregateOutput {
+                function: LogicalPlanAggregateFunctionV1::Count,
+                input_column_id: None,
+                input_relation_side: None,
+                input_expression: None,
+                output_column_id: "n".into(),
+            },
+        ];
+        transition_plan.aggregate_filter_exprs.clear();
+        transition_plan.aggregate_filter_exprs.insert(
+            "total".into(),
+            JoinPredicateExpr::Atom {
+                predicate: JoinRowPredicate {
+                    relation_id: "scores".into(),
+                    predicate: RowPredicate {
+                        column_id: "score".into(),
+                        op: PredicateOp::GtEq,
+                        literal: json!(0),
+                    },
+                },
+            },
+        );
+        let joined = |value, weight| {
+            DeltaRecord::new(
+                DeltaKey::from_json(json!("alice")),
+                join_output_value(
+                    &DeltaValue::from_json(json!(value)),
+                    &DeltaValue::from_json(json!(1)),
+                )
+                .unwrap(),
+                weight,
+            )
+        };
+        let (mut state, _) = apply_filtered_join_aggregate_delta(
+            &DeltaBatch::default(),
+            &DeltaBatch::from_records([joined(-1, 1)]),
+            &transition_plan,
+            &catalogs,
+        )
+        .unwrap();
+        let total = &transition_plan.aggregate_outputs[0];
+        let check_total = |state: &DeltaBatch, expected: Value, qualifying| {
+            let fields = state.records()[0].value.as_json().as_object().unwrap();
+            assert_eq!(
+                fields[&sum_qualifying_count_key("total")],
+                json!(qualifying)
+            );
+            assert_eq!(project_aggregate_value(fields, total).unwrap(), expected);
+        };
+        check_total(&state, Value::Null, 0);
+        (state, _) = apply_filtered_join_aggregate_delta(
+            &state,
+            &DeltaBatch::from_records([joined(-1, -1), joined(0, 1)]),
+            &transition_plan,
+            &catalogs,
+        )
+        .unwrap();
+        check_total(&state, json!(0), 1);
+        (state, _) = apply_filtered_join_aggregate_delta(
+            &state,
+            &DeltaBatch::from_records([joined(0, -1), joined(-1, 1)]),
+            &transition_plan,
+            &catalogs,
+        )
+        .unwrap();
+        check_total(&state, Value::Null, 0);
+        let mut null_plan = transition_plan.clone();
+        null_plan.aggregate_filter_exprs.clear();
+        let mut null_catalogs = catalogs.clone();
+        {
+            let nullable_left = &mut null_catalogs[0];
+            nullable_left
+                .relation_schema
+                .columns
+                .iter_mut()
+                .find(|column| column.column_id == "score")
+                .unwrap()
+                .nullable = true;
+            nullable_left.schema_fingerprint =
+                velorix_core::relation::SchemaFingerprintV1::for_relation_schema(
+                    &nullable_left.relation_schema,
+                )
+                .unwrap();
+            nullable_left.incremental_relation.schema_fingerprint =
+                nullable_left.schema_fingerprint.clone();
+        }
+        assert!(join_needs_group_row_count(&null_plan, &null_catalogs).unwrap());
+        let null_record = DeltaRecord::new(
+            DeltaKey::from_json(json!("alice")),
+            join_output_value(
+                &DeltaValue::from_json(Value::Null),
+                &DeltaValue::from_json(json!(1)),
+            )
+            .unwrap(),
+            1,
+        );
+        let (null_state, _) = apply_filtered_join_aggregate_delta(
+            &DeltaBatch::default(),
+            &DeltaBatch::from_records([null_record]),
+            &null_plan,
+            &null_catalogs,
+        )
+        .unwrap();
+        check_total(&null_state, Value::Null, 0);
+        let plain_sql = "select a.account_id, sum(s.score) as sum, count(*) as count from scores s join accounts a on s.user_id = a.account_id group by a.account_id";
+        let mut plain_identity = identity.clone();
+        plain_identity.sql_hash = stable_bytes_hash(plain_sql.as_bytes());
+        let mut plain_output = output.clone();
+        plain_output.columns[1] = ColumnSchema {
+            name: "sum".into(),
+            data_type: SqlDataType::Int64,
+            nullable: true,
+        };
+        plain_output.columns.push(ColumnSchema {
+            name: "count".into(),
+            data_type: SqlDataType::Int64,
+            nullable: false,
+        });
+        let plain_inputs = null_catalogs
+            .iter()
+            .map(|catalog| catalog_input_relation_schema(catalog).unwrap())
+            .collect::<Vec<_>>();
+        let logical =
+            lower_supported_sql_to_logical_plan(plain_sql, &null_catalogs, &plain_output).unwrap();
+        let VelorixLogicalViewExecutionV1::TwoInputJoinSumCount { plan } = &logical.execution
+        else {
+            panic!("expected specialized join path")
+        };
+        assert!(join_plan_uses_runtime_aggregate_state_for_catalog(
+            plan,
+            &null_catalogs[0]
+        ));
+        assert!(join_plan_preserves_nullable_left_values(&null_catalogs[0], plan).unwrap());
+        let mut plain = create_standing_runtime_with_sql_and_catalogs(
+            &plain_identity,
+            &null_catalogs,
+            plain_sql,
+            &plain_inputs,
+            &[plain_output],
+        )
+        .unwrap();
+        let nullable_input = |value: Option<i64>, weight: i64, start: u64| {
+            let batch = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("user_id", DataType::Utf8, false),
+                    Field::new("score", DataType::Int64, true),
+                    Field::new("delta", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec!["alice"])),
+                    Arc::new(Int64Array::from(vec![value])),
+                    Arc::new(Int64Array::from(vec![weight])),
+                ],
+            )
+            .unwrap();
+            RelationInputBatch::source_relation(
+                "scores".into(),
+                "v1".into(),
+                "scores-plain-stream".into(),
+                0,
+                null_catalogs[0].schema_fingerprint.to_string(),
+                start,
+                start + 1,
+                None,
+                vec![batch],
+            )
+        };
+        let check_plain = |commit: &EpochCommit, expected: Option<i64>, expected_count: i64| {
+            let batch = &commit.output_batches[0].batches[0];
+            assert_eq!(batch.num_rows(), 1);
+            let sums = batch
+                .column_by_name("sum")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let counts = batch
+                .column_by_name("count")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            match expected {
+                Some(value) => {
+                    assert!(!sums.is_null(0));
+                    assert_eq!(sums.value(0), value);
+                }
+                None => assert!(sums.is_null(0)),
+            }
+            assert_eq!(counts.value(0), expected_count);
+        };
+        let first = plain
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("plain-null-1").unwrap(),
+                vec![
+                    nullable_input(None, 1, 0),
+                    input(
+                        &null_catalogs[1],
+                        "account_id",
+                        "amount",
+                        0,
+                        1,
+                        vec!["alice"],
+                        vec![1],
+                        vec![1],
+                    ),
+                ],
+            )
+            .unwrap();
+        check_plain(&first, None, 1);
+        plain = restore_standing_runtime(plain.checkpoint().unwrap()).unwrap();
+        let second = plain
+            .apply_changes(
+                2,
+                EpochIdempotencyKey::new("plain-null-2").unwrap(),
+                vec![nullable_input(Some(0), 1, 1)],
+            )
+            .unwrap();
+        check_plain(&second, Some(0), 2);
+        let third = plain
+            .apply_changes(
+                3,
+                EpochIdempotencyKey::new("plain-null-3").unwrap(),
+                vec![nullable_input(Some(0), -1, 2)],
+            )
+            .unwrap();
+        check_plain(&third, None, 1);
+        validate_join_metadata_aliases(&decoded.plan, &catalogs).unwrap();
+        let mut generated = decoded.plan.clone();
+        generated.aggregate_outputs[0].output_column_id = "__velorix_count_one".into();
+        let filter = generated.aggregate_filter_exprs.remove("mean").unwrap();
+        generated
+            .aggregate_filter_exprs
+            .insert("__velorix_count_one".into(), filter);
+        validate_join_metadata_aliases(&generated, &catalogs).unwrap();
+
+        let reserved = left_join_group_row_count_key();
+        let mut bad_plan = decoded.plan.clone();
+        bad_plan.aggregate_outputs[0].output_column_id = reserved.into();
+        let filter = bad_plan.aggregate_filter_exprs.remove("mean").unwrap();
+        bad_plan
+            .aggregate_filter_exprs
+            .insert(reserved.into(), filter);
+        assert!(validate_join_metadata_aliases(&bad_plan, &catalogs).is_err());
+        let error = TwoInputJoinRuntime::new_with_plan(
+            identity.clone(),
+            catalogs.clone(),
+            inputs.clone(),
+            decoded.output_schema.clone(),
+            decoded.view_sql.clone(),
+            bad_plan.clone(),
+            decoded.logical_plan.clone(),
+        )
+        .err()
+        .expect("reserved alias must fail at construction");
+        assert!(
+            error.to_string().contains("reserved_metadata_alias"),
+            "{error}"
+        );
+
+        let mut bad_payload = decoded.clone();
+        bad_payload.plan = bad_plan.clone();
+        let state = velorix_core::arrow_state::to_state(&bad_payload).unwrap();
+        let mut bad_checkpoint = checkpoint.clone();
+        bad_checkpoint.state_root.content_hash = stable_bytes_hash(state.as_bytes());
+        bad_checkpoint.state_payload.as_mut().unwrap().payload = state;
+        let error = restore_standing_runtime(bad_checkpoint)
+            .err()
+            .expect("reserved alias must fail on restore");
+        assert!(error.contains("reserved_metadata_alias"), "{error}");
+
+        let mut sum_alias_plan = decoded.plan.clone();
+        let mut sum_output = sum_alias_plan.aggregate_outputs[0].clone();
+        sum_output.function = LogicalPlanAggregateFunctionV1::Sum;
+        sum_output.output_column_id = "total".into();
+        sum_alias_plan.aggregate_outputs.push(sum_output);
+        let alias = sum_qualifying_count_key("total");
+        sum_alias_plan.aggregate_outputs[0].output_column_id = alias.clone();
+        let filter = sum_alias_plan
+            .aggregate_filter_exprs
+            .remove("mean")
+            .unwrap();
+        sum_alias_plan.aggregate_filter_exprs.insert(alias, filter);
+        assert!(validate_join_metadata_aliases(&sum_alias_plan, &catalogs).is_err());
+        let mut singleton = decoded.plan.clone();
+        singleton.aggregate_output_identity =
+            Some(velorix_core::view_plan::SupportedAggregateOutputIdentity::Singleton);
+        let zero = DeltaBatch::from_records([DeltaRecord::new(
+            DeltaKey::from_json(singleton_aggregate_key("join_state")),
+            DeltaValue::from_json(json!({
+                "__velorix_left_join_group_row_count_v1": 0,
+                "mean": zeroed_filtered_integer_avg_value(),
+            })),
+            1,
+        )]);
+        validate_join_group_counts(
+            &DeltaBatch::default(),
+            &DeltaBatch::default(),
+            &zero,
+            &singleton,
+            &catalogs,
+            RuntimeResourceLimits::default(),
+        )
+        .unwrap();
+        let bad_zero = DeltaBatch::from_records([DeltaRecord::new(
+            DeltaKey::from_json(singleton_aggregate_key("join_state")),
+            DeltaValue::from_json(json!({
+                "__velorix_left_join_group_row_count_v1": 0,
+                "mean": {"kind": FILTERED_INTEGER_AVG_STATE_KIND, "sum": "1", "count": "1"},
+            })),
+            1,
+        )]);
+        assert!(validate_join_group_counts(
+            &DeltaBatch::default(),
+            &DeltaBatch::default(),
+            &bad_zero,
+            &singleton,
+            &catalogs,
+            RuntimeResourceLimits::default(),
+        )
+        .is_err());
+        let mut rows = decoded.filtered_aggregate_state.net_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].value.as_json()[left_join_group_row_count_key()].as_i64(),
+            Some(3)
+        );
+        for bad in [None, Some(json!(-1)), Some(json!(2)), Some(json!(4))] {
+            let mut payload = decoded.clone();
+            let mut fields = rows[0].value.as_json().as_object().unwrap().clone();
+            match bad {
+                Some(value) => {
+                    fields.insert(left_join_group_row_count_key().into(), value);
+                }
+                None => {
+                    fields.remove(left_join_group_row_count_key());
+                }
+            }
+            rows[0].value = DeltaValue::from_json(Value::Object(fields));
+            payload.filtered_aggregate_state = DeltaBatch::from_records(rows.clone());
+            let state = velorix_core::arrow_state::to_state(&payload).unwrap();
+            let mut corrupted = checkpoint.clone();
+            corrupted.state_root.content_hash = stable_bytes_hash(state.as_bytes());
+            corrupted.state_payload.as_mut().unwrap().payload = state;
+            assert!(restore_standing_runtime(corrupted).is_err());
+            rows = decoded.filtered_aggregate_state.net_rows().unwrap();
+        }
+        let limits = RuntimeResourceLimits {
+            max_expansion_rows: 1,
+            ..RuntimeResourceLimits::default()
+        };
+        assert!(restore_standing_runtime_with_limits(checkpoint.clone(), limits).is_err());
+        let retained_bound = decoded
+            .left_state
+            .records()
+            .iter()
+            .chain(decoded.right_state.records())
+            .chain(decoded.filtered_aggregate_state.records())
+            .map(|row| restore_join_record_bound(row).unwrap())
+            .sum();
+        let limits = RuntimeResourceLimits {
+            max_expansion_bytes: retained_bound,
+            ..RuntimeResourceLimits::default()
+        };
+        assert!(restore_standing_runtime_with_limits(checkpoint.clone(), limits).is_err());
+        runtime = restore_standing_runtime(checkpoint).unwrap();
+        let commit = runtime
+            .apply_changes(
+                2,
+                EpochIdempotencyKey::new("join-retract").unwrap(),
+                vec![input(
+                    &left,
+                    "user_id",
+                    "score",
+                    4,
+                    5,
+                    vec!["alice"],
+                    vec![5],
+                    vec![-1],
+                )],
+            )
+            .unwrap();
+        let batch = &commit.output_batches[0].batches[0];
+        let means = batch
+            .column_by_name("mean")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(means.value(0), 7.0);
+        let commit = runtime
+            .apply_changes(
+                3,
+                EpochIdempotencyKey::new("join-filter-empty").unwrap(),
+                vec![input(
+                    &left,
+                    "user_id",
+                    "score",
+                    5,
+                    6,
+                    vec!["alice"],
+                    vec![7],
+                    vec![-1],
+                )],
+            )
+            .unwrap();
+        let batch = &commit.output_batches[0].batches[0];
+        let means = batch
+            .column_by_name("mean")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert!(means.is_null(0));
+    }
+
+    #[test]
+    fn join_nullability_uses_each_aggregate_filter_and_keeps_counts_nonnull() {
+        use velorix_core::view_contract::{
+            catalog_from_published_relation_binding, published_relation_binding_v1, ColumnSchema,
+            SqlDataType,
+        };
+        let schema = RelationSchema {
+            relation_id: "orders".into(),
+            relation_name: "orders".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: format!("sha256:{}", "1".repeat(64)),
+            primary_key: vec!["customer_id".into()],
+            columns: vec![
+                ColumnSchema {
+                    name: "customer_id".into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "amount".into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                },
+            ],
+        };
+        let binding = published_relation_binding_v1(
+            "orders",
+            1,
+            &format!("sha256:{}", "2".repeat(64)),
+            &schema,
+        )
+        .unwrap();
+        let left = catalog_from_published_relation_binding(&binding).unwrap();
+        let mut nullable_left = left.clone();
+        nullable_left
+            .relation_schema
+            .columns
+            .iter_mut()
+            .find(|column| column.column_id == "amount")
+            .unwrap()
+            .nullable = true;
+        let right = left.clone();
+        let mut plan: SupportedJoinViewPlan = serde_json::from_value(json!({
+            "left_input_relation_id":"orders", "right_input_relation_id":"customers", "join_kind":"inner",
+            "left_join_key_column_id":"customer_id", "right_join_key_column_id":"customer_id",
+            "group_key_relation_id":"customers", "group_key_column_id":"customer_id",
+            "sum_value_relation_id":"orders", "sum_value_column_id":"amount", "right_value_column_id":"region"
+        })).unwrap();
+        let predicate = JoinPredicateExpr::Atom {
+            predicate: JoinRowPredicate {
+                relation_id: "orders".into(),
+                predicate: RowPredicate {
+                    column_id: "amount".into(),
+                    op: PredicateOp::Gt,
+                    literal: json!(0),
+                },
+            },
+        };
+        for function in [
+            LogicalPlanAggregateFunctionV1::Sum,
+            LogicalPlanAggregateFunctionV1::Avg,
+            LogicalPlanAggregateFunctionV1::Min,
+            LogicalPlanAggregateFunctionV1::Max,
+        ] {
+            let aggregate = SupportedAggregateOutput {
+                function,
+                input_column_id: Some("amount".into()),
+                input_relation_side: Some(SupportedAggregateInputRelationSide::Left),
+                input_expression: None,
+                output_column_id: "value".into(),
+            };
+            assert!(!join_aggregate_output_is_nullable(
+                &plan, &aggregate, &left, &right
+            ));
+            assert!(join_aggregate_output_is_nullable(
+                &plan,
+                &aggregate,
+                &nullable_left,
+                &right
+            ));
+            plan.aggregate_filter_exprs
+                .insert("other".into(), predicate.clone());
+            assert!(!join_aggregate_output_is_nullable(
+                &plan, &aggregate, &left, &right
+            ));
+            plan.aggregate_filter_exprs
+                .insert("value".into(), predicate.clone());
+            assert!(join_aggregate_output_is_nullable(
+                &plan, &aggregate, &left, &right
+            ));
+            plan.aggregate_filter_exprs.clear();
+        }
+        for function in [
+            LogicalPlanAggregateFunctionV1::Count,
+            LogicalPlanAggregateFunctionV1::CountDistinct,
+        ] {
+            let aggregate = SupportedAggregateOutput {
+                function,
+                input_column_id: Some("amount".into()),
+                input_relation_side: Some(SupportedAggregateInputRelationSide::Left),
+                input_expression: None,
+                output_column_id: "n".into(),
+            };
+            plan.aggregate_filter_exprs
+                .insert("n".into(), predicate.clone());
+            assert!(!join_aggregate_output_is_nullable(
+                &plan,
+                &aggregate,
+                &nullable_left,
+                &right
+            ));
+        }
+        plan.aggregate_filter_exprs.clear();
+        let mut aggregate = SupportedAggregateOutput {
+            function: LogicalPlanAggregateFunctionV1::Avg,
+            input_column_id: Some("amount".into()),
+            input_relation_side: Some(SupportedAggregateInputRelationSide::Left),
+            input_expression: Some(SupportedProjectionExpr::Typed {
+                program: Box::new(TypedExprProgramV1 {
+                    encoding_version: 1,
+                    root: TypedExprNodeV1 {
+                        result_type: RuntimeScalarTypeV1::Int64,
+                        nullable: true,
+                        kind: TypedExprKindV1::Column {
+                            column_id: "amount".into(),
+                        },
+                    },
+                }),
+                bindings: vec![],
+            }),
+            output_column_id: "value".into(),
+        };
+        assert!(join_aggregate_output_is_nullable(
+            &plan, &aggregate, &left, &right
+        ));
+        if let Some(SupportedProjectionExpr::Typed { program, .. }) =
+            &mut aggregate.input_expression
+        {
+            program.root.nullable = false;
+        }
+        assert!(!join_aggregate_output_is_nullable(
+            &plan,
+            &aggregate,
+            &nullable_left,
+            &right
+        ));
+        plan.aggregate_outputs = vec![SupportedAggregateOutput {
+            function: LogicalPlanAggregateFunctionV1::Sum,
+            input_column_id: Some("amount".into()),
+            input_relation_side: Some(SupportedAggregateInputRelationSide::Left),
+            input_expression: Some(SupportedProjectionExpr::Column {
+                column_id: "amount".into(),
+            }),
+            output_column_id: "total".into(),
+        }];
+        assert!(join_needs_group_row_count(&plan, &[left, right]).unwrap());
+    }
+
+    #[test]
+    fn inner_join_avg_keeps_group_when_no_input_qualifies_across_restore() {
+        use velorix_core::view_contract::{
+            catalog_from_published_relation_binding, published_relation_binding_v1, ColumnSchema,
+            SqlDataType,
+        };
+        let catalog = |name: &str, value: &str, data_type: SqlDataType, nullable: bool| {
+            let schema = RelationSchema {
+                relation_id: name.into(),
+                relation_name: name.into(),
+                relation_version: "v1".into(),
+                schema_fingerprint: format!("sha256:{}", "1".repeat(64)),
+                primary_key: vec!["customer_id".into()],
+                columns: vec![
+                    ColumnSchema {
+                        name: "customer_id".into(),
+                        data_type: SqlDataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnSchema {
+                        name: value.into(),
+                        data_type,
+                        nullable,
+                    },
+                ],
+            };
+            let binding = published_relation_binding_v1(
+                name,
+                1,
+                &format!("sha256:{}", "2".repeat(64)),
+                &schema,
+            )
+            .unwrap();
+            catalog_from_published_relation_binding(&binding).unwrap()
+        };
+        let catalogs = [
+            catalog("orders", "amount", SqlDataType::Int64, true),
+            catalog("customers", "region", SqlDataType::Utf8, false),
+        ];
+        for filtered in [false, true] {
+            let mut plan: SupportedJoinViewPlan = serde_json::from_value(json!({
+                "left_input_relation_id":"orders", "right_input_relation_id":"customers", "join_kind":"inner",
+                "left_join_key_column_id":"customer_id", "right_join_key_column_id":"customer_id",
+                "group_key_relation_id":"customers", "group_key_column_id":"customer_id",
+                "sum_value_relation_id":"orders", "sum_value_column_id":"amount", "right_value_column_id":"region",
+                "aggregate_outputs":[{"function":"avg", "input_column_id":"amount", "input_relation_side":"left", "output_column_id":"mean"}]
+            })).unwrap();
+            if filtered {
+                plan.aggregate_filter_exprs.insert(
+                    "mean".into(),
+                    JoinPredicateExpr::Atom {
+                        predicate: JoinRowPredicate {
+                            relation_id: "orders".into(),
+                            predicate: RowPredicate {
+                                column_id: "amount".into(),
+                                op: PredicateOp::Gt,
+                                literal: json!(0),
+                            },
+                        },
+                    },
+                );
+            }
+            let mut join = new_join_operator();
+            let record = |value: Value, weight| {
+                DeltaBatch::from_records([DeltaRecord::new(
+                    DeltaKey::from_json(json!(1)),
+                    DeltaValue::from_json(value),
+                    weight,
+                )])
+            };
+            let left = record(if filtered { json!(0) } else { Value::Null }, 1);
+            let right = record(json!("north"), 1);
+            let first = join
+                .prepare_epoch(
+                    1,
+                    &[(JoinInputSide::Left, &left), (JoinInputSide::Right, &right)],
+                )
+                .unwrap();
+            let joined =
+                prepared_join_output_for_plan(&join, &first, SupportedJoinKind::Inner).unwrap();
+            let (state, _) = apply_filtered_join_aggregate_delta(
+                &DeltaBatch::default(),
+                &joined,
+                &plan,
+                &catalogs,
+            )
+            .unwrap();
+            assert_eq!(state.records().len(), 1);
+            assert_eq!(
+                project_filtered_avg_value(&state.records()[0].value.as_json()["mean"]).unwrap(),
+                Some(Value::Null)
+            );
+            join.commit_prepared_epoch(first).unwrap();
+            let positive = record(json!(3), 1);
+            let next = join
+                .prepare_epoch(2, &[(JoinInputSide::Left, &positive)])
+                .unwrap();
+            let joined =
+                prepared_join_output_for_plan(&join, &next, SupportedJoinKind::Inner).unwrap();
+            let (state, _) =
+                apply_filtered_join_aggregate_delta(&state, &joined, &plan, &catalogs).unwrap();
+            assert_eq!(
+                project_filtered_avg_value(&state.records()[0].value.as_json()["mean"])
+                    .unwrap()
+                    .unwrap()
+                    .as_f64(),
+                Some(3.0)
+            );
+            join.commit_prepared_epoch(next).unwrap();
+            let arrow = velorix_core::arrow_state::to_state(&state).unwrap();
+            let restored: DeltaBatch = velorix_core::arrow_state::from_state(&arrow).unwrap();
+            let retract = record(json!(3), -1);
+            let next = join
+                .prepare_epoch(3, &[(JoinInputSide::Left, &retract)])
+                .unwrap();
+            let joined =
+                prepared_join_output_for_plan(&join, &next, SupportedJoinKind::Inner).unwrap();
+            let (state, _) =
+                apply_filtered_join_aggregate_delta(&restored, &joined, &plan, &catalogs).unwrap();
+            assert_eq!(state.records().len(), 1);
+            assert_eq!(
+                project_filtered_avg_value(&state.records()[0].value.as_json()["mean"]).unwrap(),
+                Some(Value::Null)
+            );
+        }
+    }
 
     #[test]
     fn decimal_sum_reuses_checked_128_bit_state() {
@@ -339,6 +1990,196 @@ mod checkpoint_row_cost_tests {
     }
 
     #[test]
+    fn integer_avg_join_keeps_exact_state_across_arrow_roundtrip() {
+        use velorix_core::view_contract::{
+            catalog_from_published_relation_binding, published_relation_binding_v1, ColumnSchema,
+            SqlDataType,
+        };
+        let schema = RelationSchema {
+            relation_id: "orders".into(),
+            relation_name: "orders".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: format!("sha256:{}", "1".repeat(64)),
+            primary_key: vec!["customer_id".into()],
+            columns: vec![
+                ColumnSchema {
+                    name: "customer_id".into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "amount".into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                },
+            ],
+        };
+        let binding = published_relation_binding_v1(
+            "orders",
+            1,
+            &format!("sha256:{}", "2".repeat(64)),
+            &schema,
+        )
+        .unwrap();
+        let catalogs = [catalog_from_published_relation_binding(&binding).unwrap()];
+        let plan: SupportedJoinViewPlan = serde_json::from_value(json!({
+            "left_input_relation_id":"orders", "right_input_relation_id":"customers", "join_kind":"inner",
+            "left_join_key_column_id":"customer_id", "right_join_key_column_id":"customer_id",
+            "group_key_relation_id":"customers", "group_key_column_id":"region",
+            "sum_value_relation_id":"orders", "sum_value_column_id":"amount", "right_value_column_id":"region",
+            "aggregate_outputs":[{"function":"avg", "input_column_id":"amount", "input_relation_side":"left", "output_column_id":"mean"}]
+        })).unwrap();
+        let mut join = new_join_operator();
+        let left = DeltaBatch::from_records([
+            DeltaRecord::new(
+                DeltaKey::from_json(json!(1)),
+                DeltaValue::from_json(json!(9_007_199_254_740_992_i64)),
+                1,
+            ),
+            DeltaRecord::new(
+                DeltaKey::from_json(json!(2)),
+                DeltaValue::from_json(json!(1)),
+                1,
+            ),
+            DeltaRecord::new(
+                DeltaKey::from_json(json!(3)),
+                DeltaValue::from_json(json!(-9_007_199_254_740_992_i64)),
+                1,
+            ),
+        ]);
+        let right = DeltaBatch::from_records((1..=3).map(|id| {
+            DeltaRecord::new(
+                DeltaKey::from_json(json!(id)),
+                DeltaValue::from_json(json!("north")),
+                1,
+            )
+        }));
+        let prepared = join
+            .prepare_epoch(
+                1,
+                &[(JoinInputSide::Left, &left), (JoinInputSide::Right, &right)],
+            )
+            .unwrap();
+        let joined =
+            prepared_join_output_for_plan(&join, &prepared, SupportedJoinKind::Inner).unwrap();
+        let (state, _) =
+            apply_filtered_join_aggregate_delta(&DeltaBatch::default(), &joined, &plan, &catalogs)
+                .unwrap();
+        assert_eq!(
+            project_filtered_avg_value(&state.records()[0].value.as_json()["mean"])
+                .unwrap()
+                .unwrap()
+                .as_f64(),
+            Some(1.0 / 3.0)
+        );
+        let arrow = velorix_core::arrow_state::to_state(&state).unwrap();
+        let decoded: DeltaBatch = velorix_core::arrow_state::from_state(&arrow).unwrap();
+        validate_join_filtered_avg_checkpoint(
+            &decoded,
+            &plan,
+            &catalogs,
+            &supported_join_view_plan_aggregate_outputs(&plan),
+        )
+        .unwrap();
+        let mut float_schema = schema.clone();
+        float_schema.columns[1].data_type = SqlDataType::Float64;
+        let float_binding = published_relation_binding_v1(
+            "orders",
+            1,
+            &format!("sha256:{}", "2".repeat(64)),
+            &float_schema,
+        )
+        .unwrap();
+        let float_catalogs = [catalog_from_published_relation_binding(&float_binding).unwrap()];
+        let mut float_join = new_join_operator();
+        let float_left = DeltaBatch::from_records([DeltaRecord::new(
+            DeltaKey::from_json(json!(1)),
+            DeltaValue::from_json(json!(3.5)),
+            1,
+        )]);
+        let float_right = DeltaBatch::from_records([DeltaRecord::new(
+            DeltaKey::from_json(json!(1)),
+            DeltaValue::from_json(json!("north")),
+            1,
+        )]);
+        let float_epoch = float_join
+            .prepare_epoch(
+                1,
+                &[
+                    (JoinInputSide::Left, &float_left),
+                    (JoinInputSide::Right, &float_right),
+                ],
+            )
+            .unwrap();
+        let float_joined =
+            prepared_join_output_for_plan(&float_join, &float_epoch, SupportedJoinKind::Inner)
+                .unwrap();
+        let (float_state, _) = apply_filtered_join_aggregate_delta(
+            &DeltaBatch::default(),
+            &float_joined,
+            &plan,
+            &float_catalogs,
+        )
+        .unwrap();
+        float_join.commit_prepared_epoch(float_epoch).unwrap();
+        let encoded = velorix_core::arrow_state::to_state(&float_state).unwrap();
+        let restored: DeltaBatch = velorix_core::arrow_state::from_state(&encoded).unwrap();
+        validate_join_filtered_avg_checkpoint(
+            &restored,
+            &plan,
+            &float_catalogs,
+            &supported_join_view_plan_aggregate_outputs(&plan),
+        )
+        .unwrap();
+        validate_join_group_counts(
+            &float_join.left_state(),
+            &float_join.right_state(),
+            &restored,
+            &plan,
+            &float_catalogs,
+            RuntimeResourceLimits::default(),
+        )
+        .unwrap();
+        let mut float_rows = restored.records().to_vec();
+        let mut fields = float_rows[0].value.as_json().as_object().unwrap().clone();
+        fields
+            .get_mut("mean")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("count".into(), json!(2));
+        float_rows[0].value = DeltaValue::from_json(Value::Object(fields));
+        assert!(validate_join_group_counts(
+            &float_join.left_state(),
+            &float_join.right_state(),
+            &DeltaBatch::from_records(float_rows),
+            &plan,
+            &float_catalogs,
+            RuntimeResourceLimits::default()
+        )
+        .is_err());
+        join.commit_prepared_epoch(prepared).unwrap();
+        let retraction = DeltaBatch::from_records([DeltaRecord::new(
+            DeltaKey::from_json(json!(2)),
+            DeltaValue::from_json(json!(1)),
+            -1,
+        )]);
+        let next = join
+            .prepare_epoch(2, &[(JoinInputSide::Left, &retraction)])
+            .unwrap();
+        let joined = prepared_join_output_for_plan(&join, &next, SupportedJoinKind::Inner).unwrap();
+        let (state, _) =
+            apply_filtered_join_aggregate_delta(&decoded, &joined, &plan, &catalogs).unwrap();
+        assert_eq!(
+            project_filtered_avg_value(&state.records()[0].value.as_json()["mean"])
+                .unwrap()
+                .unwrap()
+                .as_f64(),
+            Some(0.0)
+        );
+    }
+
+    #[test]
     fn payload_group_tracks_zero_sum_and_retractions_after_restore() {
         use velorix_core::view_contract::{
             catalog_from_published_relation_binding, published_relation_binding_v1, ColumnSchema,
@@ -452,6 +2293,125 @@ mod checkpoint_row_cost_tests {
         let (state, _) =
             apply_filtered_join_aggregate_delta(&state, &joined, &plan, &catalogs).unwrap();
         assert!(state.records().is_empty());
+    }
+
+    #[test]
+    fn left_payload_group_keeps_source_keys_and_null_through_match_and_restore() {
+        let plan: SupportedJoinViewPlan = serde_json::from_value(json!({
+            "left_input_relation_id": "customers", "right_input_relation_id": "orders",
+            "join_kind": "left", "left_join_key_column_id": "customer_id",
+            "right_join_key_column_id": "customer_id", "group_key_relation_id": "customers",
+            "group_key_column_id": "region", "sum_value_relation_id": "customers",
+            "sum_value_column_id": "region", "right_value_column_id": "order_id",
+            "aggregate_outputs": [
+                {"function": "count", "output_column_id": "all_rows"},
+                {"function": "count", "input_column_id": "order_id",
+                 "input_relation_side": "right", "output_column_id": "matched_rows"}
+            ]
+        }))
+        .unwrap();
+        let row = |key, value, weight| {
+            DeltaRecord::new(
+                DeltaKey::from_json(key),
+                DeltaValue::from_json(value),
+                weight,
+            )
+        };
+        let left = DeltaBatch::from_records([
+            row(json!("c1"), json!("north"), 1),
+            row(json!("c2"), json!("north"), 1),
+            row(json!("c3"), Value::Null, 1),
+        ]);
+        let mut join = new_join_operator();
+        let prepared = join
+            .prepare_epoch(1, &[(JoinInputSide::Left, &left)])
+            .unwrap();
+        let joined =
+            prepared_join_output_for_plan(&join, &prepared, SupportedJoinKind::Left).unwrap();
+        let (mut state, _) =
+            apply_filtered_join_aggregate_delta(&DeltaBatch::default(), &joined, &plan, &[])
+                .unwrap();
+        let counts = |state: &DeltaBatch, key: Value| {
+            state
+                .records()
+                .iter()
+                .find(|row| row.key.as_json() == &key)
+                .unwrap()
+                .value
+                .as_json()
+                .clone()
+        };
+        assert_eq!(counts(&state, json!("north"))["all_rows"], json!(2));
+        assert_eq!(counts(&state, Value::Null)["all_rows"], json!(1));
+        assert_eq!(counts(&state, Value::Null)["matched_rows"], json!(0));
+        join.commit_prepared_epoch(prepared).unwrap();
+
+        let right = DeltaBatch::from_records([row(json!("c1"), json!("o1"), 1)]);
+        let prepared = join
+            .prepare_epoch(2, &[(JoinInputSide::Right, &right)])
+            .unwrap();
+        let joined =
+            prepared_join_output_for_plan(&join, &prepared, SupportedJoinKind::Left).unwrap();
+        (state, _) = apply_filtered_join_aggregate_delta(&state, &joined, &plan, &[]).unwrap();
+        assert_eq!(counts(&state, json!("north"))["all_rows"], json!(2));
+        assert_eq!(counts(&state, json!("north"))["matched_rows"], json!(1));
+        join.commit_prepared_epoch(prepared).unwrap();
+
+        let restored = restore_join_operator(&join.left_state(), &join.right_state()).unwrap();
+        let state: DeltaBatch =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let retract = DeltaBatch::from_records([row(json!("c1"), json!("o1"), -1)]);
+        let prepared = restored
+            .prepare_epoch(3, &[(JoinInputSide::Right, &retract)])
+            .unwrap();
+        let joined =
+            prepared_join_output_for_plan(&restored, &prepared, SupportedJoinKind::Left).unwrap();
+        let (state, _) = apply_filtered_join_aggregate_delta(&state, &joined, &plan, &[]).unwrap();
+        assert_eq!(counts(&state, json!("north"))["all_rows"], json!(2));
+        assert_eq!(counts(&state, json!("north"))["matched_rows"], json!(0));
+        assert_eq!(counts(&state, Value::Null)["all_rows"], json!(1));
+    }
+
+    #[test]
+    fn null_extended_right_columns_and_strict_aggregate_expression() {
+        let plan: SupportedJoinViewPlan = serde_json::from_value(json!({
+            "left_input_relation_id": "customers", "right_input_relation_id": "orders",
+            "join_kind": "left", "left_join_key_column_id": "customer_id",
+            "right_join_key_column_id": "customer_id", "group_key_relation_id": "customers",
+            "group_key_column_id": "customer_id", "sum_value_relation_id": "customers",
+            "sum_value_column_id": "customer_id", "right_value_column_id": "amount",
+            "right_value_column_ids": ["amount", "tax"],
+            "aggregate_outputs": [{"function": "sum", "input_column_id": "amount",
+                "input_relation_side": "right", "output_column_id": "total",
+                "input_expression": {"kind": "binary_int64", "op": "add",
+                    "left": {"kind": "column", "column_id": "amount"},
+                    "right": {"kind": "literal_int64", "value": 10}}}]
+        }))
+        .unwrap();
+        let unmatched = DeltaRecord::new(
+            DeltaKey::from_json(json!("c1")),
+            unmatched_left_join_output_value(&DeltaValue::from_json(json!("c1"))).unwrap(),
+            1,
+        );
+        assert!(joined_right_predicate_value(&plan, "amount", &unmatched)
+            .unwrap()
+            .is_null());
+        assert!(joined_right_predicate_value(&plan, "tax", &unmatched)
+            .unwrap()
+            .is_null());
+        assert!(joined_right_predicate_value(&plan, "missing", &unmatched).is_err());
+        let aggregate = &plan.aggregate_outputs[0];
+        assert!(
+            join_aggregate_input_value(aggregate, &plan, &[], &unmatched)
+                .unwrap()
+                .is_null()
+        );
+        assert!(!projection_expr_null_propagates(
+            &SupportedProjectionExpr::CoalesceInt64 {
+                column_id: "amount".into(),
+                fallback: 10,
+            }
+        ));
     }
 
     #[test]
@@ -618,6 +2578,296 @@ fn prepared_join_output_for_plan(
         .net_rows()
         .map(DeltaBatch::from_records)
         .map_err(|_| invalid_runtime_state())
+}
+
+fn validate_join_group_counts(
+    left: &DeltaBatch,
+    right: &DeltaBatch,
+    state: &DeltaBatch,
+    plan: &SupportedJoinViewPlan,
+    catalogs: &[VelorixRelationCatalogV1],
+    limits: RuntimeResourceLimits,
+) -> Result<(), StandingProgramRuntimeError> {
+    let track_hidden = join_needs_group_row_count(plan, catalogs)?;
+    if !track_hidden && !narrow_left_count_tracks_group_rows(plan, catalogs)? {
+        return Ok(());
+    }
+    let (mut charged_bytes, mut charged_rows) =
+        preflight_join_retained_rows(left, right, state, limits)?;
+    let mut keys: BTreeMap<String, (Vec<&DeltaRecord>, Vec<&DeltaRecord>)> = BTreeMap::new();
+    for row in left.records() {
+        if row.weight <= 0 {
+            return Err(invalid_checkpoint());
+        }
+        keys.entry(sql_equality_key(row.key.as_json()))
+            .or_default()
+            .0
+            .push(row);
+    }
+    for row in right.records() {
+        if row.weight <= 0 {
+            return Err(invalid_checkpoint());
+        }
+        keys.entry(sql_equality_key(row.key.as_json()))
+            .or_default()
+            .1
+            .push(row);
+    }
+    let mut expected = BTreeMap::<String, i64>::new();
+    let mut visit = |key: &DeltaKey,
+                     left: Option<&DeltaValue>,
+                     right: Option<&DeltaValue>,
+                     weight: i64|
+     -> Result<(), StandingProgramRuntimeError> {
+        let mut width = restore_json_bound(key.as_json(), 0)?;
+        if let Some(value) = left {
+            width = width
+                .checked_add(restore_json_bound(value.as_json(), 0)?)
+                .ok_or_else(invalid_checkpoint)?;
+        }
+        if let Some(value) = right {
+            width = width
+                .checked_add(restore_json_bound(value.as_json(), 0)?)
+                .ok_or_else(invalid_checkpoint)?;
+        }
+        width = width.checked_add(1024).ok_or_else(invalid_checkpoint)?;
+        limits.charge_expansion(&mut charged_bytes, &mut charged_rows, width, 1)?;
+        let value = match (left, right) {
+            (Some(left), Some(right)) => join_output_value(left, right),
+            (Some(left), None) => unmatched_left_join_output_value(left),
+            (None, Some(right)) => unmatched_right_join_output_value(right),
+            (None, None) => return Err(invalid_checkpoint()),
+        }
+        .map_err(|_| invalid_checkpoint())?;
+        let record = DeltaRecord::new(key.clone(), value, weight);
+        if let Some(predicate) = &plan.predicate_expr {
+            if !join_predicate_expr_matches_joined_record(predicate, plan, catalogs, &record)? {
+                return Ok(());
+            }
+        }
+        let key = joined_aggregate_group_key(&record, plan)?;
+        let count = expected.entry(sql_equality_key(key.as_json())).or_default();
+        *count = count
+            .checked_add(record.weight)
+            .ok_or_else(invalid_checkpoint)?;
+        Ok(())
+    };
+    for (left, right) in keys.values() {
+        if !left.is_empty() && !right.is_empty() {
+            for l in left {
+                for r in right {
+                    let weight = l
+                        .weight
+                        .checked_mul(r.weight)
+                        .ok_or_else(invalid_checkpoint)?;
+                    visit(&l.key, Some(&l.value), Some(&r.value), weight)?;
+                }
+            }
+        } else if !left.is_empty() && plan.join_kind != SupportedJoinKind::Inner {
+            for l in left {
+                visit(&l.key, Some(&l.value), None, l.weight)?;
+            }
+        } else if !right.is_empty() && plan.join_kind == SupportedJoinKind::Full {
+            for r in right {
+                visit(&r.key, None, Some(&r.value), r.weight)?;
+            }
+        }
+    }
+    let aggregates = supported_join_view_plan_aggregate_outputs(plan);
+    let mut seen = BTreeSet::new();
+    for row in state.net_rows().map_err(|_| invalid_checkpoint())? {
+        if row.weight != 1 {
+            return Err(invalid_checkpoint());
+        }
+        let count = row
+            .value
+            .as_json()
+            .as_object()
+            .and_then(|value| {
+                value.get(if track_hidden {
+                    left_join_group_row_count_key()
+                } else {
+                    "count"
+                })
+            })
+            .and_then(Value::as_i64)
+            .ok_or_else(invalid_checkpoint)?;
+        let fields = row
+            .value
+            .as_json()
+            .as_object()
+            .ok_or_else(invalid_checkpoint)?;
+        if track_hidden {
+            for aggregate in aggregates
+                .iter()
+                .filter(|aggregate| aggregate.function == LogicalPlanAggregateFunctionV1::Sum)
+            {
+                let qualifying = fields
+                    .get(&sum_qualifying_count_key(&aggregate.output_column_id))
+                    .and_then(Value::as_i64)
+                    .ok_or_else(invalid_checkpoint)?;
+                if qualifying < 0 || qualifying > count {
+                    return Err(invalid_checkpoint());
+                }
+                let value = fields
+                    .get(&aggregate.output_column_id)
+                    .ok_or_else(invalid_checkpoint)?;
+                let input_type = if join_group_key_is_payload(plan) {
+                    let catalog = if aggregate.input_relation_side
+                        == Some(SupportedAggregateInputRelationSide::Right)
+                    {
+                        join_right_catalog(plan, catalogs)?
+                    } else {
+                        join_left_catalog(plan, catalogs)?
+                    };
+                    Some(
+                        &catalog_column(
+                            catalog,
+                            aggregate
+                                .input_column_id
+                                .as_deref()
+                                .ok_or_else(invalid_checkpoint)?,
+                        )?
+                        .physical_arrow_type,
+                    )
+                } else {
+                    None
+                };
+                let valid = match input_type {
+                    Some(ArrowPhysicalTypeV1::Float64)
+                    | Some(ArrowPhysicalTypeV1::Decimal128 { .. }) => {
+                        if let Some(state) = value.as_object() {
+                            if state.get("count").and_then(Value::as_i64) != Some(qualifying) {
+                                false
+                            } else if let Some(sum) = state.get("sum") {
+                                match input_type {
+                                    Some(ArrowPhysicalTypeV1::Float64) => {
+                                        sum.as_f64().is_some_and(|sum| {
+                                            sum.is_finite() && (qualifying != 0 || sum == 0.0)
+                                        })
+                                    }
+                                    Some(ArrowPhysicalTypeV1::Decimal128 { precision, scale }) => {
+                                        sum.as_str()
+                                            .and_then(|sum| {
+                                                parse_decimal128(sum, *precision, *scale)
+                                            })
+                                            .is_some_and(|sum| qualifying != 0 || sum == 0)
+                                    }
+                                    _ => unreachable!(),
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            qualifying == 0 && value.as_i64() == Some(0)
+                        }
+                    }
+                    _ => value
+                        .as_i64()
+                        .is_some_and(|sum| qualifying != 0 || sum == 0),
+                };
+                if !valid {
+                    return Err(invalid_checkpoint());
+                }
+            }
+        }
+        for aggregate in aggregates
+            .iter()
+            .filter(|aggregate| aggregate.function == LogicalPlanAggregateFunctionV1::Avg)
+        {
+            if filtered_join_avg_input_is_decimal(aggregate, plan, catalogs)? {
+                continue;
+            }
+            let value = fields
+                .get(&aggregate.output_column_id)
+                .ok_or_else(invalid_checkpoint)?;
+            let object = value.as_object().ok_or_else(invalid_checkpoint)?;
+            let qualifying = if filtered_join_avg_input_is_integer(aggregate, plan, catalogs)? {
+                validate_filtered_integer_avg_state(value)?;
+                parse_canonical_i128_json(object.get("count").ok_or_else(invalid_checkpoint)?)?
+            } else {
+                validate_filtered_float_avg_state(value)?;
+                i128::from(
+                    object
+                        .get("count")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(invalid_checkpoint)?,
+                )
+            };
+            if qualifying > i128::from(count) {
+                return Err(invalid_checkpoint());
+            }
+        }
+        let key = sql_equality_key(row.key.as_json());
+        if !seen.insert(key.clone()) {
+            return Err(invalid_checkpoint());
+        }
+        match expected.remove(&key) {
+            Some(want) if count == want && count > 0 => {}
+            None if supported_join_view_plan_is_singleton(plan)
+                && count == 0
+                && key == sql_equality_key(&singleton_aggregate_key("join_state")) => {}
+            _ => return Err(invalid_checkpoint()),
+        }
+    }
+    if !expected.is_empty() {
+        return Err(invalid_checkpoint());
+    }
+    Ok(())
+}
+
+fn preflight_join_retained_rows(
+    left: &DeltaBatch,
+    right: &DeltaBatch,
+    state: &DeltaBatch,
+    limits: RuntimeResourceLimits,
+) -> Result<(usize, usize), StandingProgramRuntimeError> {
+    limits.validate()?;
+    let (mut bytes, mut rows) = (0, 0);
+    for row in left
+        .records()
+        .iter()
+        .chain(right.records())
+        .chain(state.records())
+    {
+        let width = restore_join_record_bound(row)?;
+        limits.charge_expansion(&mut bytes, &mut rows, width, 1)?;
+    }
+    Ok((bytes, rows))
+}
+
+fn restore_join_record_bound(row: &DeltaRecord) -> Result<usize, StandingProgramRuntimeError> {
+    restore_json_bound(row.key.as_json(), 0)?
+        .checked_add(restore_json_bound(row.value.as_json(), 0)?)
+        .and_then(|size| size.checked_add(1024))
+        .ok_or_else(invalid_checkpoint)
+}
+
+// Include escaped and hex-encoded keys plus cloned JSON and per-node index overhead.
+fn restore_json_bound(value: &Value, depth: usize) -> Result<usize, StandingProgramRuntimeError> {
+    if depth > 128 {
+        return Err(invalid_checkpoint());
+    }
+    let add = |a: usize, b: usize| a.checked_add(b).ok_or_else(invalid_checkpoint);
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(256),
+        Value::String(value) => value
+            .len()
+            .checked_mul(64)
+            .and_then(|size| size.checked_add(256))
+            .ok_or_else(invalid_checkpoint),
+        Value::Array(values) => values.iter().try_fold(256, |size, value| {
+            add(size, restore_json_bound(value, depth + 1)?)
+        }),
+        Value::Object(values) => values.iter().try_fold(256, |size, (key, value)| {
+            let key_size = key
+                .len()
+                .checked_mul(64)
+                .and_then(|n| n.checked_add(256))
+                .ok_or_else(invalid_checkpoint)?;
+            add(add(size, key_size)?, restore_json_bound(value, depth + 1)?)
+        }),
+    }
 }
 
 fn join_records_weight(records: &[DeltaRecord]) -> Result<i64, StandingProgramRuntimeError> {
@@ -919,14 +3169,45 @@ impl TwoInputJoinRuntime {
     pub fn restore_common_dag_reference(
         checkpoint: RuntimeCheckpoint,
     ) -> Result<Self, StandingProgramRuntimeError> {
-        Self::restore_for_execution_mode(checkpoint, JoinExecutionModeV1::CommonDagReference)
+        Self::restore_common_dag_reference_with_limits(checkpoint, RuntimeResourceLimits::default())
+    }
+
+    pub fn restore_common_dag_reference_with_limits(
+        checkpoint: RuntimeCheckpoint,
+        limits: RuntimeResourceLimits,
+    ) -> Result<Self, StandingProgramRuntimeError> {
+        Self::restore_for_execution_mode(
+            checkpoint,
+            JoinExecutionModeV1::CommonDagReference,
+            limits,
+        )
+    }
+
+    pub fn restore_with_limits(
+        checkpoint: RuntimeCheckpoint,
+        limits: RuntimeResourceLimits,
+    ) -> Result<Self, StandingProgramRuntimeError> {
+        Self::restore_for_execution_mode(
+            checkpoint,
+            JoinExecutionModeV1::SelectedSpecialization,
+            limits,
+        )
     }
 
     fn restore_for_execution_mode(
         checkpoint: RuntimeCheckpoint,
         execution_mode: JoinExecutionModeV1,
+        limits: RuntimeResourceLimits,
     ) -> Result<Self, StandingProgramRuntimeError> {
-        checkpoint.validate_identity(&checkpoint.identity)?;
+        limits.validate()?;
+        limits.validate_checkpoint(
+            &checkpoint
+                .state_payload
+                .as_ref()
+                .ok_or_else(invalid_checkpoint)?
+                .payload,
+        )?;
+        validate_nonconstant_checkpoint_identity(&checkpoint)?;
         let expected_runtime_kind = match execution_mode {
             JoinExecutionModeV1::SelectedSpecialization => JOIN_RUNTIME_KIND,
             JoinExecutionModeV1::CommonDagReference => JOIN_COMMON_DAG_REFERENCE_RUNTIME_KIND,
@@ -968,6 +3249,8 @@ impl TwoInputJoinRuntime {
             return Err(invalid_checkpoint());
         }
         let left_catalog = join_left_catalog(&payload.plan, &payload.catalogs)?;
+        let uses_runtime_aggregate_state =
+            join_plan_uses_runtime_aggregate_state_for_catalog(&payload.plan, left_catalog);
         let value_mode = join_aggregate_value_mode(left_catalog, &payload.plan)?;
         let track_extrema = join_plan_tracks_extrema(&payload.plan);
         let engine = KeyedAggregateKernel::from_checkpoint_with_aggregate_value_mode_and_extrema(
@@ -976,12 +3259,85 @@ impl TwoInputJoinRuntime {
             track_extrema,
         )
         .map_err(|_| invalid_checkpoint())?;
+        if execution_mode == JoinExecutionModeV1::CommonDagReference {
+            let graph = payload
+                .comparison_graph
+                .as_ref()
+                .ok_or_else(invalid_checkpoint)?;
+            let node = |name: &str| {
+                graph
+                    .operators
+                    .iter()
+                    .find(|node| node.node_id == name)
+                    .ok_or_else(invalid_checkpoint)
+            };
+            let NativeOperatorStateV1::Binary {
+                left_state,
+                right_state,
+            } = &node("join")?.state
+            else {
+                return Err(invalid_checkpoint());
+            };
+            let NativeOperatorStateV1::Unary { state } = &node("aggregate")?.state else {
+                return Err(invalid_checkpoint());
+            };
+            let NativeOperatorStateV1::Binary {
+                left_state: full,
+                right_state: visible,
+            } = &node("publish")?.state
+            else {
+                return Err(invalid_checkpoint());
+            };
+            let (mut bytes, mut rows) =
+                preflight_join_retained_rows(left_state, right_state, state, limits)?;
+            let published = payload
+                .published_output
+                .as_ref()
+                .ok_or_else(invalid_checkpoint)?;
+            for row in full
+                .records()
+                .iter()
+                .chain(visible.records())
+                .chain(published.records())
+            {
+                limits.charge_expansion(
+                    &mut bytes,
+                    &mut rows,
+                    restore_join_record_bound(row)?,
+                    1,
+                )?;
+            }
+        } else if uses_runtime_aggregate_state
+            && (join_needs_group_row_count(&payload.plan, &payload.catalogs)?
+                || narrow_left_count_tracks_group_rows(&payload.plan, &payload.catalogs)?)
+        {
+            let (mut bytes, mut rows) = preflight_join_retained_rows(
+                &payload.left_state,
+                &payload.right_state,
+                &payload.filtered_aggregate_state,
+                limits,
+            )?;
+            let published = payload
+                .published_output
+                .as_ref()
+                .ok_or_else(invalid_checkpoint)?;
+            for row in published.records() {
+                limits.charge_expansion(
+                    &mut bytes,
+                    &mut rows,
+                    restore_join_record_bound(row)?,
+                    1,
+                )?;
+            }
+        }
         let Some(published_output) = payload.published_output.clone() else {
             return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
                 field: "published_output",
             });
         };
-        let filtered_aggregate_state = if join_plan_uses_runtime_aggregate_state(&payload.plan)
+        let filtered_aggregate_state = if execution_mode
+            == JoinExecutionModeV1::SelectedSpecialization
+            && uses_runtime_aggregate_state
             && !supported_join_view_plan_is_singleton(&payload.plan)
             && payload.filtered_aggregate_state.records().is_empty()
         {
@@ -989,13 +3345,112 @@ impl TwoInputJoinRuntime {
         } else {
             payload.filtered_aggregate_state
         };
+        if execution_mode == JoinExecutionModeV1::SelectedSpecialization
+            && uses_runtime_aggregate_state
+            && (join_needs_group_row_count(&payload.plan, &payload.catalogs)?
+                || narrow_left_count_tracks_group_rows(&payload.plan, &payload.catalogs)?)
+        {
+            preflight_join_retained_rows(
+                &payload.left_state,
+                &payload.right_state,
+                &filtered_aggregate_state,
+                limits,
+            )?;
+        }
         validate_published_output(&published_output)?;
         validate_published_output(&filtered_aggregate_state)?;
-        if supported_join_view_plan_is_singleton(&payload.plan)
+        if execution_mode == JoinExecutionModeV1::SelectedSpecialization
+            && uses_runtime_aggregate_state
+        {
+            super::validate_join_filtered_avg_checkpoint(
+                &filtered_aggregate_state,
+                &payload.plan,
+                &payload.catalogs,
+                &supported_join_view_plan_aggregate_outputs(&payload.plan),
+            )?;
+            validate_join_group_counts(
+                &payload.left_state,
+                &payload.right_state,
+                &filtered_aggregate_state,
+                &payload.plan,
+                &payload.catalogs,
+                limits,
+            )?;
+        }
+        if execution_mode == JoinExecutionModeV1::SelectedSpecialization
+            && supported_join_view_plan_is_singleton(&payload.plan)
             && publish_join_aggregate_state(&filtered_aggregate_state, &payload.plan)?
                 != published_output
         {
             return Err(invalid_checkpoint());
+        }
+        if execution_mode == JoinExecutionModeV1::CommonDagReference {
+            let graph = payload
+                .comparison_graph
+                .as_ref()
+                .ok_or_else(invalid_checkpoint)?;
+            if graph.logical_epoch != checkpoint.logical_epoch {
+                return Err(invalid_checkpoint());
+            }
+            let node = |name: &str| {
+                graph
+                    .operators
+                    .iter()
+                    .find(|node| node.node_id == name)
+                    .ok_or_else(invalid_checkpoint)
+            };
+            let NativeOperatorStateV1::Binary {
+                left_state,
+                right_state,
+            } = &node("join")?.state
+            else {
+                return Err(invalid_checkpoint());
+            };
+            let NativeOperatorStateV1::Unary { state } = &node("aggregate")?.state else {
+                return Err(invalid_checkpoint());
+            };
+            let NativeOperatorStateV1::Binary {
+                left_state: full,
+                right_state: visible,
+            } = &node("publish")?.state
+            else {
+                return Err(invalid_checkpoint());
+            };
+            if state != full || visible != &published_output {
+                return Err(invalid_checkpoint());
+            }
+            let outputs = supported_join_view_plan_aggregate_outputs(&payload.plan);
+            let expected_visible = filter_output_delta_for_having(
+                full,
+                payload.plan.having.as_ref(),
+                payload.plan.having_expr.as_ref(),
+                &payload.output_schema,
+                Some(&outputs),
+            )?;
+            let expected_visible = apply_top_k_to_published_output(
+                expected_visible,
+                payload.plan.top_k.as_ref(),
+                &outputs,
+            )?;
+            if &expected_visible != visible {
+                return Err(invalid_checkpoint());
+            }
+            validate_published_output(state)?;
+            materialized_delta_to_record_batch(&payload.output_schema, visible, Some(&outputs))?;
+            super::validate_join_filtered_avg_checkpoint(
+                state,
+                &payload.plan,
+                &payload.catalogs,
+                &supported_join_view_plan_aggregate_outputs(&payload.plan),
+            )?;
+            validate_join_group_counts(
+                left_state,
+                right_state,
+                state,
+                &payload.plan,
+                &payload.catalogs,
+                limits,
+            )?;
         }
         let comparison_graph = match execution_mode {
             JoinExecutionModeV1::SelectedSpecialization => {
@@ -1112,7 +3567,7 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
                 .comparison_graph
                 .as_mut()
                 .ok_or_else(invalid_runtime_state)?
-                .apply_epoch(logical_epoch, input_changes)
+                .apply_epoch_internal(logical_epoch, input_changes)
             {
                 Ok(delta) => delta,
                 Err(_) => {
@@ -1135,6 +3590,7 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
                 .map_err(|_| invalid_runtime_state())?;
             let staged_output =
                 apply_published_output_delta(&self.published_output, &output_delta)?;
+            let public_delta = public_join_delta(&output_delta, &self.plan)?;
             let aggregate_outputs = supported_join_view_plan_aggregate_outputs(&self.plan);
             // Validate output before commit
             let output_batches = vec![ViewOutputBatch {
@@ -1161,12 +3617,15 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
                 output_deltas: vec![ViewOutputDelta {
                     view_id: self.identity.view_ids[0].clone(),
                     schema_fingerprint: self.output_schema_fingerprint(),
-                    delta: output_delta,
+                    delta: public_delta,
                 }],
                 output_batches,
             });
         }
-        if join_plan_uses_runtime_aggregate_state(&self.plan) {
+        if join_plan_uses_runtime_aggregate_state_for_catalog(
+            &self.plan,
+            join_left_catalog(&self.plan, &self.catalogs)?,
+        ) {
             let self_join = supported_join_view_plan_is_self_join(&self.plan);
             let mut input_frontiers = self.input_frontiers.clone();
             let mut input_event_time_frontiers = self.input_event_time_frontiers.clone();
@@ -1280,6 +3739,7 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
                 self.published_output.diff(&visible_output)
             }
             .map_err(|_| invalid_runtime_state())?;
+            let public_delta = public_join_delta(&output_delta, &self.plan)?;
             let prepared_engine = self
                 .engine
                 .prepare_epoch(logical_epoch, &DeltaBatch::default())
@@ -1323,7 +3783,7 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
                 output_deltas: vec![ViewOutputDelta {
                     view_id: self.identity.view_ids[0].clone(),
                     schema_fingerprint: self.output_schema_fingerprint(),
-                    delta: output_delta,
+                    delta: public_delta,
                 }],
                 output_batches,
             });
@@ -1533,7 +3993,7 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
     }
 
     fn restore(checkpoint: RuntimeCheckpoint) -> Result<Self, StandingProgramRuntimeError> {
-        Self::restore_for_execution_mode(checkpoint, JoinExecutionModeV1::SelectedSpecialization)
+        Self::restore_with_limits(checkpoint, RuntimeResourceLimits::default())
     }
 }
 
@@ -1552,6 +4012,14 @@ fn typed_join_scalar(
     } else {
         match &column.physical_arrow_type {
             ArrowPhysicalTypeV1::Boolean => Type::Boolean,
+            ArrowPhysicalTypeV1::Int8 => Type::Int8,
+            ArrowPhysicalTypeV1::Int16 => Type::Int16,
+            ArrowPhysicalTypeV1::Int32 => Type::Int32,
+            ArrowPhysicalTypeV1::UInt8 => Type::UInt8,
+            ArrowPhysicalTypeV1::UInt16 => Type::UInt16,
+            ArrowPhysicalTypeV1::UInt32 => Type::UInt32,
+            ArrowPhysicalTypeV1::UInt64 => Type::UInt64,
+            ArrowPhysicalTypeV1::Float32 => Type::Float32,
             ArrowPhysicalTypeV1::Int64 => Type::Int64,
             ArrowPhysicalTypeV1::Float64 => Type::Float64,
             ArrowPhysicalTypeV1::Utf8 => Type::Utf8,
@@ -1565,6 +4033,36 @@ fn typed_join_scalar(
     };
     match ty {
         Type::Boolean => value.as_bool().map(Scalar::Boolean),
+        Type::Int8 => value
+            .as_i64()
+            .and_then(|v| i8::try_from(v).ok())
+            .map(Scalar::Int8),
+        Type::Int16 => value
+            .as_i64()
+            .and_then(|v| i16::try_from(v).ok())
+            .map(Scalar::Int16),
+        Type::Int32 => value
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .map(Scalar::Int32),
+        Type::UInt8 => value
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .map(Scalar::UInt8),
+        Type::UInt16 => value
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .map(Scalar::UInt16),
+        Type::UInt32 => value
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .map(Scalar::UInt32),
+        Type::UInt64 => value.as_u64().map(Scalar::UInt64),
+        Type::Float32 => value
+            .as_f64()
+            .filter(|v| v.is_finite() && v.abs() <= f64::from(f32::MAX))
+            .map(|v| v as f32)
+            .map(Scalar::Float32),
         Type::Int64 => value.as_i64().map(Scalar::Int64),
         Type::Float64 => value
             .as_f64()
@@ -1749,7 +4247,15 @@ impl TypedJoinProjectRuntime {
                     ArrowPhysicalTypeV1::Boolean
                         | ArrowPhysicalTypeV1::Utf8
                         | ArrowPhysicalTypeV1::JsonUtf8
+                        | ArrowPhysicalTypeV1::Int8
+                        | ArrowPhysicalTypeV1::Int16
+                        | ArrowPhysicalTypeV1::Int32
                         | ArrowPhysicalTypeV1::Int64
+                        | ArrowPhysicalTypeV1::UInt8
+                        | ArrowPhysicalTypeV1::UInt16
+                        | ArrowPhysicalTypeV1::UInt32
+                        | ArrowPhysicalTypeV1::UInt64
+                        | ArrowPhysicalTypeV1::Float32
                         | ArrowPhysicalTypeV1::Float64
                         | ArrowPhysicalTypeV1::Date32
                         | ArrowPhysicalTypeV1::TimestampNanosecond { timezone: None }
@@ -1936,9 +4442,10 @@ impl TypedJoinProjectRuntime {
                     .iter()
                     .map(|id| {
                         let mut atom = value.get(id).cloned().ok_or_else(invalid_runtime_state)?;
-                        if catalog_column(catalog, id)?.physical_arrow_type
-                            == ArrowPhysicalTypeV1::Float64
-                            && atom.as_f64() == Some(0.0)
+                        if matches!(
+                            catalog_column(catalog, id)?.physical_arrow_type,
+                            ArrowPhysicalTypeV1::Float32 | ArrowPhysicalTypeV1::Float64
+                        ) && atom.as_f64() == Some(0.0)
                         {
                             atom = serde_json::json!(0.0);
                         }
@@ -2464,7 +4971,7 @@ impl TypedJoinProjectRuntime {
         limits: RuntimeResourceLimits,
     ) -> Result<Self, StandingProgramRuntimeError> {
         limits.validate()?;
-        checkpoint.validate_identity(&checkpoint.identity)?;
+        validate_nonconstant_checkpoint_identity(&checkpoint)?;
         let state = checkpoint
             .state_payload
             .as_ref()
@@ -2653,9 +5160,10 @@ impl TypedJoinProjectRuntime {
                     if atom.is_null() && !catalog_column(catalog, id)?.nullable {
                         return Err(invalid_checkpoint());
                     }
-                    if catalog_column(catalog, id)?.physical_arrow_type
-                        == ArrowPhysicalTypeV1::Float64
-                        && atom.as_f64() == Some(0.0)
+                    if matches!(
+                        catalog_column(catalog, id)?.physical_arrow_type,
+                        ArrowPhysicalTypeV1::Float32 | ArrowPhysicalTypeV1::Float64
+                    ) && atom.as_f64() == Some(0.0)
                     {
                         Ok(serde_json::json!(0.0))
                     } else {
@@ -2728,12 +5236,26 @@ pub(super) fn typed_join_arrow_value(
             serde_json::json!(primitive!(StringArray))
         }
         ArrowPhysicalTypeV1::Int64 => serde_json::json!(primitive!(Int64Array)),
+        ArrowPhysicalTypeV1::Int8 => serde_json::json!(primitive!(arrow::array::Int8Array)),
+        ArrowPhysicalTypeV1::Int16 => serde_json::json!(primitive!(arrow::array::Int16Array)),
+        ArrowPhysicalTypeV1::Int32 => serde_json::json!(primitive!(arrow::array::Int32Array)),
+        ArrowPhysicalTypeV1::UInt8 => serde_json::json!(primitive!(arrow::array::UInt8Array)),
+        ArrowPhysicalTypeV1::UInt16 => serde_json::json!(primitive!(arrow::array::UInt16Array)),
+        ArrowPhysicalTypeV1::UInt32 => serde_json::json!(primitive!(arrow::array::UInt32Array)),
+        ArrowPhysicalTypeV1::UInt64 => serde_json::json!(primitive!(arrow::array::UInt64Array)),
+        ArrowPhysicalTypeV1::Float32 => {
+            let value = primitive!(arrow::array::Float32Array);
+            if !value.is_finite() {
+                return Err(invalid_runtime_state());
+            }
+            serde_json::json!(f64::from(value))
+        }
         ArrowPhysicalTypeV1::Float64 => {
             let value = primitive!(arrow::array::Float64Array);
             if !value.is_finite() {
                 return Err(invalid_runtime_state());
             }
-            serde_json::json!(if value == 0.0 { 0.0 } else { value })
+            serde_json::json!(value)
         }
         ArrowPhysicalTypeV1::Date32 => serde_json::json!(primitive!(Date32Array)),
         ArrowPhysicalTypeV1::TimestampNanosecond { .. } => {

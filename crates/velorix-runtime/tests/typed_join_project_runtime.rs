@@ -483,6 +483,73 @@ fn page(
 }
 
 #[test]
+fn float_zero_join_keys_match_and_preserve_projected_bits_after_restore() {
+    let catalogs = vec![catalog("samples", false), catalog("measurement", true)];
+    let sql = "SELECT s.metric AS left_metric, e.metric AS right_metric FROM samples s INNER JOIN measurement e ON s.metric = e.metric".to_string();
+    let mut output = output_schema();
+    output.columns = ["left_metric", "right_metric"]
+        .into_iter()
+        .map(|name| ColumnSchema {
+            name: name.into(),
+            data_type: SqlDataType::Float64,
+            nullable: true,
+        })
+        .collect();
+    let (mut runtime, _) = runtime_for_sql(sql, output, catalogs.clone());
+    runtime
+        .apply_changes_delta_only(
+            1,
+            key(1),
+            vec![
+                input(&catalogs[0], false, 0, &[("a", 1, Some(-0.0), None, 1)]),
+                input(&catalogs[1], true, 0, &[("b", 1, Some(0.0), None, 1)]),
+            ],
+        )
+        .unwrap();
+    let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+    for runtime in [runtime.as_ref(), restored.as_ref()] {
+        let page = runtime
+            .materialized_view_page(
+                ScopedViewId {
+                    tenant_id: "tenant".into(),
+                    program_id: "join".into(),
+                    view_id: "item_fact".into(),
+                },
+                SnapshotPageRequest::default(),
+            )
+            .unwrap();
+        let batch = &page.batches[0];
+        assert_eq!(batch.num_rows(), 1);
+        let left = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let right = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(left.value(0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(right.value(0).to_bits(), 0.0f64.to_bits());
+    }
+    let result = restored
+        .apply_changes_delta_only(
+            2,
+            key(2),
+            vec![input(
+                &catalogs[1],
+                true,
+                1,
+                &[("b", 1, Some(0.0), None, -1)],
+            )],
+        )
+        .unwrap();
+    assert_eq!(result.output_deltas[0].delta.records()[0].weight, -1);
+    restore_standing_runtime(restored.checkpoint().unwrap()).unwrap();
+}
+
+#[test]
 fn composite_left_join_float_bags_unmatched_transitions_and_restore() {
     let (mut runtime, catalogs) = runtime("LEFT");
     let left = input(
@@ -1396,4 +1463,107 @@ fn full_join_typed_coalesce_defaults_nullable_payloads() {
     }));
     let restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
     assert_eq!(restored.logical_epoch(), 1);
+}
+
+#[test]
+fn float32_zero_join_keys_match_and_preserve_projected_bits_after_restore() {
+    let mut catalogs = vec![catalog("samples", false), catalog("measurement", true)];
+    for catalog in &mut catalogs {
+        let metric = &mut catalog.relation_schema.columns[2];
+        metric.logical_type = VelorixLogicalTypeV1::Float32;
+        metric.physical_arrow_type = ArrowPhysicalTypeV1::Float32;
+        let fingerprint =
+            SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+        catalog.schema_fingerprint = fingerprint.clone();
+        catalog.incremental_relation.schema_fingerprint = fingerprint;
+    }
+    let make_input = |catalog: &VelorixRelationCatalogV1,
+                      right: bool,
+                      offset: u64,
+                      key_value: &str,
+                      value: f32,
+                      weight: i64| {
+        let original = batch(
+            right,
+            &[(key_value, 1, Some(f64::from(value)), None, weight)],
+        );
+        let mut fields = original
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect::<Vec<_>>();
+        fields[2] = Field::new("metric", DataType::Float32, true);
+        let mut columns = original.columns().to_vec();
+        columns[2] = Arc::new(arrow::array::Float32Array::from(vec![Some(value)]));
+        RelationInputBatch {
+            relation_id: catalog.relation_schema.relation_id.clone(),
+            relation_version: "v1".into(),
+            schema_fingerprint: catalog.schema_fingerprint.to_string(),
+            stream_id: "rows".into(),
+            partition_id: 0,
+            start_offset_inclusive: offset,
+            end_offset_exclusive: offset + 1,
+            event_time_watermark: None,
+            encoding: RelationInputEncodingV1::SourceRelationV1,
+            batches: vec![RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()],
+        }
+    };
+    let sql = "SELECT s.metric AS left_metric, e.metric AS right_metric FROM samples s INNER JOIN measurement e ON s.metric = e.metric".to_string();
+    let mut output = output_schema();
+    output.columns = ["left_metric", "right_metric"]
+        .into_iter()
+        .map(|name| ColumnSchema {
+            name: name.into(),
+            data_type: SqlDataType::Float32,
+            nullable: true,
+        })
+        .collect();
+    let (mut runtime, _) = runtime_for_sql(sql, output, catalogs.clone());
+    runtime
+        .apply_changes_delta_only(
+            1,
+            key(1),
+            vec![
+                make_input(&catalogs[0], false, 0, "a", -0.0, 1),
+                make_input(&catalogs[1], true, 0, "b", 0.0, 1),
+            ],
+        )
+        .unwrap();
+    let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+    for runtime in [runtime.as_ref(), restored.as_ref()] {
+        let page = runtime
+            .materialized_view_page(
+                ScopedViewId {
+                    tenant_id: "tenant".into(),
+                    program_id: "join".into(),
+                    view_id: "item_fact".into(),
+                },
+                SnapshotPageRequest::default(),
+            )
+            .unwrap();
+        let batch = &page.batches[0];
+        assert_eq!(batch.num_rows(), 1);
+        let left = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Float32Array>()
+            .unwrap();
+        let right = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::Float32Array>()
+            .unwrap();
+        assert_eq!(left.value(0).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(right.value(0).to_bits(), 0.0f32.to_bits());
+    }
+    let result = restored
+        .apply_changes_delta_only(
+            2,
+            key(2),
+            vec![make_input(&catalogs[1], true, 1, "b", 0.0, -1)],
+        )
+        .unwrap();
+    assert_eq!(result.output_deltas[0].delta.records()[0].weight, -1);
+    restore_standing_runtime(restored.checkpoint().unwrap()).unwrap();
 }

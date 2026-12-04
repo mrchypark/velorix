@@ -150,11 +150,14 @@ fn invalid() -> ApiError {
     ))
 }
 
-/// The two families whose runtime restore path yields a materialized delta
+/// Families whose runtime restore path yields a materialized delta
 /// directly. The `set_ops` checkpoint binds its output under `output`, not
 /// `published_output`, so the generic rule below cannot see it.
 fn native_restore_family(family: &str) -> bool {
-    matches!(family, "generic_set_ops_v1" | "typed_join_project_v1")
+    matches!(
+        family,
+        "generic_set_ops_v1" | "typed_join_project_v1" | "native_dag_v1"
+    )
 }
 
 /// The families whose published output is a BAG. The runtime extracts the bag
@@ -164,7 +167,11 @@ fn native_restore_family(family: &str) -> bool {
 fn bag_publication_family(family: &str) -> bool {
     matches!(
         family,
-        "generic_set_ops_v1" | "typed_join_project_v1" | "ordered_window" | "single_key_sum_count"
+        "generic_set_ops_v1"
+            | "typed_join_project_v1"
+            | "native_dag_v1"
+            | "ordered_window"
+            | "single_key_sum_count"
     )
 }
 
@@ -1212,12 +1219,13 @@ fn scalar(value: &Value, data_type: &SqlDataType) -> Option<PageScalar> {
         | SqlDataType::UInt8
         | SqlDataType::UInt16
         | SqlDataType::UInt32 => value.as_i64().map(PageScalar::Int),
+        SqlDataType::UInt64 => value.as_u64().map(PageScalar::UInt),
         SqlDataType::Float64 => value
             .as_f64()
             .filter(|n| n.is_finite())
             .map(PageScalar::Float),
         SqlDataType::Timestamp { timezone: None } => value.as_i64().map(PageScalar::Timestamp),
-        // shortcut: timezone, decimals, UInt64 and Float32 bounds remain unknown until exact SQL coercions are verified.
+        // shortcut: timezone, decimals and Float32 bounds remain unknown until exact SQL coercions are verified.
         _ => None,
     }
 }
@@ -1227,6 +1235,7 @@ fn compare(a: &PageScalar, b: &PageScalar) -> Option<std::cmp::Ordering> {
         (PageScalar::Utf8(a), PageScalar::Utf8(b)) => a.partial_cmp(b),
         (PageScalar::Bool(a), PageScalar::Bool(b)) => a.partial_cmp(b),
         (PageScalar::Int(a), PageScalar::Int(b)) => a.partial_cmp(b),
+        (PageScalar::UInt(a), PageScalar::UInt(b)) => a.partial_cmp(b),
         (PageScalar::Timestamp(a), PageScalar::Timestamp(b)) => a.partial_cmp(b),
         (PageScalar::Float(a), PageScalar::Float(b)) if a.is_finite() && b.is_finite() => {
             a.partial_cmp(b)
@@ -1586,6 +1595,11 @@ pub(super) fn validate_manifest(
                     let valid_type = matches!(
                         (&c.data_type, min, max),
                         (SqlDataType::Utf8, PageScalar::Utf8(_), PageScalar::Utf8(_))
+                            | (
+                                SqlDataType::UInt64,
+                                PageScalar::UInt(_),
+                                PageScalar::UInt(_)
+                            )
                             | (SqlDataType::Bool, PageScalar::Bool(_), PageScalar::Bool(_))
                             | (
                                 SqlDataType::Float64,
@@ -1861,6 +1875,20 @@ pub(super) fn validate_checkpoint_binding(
     Ok(())
 }
 
+fn validate_query_family(
+    family: &str,
+    index: &PageIndex,
+    manifest: &StandingRuntimeOutputManifestRecord,
+    checkpoint: &RuntimeCheckpoint,
+) -> Result<(), ApiError> {
+    if index.family.as_deref() != Some(family)
+        && (family == "native_dag_v1" || validate_checkpoint_binding(manifest, checkpoint).is_err())
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// Readers pick the family explicitly only for the two legacy families. Every
 /// other execution defers to the same checkpoint-bound extraction rule used for
 /// publication; the manifest is validated against that checkpoint before any
@@ -1871,6 +1899,7 @@ fn materialized_bag_family(active: &ActiveMaterializedView) -> Option<&'static s
         | VelorixLogicalViewExecutionV1::Series { .. }
         | VelorixLogicalViewExecutionV1::UnionAll { .. } => Some("generic_set_ops_v1"),
         VelorixLogicalViewExecutionV1::TypedJoinProject { .. } => Some("typed_join_project_v1"),
+        VelorixLogicalViewExecutionV1::NativeDag { .. } => Some("native_dag_v1"),
         _ => Some(GENERIC_FAMILY),
     }
 }
@@ -2326,11 +2355,7 @@ async fn query_bound_selected_policy_at_pointer(
     if index.schema != *schema {
         return Err(invalid());
     }
-    if index.family.as_deref() != Some(family)
-        && validate_checkpoint_binding(&manifest, &record.checkpoint).is_err()
-    {
-        return Err(invalid());
-    }
+    validate_query_family(family, &index, &manifest, &record.checkpoint)?;
     // Eligible SQL needs a complete bounded snapshot even when legacy statistics are absent.
     if filter.is_some() && request.page_token.is_some() {
         return Err(ApiError::bad_request(
@@ -3094,6 +3119,214 @@ pub(crate) mod tests {
         .is_err());
     }
 
+    #[tokio::test]
+    async fn uint64_max_survives_page_index_roundtrip_and_selects_only_its_page() {
+        let (mut checkpoint, mut schema) = fixture();
+        schema.columns[1].data_type = SqlDataType::UInt64;
+        let state = json!({
+            "runtime_kind": "generic_set_ops_v1",
+            "output_schema": schema.clone(),
+        });
+        let payload = velorix_core::arrow_state::to_state(&state).unwrap();
+        checkpoint.state_root.content_hash = stable_bytes_hash(payload.as_bytes());
+        checkpoint.state_payload.as_mut().unwrap().payload = payload;
+        assert_eq!(checkpoint_output_schema(&checkpoint).unwrap(), schema);
+
+        let output = DeltaBatch::from_records([
+            DeltaRecord::new(
+                DeltaKey::from_json(json!("a")),
+                DeltaValue::from_json(json!({"power":u64::MAX - 1})),
+                PAGE_ROWS as i64,
+            ),
+            DeltaRecord::new(
+                DeltaKey::from_json(json!("z")),
+                DeltaValue::from_json(json!({"power":u64::MAX})),
+                1,
+            ),
+        ]);
+        let (mut api, checkpoint, schema, publication, _) =
+            install_checkpoint(checkpoint, schema, output).await;
+
+        assert_eq!(schema.columns[1].data_type, SqlDataType::UInt64);
+        assert_eq!(publication.page_records.len(), 2);
+        assert_eq!(
+            velorix_core::query::materialized_page_predicate(
+                "SELECT * FROM purchases_by_user WHERE power = 42",
+                &schema,
+                &[],
+            ),
+            Some(PagePredicate::Compare {
+                column: "power".into(),
+                op: PageComparison::Eq,
+                value: PageScalar::UInt(42),
+            })
+        );
+        for (sql, binds, expected) in [
+            (
+                "SELECT * FROM purchases_by_user WHERE power = 18446744073709551615",
+                vec![],
+                u64::MAX,
+            ),
+            (
+                "SELECT * FROM purchases_by_user WHERE power = 18446744073709551614",
+                vec![],
+                u64::MAX - 1,
+            ),
+            (
+                "SELECT * FROM purchases_by_user WHERE power = $1",
+                vec![QueryBindValue::UInt64(u64::MAX)],
+                u64::MAX,
+            ),
+        ] {
+            let predicate = velorix_core::query::materialized_page_predicate(sql, &schema, &binds)
+                .expect("UInt64 filter parses");
+            assert_eq!(
+                predicate,
+                PagePredicate::Compare {
+                    column: "power".into(),
+                    op: PageComparison::Eq,
+                    value: PageScalar::UInt(expected),
+                }
+            );
+        }
+        for sql in [
+            "SELECT * FROM purchases_by_user WHERE power = 18446744073709551616",
+            "SELECT * FROM purchases_by_user WHERE power = -18446744073709551616",
+            "SELECT * FROM purchases_by_user WHERE power = 18446744073709551615.0",
+            "SELECT * FROM purchases_by_user WHERE power = 18446744073709551615e0",
+        ] {
+            assert_eq!(
+                velorix_core::query::materialized_page_predicate(sql, &schema, &[]),
+                Some(PagePredicate::Unknown),
+                "out-of-range or non-integer UInt64 literal must fail closed: {sql}"
+            );
+        }
+        let mut signed_schema = schema.clone();
+        signed_schema.columns[1].data_type = SqlDataType::Int64;
+        assert_eq!(
+            velorix_core::query::materialized_page_predicate(
+                "SELECT * FROM purchases_by_user WHERE power = -1",
+                &signed_schema,
+                &[],
+            ),
+            Some(PagePredicate::Compare {
+                column: "power".into(),
+                op: PageComparison::Eq,
+                value: PageScalar::Int(-1),
+            })
+        );
+        let mut float_schema = schema.clone();
+        float_schema.columns[1].data_type = SqlDataType::Float64;
+        assert_eq!(
+            velorix_core::query::materialized_page_predicate(
+                "SELECT * FROM purchases_by_user WHERE power = 1e0",
+                &float_schema,
+                &[],
+            ),
+            Some(PagePredicate::Compare {
+                column: "power".into(),
+                op: PageComparison::Eq,
+                value: PageScalar::Float(1.0),
+            })
+        );
+        let index: PageIndex =
+            serde_json::from_value(publication.manifest_record.published_output.clone()).unwrap();
+        let stats = index
+            .page_stats
+            .as_ref()
+            .expect("published page statistics");
+        assert_eq!(stats[0][1].min, Some(PageScalar::UInt(u64::MAX - 1)));
+        assert_eq!(stats[0][1].max, Some(PageScalar::UInt(u64::MAX - 1)));
+        assert_eq!(stats[1][1].min, Some(PageScalar::UInt(u64::MAX)));
+        assert_eq!(stats[1][1].max, Some(PageScalar::UInt(u64::MAX)));
+
+        let (_, first_page) = &publication.page_records[0];
+        let decoded = decode_page(
+            &encode_page(first_page).unwrap(),
+            &first_page.output_encoding,
+        )
+        .unwrap();
+        let decoded_rows: PageRows =
+            serde_json::from_value(decoded.published_output.clone()).unwrap();
+        assert_eq!(
+            decoded_rows.rows.records()[0].value.as_json()["power"],
+            json!(u64::MAX - 1)
+        );
+
+        let counts = crate::tests::ObjectStoreAccessCounts::default();
+        api.store = Arc::new(crate::tests::CountingObjectStore::new(
+            api.store.clone(),
+            counts.clone(),
+        ));
+        for (sql, binds, expected) in [
+            (
+                "SELECT * FROM purchases_by_user WHERE power = 18446744073709551615",
+                vec![],
+                u64::MAX,
+            ),
+            (
+                "SELECT * FROM purchases_by_user WHERE power = 18446744073709551614",
+                vec![],
+                u64::MAX - 1,
+            ),
+            (
+                "SELECT * FROM purchases_by_user WHERE power = $1",
+                vec![QueryBindValue::UInt64(u64::MAX)],
+                u64::MAX,
+            ),
+        ] {
+            let predicate =
+                velorix_core::query::materialized_page_predicate(sql, &schema, &binds).unwrap();
+            counts.clear();
+            let page = query_bound_selected(
+                &api,
+                "purchases_by_user",
+                &checkpoint.identity,
+                "purchases_by_user",
+                "generic_set_ops_v1",
+                &schema,
+                SnapshotPageRequest::default(),
+                Some((&predicate, QueryPolicy::default())),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let output = page
+                .batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<arrow::array::UInt64Array>()
+                        .expect("UInt64 output column")
+                        .values()
+                        .iter()
+                        .copied()
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                output.len(),
+                if expected == u64::MAX - 1 {
+                    PAGE_ROWS
+                } else {
+                    1
+                }
+            );
+            assert!(output.iter().all(|value| *value == expected));
+            assert_eq!(
+                counts
+                    .get_paths()
+                    .iter()
+                    .filter(|path| path.starts_with("v1/standing-runtime-output-pages/"))
+                    .count(),
+                1,
+                "only the exact UInt64 page should be decoded for {sql}"
+            );
+        }
+    }
+
     pub(crate) async fn public_native_fixture() -> (ApiState, ActiveMaterializedView) {
         public_native_fixture_with_codec(true).await
     }
@@ -3451,6 +3684,111 @@ pub(crate) mod tests {
         checkpoint.state_root.content_hash = stable_bytes_hash(payload.as_bytes());
         checkpoint.state_payload.as_mut().unwrap().payload = payload;
         (checkpoint, schema)
+    }
+
+    #[test]
+    fn native_dag_checkpoint_publishes_bound_bag_pages_and_rejects_forgery() {
+        use velorix_core::standing_program::{BuiltinRuntimeIdentity, NativeCodePolicy};
+        use velorix_core::view_plan::generic_dag::{
+            infer_generic_dag_output_columns, lower_native_dag_to_logical_plan,
+        };
+        let catalog = crate::example_fixtures::default_scores_relation_catalog().unwrap();
+        let catalogs = [catalog];
+        let sql = "SELECT COUNT(*) AS n FROM (SELECT score FROM scores UNION ALL SELECT score FROM scores)";
+        let schema = RelationSchema {
+            relation_id: "result".into(),
+            relation_name: "result".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: stable_bytes_hash(b"native-dag-pages-test"),
+            columns: infer_generic_dag_output_columns(sql, &catalogs).unwrap(),
+            primary_key: Vec::new(),
+        };
+        let logical = lower_native_dag_to_logical_plan(sql, &catalogs, &schema).unwrap();
+        let input =
+            velorix_core::view_contract::catalog_input_relation_schema(&catalogs[0]).unwrap();
+        let identity = StandingProgramIdentity {
+            tenant_id: "tenant".into(),
+            program_id: "program".into(),
+            view_ids: vec!["result".into()],
+            sql_hash: stable_bytes_hash(sql.as_bytes()),
+            input_catalog_hash: catalogs[0].schema_fingerprint.to_string(),
+            output_schema_hash: stable_bytes_hash(&serde_json::to_vec(&[&schema]).unwrap()),
+            planner_identity: "velorix-logical-view-planner".into(),
+            builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+                name: velorix_runtime::materialized_view_runtime::CRATE_NAME.into(),
+                version: "test".into(),
+            }],
+            runtime_capabilities: vec!["materialized-view-runtime-v1".into()],
+            runtime_compatibility: "velorix-materialized-view-runtime-v1".into(),
+            checkpoint_codec_identity: "velorix-materialized-view-state-v1".into(),
+            native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+        };
+        let runtime = velorix_runtime::materialized_view_runtime::create_standing_runtime_with_logical_plan_and_catalogs(
+            &identity, &catalogs, logical, &[input], std::slice::from_ref(&schema),
+        ).unwrap();
+        let checkpoint = runtime.checkpoint().unwrap();
+        assert!(supports_checkpoint(&checkpoint));
+        let output = velorix_runtime::materialized_view_runtime::bag_checkpoint_published_output(
+            &checkpoint,
+        )
+        .unwrap()
+        .expect("real NativeDag output");
+        let publication = crate::checkpoint_publication::standing_runtime_output_manifest_record_for_checkpoint_with_limits(
+            &checkpoint, "result", &key(&checkpoint),
+            velorix_runtime::materialized_view_runtime::RuntimeResourceLimits::default(), true,
+        ).unwrap().expect("bound materialized output");
+        assert_eq!(publication.manifest_record.output_encoding, BAG_CODEC);
+        assert_eq!(
+            publication.manifest_record.published_output["family"],
+            json!("native_dag_v1")
+        );
+        validate_checkpoint_binding(&publication.manifest_record, &checkpoint).unwrap();
+        let (page_key, page) = &publication.page_records[0];
+        validate_page(page_key, page).unwrap();
+        let decoded = decode_page(&encode_page(page).unwrap(), BAG_CODEC).unwrap();
+        let rows = validate_page_binding(&publication.manifest_record, &decoded).unwrap();
+        assert_eq!(rows.net_rows().unwrap(), output.net_rows().unwrap());
+        let batch = velorix_runtime::materialized_view_runtime::materialized_bag_canonical_batch(
+            &schema, &rows,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::record_batches_to_json_rows(&[batch]).unwrap(),
+            vec![json!({"n":0})]
+        );
+        let mut forged = checkpoint.clone();
+        let mut wrong_schema = schema.clone();
+        wrong_schema.relation_version = "wrong".into();
+        let payload = velorix_core::arrow_state::to_state(
+            &json!({"runtime_kind":"native_dag_v1", "output_schema":wrong_schema}),
+        )
+        .unwrap();
+        forged.state_root.content_hash = stable_bytes_hash(payload.as_bytes());
+        forged.state_payload.as_mut().unwrap().payload = payload;
+        assert!(
+            velorix_runtime::materialized_view_runtime::bag_checkpoint_published_output(&forged)
+                .is_err()
+        );
+        assert!(validate_checkpoint_binding(&publication.manifest_record, &forged).is_err());
+        let mut index: PageIndex =
+            serde_json::from_value(publication.manifest_record.published_output.clone()).unwrap();
+        let mut header_only = checkpoint.clone();
+        header_only.state_payload = None;
+        validate_query_family(
+            "native_dag_v1",
+            &index,
+            &publication.manifest_record,
+            &header_only,
+        )
+        .unwrap();
+        index.family = Some("generic_set_ops_v1".into());
+        assert!(validate_query_family(
+            "native_dag_v1",
+            &index,
+            &publication.manifest_record,
+            &header_only
+        )
+        .is_err());
     }
 
     #[test]
