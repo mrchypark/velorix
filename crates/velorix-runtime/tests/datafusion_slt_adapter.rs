@@ -266,6 +266,7 @@ enum SltColumnType {
     UInt64,
     Float32,
     Float64,
+    Decimal128 { precision: u8, scale: u8 },
     Text,
 }
 
@@ -283,6 +284,9 @@ impl SltColumnType {
             Self::UInt64 => DataType::UInt64,
             Self::Float32 => DataType::Float32,
             Self::Float64 => DataType::Float64,
+            Self::Decimal128 { precision, scale } => {
+                DataType::Decimal128(precision, i8::try_from(scale).expect("decimal scale"))
+            }
             Self::Text => DataType::Utf8,
         }
     }
@@ -2340,6 +2344,9 @@ fn validate_slt_output_types(expected: &str, actual: &[DataType]) -> Result<(), 
     }
     for (ordinal, (expected, actual)) in expected.chars().zip(actual).enumerate() {
         slt_output_data_type(actual).map_err(|error| format!("OUTPUT_BLOCKED: {error}"))?;
+        if expected == 'R' && matches!(actual, DataType::Decimal128(_, _)) {
+            return Err("OUTPUT_BLOCKED: Decimal R output is not qualified".into());
+        }
         let matches = match expected {
             '?' => true,
             'B' => matches!(actual, DataType::Boolean),
@@ -2873,7 +2880,6 @@ fn ctas_constant_expressions_reject_invalid_and_unsafe_neighbors() {
         "(SELECT 1)",
         "unknown_name",
         "TRY_CAST('1' AS INTEGER)",
-        "CAST(NULL AS DECIMAL(10, 2))",
         "CAST(NULL AS INTEGER[])",
     ] {
         let sql = format!("CREATE TABLE t AS VALUES (1), ({expr})");
@@ -5708,6 +5714,55 @@ fn sql_string_alias_maps_to_text_without_changing_float_width() {
     assert_eq!(parse_column_type("STRING"), Some(SltColumnType::Text));
     assert_eq!(parse_column_type("FLOAT"), Some(SltColumnType::Float32));
     assert_eq!(parse_column_type("DOUBLE"), Some(SltColumnType::Float64));
+    assert_eq!(
+        parse_column_type("DECIMAL(10, 4)"),
+        Some(SltColumnType::Decimal128 {
+            precision: 10,
+            scale: 4,
+        })
+    );
+}
+
+#[tokio::test]
+async fn decimal_ctas_fixture_preserves_scale_nulls_and_sign() {
+    let fixture = "statement ok\nCREATE TABLE prices (amount DECIMAL(10,4)) AS VALUES (0.0001), (-0.5000), (NULL);\n\nquery R rowsort\nSELECT amount FROM prices;\n----\n-0.5000\nNULL\n0.0001\n";
+    let case = adapt_blocks(&parse_slt(fixture).unwrap()).unwrap();
+    assert_eq!(
+        case.tables[0].types,
+        [SltColumnType::Decimal128 {
+            precision: 10,
+            scale: 4,
+        }]
+    );
+    assert_eq!(
+        case.tables[0].rows,
+        [
+            vec![SltValue::Text("0.0001".into())],
+            vec![SltValue::Text("-0.5000".into())],
+            vec![SltValue::Null],
+        ]
+    );
+    let catalog = register_slt_relation(&case.tables[0]);
+    assert_eq!(
+        catalog.relation_schema.columns[0].physical_arrow_type,
+        ArrowPhysicalTypeV1::Decimal128 {
+            precision: 10,
+            scale: 4,
+        }
+    );
+    assert_eq!(
+        read_slt_rows(&[slt_oracle_source_batch(&case.tables[0])]).unwrap(),
+        case.tables[0].rows
+    );
+    assert_eq!(
+        datafusion_slt_query_rows(&case.tables[0], "SELECT amount FROM prices ORDER BY amount")
+            .await,
+        [
+            vec![SltValue::Text("-0.5000".into())],
+            vec![SltValue::Text("0.0001".into())],
+            vec![SltValue::Null],
+        ]
+    );
 }
 
 fn ctas_values_are_literals(set: &SetExpr) -> bool {
@@ -5780,6 +5835,10 @@ fn ctas_arrow_type(data_type: &DataType) -> Option<SltColumnType> {
         DataType::UInt64 => SltColumnType::UInt64,
         DataType::Float32 => SltColumnType::Float32,
         DataType::Float64 => SltColumnType::Float64,
+        DataType::Decimal128(precision, scale) if *scale >= 0 => SltColumnType::Decimal128 {
+            precision: *precision,
+            scale: u8::try_from(*scale).ok()?,
+        },
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => SltColumnType::Text,
         _ => return None,
     })
@@ -6027,6 +6086,39 @@ fn values_from_set_expr(
         .collect()
 }
 
+fn parse_decimal128_text(value: &str, precision: u8, scale: u8) -> Option<i128> {
+    let (negative, digits) = match value.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, value.strip_prefix('+').unwrap_or(value)),
+    };
+    let (whole, fractional) = digits.split_once('.').unwrap_or((digits, ""));
+    if fractional.len() > usize::from(scale)
+        || !fractional.bytes().all(|byte| byte.is_ascii_digit())
+        || (!whole.is_empty() && !whole.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    let whole = if whole.is_empty() { "0" } else { whole };
+    let factor = 10_i128.checked_pow(u32::from(scale))?;
+    let mut magnitude = whole.parse::<i128>().ok()?.checked_mul(factor)?;
+    if !fractional.is_empty() {
+        let mut fraction = fractional.to_string();
+        fraction.extend(std::iter::repeat_n(
+            '0',
+            usize::from(scale) - fractional.len(),
+        ));
+        magnitude = magnitude.checked_add(fraction.parse::<i128>().ok()?)?;
+    }
+    if magnitude.unsigned_abs().to_string().len() > usize::from(precision) {
+        return None;
+    }
+    if negative {
+        magnitude.checked_neg()
+    } else {
+        Some(magnitude)
+    }
+}
+
 fn parse_numeric_literal(
     number: &str,
     kind: SltColumnType,
@@ -6079,6 +6171,11 @@ fn parse_numeric_literal(
             .filter(|v| v.is_finite())
             .map(|v| SltValue::Float64(v.to_bits()))
             .ok_or_else(invalid),
+        SltColumnType::Decimal128 { precision, scale } => {
+            parse_decimal128_text(number, precision, scale)
+                .map(|_| SltValue::Text(number.to_string()))
+                .ok_or_else(invalid)
+        }
         SltColumnType::Boolean => Err(invalid()),
         SltColumnType::Text => Err(invalid()),
     }
@@ -6107,8 +6204,22 @@ fn required_slt_tables<'a>(
 fn parse_column_type(data_type: &str) -> Option<SltColumnType> {
     let normalized = data_type.to_ascii_uppercase();
     let kind = normalized.trim();
+    let decimal = kind
+        .strip_prefix("DECIMAL(")
+        .or_else(|| kind.strip_prefix("NUMERIC("))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .and_then(|rest| rest.split_once(','))
+        .and_then(|(precision, scale)| {
+            Some((
+                precision.trim().parse::<u8>().ok()?,
+                scale.trim().parse::<u8>().ok()?,
+            ))
+        })
+        .filter(|(precision, scale)| (1..=38).contains(precision) && scale <= precision);
     if matches!(kind, "BOOLEAN" | "BOOL") {
         Some(SltColumnType::Boolean)
+    } else if let Some((precision, scale)) = decimal {
+        Some(SltColumnType::Decimal128 { precision, scale })
     } else if matches!(kind, "TINYINT UNSIGNED" | "UTINYINT") {
         Some(SltColumnType::UInt8)
     } else if matches!(kind, "SMALLINT UNSIGNED" | "USMALLINT") {
@@ -6250,6 +6361,16 @@ fn register_slt_relation(table: &SltTable) -> VelorixRelationCatalogV1 {
                 SltColumnType::Float64 => {
                     (VelorixLogicalTypeV1::Float64, ArrowPhysicalTypeV1::Float64)
                 }
+                SltColumnType::Decimal128 { precision, scale } => (
+                    VelorixLogicalTypeV1::Decimal {
+                        precision: *precision,
+                        scale: *scale,
+                    },
+                    ArrowPhysicalTypeV1::Decimal128 {
+                        precision: *precision,
+                        scale: *scale,
+                    },
+                ),
                 SltColumnType::Text => (VelorixLogicalTypeV1::Utf8, ArrowPhysicalTypeV1::Utf8),
             };
             RelationColumnV1 {
@@ -6388,6 +6509,25 @@ fn slt_column_array(table: &SltTable, index: usize) -> ArrayRef {
         SltColumnType::UInt64 => array!(UInt64Array, Unsigned, |v| v),
         SltColumnType::Float32 => array!(Float32Array, Float32, f32::from_bits),
         SltColumnType::Float64 => array!(Float64Array, Float64, f64::from_bits),
+        SltColumnType::Decimal128 { precision, scale } => Arc::new(
+            Decimal128Array::from(
+                table
+                    .rows
+                    .iter()
+                    .map(|row| match &row[index] {
+                        SltValue::Text(value) => {
+                            parse_decimal128_text(value, precision, scale).or_else(|| {
+                                panic!("decimal value {value:?} does not fit DECIMAL({precision},{scale})")
+                            })
+                        }
+                        SltValue::Null => None,
+                        _ => unreachable!("value validated against column type"),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .with_precision_and_scale(precision, i8::try_from(scale).unwrap())
+            .unwrap(),
+        ),
         SltColumnType::Text => Arc::new(StringArray::from(
             table
                 .rows
@@ -6952,7 +7092,10 @@ fn read_slt_rows(batches: &[RecordBatch]) -> Result<SltRows, String> {
                         }
                         if matches!(
                             array.data_type(),
-                            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+                            DataType::Date32
+                                | DataType::Date64
+                                | DataType::Timestamp(_, _)
+                                | DataType::Decimal128(_, _)
                         ) {
                             let formatter =
                                 ArrayFormatter::try_new(array, &FormatOptions::default())
@@ -7015,6 +7158,10 @@ fn slt_output_data_type(data_type: &DataType) -> Result<SqlDataType, String> {
         DataType::UInt64 => Ok(SqlDataType::UInt64),
         DataType::Float32 => Ok(SqlDataType::Float32),
         DataType::Float64 => Ok(SqlDataType::Float64),
+        DataType::Decimal128(precision, scale) if *scale >= 0 => Ok(SqlDataType::Decimal {
+            precision: *precision,
+            scale: *scale as u8,
+        }),
         DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => Ok(SqlDataType::Utf8),
         DataType::Date32 | DataType::Date64 => Ok(SqlDataType::Date),
         DataType::Timestamp(_, None) => Ok(SqlDataType::Timestamp { timezone: None }),

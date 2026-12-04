@@ -571,11 +571,16 @@ mod runner {
             }
             for (field, expected) in fields.iter().zip(types) {
                 slt_output_data_type(field.data_type()).map_err(OfficialTypeError::Unavailable)?;
-                let compatible = validate_slt_output_types(
+                let compatible = match validate_slt_output_types(
                     &expected.0.to_string(),
                     std::slice::from_ref(field.data_type()),
-                )
-                .is_ok();
+                ) {
+                    Ok(()) => true,
+                    Err(error) if error.to_string().starts_with("OUTPUT_BLOCKED:") => {
+                        return Err(OfficialTypeError::Unavailable(error.to_string()))
+                    }
+                    Err(_) => false,
+                };
                 if !compatible {
                     return Err(OfficialTypeError::Mismatch(format!(
                         "official type {} differs from query output {:?}",
@@ -1331,9 +1336,7 @@ mod runner {
 
         fn readonly_statement_reason(sql: &str) -> Result<(), serde_json::Value> {
             use datafusion::logical_expr::Volatility;
-            use datafusion::sql::sqlparser::ast::{
-                BinaryOperator, Query, Select, TableFactor, UnaryOperator, Visit, Visitor,
-            };
+            use datafusion::sql::sqlparser::ast::{Query, Select, TableFactor, Visit, Visitor};
             use std::ops::ControlFlow;
             use std::sync::OnceLock;
 
@@ -1428,88 +1431,7 @@ mod runner {
                             ControlFlow::Break(json!({"kind":"function", "node":name}))
                         };
                     }
-                    if let Expr::BinaryOp { op, .. } = expr {
-                        if !matches!(
-                            op,
-                            BinaryOperator::Plus
-                                | BinaryOperator::Minus
-                                | BinaryOperator::Multiply
-                                | BinaryOperator::Divide
-                                | BinaryOperator::Modulo
-                                | BinaryOperator::StringConcat
-                                | BinaryOperator::Eq
-                                | BinaryOperator::NotEq
-                                | BinaryOperator::Lt
-                                | BinaryOperator::LtEq
-                                | BinaryOperator::Gt
-                                | BinaryOperator::GtEq
-                                | BinaryOperator::And
-                                | BinaryOperator::Or
-                        ) {
-                            return ControlFlow::Break(
-                                json!({"kind":"binary_operator", "node":format!("{op:?}")}),
-                            );
-                        }
-                    }
-                    if let Expr::UnaryOp { op, .. } = expr {
-                        if !matches!(
-                            op,
-                            UnaryOperator::Plus | UnaryOperator::Minus | UnaryOperator::Not
-                        ) {
-                            return ControlFlow::Break(
-                                json!({"kind":"unary_operator", "node":format!("{op:?}")}),
-                            );
-                        }
-                    }
-                    if matches!(
-                        expr,
-                        Expr::Identifier(_)
-                            | Expr::CompoundIdentifier(_)
-                            // Derived Visit checks the root and every access-chain expression.
-                            | Expr::CompoundFieldAccess { .. }
-                            | Expr::Value(_)
-                            | Expr::TypedString { .. }
-                            | Expr::Nested(_)
-                            | Expr::Array(_)
-                            | Expr::BinaryOp { .. }
-                            | Expr::UnaryOp { .. }
-                            | Expr::IsNull(_)
-                            | Expr::IsNotNull(_)
-                            | Expr::IsTrue(_)
-                            | Expr::IsFalse(_)
-                            | Expr::IsNotTrue(_)
-                            | Expr::IsNotFalse(_)
-                            | Expr::IsUnknown(_)
-                            | Expr::IsNotUnknown(_)
-                            | Expr::IsDistinctFrom(_, _)
-                            | Expr::IsNotDistinctFrom(_, _)
-                            | Expr::InList { .. }
-                            | Expr::Subquery(_)
-                            | Expr::Exists { .. }
-                            | Expr::InSubquery { .. }
-                            | Expr::Cast { .. }
-                            | Expr::Case { .. }
-                            | Expr::Ceil { .. }
-                            | Expr::Floor { .. }
-                            | Expr::Like { .. }
-                            | Expr::ILike { .. }
-                            | Expr::SimilarTo { .. }
-                            | Expr::Substring { .. }
-                            | Expr::Between { .. }
-                            | Expr::Interval(_)
-                            | Expr::Extract { .. }
-                            | Expr::Cube(_)
-                            | Expr::Rollup(_)
-                            | Expr::GroupingSets(_)
-                            | Expr::Overlay { .. }
-                            | Expr::Struct { .. }
-                    ) {
-                        ControlFlow::Continue(())
-                    } else {
-                        ControlFlow::Break(
-                            json!({"kind":"expression", "variant":format!("{:?}", std::mem::discriminant(expr))}),
-                        )
-                    }
+                    ControlFlow::Continue(())
                 }
             }
 
@@ -1825,6 +1747,7 @@ mod runner {
         ) -> Result<(bool, bool), String> {
             match (expected, actual) {
                 (StatementExpect::Ok, Ok(())) => Ok((true, true)),
+                (StatementExpect::Count(0), Ok(())) => Ok((true, true)),
                 (StatementExpect::Error(expected), Err(error))
                     if expected.is_match(&error, None) =>
                 {
@@ -1859,7 +1782,10 @@ mod runner {
         ) -> Result<(Vec<String>, Vec<String>, Option<PriorSetupTaint>), String> {
             use datafusion::sql::parser::{DFParser, Statement as DFStatement};
             if !safe_query(query) {
-                return Err("query_outside_safe_local_subset".into());
+                let reason = readonly_statement_reason(query)
+                    .err()
+                    .unwrap_or_else(|| serde_json::json!({"kind":"non_query_statement"}));
+                return Err(format!("query_outside_safe_local_subset: {reason}"));
             }
             let Statement::Query(parsed) = parse_one(query).map_err(|error| error.reason)? else {
                 return Err("query_parse".into());
@@ -1902,7 +1828,7 @@ mod runner {
                         Err(error) => Err(format!("DataFusion error: {}", error.strip_backtrace())),
                     };
                     match (&item.expected, actual) {
-                        (StatementExpect::Ok, Ok(())) => {
+                        (StatementExpect::Ok | StatementExpect::Count(0), Ok(())) => {
                             oracle_setup.push((None, item.sql.clone()))
                         }
                         (StatementExpect::Error(expected), Err(error))
@@ -2133,12 +2059,24 @@ mod runner {
                             && !purge
                             && !temporary =>
                         {
-                            if item.expected != StatementExpect::Ok {
-                                return Err("prior_drop_expected_error_unsupported".into());
-                            }
                             let name = names[0].to_string();
                             if names[0].0.len() != 1 || !simple_relation(&names[0]) {
                                 return Err("prior_qualified_relation_unsupported".into());
+                            }
+                            if let StatementExpect::Error(expected) = &item.expected {
+                                let actual = match oracle.sql(&item.sql).await {
+                                    Ok(frame) => frame
+                                        .collect()
+                                        .await
+                                        .map(|_| ())
+                                        .map_err(|error| error.to_string()),
+                                    Err(error) => Err(error.to_string()),
+                                };
+                                if !matches!(&actual, Err(error) if expected.is_match(error, None))
+                                {
+                                    return Err("prior_drop_expectation_unverified".into());
+                                }
+                                continue;
                             }
                             let key = name.to_ascii_lowercase();
                             if required.contains(&key) {
@@ -2171,11 +2109,18 @@ mod runner {
                         Statement::Query(query) if matches!(query.body.as_ref(), SetExpr::Select(select) if select.into.is_some()) =>
                         {
                             if item.expected != StatementExpect::Ok || !safe_setup(&item.sql) {
-                                return Err("prior_session_or_mutation_unsupported".into());
+                                return Err(format!(
+                                    "prior_session_or_mutation_unsupported: {}",
+                                    item.sql
+                                ));
                             }
                             let (name, _) = select_into_source(&item.sql)
-                                .map_err(|_| "prior_session_or_mutation_unsupported")?
-                                .ok_or("prior_session_or_mutation_unsupported")?;
+                                .map_err(|_| {
+                                    format!("prior_session_or_mutation_unsupported: {}", item.sql)
+                                })?
+                                .ok_or_else(|| {
+                                    format!("prior_session_or_mutation_unsupported: {}", item.sql)
+                                })?;
                             let key = name.to_ascii_lowercase();
                             if required.contains(&key) {
                                 if !created.insert(key.clone()) {
@@ -2201,9 +2146,19 @@ mod runner {
                                 "preceding_readonly_query",
                             )
                         }
-                        _ => return Err("prior_session_or_mutation_unsupported".into()),
+                        _ => {
+                            return Err(format!(
+                                "prior_session_or_mutation_unsupported: {}",
+                                item.sql
+                            ))
+                        }
                     },
-                    _ => return Err("prior_session_or_mutation_unsupported".into()),
+                    _ => {
+                        return Err(format!(
+                            "prior_session_or_mutation_unsupported: {}",
+                            item.sql
+                        ))
+                    }
                 }
             }
             if !required.is_subset(&created) && required.iter().any(|name| dropped.contains(name)) {
@@ -2233,6 +2188,9 @@ mod runner {
                 "WITH c AS (SELECT * FROM users) SELECT * FROM c",
                 "SELECT * FROM users UNION ALL SELECT * FROM users",
                 "SELECT * FROM users JOIN other ON users.id = other.id",
+                "SELECT make_array(1, 2, 3) @> make_array(1, 3)",
+                "SELECT 1 | 2, 3 ^ 1",
+                "SELECT STRUCT(1 AS a, 2 AS b)",
             ] {
                 assert!(safe_query(sql), "{sql}");
             }
@@ -2281,6 +2239,28 @@ mod runner {
                     "{sql}"
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn relation_scope_replays_expected_error_drop_without_pruning() {
+            let history = vec![
+                EarlierStatement {
+                    sql: "CREATE TABLE users AS VALUES (1)".into(),
+                    expected: StatementExpect::Ok,
+                    usable: true,
+                },
+                EarlierStatement {
+                    sql: "DROP TABLE missing".into(),
+                    expected: StatementExpect::Error(sqllogictest::parser::ExpectedError::Empty),
+                    usable: true,
+                },
+            ];
+            let (setup, oracle, taint) = relation_scope(&history, "SELECT * FROM users")
+                .await
+                .unwrap();
+            assert_eq!(setup, ["CREATE TABLE users AS VALUES (1)"]);
+            assert_eq!(oracle, setup);
+            assert!(taint.is_none());
         }
 
         #[tokio::test]
@@ -2868,6 +2848,20 @@ mod runner {
         }
 
         #[test]
+        fn successful_zero_count_session_setting_is_replayable() {
+            assert_eq!(
+                session_setting_replay_outcome(
+                    &StatementExpect::Count(0),
+                    Ok(()),
+                    true,
+                    "SET datafusion.execution.batch_size = 7",
+                )
+                .unwrap(),
+                (true, true)
+            );
+        }
+
+        #[test]
         fn session_mutation_classifier_finds_writes_and_session_state() {
             for sql in [
                 "INSERT INTO users VALUES (1)",
@@ -3106,7 +3100,9 @@ mod runner {
                 assert_eq!(queries.len(), 2);
                 assert_eq!(queries[0]["sql"], sql);
                 assert_eq!(queries[0]["outcome"], "adapter_blocked");
-                assert_eq!(queries[0]["detail"], "query_outside_safe_local_subset");
+                assert!(queries[0]["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.starts_with("query_outside_safe_local_subset:")));
                 assert_eq!(queries[1]["sql"], "SELECT * FROM users;");
                 assert_eq!(queries[1]["outcome"], "isolated_pass");
                 assert_ne!(queries[1]["detail"], "unreplayed_session_state");
@@ -3151,7 +3147,7 @@ mod runner {
             assert!(!readonly_statement(
                 "SELECT 'a' || CAST(random() AS VARCHAR)"
             ));
-            assert!(!readonly_statement("SELECT 1 << 2"));
+            assert!(readonly_statement("SELECT 1 << 2"));
         }
 
         #[tokio::test]
@@ -3261,7 +3257,9 @@ mod runner {
             assert_eq!(queries[0]["outcome"], "admission_rejected");
             assert_eq!(queries[1]["outcome"], "isolated_pass");
             assert_eq!(queries[2]["outcome"], "adapter_blocked");
-            assert_eq!(queries[2]["detail"], "query_outside_safe_local_subset");
+            assert!(queries[2]["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.starts_with("query_outside_safe_local_subset:")));
             assert_eq!(queries[3]["outcome"], "isolated_pass");
             assert_ne!(queries[3]["detail"], "unreplayed_session_state");
             assert!(queries[3].get("first_session_taint").is_none());
@@ -3396,10 +3394,9 @@ mod runner {
             assert_eq!(unsafe_queries[0]["index"], 0);
             assert_eq!(unsafe_queries[0]["line"], 1);
             assert_eq!(unsafe_queries[0]["outcome"], "adapter_blocked");
-            assert_eq!(
-                unsafe_queries[0]["detail"],
-                "query_outside_safe_local_subset"
-            );
+            assert!(unsafe_queries[0]["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.starts_with("query_outside_safe_local_subset:")));
             for blocked in &unsafe_queries[1..] {
                 assert_eq!(blocked["outcome"], "adapter_blocked");
                 assert_eq!(blocked["detail"], "unreplayed_session_state");
@@ -3980,12 +3977,10 @@ mod runner {
                     expected: StatementExpect::Ok,
                     usable: true,
                 }];
-                assert_eq!(
-                    relation_scope(&unsafe_history, "SELECT * FROM cpu")
-                        .await
-                        .unwrap_err(),
-                    "prior_session_or_mutation_unsupported"
-                );
+                assert!(relation_scope(&unsafe_history, "SELECT * FROM cpu")
+                    .await
+                    .unwrap_err()
+                    .starts_with("prior_session_or_mutation_unsupported:"));
             }
             let history = vec![EarlierStatement {
                 sql: sqls[2].into(),
@@ -4383,22 +4378,22 @@ mod runner {
         }
 
         #[tokio::test]
-        async fn expected_error_drop_is_explicitly_blocked() {
+        async fn expected_error_drop_is_replayed_before_followup() {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("suite");
             fs::create_dir(&root).unwrap();
             fs::write(
                 root.join("expected-drop-error.slt"),
-                "statement error missing\nDROP TABLE absent;\n\nstatement ok\nCREATE TABLE users AS VALUES (1);\n\nquery I\nSELECT * FROM users;\n----\n1\n",
+                "statement error\nDROP TABLE absent;\n\nstatement ok\nCREATE TABLE users AS VALUES (1);\n\nquery I\nSELECT * FROM users;\n----\n1\n",
             )
             .unwrap();
             let report = dir.path().join("report.jsonl");
             let counts = inventory(&root, &report).await.unwrap();
-            assert_eq!(counts.get("adapter_blocked"), Some(&1));
-            assert_eq!(counts.get("passed"), None);
-            assert!(fs::read_to_string(report)
+            assert_eq!(counts.get("adapter_blocked"), None);
+            assert_eq!(counts.get("passed"), Some(&1));
+            assert!(!fs::read_to_string(report)
                 .unwrap()
-                .contains("prior_drop_expected_error_unsupported"));
+                .contains("unreplayed_session_state"));
         }
 
         #[tokio::test]
@@ -5270,7 +5265,8 @@ mod runner {
                             let skipped = skipped_by_condition(conditions);
                             let setting = generic_dialect_setting(sql);
                             let clean = *connection == Connection::Default
-                                && *expected == StatementExpect::Ok
+                                && (*expected == StatementExpect::Ok
+                                    || (setting && *expected == StatementExpect::Count(0)))
                                 && retry.is_none()
                                 && (safe_setup(sql) || setting);
                             if !skipped && !halted {
@@ -5393,7 +5389,10 @@ mod runner {
                             } else if tainted {
                                 "unreplayed_session_state".to_string()
                             } else if !safe_query(sql) {
-                                "query_outside_safe_local_subset".to_string()
+                                let reason = readonly_statement_reason(sql)
+                                    .err()
+                                    .unwrap_or_else(|| json!({"kind":"non_query_statement"}));
+                                format!("query_outside_safe_local_subset: {reason}")
                             } else if *connection != Connection::Default {
                                 "named_connection_unsupported".to_string()
                             } else if retry.is_some() {
@@ -6053,6 +6052,12 @@ mod runner {
                 validate_official_types(&case, &types).await,
                 Err(OfficialTypeError::Unavailable(_))
             ));
+            let decimal = "statement ok\nCREATE TABLE prices (amount DECIMAL(10,4)) AS VALUES (0.0001);\n\nquery R\nSELECT amount FROM prices;\n----\n0.0001\n";
+            let case = adapt_blocks(&parse_slt(decimal).unwrap()).unwrap();
+            assert!(matches!(
+                validate_official_types(&case, &[SltType('R')]).await,
+                Err(OfficialTypeError::Unavailable(_))
+            ));
 
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("suite");
@@ -6177,7 +6182,7 @@ mod runner {
             let error = relation_scope(&history, "SELECT * FROM users")
                 .await
                 .unwrap_err();
-            assert_eq!(error, "prior_session_or_mutation_unsupported");
+            assert!(error.starts_with("prior_session_or_mutation_unsupported:"));
         }
 
         #[tokio::test]

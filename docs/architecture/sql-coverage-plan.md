@@ -71,6 +71,36 @@ describes the current supported shapes.
   including the source146/148 and source133 sections, is historical; their
   then-current limitations are not statements about source252.
 
+### Working-tree integration after source252
+
+The current working tree completed the pinned 55.1.0 corpus with 504 files /
+15,173 queries and no parse or execution failures: **22 passed, 353 isolated
+passes, 5,310 admission rejections, 9,470 adapter blocks, 9 oracle error-policy
+differences, 1 oracle numeric-policy difference and 8 oracle order-policy
+differences**. The local report SHA-256 is
+`47183bc29ac8b84e22b891766c6e1758266e51359b3e3bc92229d450288f8457`.
+Compared with source252, adapter blocks decrease by 390, isolated passes increase
+by 6 and admission rejections increase by 384; the 22 faithful passes are
+unchanged.
+
+This integration distinguishes unsafe queries from unsupported product SQL,
+lets pure AST expressions reach native admission while retaining function and
+table-factor safety checks, replays an expected-error `DROP TABLE` only after
+the oracle reproduces its contract, and treats a successful `statement count 0`
+session setting as the same replayable contract as `statement ok`. The test
+adapter also carries Decimal128 CTAS fixture values with exact scale and NULLs.
+Decimal query outputs in the `R` result channel remain explicitly blocked, and
+Decimal projection is not admitted by the product typed-map path. The result is
+test-fixture and diagnostic coverage, not Decimal SQL support.
+
+The remaining largest adapter causes are 4,116 `query_outside_safe_local_subset`
+records, 2,023 setup failures and 2,014 other adapter failures. Within setup,
+1,092 records are blocked by prior session SQL, including 975 `CREATE VIEW` and
+97 `CREATE OR REPLACE VIEW` prerequisites; 379 remain blocked by CREATE fixture
+support and 374 by prior-statement parsing. These counts record the first reason
+only. This working-tree result has not passed exact-head CI, actual storage,
+public API lifecycle, restart, late-data or performance qualification.
+
 ### Current query-level support registry
 
 - [sql-support-registry-v1.jsonl](../../crates/velorix-runtime/tests/fixtures/sql-support-registry-v1.jsonl)
