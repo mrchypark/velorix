@@ -257,7 +257,7 @@ fn compile_constant_scalar(
     compile_source_free_scalar(expr, budget)
 }
 
-fn validate_column_names(columns: &[ColumnSchema]) -> Result<(), ViewPlanError> {
+pub(super) fn validate_column_names(columns: &[ColumnSchema]) -> Result<(), ViewPlanError> {
     let mut names = BTreeSet::new();
     if columns.is_empty()
         || columns

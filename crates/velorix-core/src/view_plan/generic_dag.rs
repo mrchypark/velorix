@@ -519,13 +519,48 @@ impl Planner<'_> {
         {
             return unsupported("generic DAG SELECT modifiers are unsupported");
         }
-        let [from] = select.from.as_slice() else {
-            return unsupported("generic DAG SELECT requires one source");
+        let has_aggregate = select.projection.iter().any(|item| {
+            let expr = match item {
+                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+                _ => return false,
+            };
+            matches!(expr, Expr::Function(function) if single_object_name_identifier(&function.name).is_some_and(|name| ["count", "sum", "min", "max", "avg", "median", "percentile_cont", "quantile_cont"].iter().any(|candidate| identifier_eq(candidate, &name))))
+        });
+        let mut source = if let [from] = select.from.as_slice() {
+            if !from.joins.is_empty() {
+                return unsupported("generic DAG joins are not implemented");
+            }
+            self.from(&from.relation, depth)?
+        } else if select.from.is_empty() {
+            if !has_aggregate {
+                self.source_free_projection(select)?
+            } else {
+                let mut source = self.push(
+                    GenericDagNodeKindV1::Values {
+                        rows: vec![vec![TypedExprProgramV1 {
+                            encoding_version: TYPED_EXPR_PROGRAM_SCHEMA_VERSION_V1,
+                            root: TypedExprNodeV1 {
+                                result_type: RuntimeScalarTypeV1::Boolean,
+                                nullable: false,
+                                kind: TypedExprKindV1::Literal {
+                                    value: ScalarLiteralV1::Boolean(true),
+                                },
+                            },
+                        }]],
+                    },
+                    vec![(
+                        Ident::new("__velorix_source_free_row"),
+                        SqlDataType::Bool,
+                        false,
+                    )],
+                    None,
+                )?;
+                source.scope.fields.clear();
+                source
+            }
+        } else {
+            return unsupported("generic DAG SELECT supports at most one source");
         };
-        if !from.joins.is_empty() {
-            return unsupported("generic DAG joins are not implemented");
-        }
-        let mut source = self.from(&from.relation, depth)?;
         if let Some(predicate) = &select.selection {
             let predicate = self.compile(predicate, &source.scope)?;
             if predicate.program.root.result_type != RuntimeScalarTypeV1::Boolean {
@@ -551,10 +586,6 @@ impl Planner<'_> {
             GroupByExpr::Expressions(expressions, modifiers) if modifiers.is_empty() => expressions,
             _ => return unsupported("generic DAG grouping modifiers are unsupported"),
         };
-        let has_aggregate = select.projection.iter().any(|item| {
-            let expr = match item { SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr, _ => return false };
-            matches!(expr, Expr::Function(function) if single_object_name_identifier(&function.name).is_some_and(|name| ["count", "sum", "min", "max", "avg", "median", "percentile_cont", "quantile_cont"].iter().any(|candidate| identifier_eq(candidate, &name))))
-        });
         if has_aggregate || !groups.is_empty() {
             return self.aggregate(select, source, groups);
         }
@@ -593,6 +624,36 @@ impl Planner<'_> {
                 expressions,
             },
             columns,
+            None,
+        )
+    }
+
+    fn source_free_projection(&mut self, select: &Select) -> Result<PlannedSource, ViewPlanError> {
+        if select.selection.is_some() {
+            return unsupported("source-free projection WHERE is unsupported");
+        }
+        let mut row = Vec::with_capacity(select.projection.len());
+        let mut columns = Vec::with_capacity(select.projection.len());
+        for item in &select.projection {
+            let (expr, name) = projection(item)?;
+            if is_untyped_null(expr) {
+                return unsupported("source-free SELECT NULL requires an explicit supported type");
+            }
+            let program = compile_source_free_scalar(expr, &mut self.budget)?;
+            columns.push(ColumnSchema {
+                name: name.value,
+                data_type: set_ops::scalar_sql_type(&program.root.result_type)?,
+                nullable: program.root.nullable,
+            });
+            row.push(program);
+        }
+        constant::validate_column_names(&columns)?;
+        self.push(
+            GenericDagNodeKindV1::Values { rows: vec![row] },
+            columns
+                .into_iter()
+                .map(|column| (Ident::new(&column.name), column.data_type, column.nullable))
+                .collect(),
             None,
         )
     }

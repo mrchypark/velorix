@@ -14628,6 +14628,61 @@ fn generic_dag_values_source_binds_alias_bag_null_and_source_free() {
 }
 
 #[test]
+fn generic_dag_source_free_aggregate_uses_one_implicit_row() {
+    use velorix_core::view_plan::generic_dag::{
+        generic_dag_is_source_free, infer_generic_dag_output_columns,
+        lower_native_dag_to_logical_plan, validate_generic_dag_binding, GenericDagNodeKindV1,
+    };
+    let sql = "SELECT count(1 + 1) AS n, sum(2) AS total";
+    assert!(velorix_core::view_plan::validate_supported_constant_sql(sql).is_err());
+    let mut output = scores_output_schema();
+    output.primary_key.clear();
+    output.columns = infer_generic_dag_output_columns(sql, &[]).unwrap();
+    assert_eq!(
+        output
+            .columns
+            .iter()
+            .map(|column| (column.name.as_str(), &column.data_type, column.nullable))
+            .collect::<Vec<_>>(),
+        vec![
+            ("n", &SqlDataType::Int64, false),
+            ("total", &SqlDataType::Int64, true),
+        ]
+    );
+    let logical = lower_native_dag_to_logical_plan(sql, &[], &output).unwrap();
+    validate_logical_view_plan(&logical).unwrap();
+    let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &logical.execution else {
+        panic!("expected native DAG");
+    };
+    assert!(generic_dag_is_source_free(plan));
+    validate_generic_dag_binding(plan, sql, &[], &output).unwrap();
+    let source = plan
+        .nodes
+        .iter()
+        .find_map(|node| match &node.kind {
+            GenericDagNodeKindV1::Values { rows } => Some(rows),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(source.len(), 1);
+    assert_eq!(source[0].len(), 1);
+    assert!(infer_generic_dag_output_columns("SELECT count(random())", &[]).is_err());
+    assert!(infer_generic_dag_output_columns("SELECT NULL", &[]).is_err());
+
+    let derived_sql = "SELECT v.n FROM (SELECT 1 AS n UNION ALL SELECT 2) AS v";
+    let mut derived_output = scores_output_schema();
+    derived_output.primary_key.clear();
+    derived_output.columns = infer_generic_dag_output_columns(derived_sql, &[]).unwrap();
+    let derived = lower_native_dag_to_logical_plan(derived_sql, &[], &derived_output).unwrap();
+    validate_logical_view_plan(&derived).unwrap();
+    let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &derived.execution else {
+        panic!("expected source-free derived native DAG");
+    };
+    assert!(generic_dag_is_source_free(plan));
+    validate_generic_dag_binding(plan, derived_sql, &[], &derived_output).unwrap();
+}
+
+#[test]
 fn generic_dag_values_rejects_bad_bindings_types_and_budget() {
     use velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns;
     let columns = infer_generic_dag_output_columns(
