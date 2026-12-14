@@ -9,7 +9,67 @@ Historical release and test records below remain historical and are not
 re-verified by this source reconciliation. Run-local `target/` evidence is not
 a public repository artifact or provider/deployment qualification.
 
-## Current upstream release assessment: v0.23.3
+## Current upstream release assessment: v0.37.0
+
+Velorix pins `rhizadb = "=0.37.0"`, crate SHA-256
+`6fd829795872f9cd012a23ca46e6b942b8db32329086dad1daf65d8718e0d51e`,
+from tag commit `c03e553dedb6b6449f1383c91fa756ee9ba75a14`.
+The published macOS ARM64 and Linux AMD64/ARM64 archives were downloaded and
+verified against release digests and checksum sidecars. Native source builds
+require Go 1.27.5; CI and both Rhiza-enabled Dockerfiles pin that version.
+The Docker Linux AMD64 Go archive SHA-256 is
+`174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91`.
+
+This update retains `Db::open(Config)` and the existing `Db::open_from_env`
+recovery-listener path. It does not adopt the new `App::open_from_env` facade,
+change deployment modes, or enable managed recovery. Adopting `App` requires
+separate request/receipt/error and lifecycle integration; its direct mode must
+be explicitly configured. The production metadata path remains embedded KV;
+the public SQL adapter and its tests also consume the SDK.
+
+Use isolated fresh data and archive prefixes for validation. Existing GCS
+archives and user data must not be opened or upgraded during these tests.
+An earlier isolated 0.27.6-to-0.28.0 probe observed an internal catalog upgrade
+that prevented the older binary reopening the directory. Do not assume binary
+rollback, mixed-version HA, or rolling-upgrade compatibility: preserve a
+pre-upgrade backup. Local mode still requires external exclusion of other
+writers. Upstream managed-host recovery results do not qualify this embedded
+deployment or fix an orphaned Local maintenance token.
+
+### Velorix local verification (2026-12-15)
+
+On macOS ARM64, using the repository Rust toolchain and a checksum-verified
+private Go 1.27.5 toolchain, the source-built Rhiza-enabled Meta test targets
+passed 196 top-level tests. Five opt-in fixture tests were ignored in that
+command; they are not counted as passes. API and Rhiza-enabled Meta binaries
+built successfully. The macOS API link emitted an `__eh_frame` compact-unwind
+size warning; this is not a clean linker-warning result or a performance test.
+
+`scripts/check-rhiza-local-recovery.sh` then passed against a fresh,
+source-pinned localhost VersityGW fixture. The native Local before-ack and
+empty-directory restore probe passed. Separate API, worker and Meta processes
+preserved SUM=2.5/COUNT=1 after the first empty-directory Meta restore, applied
+one new input to produce SUM=4/COUNT=2, rejected its same-offset retry as a
+duplicate without changing the descriptor, and preserved 4/2 through a second
+restore. Both views fetched Arrow IPC + ZSTD3 checkpoint bodies. Restored
+queries read zero old source batches; the incremental step read one new batch
+and zero old batches. Fixture processes, state, credentials and caches were
+cleaned up; diagnostic logs and result files remain under local `target/`.
+
+The required pre-push checks also passed: formatting, workspace all-target
+Clippy with `-D warnings`, Rhiza-enabled Meta all-target Clippy, runtime unit
+tests (86), and materialized-view runtime integration tests (263). The Go
+toolchain contract passed and rejected an isolated stale-CI-version fixture.
+
+This is fresh same-version local recovery, not an upgrade of existing user
+state. It does not qualify GCS/Azure, live clouds, Linux execution or images,
+Kubernetes, late-event behavior, performance, mixed versions, or production
+multi-writer/failover safety. Production mode was enforced for Meta admission
+only; API and worker used the harness development/logical-fencing settings.
+No existing GCS archives or user data were opened or modified. The separate
+cross-version fixture is retargeted but was not executed for this update.
+
+## Historical upstream release assessment: v0.23.3
 
 Velorix pins `rhizadb` v0.23.3. The crate matches its registry checksum
 `7478cd8fd7e10dd35ffd8d457a2fac8dca9cfa45d0a97027663dc4c3de85bb8c`; the

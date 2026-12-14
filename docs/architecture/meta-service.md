@@ -38,17 +38,17 @@ objects do not configure or qualify the Rhiza archive. Foyer remains a
 non-authoritative local cache only.
 
 The product path is the embedded Rhiza KV backend, pinned locally to
-`rhizadb = "=0.21.2"` with Cargo.lock checksum
-`c913bfcb9a6c6c6b5340a92c320d08c4941ae07d985e6174de7d59ad12f03db0`.
-The current release is Rhiza v0.21.2, whose exact official source is
-[`8acb6da35a4c6fc83fa14ecec2fe2b64370fa4bd`](https://github.com/mrchypark/rhiza/commit/8acb6da35a4c6fc83fa14ecec2fe2b64370fa4bd).
-The downloaded crate SHA matches the lockfile checksum. The package's
-`.cargo_vcs_info.json` is absent, an optional provenance gap. Velorix verifies
-the crate version, release checksum, and relevant source; this missing file is
-not a runtime artifact requirement. The packaged `local.go` used for the
-maintenance fix matches the exact tag source (SHA-256 prefix `dfcf564`). Native
-Mac ARM64 and Linux AMD64 sidecars match the release, and the Docker Go 1.27.3
-tarball pin is available and verified. The v0.21.2 Meta Rhiza-feature suite
+`rhizadb = "=0.37.0"` with Cargo.lock checksum
+`6fd829795872f9cd012a23ca46e6b942b8db32329086dad1daf65d8718e0d51e`.
+Its exact tag source is
+[`c03e553dedb6b6449f1383c91fa756ee9ba75a14`](https://github.com/mrchypark/rhiza/commit/c03e553dedb6b6449f1383c91fa756ee9ba75a14).
+CI and source-based image builds use Go 1.27.5. The existing `Db` lifecycle
+is retained; the new managed/direct `App` facade is not adopted. See the
+[current upgrade assessment](rhiza-migration.md) for artifact and rollback
+scope. The public SQL adapter also consumes Rhiza but does not select Meta's
+production storage path.
+
+Historical v0.21.2 evidence below is not v0.37.0 verification. That Meta suite
 passed 196 tests, with 4 fixture-only tests ignored. The standalone native Local
 recovery probe and split-process service recovery also passed against a pinned
 local VersityGW fixture. These are local fixture results, not live-cloud or
