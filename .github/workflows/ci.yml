@@ -9,6 +9,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   fmt:
     name: cargo fmt
@@ -34,6 +37,7 @@ jobs:
 
       - name: Check shell syntax
         run: |
+          sh -n scripts/install-kache.sh
           bash -n scripts/run-first-e2e-readiness.sh
           bash -n scripts/run-vind-product.sh
           bash -n scripts/check-first-e2e-readiness-contract.sh
@@ -86,8 +90,20 @@ jobs:
       - name: Install Rust 1.98.0
         uses: dtolnay/rust-toolchain@1.98.0
 
-      - name: Cache cargo build artifacts
+      - name: Cache Cargo registry and tools
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: "false"
+
+      - name: Cache Rust compilations with Kache
+        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
+        with:
+          version: "2.5.0"
+          cache-key-prefix: kache-${{ github.job }}
+          manifest-key: ${{ github.job }}
+          cache-executables: "true"
+          pr-comment: "false"
+          job-summary: "true"
 
       - name: Check workspace on MSRV
         run: cargo check --workspace --all-targets --locked
@@ -104,8 +120,20 @@ jobs:
         with:
           components: clippy
 
-      - name: Cache cargo build artifacts
+      - name: Cache Cargo registry and tools
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: "false"
+
+      - name: Cache Rust compilations with Kache
+        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
+        with:
+          version: "2.5.0"
+          cache-key-prefix: kache-${{ github.job }}
+          manifest-key: ${{ github.job }}
+          cache-executables: "true"
+          pr-comment: "false"
+          job-summary: "true"
 
       - name: Check lints
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -120,8 +148,20 @@ jobs:
       - name: Install Rust 1.98.1
         uses: dtolnay/rust-toolchain@1.98.1
 
-      - name: Cache cargo build artifacts
+      - name: Cache Cargo registry and tools
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: "false"
+
+      - name: Cache Rust compilations with Kache
+        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
+        with:
+          version: "2.5.0"
+          cache-key-prefix: kache-${{ github.job }}
+          manifest-key: ${{ github.job }}
+          cache-executables: "true"
+          pr-comment: "false"
+          job-summary: "true"
 
       - name: Run workspace tests
         run: cargo test --workspace
@@ -129,8 +169,6 @@ jobs:
   rhiza-backend:
     name: Rhiza backend integration
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -162,8 +200,20 @@ jobs:
       - name: Check offline local Rhiza Kubernetes manifest contract
         run: sh scripts/check-rhiza-local-k8s-contract.sh
 
-      - name: Cache cargo build artifacts
+      - name: Cache Cargo registry and tools
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: "false"
+
+      - name: Cache Rust compilations with Kache
+        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
+        with:
+          version: "2.5.0"
+          cache-key-prefix: kache-${{ github.job }}
+          manifest-key: ${{ github.job }}
+          cache-executables: "true"
+          pr-comment: "false"
+          job-summary: "true"
 
       - name: Install recovery fixture XML parser
         run: |
@@ -240,8 +290,20 @@ jobs:
       - name: Install Rust 1.98.1
         uses: dtolnay/rust-toolchain@1.98.1
 
-      - name: Cache cargo build artifacts
+      - name: Cache Cargo registry and tools
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: "false"
+
+      - name: Cache Rust compilations with Kache
+        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
+        with:
+          version: "2.5.0"
+          cache-key-prefix: kache-${{ github.job }}
+          manifest-key: ${{ github.job }}
+          cache-executables: "true"
+          pr-comment: "false"
+          job-summary: "true"
 
       - name: Run local benchmark
         run: |
