@@ -10,7 +10,7 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
-kube = { workspace = true, features = ["client", "ring", "rustls-tls"] }
+kube = { workspace = true, features = ["client", "aws-lc-rs", "rustls-tls"] }
 object_store = { workspace = true, features = ["aws"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

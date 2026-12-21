@@ -486,11 +486,11 @@ fn ipc_bytes(
     header.output_content_hash.clear();
     header.page_content_hash.clear();
     let metadata = [(
-        spec.ipc_header.into(),
+        spec.ipc_header.to_string(),
         serde_json::to_string(&header).map_err(ApiError::internal)?,
     )]
     .into_iter()
-    .collect();
+    .collect::<std::collections::HashMap<_, _>>();
     let batch = RecordBatch::try_new(
         Arc::new(Schema::new_with_metadata(
             batch.schema().fields().clone(),
@@ -4637,7 +4637,7 @@ pub(crate) mod tests {
                     .unwrap();
             let persisted = reader.next().unwrap().unwrap();
             let mut metadata = persisted.schema().metadata().clone();
-            metadata.insert("unbound".into(), "extra".into());
+            metadata.insert("unbound", "extra");
             let altered_metadata = RecordBatch::try_new(
                 Arc::new(arrow::datatypes::Schema::new_with_metadata(
                     persisted.schema().fields().clone(),

@@ -335,7 +335,7 @@ async fn serve() -> anyhow::Result<()> {
         };
 
         let tls = if config.transport_security.as_deref() == Some("native-mtls") {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let cert = std::fs::read(
                 config
                     .tls_cert_file
@@ -2777,7 +2777,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_grpc_tls_keeps_probe_gate_closed() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let gate = tokio::sync::Semaphore::new(0);
         let tls = ServerTlsConfig::new().identity(Identity::from_pem("bad certificate", "bad key"));
         let Err(error) = bind_grpc("127.0.0.1:0".parse().unwrap(), Some(tls), &gate) else {

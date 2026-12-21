@@ -23,7 +23,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "signal"] }
-tonic = { workspace = true, features = ["tls-ring"] }
+tonic = { workspace = true, features = ["tls-aws-lc"] }
 tonic-prost = { workspace = true }
 velorix-core = { path = "../velorix-core" }
 velorix-storage = { path = "../velorix-storage" }

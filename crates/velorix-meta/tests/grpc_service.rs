@@ -214,7 +214,7 @@ async fn grpc_rhiza_backend_requires_bearer_and_executes_linearizable_store_path
 #[cfg(feature = "rhiza-backend")]
 #[tokio::test]
 async fn grpc_rhiza_backend_native_mtls_requires_trusted_client_identity() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
         KeyUsagePurpose,

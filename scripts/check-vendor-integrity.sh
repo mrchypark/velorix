@@ -5,9 +5,7 @@ repo_root=$(CDPATH= cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
 
 checksum_file=third_party/SHA256SUMS
-vendor_dirs='third_party/arrow-ipc-59.3.0
-third_party/parquet-59.3.0
-third_party/foyer-storage-0.22.6'
+vendor_dirs='third_party/foyer-storage-0.22.6'
 
 for dir in $vendor_dirs; do
     if [ ! -d "$dir" ]; then

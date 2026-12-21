@@ -351,7 +351,7 @@ fn materialized_ipc_rejects_extra_metadata_and_disagreement_between_typed_rows_a
         let mut metadata = batch.schema().metadata().clone();
         let mut columns = batch.columns().to_vec();
         if extra_metadata {
-            metadata.insert("unbound".into(), "extra".into());
+            metadata.insert("unbound", "extra");
         } else {
             columns[1] = Arc::new(arrow::array::Float64Array::from(vec![9.0]));
         }

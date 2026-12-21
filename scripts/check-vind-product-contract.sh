@@ -11,7 +11,7 @@ check_product_docker_contexts() {
       return 1
     fi
   done
-  for crate in arrow-ipc-59.3.0 parquet-59.3.0 foyer-storage-0.22.6; do
+  for crate in foyer-storage-0.22.6; do
     if [ ! -f "$root/third_party/$crate/Cargo.toml" ] ||
       ! grep -F "path = \"third_party/$crate\"" "$root/Cargo.toml" >/dev/null; then
       echo "local Cargo patch source is missing from Docker build context: $crate" >&2
@@ -32,11 +32,9 @@ for dockerfile in Dockerfile.api Dockerfile.meta Dockerfile.ingest-writer Docker
 done
 cat >"$docker_context_fixture/Cargo.toml" <<'EOF'
 [patch.crates-io]
-arrow-ipc = { path = "third_party/arrow-ipc-59.3.0" }
-parquet = { path = "third_party/parquet-59.3.0" }
 foyer-storage = { path = "third_party/foyer-storage-0.22.6" }
 EOF
-for crate in arrow-ipc-59.3.0 parquet-59.3.0 foyer-storage-0.22.6; do
+for crate in foyer-storage-0.22.6; do
   mkdir -p "$docker_context_fixture/third_party/$crate"
   : >"$docker_context_fixture/third_party/$crate/Cargo.toml"
 done
