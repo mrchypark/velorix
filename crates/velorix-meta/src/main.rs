@@ -12,7 +12,7 @@ use object_store::{aws::AmazonS3Builder, path::Path, prefix::PrefixStore, Object
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "rhiza-backend")]
 use serde_json::json;
-use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
+use tonic::transport::{server::TcpIncoming, Certificate, Identity, Server, ServerTlsConfig};
 use velorix_core::relation::{
     ArrowPhysicalTypeV1, DataFusionRegistrationModeV1, DataFusionRegistrationV1,
     IncrementalAdapterBindingV1, IncrementalRelationBindingV1, RelationColumnV1,
@@ -166,6 +166,21 @@ async fn serve_with_guard(
     }
 }
 
+fn bind_grpc(
+    addr: SocketAddr,
+    tls: Option<ServerTlsConfig>,
+    probe_gate: &tokio::sync::Semaphore,
+) -> anyhow::Result<(Server, TcpIncoming)> {
+    let mut server = Server::builder();
+    if let Some(tls) = tls {
+        server = server.tls_config(tls)?;
+    }
+    // Match tonic's serve_with_shutdown TCP_NODELAY default and keep the bound socket.
+    let incoming = TcpIncoming::bind(addr)?.with_nodelay(Some(true));
+    probe_gate.add_permits(1);
+    Ok((server, incoming))
+}
+
 async fn serve() -> anyhow::Result<()> {
     let config = parse_meta_serve_config_from_env()?;
     let mut shutdown = shutdown_receiver().await;
@@ -190,7 +205,6 @@ async fn serve() -> anyhow::Result<()> {
     };
     #[cfg(not(feature = "rhiza-backend"))]
     let store = meta_store_from_config(&config).await?;
-    #[cfg(feature = "rhiza-backend")]
     let probe_gate = Arc::new(tokio::sync::Semaphore::new(0));
     #[cfg(feature = "rhiza-backend")]
     let guard = if let Some(RhizaServeConfig::Managed(addr)) = &config.rhiza {
@@ -315,14 +329,12 @@ async fn serve() -> anyhow::Result<()> {
                 "operator-managed learner now has a quorum, so Velorix metadata traffic opens"
             );
         }
-        #[cfg(feature = "rhiza-backend")]
-        probe_gate.add_permits(1);
         let service = match config.bearer_token.clone() {
             Some(token) => MetaGrpcService::with_bearer_token(store, token)?,
             None => MetaGrpcService::new(store),
         };
 
-        if config.transport_security.as_deref() == Some("native-mtls") {
+        let tls = if config.transport_security.as_deref() == Some("native-mtls") {
             let _ = rustls::crypto::ring::default_provider().install_default();
             let cert = std::fs::read(
                 config
@@ -342,29 +354,23 @@ async fn serve() -> anyhow::Result<()> {
                     .as_ref()
                     .expect("native-mtls client CA path validated before serve"),
             )?;
-            Server::builder()
-                .tls_config(
-                    ServerTlsConfig::new()
-                        .identity(Identity::from_pem(cert, key))
-                        .client_ca_root(Certificate::from_pem(client_ca)),
-                )?
-                .add_service(
-                    VelorixMetaServer::new(service)
-                        .max_decoding_message_size(MAX_META_GRPC_MESSAGE_BYTES)
-                        .max_encoding_message_size(MAX_META_GRPC_MESSAGE_BYTES),
-                )
-                .serve_with_shutdown(config.bind, shutdown_requested(&mut shutdown))
-                .await?;
+            Some(
+                ServerTlsConfig::new()
+                    .identity(Identity::from_pem(cert, key))
+                    .client_ca_root(Certificate::from_pem(client_ca)),
+            )
         } else {
-            Server::builder()
-                .add_service(
-                    VelorixMetaServer::new(service)
-                        .max_decoding_message_size(MAX_META_GRPC_MESSAGE_BYTES)
-                        .max_encoding_message_size(MAX_META_GRPC_MESSAGE_BYTES),
-                )
-                .serve_with_shutdown(config.bind, shutdown_requested(&mut shutdown))
-                .await?;
-        }
+            None
+        };
+        let (mut server, incoming) = bind_grpc(config.bind, tls, &probe_gate)?;
+        server
+            .add_service(
+                VelorixMetaServer::new(service)
+                    .max_decoding_message_size(MAX_META_GRPC_MESSAGE_BYTES)
+                    .max_encoding_message_size(MAX_META_GRPC_MESSAGE_BYTES),
+            )
+            .serve_with_incoming_shutdown(incoming, shutdown_requested(&mut shutdown))
+            .await?;
         Ok::<(), anyhow::Error>(())
     };
     #[cfg(feature = "rhiza-backend")]
@@ -2736,6 +2742,32 @@ mod tests {
         assert!(!managed_probe(&gate, &weak).await);
     }
     use super::*;
+
+    #[tokio::test]
+    async fn occupied_grpc_bind_keeps_probe_gate_closed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gate = tokio::sync::Semaphore::new(0);
+        let Err(error) = bind_grpc(listener.local_addr().unwrap(), None, &gate) else {
+            panic!("bound an occupied port");
+        };
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        assert_eq!(gate.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_grpc_tls_keeps_probe_gate_closed() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let gate = tokio::sync::Semaphore::new(0);
+        let tls = ServerTlsConfig::new().identity(Identity::from_pem("bad certificate", "bad key"));
+        let Err(error) = bind_grpc("127.0.0.1:0".parse().unwrap(), Some(tls), &gate) else {
+            panic!("accepted invalid TLS identity");
+        };
+        assert!(error.is::<tonic::transport::Error>());
+        assert_eq!(gate.available_permits(), 0);
+    }
 
     #[test]
     fn smoke_checkpoint_successors_bind_predecessor_commitments() {

@@ -25,6 +25,15 @@ $clusters[0] as $cr |
 check($cr.event=="ADDED" and all($clusters[1:][]; .event=="MODIFIED")
       and $svc[0].ms<$cr.ms; "ambiguous replacement CR or baseline") |
 map(select(.kind=="Pod" and .owner==$target)) as $pods |
+check(all($pods[]; .uid|present); "incomplete: missing pod UID") |
+check(($pods|map(.uid)|unique|length)==3 and
+      all($pods|group_by(.name)[]; (map(.uid)|unique|length)==1) and
+      all($pods[]; .event!="DELETED"); "discontinuous pod identity") |
+check(all($pods[]; if .restarts==null then (.started==null and .ready!="True")
+      else (.restarts|type=="number" and .>=0 and floor==.) end);
+      "incomplete: missing or invalid meta restart count") |
+check(all($pods|group_by(.name)[]; map(.restarts)==(map(.restarts)|sort));
+      "discontinuous meta restart count") |
 check(all($pods[]; .ms!=$switch); "pod and selector receipts tied") |
 ($pods | map(select(.ms<$switch))) as $before |
 check(($before|group_by(.name)|length)==3 and
@@ -46,4 +55,5 @@ check($cr.ms<$firstPod and $firstPod<$firstStart and $firstStart<$status.all;
  readyMs:$status.all,selectorMs:$switch,
  crToPodMs:($firstPod-$cr.ms),podToStartedMs:($firstStart-$firstPod),
  startedToReadyMs:($status.all-$firstStart),readyToSelectorMs:($switch-$status.all),
- maxRestartsPerPod:([$pods[]|.restarts//0]|max)}
+ maxRestartsPerPod:([$pods[].restarts | numbers]|max)} |
+. + {zeroRestartsPassed:(.maxRestartsPerPod==0)}

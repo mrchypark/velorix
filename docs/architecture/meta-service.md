@@ -22,11 +22,10 @@ index, inline through 32 KiB, then via immutable pages with the same generation
 sequence. The expected and replacement values both count against the
 replicated command size. A writer can speculatively evaluate against
 its cached root, but only an applied CAS publishes a result. A stale
-candidate or local evaluation error requires fresh evaluation. An
-linearizable root lookup. Only immutable content pinned by that root uses
+candidate or local evaluation error requires fresh evaluation. Reads start
+with a linearizable root lookup. Only immutable content pinned by that root uses
 Rhiza local reads. A miss retries linearizably; a bad length or SHA-256
 fails closed. Warm index changes fetch only missing records. The evaluator
-concurrent reads. Warm index changes fetch only missing records. The evaluator
 still copies and walks state and builds an in-memory serde value tree. The
 global CAS serializes mutations; small writes can require extra round trips.
 Use fresh storage: no legacy snapshot reader or in-place migration.
@@ -79,8 +78,8 @@ The v0.21.0 release changes the archive format shared
 by filesystem, S3, GCS, and Azure storage. This is a greenfield format: startup
 must reject unsupported older database/archive formats without modifying
 them. Do not upgrade existing user data in place; use a new local data
-directory and a new archive prefix for verification. Historical crate
-checksums remain recorded alongside the current v0.21.2 pin in
+directory and a new archive prefix for verification. For the current
+v0.49.2 pin and crate checksum, see
 `dependency-governance.json`.
 
 Rhiza v0.21.2 reconciles an errored Local maintenance release only after
@@ -237,7 +236,7 @@ linearizable metadata read before opening its gRPC listener, so an unavailable
 Rhiza quorum fails startup. Rhiza's production fencing capability remains
 fail-closed until the separately recorded three-node recovery evidence exists.
 
-`VELORIX_RHIZA_MODE=local` explicitly selects Rhiza 0.21's native
+`VELORIX_RHIZA_MODE=local` explicitly selects Rhiza's native
 `Config::local()` mode. It is a single-writer local database, not a one-voter
 consensus cluster. It requires `VELORIX_RHIZA_DATA_DIR`,
 `VELORIX_RHIZA_NODE_ID`, and a stable `VELORIX_RHIZA_CLUSTER_ID`. When an
@@ -338,7 +337,7 @@ as well: `VELORIX_META_TLS_CA_FILE`,
 `https://` endpoint. Partial bundles and HTTPS without verification material
 fail closed.
 
-or containerized with:
+Build the Meta container image with:
 
 ```bash
 docker build -f Dockerfile.meta -t velorix-meta:dev .
@@ -350,6 +349,33 @@ Velorix product evidence must not depend on PVC-created local disk. Rhiza nodes
 keep their working state on ephemeral `emptyDir` volumes and rely on object
 storage for the durable archive, so a cluster loss is recovered by generation
 replacement rather than by restoring a volume.
+
+## Design choices and recovery risks
+
+- **Individual records vs. a full root.** Publishing the entire state as one
+  value would simplify reads but rewrite unchanged data on each mutation.
+  Immutable records let a writer reuse unchanged entries while publishing one
+  consistent index. Budget for index growth, in-memory evaluation and extra
+  reads. Exhausting local working space or archive capacity can interrupt
+  writes or recovery even when the changed record is small.
+- **Recovery vs. client admission.** Opening a recovered database does not
+  prove that clients can reach the intended generation securely. Keep traffic
+  closed until the serving endpoint passes an authenticated linearizable
+  readiness check. Check rejection of missing credentials separately; a
+  successful authorized request alone does not establish access enforcement.
+- **Operator authority vs. pod-driven promotion.** A replacement pod cannot
+  infer from a failed probe that the old writer has stopped. Keep promotion
+  authority with the operator, who must exclude the previous writer before
+  admitting a replacement. This can delay recovery but avoids treating a
+  network partition as permission to write. Restrict promotion credentials
+  to the operator.
+
+A lost acknowledgement leaves the commit outcome **unknown**. Check
+authoritative state before retrying; a timeout alone proves neither success
+nor loss. With asynchronous archiving, even an **acknowledged** write may be
+absent after archive-only recovery if the working state was lost before
+upload. Production requires before-ack durability for Rhiza; it does not
+resolve a lost client response.
 
 ## Required Product Semantics
 

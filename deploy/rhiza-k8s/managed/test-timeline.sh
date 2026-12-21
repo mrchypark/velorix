@@ -7,6 +7,7 @@ sample=$(jq -nc '
    {kind:"RhizaCluster",uid:"new",event:"ADDED",ms:2},
    (range(3;6) as $ms | range(0;3) as $i |
     {kind:"Pod",name:($i|tostring),owner:"new",ms:$ms,
+     uid:("pod-"+($i|tostring)),restarts:(if $ms>3 then 0 end),
      event:(if $ms==3 then "ADDED" else "MODIFIED" end),
      started:(if $ms>3 then "running" end),
      ready:(if $ms==5 then "True" else "False" end)})]')
@@ -43,4 +44,25 @@ reject 'del(.[3])'
 reject 'del(.[-1])'
 reject 'map(select(.name!="1"))'
 reject 'map(if .name=="1" then .started=null else . end)'
+reject 'map(if .kind=="Pod" then del(.uid) else . end)'
+reject '.[-1].uid="replacement"'
+reject '. + [(.[-1] | .ms=11 | .uid="replacement")]'
+reject 'map(del(.restarts))'
+reject 'del(.[-1].restarts)'
+reject '.[-1].restarts=-1'
+reject '.[6].restarts=1'
+analyze '.' | jq -e '.zeroRestartsPassed and .maxRestartsPerPod==0' >/dev/null
+analyze '.[-1].restarts=2' |
+    jq -e '.zeroRestartsPassed==false and .maxRestartsPerPod==2' >/dev/null
+
+jq -nc '
+  {metadata:{uid:"pod",labels:{"rhiza.mrchypark.dev/cluster-uid":"new"}},
+   status:{containerStatuses:[
+     {name:"sidecar",restartCount:9,state:{running:{startedAt:"wrong"}}},
+     {name:"meta",restartCount:2,state:{running:{startedAt:"right"}}}]}} |
+  ., (.status.containerStatuses |= reverse),
+  del(.status.containerStatuses[1].restartCount), del(.status.containerStatuses[1])' |
+    sh "$(dirname "$0")/watch-recovery.sh" --project-pod |
+    jq -es 'length==4 and all(.[:2][]; .uid=="pod" and .started=="right" and .restarts==2)
+            and .[2].restarts==null and .[3].started==null and .[3].restarts==null' >/dev/null
 echo "timeline synthetic cases passed"

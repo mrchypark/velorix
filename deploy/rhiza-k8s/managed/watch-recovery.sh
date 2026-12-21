@@ -2,6 +2,17 @@
 # Read-only observer for a dedicated rehearsal namespace, one logical cluster.
 # Usage: watch-recovery.sh CONTEXT NAMESPACE SERVICE OUTPUT_DIRECTORY
 set -eu
+pod_filter='
+  .metadata.labels["rhiza.mrchypark.dev/cluster-uid"] as $owner |
+  select($owner!=null) |
+  ([.status.containerStatuses[]? | select(.name=="meta")] | first) as $meta |
+  {uid:.metadata.uid,owner:$owner,
+   ready:([.status.conditions[]?|select(.type=="Ready")|.status][0]),
+   started:$meta.state.running.startedAt,restarts:$meta.restartCount}
+'
+if [ "$#" -eq 1 ] && [ "$1" = --project-pod ]; then
+    exec jq -c "$pod_filter"
+fi
 [ "$#" -eq 4 ] || exit 2
 context=$1 ns=$2 service=$3 out=$4
 [ -n "$context" ] && [ -n "$ns" ] && [ -n "$service" ] || exit 2
@@ -29,11 +40,7 @@ for resource in pods rhizaclusters services; do
        .type as $event | .object |
        {ms:(now*1000|floor),event:$event,kind,name:.metadata.name,created:.metadata.creationTimestamp} +
        (if .kind=="Pod" then
-          .metadata.labels["rhiza.mrchypark.dev/cluster-uid"] as $owner |
-          select($owner!=null) |
-          {owner:$owner,ready:([.status.conditions[]?|select(.type=="Ready")|.status][0]),
-           started:.status.containerStatuses[0].state.running.startedAt,
-           restarts:.status.containerStatuses[0].restartCount}
+          '"$pod_filter"'
         elif .kind=="Service" then select(.metadata.name==$svc) |
           {owner:.spec.selector["rhiza.mrchypark.dev/cluster-uid"]}
         elif .kind=="RhizaCluster" then

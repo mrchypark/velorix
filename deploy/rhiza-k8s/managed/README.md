@@ -202,3 +202,36 @@ No replacement pod restarted. These runs improved on the previous tuned
 trials, not the historical 295 ms post-switch result. No guarantee is
 implied by two short runs with different host CPU pressure. Operator
 evidence timing and safe requeue investigation: [Rhiza #556](https://github.com/mrchypark/rhiza/issues/556).
+
+### Evidence and operating boundaries
+
+All timing tables above describe historical development builds. Those
+watches did not capture pod UID or select container status by name. They
+cannot independently certify identity continuity or zero restarts. New
+captures require that evidence. Run `sh test-timeline.sh` in this directory
+to exercise invalid and ambiguous observations. An inconclusive watch
+does not by itself demonstrate an unsafe Rhiza decision.
+
+Keep recovery HTTP on a restricted operator network. Do not expose the
+listener publicly: SDK authentication does not prevent unauthenticated
+traffic from consuming request or blocking-worker capacity. Monitor
+probe latency, readiness failures, local staging space and archive growth.
+The 8 GiB volume is not a retention policy. Allow space for the measured
+peak of a restore plus live state and temporary workspace. Pause new
+admissions and provision more capacity before exhaustion. Do not manually
+remove records to free space: failed candidates and pinned readers cannot
+be distinguished safely from names alone.
+
+The timing observer is not a workload generator. Rehearsals used one
+client alternating AcquirePartitionAuthority and
+PublishPartitionCheckpointPointer for fresh IDs (60 s TTL), starting
+evictions after 20 successes and waiting for all three Ready plus 12 s
+before proceeding. After a 10 s stable window, Chaos Mesh NetworkChaos
+used action partition, mode all, direction both, with the same explicit
+three current pod names as source and target, bounded to 360 s. Confirm
+AllInjected and loss of quorum. Wait for the operator's new Service UID
+selector and all three new pods Ready, reconnect and keep writing for
+16 s, remove the experiment and observe for another 8 s. For every ID
+read ReadPartitionCheckpointPointer from each new voter. Record errors,
+missing or mismatched acknowledgements, and ambiguous outcomes separately.
+Confirm experiment removal and destroy only the test cluster and fixtures.
