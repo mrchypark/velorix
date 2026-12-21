@@ -361,7 +361,8 @@ replacement rather than by restoring a volume.
 - **Recovery vs. client admission.** Opening a recovered database does not
   prove that clients can reach the intended generation securely. Keep traffic
   closed until the serving endpoint passes an authenticated linearizable
-  readiness check. Check rejection of missing credentials separately; a
+  readiness check. This is an operational check, not a guarantee from `/readyz`.
+  Check rejection of missing credentials separately; a
   successful authorized request alone does not establish access enforcement.
 - **Operator authority vs. pod-driven promotion.** A replacement pod cannot
   infer from a failed probe that the old writer has stopped. Keep promotion

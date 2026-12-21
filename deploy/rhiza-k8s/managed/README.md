@@ -198,7 +198,7 @@ Baseline, rolling, recovered successful pair p95 (ms) and counts:
 254 (20/20), 999 (71/72), 697 (25/25); repeat 316 (21/21),
 1053 (77/77), 342 (27/27). All 128 and 137 acknowledged pointers matched
 on each new pod. No pointer was found for the other 60 and 49 attempts.
-No replacement pod restarted. These runs improved on the previous tuned
+No replacement restart was observed. These runs improved on the previous tuned
 trials, not the historical 295 ms post-switch result. No guarantee is
 implied by two short runs with different host CPU pressure. Operator
 evidence timing and safe requeue investigation: [Rhiza #556](https://github.com/mrchypark/rhiza/issues/556).

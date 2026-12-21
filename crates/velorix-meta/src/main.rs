@@ -2676,6 +2676,24 @@ async fn rhiza_meta_store_from_config(
 mod tests {
     #[cfg(feature = "rhiza-backend")]
     #[tokio::test]
+    async fn guard_reports_timeout_when_detached_probe_is_still_running() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (probes, detached) = tokio::sync::watch::channel(());
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            serve_with_guard(async { Ok(()) }, listener, axum::Router::new(), probes),
+        )
+        .await
+        .expect("a stuck probe must not block shutdown forever");
+        drop(detached);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "timed out draining managed HTTP probes"
+        );
+    }
+
+    #[cfg(feature = "rhiza-backend")]
+    #[tokio::test]
     async fn guard_drains_active_probe_even_on_server_error() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
