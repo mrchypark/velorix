@@ -10,9 +10,26 @@ gRPC methods and request shapes are defined in
 backend implementations are in
 [lib.rs](../../crates/velorix-meta/src/lib.rs) and
 [rhiza_meta.rs](../../crates/velorix-meta/src/rhiza_meta.rs). Rhiza's KV
-implementation stores Velorix metadata through a bounded snapshot-root/page
-protocol with CAS; the separate Rhiza Local archive is database recovery
-storage, not the runtime checkpoint body store.
+implementation stores each top-level map entry or set member as an immutable
+Arrow IPC record (including the family and logical key). See
+[rhiza_records.rs](../../crates/velorix-meta/src/rhiza_records.rs). The Rhiza
+archive is database recovery storage, not the runtime checkpoint body store.
+
+Changed records use Rhiza put-if-absent; a collision requires byte equality.
+The VKR1 index stores the logical tick, ingest epoch, and 40 bytes per record
+(SHA-256, encoded and expanded sizes). A generation-fenced CAS commits this
+index, inline through 32 KiB, then via immutable pages with the same generation
+sequence. The expected and replacement values both count against the
+replicated command size. A writer can speculatively evaluate against
+its cached root, but only an applied CAS publishes a result. A stale
+candidate or local evaluation error requires fresh evaluation. An
+linearizable root lookup. Only immutable content pinned by that root uses
+Rhiza local reads. A miss retries linearizably; a bad length or SHA-256
+fails closed. Warm index changes fetch only missing records. The evaluator
+concurrent reads. Warm index changes fetch only missing records. The evaluator
+still copies and walks state and builds an in-memory serde value tree. The
+global CAS serializes mutations; small writes can require extra round trips.
+Use fresh storage: no legacy snapshot reader or in-place migration.
 
 `VELORIX_META_MODE` and `VELORIX_META_BACKEND` are explicit configuration
 inputs. Development permits memory, OSS, or Rhiza KV. Production rejects
@@ -38,17 +55,17 @@ objects do not configure or qualify the Rhiza archive. Foyer remains a
 non-authoritative local cache only.
 
 The product path is the embedded Rhiza KV backend, pinned locally to
-`rhizadb = "=0.37.0"` with Cargo.lock checksum
-`6fd829795872f9cd012a23ca46e6b942b8db32329086dad1daf65d8718e0d51e`.
+`rhizadb = "=0.49.2"` with Cargo.lock checksum
+`e8fbdfe141156b980c8d11fb1a4ff1b631a4326941cde082052f847815ca3a92`.
 Its exact tag source is
-[`c03e553dedb6b6449f1383c91fa756ee9ba75a14`](https://github.com/mrchypark/rhiza/commit/c03e553dedb6b6449f1383c91fa756ee9ba75a14).
-CI and source-based image builds use Go 1.27.5. The existing `Db` lifecycle
-is retained; the new managed/direct `App` facade is not adopted. See the
+[`9cd0318b6f77f43b051f0a3b5351375a95af929f`](https://github.com/mrchypark/rhiza/commit/9cd0318b6f77f43b051f0a3b5351375a95af929f).
+CI and source-based image builds use Go 1.27.5. Direct mode uses `Db`;
+managed mode uses `App::open_from_env` and the SDK guard probe. See the
 [current upgrade assessment](rhiza-migration.md) for artifact and rollback
 scope. The public SQL adapter also consumes Rhiza but does not select Meta's
 production storage path.
 
-Historical v0.21.2 evidence below is not v0.37.0 verification. That Meta suite
+Historical v0.21.2 evidence below is not v0.49.2 verification. That Meta suite
 passed 196 tests, with 4 fixture-only tests ignored. The standalone native Local
 recovery probe and split-process service recovery also passed against a pinned
 local VersityGW fixture. These are local fixture results, not live-cloud or

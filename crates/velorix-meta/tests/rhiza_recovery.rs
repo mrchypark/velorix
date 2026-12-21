@@ -204,7 +204,11 @@ fn local_s3_config(root: &Path) -> rhizadb::Config {
         )
         .set_option(
             "ObjStorePrefix",
-            serde_json::json!(env_or("RHIZA_RECOVERY_S3_PREFIX", "recovery-test")),
+            // Local and voter drills must never share a genesis namespace.
+            serde_json::json!(format!(
+                "{}/local",
+                env_or("RHIZA_RECOVERY_S3_PREFIX", "recovery-test")
+            )),
         )
         .set_option("ObjStoreRegion", serde_json::json!("us-east-1"))
         .set_option("ObjStoreInsecure", serde_json::json!(true))

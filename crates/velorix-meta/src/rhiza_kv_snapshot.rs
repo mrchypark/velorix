@@ -15,6 +15,25 @@ const ROOT_KEY: &str = "velorix/snapshot/root";
 // leaves room for the key, the CAS `expected` value, and request metadata
 // inside that 128 KiB budget.
 const PAGE_BYTES: usize = 64 << 10;
+// Both expected and replacement travel in one Rhiza kv_cas. Even with
+// framing, their combined base64 size stays below the replicated limit.
+const INLINE_BYTES: usize = 32 << 10;
+const INLINE_TAG: &[u8; 4] = b"VXI1";
+
+fn inline_root(root: &[u8]) -> Result<Option<(u64, &[u8])>, SnapshotError> {
+    if !root.starts_with(INLINE_TAG) {
+        return Ok(None);
+    }
+    if !(44..=44 + INLINE_BYTES).contains(&root.len()) {
+        return Err(SnapshotError::Invalid("inline bounds".into()));
+    }
+    let generation = u64::from_le_bytes(root[4..12].try_into().unwrap());
+    let (body, checksum) = root.split_at(root.len() - 32);
+    if generation == 0 || &Sha256::digest(body)[..] != checksum {
+        return Err(SnapshotError::Invalid("invalid inline root".into()));
+    }
+    Ok(Some((generation, &body[12..])))
+}
 // 128 pages at 64 KiB each. Every page digest serializes as 67 bytes of JSON
 // (`"<64 hex chars>"` plus a comma), so the root manifest stays far below the
 // 16 KiB root cap enforced by `parse_manifest`.
@@ -81,7 +100,7 @@ fn parse_manifest(root: &[u8]) -> Result<Manifest, SnapshotError> {
 
 #[derive(Clone)]
 pub struct RhizaKvSnapshot {
-    kv: super::rhiza_kv::RhizaKvStore,
+    pub(crate) kv: super::rhiza_kv::RhizaKvStore,
 }
 impl RhizaKvSnapshot {
     pub fn new(kv: super::rhiza_kv::RhizaKvStore) -> Self {
@@ -109,6 +128,10 @@ impl RhizaKvSnapshot {
         &self,
         root: RootToken,
     ) -> Result<(RootToken, Vec<u8>), SnapshotError> {
+        if let Some((_, data)) = inline_root(&root.0)? {
+            let bytes = data.to_vec();
+            return Ok((root, bytes));
+        }
         let manifest = parse_manifest(&root.0)?;
         if manifest.schema_version != 1 || manifest.len > MAX_SNAPSHOT_BYTES {
             return Err(SnapshotError::Invalid("manifest bounds/version".into()));
@@ -159,8 +182,28 @@ impl RhizaKvSnapshot {
         if bytes.len() > MAX_SNAPSHOT_BYTES {
             return Err(SnapshotError::TooLarge);
         }
-        let current = expected.as_ref().map(|t| t.0.clone());
-        let expected_manifest = current.as_deref().map(parse_manifest).transpose()?;
+        let current = expected.map(|t| t.0);
+        let (previous, expected_manifest) = match current.as_deref() {
+            None => (0, None),
+            Some(root) => match inline_root(root)? {
+                Some((generation, _)) => (generation, None),
+                None => {
+                    let manifest = parse_manifest(root)?;
+                    (manifest.generation, Some(manifest))
+                }
+            },
+        };
+        let generation = previous
+            .checked_add(1)
+            .ok_or_else(|| SnapshotError::Invalid("generation overflow".into()))?;
+        if bytes.len() <= INLINE_BYTES {
+            let mut root = Vec::with_capacity(bytes.len() + 44);
+            root.extend_from_slice(INLINE_TAG);
+            root.extend_from_slice(&generation.to_le_bytes());
+            root.extend_from_slice(&bytes);
+            root.extend_from_slice(&Sha256::digest(&root));
+            return self.publish(request_id, current, root).await;
+        }
         let mut known_pages = expected_manifest
             .as_ref()
             .map(|manifest| manifest.pages.iter().cloned().collect::<BTreeSet<_>>())
@@ -197,26 +240,26 @@ impl RhizaKvSnapshot {
         }
         let manifest = serde_json::to_vec(&Manifest {
             schema_version: 1,
-            generation: expected_manifest
-                .as_ref()
-                .map(|manifest| {
-                    manifest
-                        .generation
-                        .checked_add(1)
-                        .ok_or(SnapshotError::Invalid("generation overflow".into()))
-                })
-                .transpose()?
-                .unwrap_or(1),
+            generation,
             pages,
             len: bytes.len(),
             content_digest: digest(&bytes),
         })
         .map_err(|e| SnapshotError::Invalid(e.to_string()))?;
+        self.publish(request_id, current, manifest).await
+    }
+
+    async fn publish(
+        &self,
+        request_id: String,
+        current: Option<Vec<u8>>,
+        manifest: Vec<u8>,
+    ) -> Result<CompareExchange, SnapshotError> {
         let applied = self
             .kv
             .compare_and_set(request_id, ROOT_KEY, current, manifest.clone())
             .await?;
-        let new_token = RootToken(manifest.clone());
+        let new_token = RootToken(manifest);
         Ok(if applied {
             CompareExchange::Applied(new_token)
         } else {
@@ -322,6 +365,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inline_and_paged_roots_share_one_cas_sequence() {
+        let directory = tempfile::tempdir().unwrap();
+        let kv = crate::rhiza_kv::RhizaKvStore::open_config(
+            rhizadb::Config::new(directory.path())
+                .node_id("inline")
+                .local(),
+        )
+        .await
+        .unwrap();
+        let snapshot = RhizaKvSnapshot::new(kv);
+        let mut root = None;
+        for (i, len) in [INLINE_BYTES, INLINE_BYTES, INLINE_BYTES + 1, 0]
+            .into_iter()
+            .enumerate()
+        {
+            let data = vec![7; len];
+            let CompareExchange::Applied(next) = snapshot
+                .compare_exchange(root.clone(), data.clone(), format!("apply-{i}"))
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert!(matches!(
+                snapshot
+                    .compare_exchange(root, vec![0], format!("stale-{i}"))
+                    .await
+                    .unwrap(),
+                CompareExchange::Conflict
+            ));
+            assert_eq!(snapshot.load().await.unwrap(), Some((next.clone(), data)));
+            if len <= INLINE_BYTES {
+                assert_eq!(inline_root(&next.0).unwrap().unwrap().0, i as u64 + 1);
+                let mut bad = next.clone();
+                bad.0[5] ^= 1;
+                assert!(snapshot.load_at(bad).await.is_err());
+            }
+            root = Some(next);
+        }
+    }
+
+    #[tokio::test]
     async fn existing_unpublished_page_is_verified_before_root_publish() {
         let directory = tempfile::tempdir().unwrap();
         let kv = crate::rhiza_kv::RhizaKvStore::open_config(
@@ -332,7 +417,7 @@ mod tests {
         .await
         .unwrap();
         let snapshot = RhizaKvSnapshot::new(kv.clone());
-        let bytes = b"orphan page".to_vec();
+        let bytes = vec![42; INLINE_BYTES + 1];
         let hash = digest(&bytes);
         assert!(kv
             .put_if_absent(

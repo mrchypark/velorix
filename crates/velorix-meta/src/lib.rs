@@ -43,6 +43,8 @@ pub mod rhiza_kv;
 pub mod rhiza_kv_snapshot;
 #[cfg(feature = "rhiza-backend")]
 pub mod rhiza_meta;
+#[cfg(feature = "rhiza-backend")]
+mod rhiza_records;
 mod rhiza_snapshot;
 mod source_cut;
 mod view_bootstrap;

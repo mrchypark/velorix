@@ -48,7 +48,7 @@ This contract follows the official [Rhiza v0.21.1 Local init-container
 recovery guide](https://raw.githubusercontent.com/mrchypark/rhiza/v0.21.1/docs/local-init-container-recovery.md),
 introduced by upstream commit
 [`66e2416b52e3d64aa86134b7b0c8b70c5ace88be`](https://github.com/mrchypark/rhiza/commit/66e2416b52e3d64aa86134b7b0c8b70c5ace88be).
-The active Cargo pin is v0.37.0; CI and Rhiza-enabled Docker source builds
+The active Cargo pin is v0.49.2; CI and Rhiza-enabled Docker source builds
 use Go 1.27.5. Published macOS ARM64 and Linux AMD64/ARM64 native archives
 match their checksum sidecars. The existing embedded `Db` path is retained;
 neither the new `App` facade nor a new operator/CRD is enabled by this update.

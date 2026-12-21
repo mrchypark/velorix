@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::hash::Hash;
 
-#[cfg(any(test, feature = "rhiza-backend"))]
+#[cfg(test)]
 use super::InMemoryMetaState;
-#[cfg(any(test, feature = "rhiza-backend"))]
+#[cfg(test)]
 use serde_json::{Map, Value};
 
 pub(crate) mod map_pairs {
@@ -56,16 +56,16 @@ pub(crate) mod map_pairs {
     }
 }
 
-#[cfg(any(test, feature = "rhiza-backend"))]
+#[cfg(test)]
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 /// Bound compressed snapshot bytes independently of the expanded state budget.
-#[cfg(any(test, feature = "rhiza-backend"))]
+#[cfg(test)]
 pub const MAX_SNAPSHOT_ENCODED_BYTES: usize = 16 * 1024 * 1024;
 /// Arrow's logical typed-tree budget is independent of compressed IPC size.
-#[cfg(any(test, feature = "rhiza-backend"))]
+#[cfg(test)]
 pub const MAX_SNAPSHOT_EXPANDED_BYTES: usize = 64 * 1024 * 1024;
 
-#[cfg(any(test, feature = "rhiza-backend"))]
+#[cfg(test)]
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotCodecError {
     #[error("snapshot exceeds its encoded or expanded byte limit")]
@@ -76,14 +76,14 @@ pub enum SnapshotCodecError {
     Invalid(String),
 }
 
-#[cfg(any(test, feature = "rhiza-backend"))]
+#[cfg(test)]
 #[derive(Debug, Serialize, Deserialize)]
 struct Envelope<T> {
     schema_version: u32,
     state: T,
 }
 
-#[cfg(any(test, feature = "rhiza-backend"))]
+#[cfg(test)]
 /// Encodes the normalized metadata state as bounded, ZSTD-compressed Arrow IPC.
 /// Sorting map keys before encoding keeps snapshot bytes stable across restarts.
 pub(crate) fn encode(state: &InMemoryMetaState) -> Result<Vec<u8>, SnapshotCodecError> {
@@ -110,7 +110,7 @@ pub(crate) fn encode(state: &InMemoryMetaState) -> Result<Vec<u8>, SnapshotCodec
     Ok(arrow_state.as_bytes().to_vec())
 }
 
-#[cfg(any(test, feature = "rhiza-backend"))]
+#[cfg(test)]
 pub(crate) fn decode(bytes: &[u8]) -> Result<InMemoryMetaState, SnapshotCodecError> {
     decode_bounded(
         bytes,
@@ -119,7 +119,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<InMemoryMetaState, SnapshotCodecErr
     )
 }
 
-#[cfg(any(test, feature = "rhiza-backend"))]
+#[cfg(test)]
 fn decode_bounded(
     bytes: &[u8],
     encoded_limit: usize,
@@ -177,7 +177,7 @@ fn decode_bounded(
     Ok(state)
 }
 
-#[cfg(any(test, feature = "rhiza-backend"))]
+#[cfg(test)]
 fn canonicalize(value: Value) -> Value {
     match value {
         Value::Object(object) => {

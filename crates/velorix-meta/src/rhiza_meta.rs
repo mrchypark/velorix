@@ -1,8 +1,6 @@
 //! Rhiza KV backed metadata store.
 //!
-//! Rhiza's KV API is deliberately kept small here: the Velorix metadata state
-//! is one bounded, canonical snapshot and every mutation evaluates a fresh
-//! [`InMemoryMetaStore`] before publishing that snapshot with a root CAS.
+//! Immutable per-entry KV records are published together by one fenced index CAS.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -13,7 +11,7 @@ use uuid::Uuid;
 
 use crate::rhiza_kv::{RhizaKvError, RhizaKvStore};
 use crate::rhiza_kv_snapshot::{CompareExchange, RhizaKvSnapshot, RootToken, SnapshotError};
-use crate::rhiza_snapshot;
+use crate::rhiza_records::Records;
 use crate::{
     AcquirePartitionAuthorityOutcome, AcquirePartitionAuthorityRequest,
     AcquireRelationPartitionAuthorityOutcome, AcquireRelationPartitionAuthorityRequest,
@@ -48,6 +46,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[derive(Clone)]
 pub struct RhizaKvMetaStore {
     snapshot: RhizaKvSnapshot,
+    records: Arc<Records>,
     /// Process-local cache of the decoded snapshot, valid only while the KV
     /// root token still matches the cached token.
     cache: Arc<RwLock<Option<CachedRootState>>>,
@@ -95,6 +94,7 @@ impl RhizaKvMetaStore {
     pub fn from_snapshot(snapshot: RhizaKvSnapshot) -> Self {
         Self {
             snapshot,
+            records: Arc::default(),
             cache: Arc::new(RwLock::new(None)),
             full_load_lock: Arc::new(Mutex::new(())),
             write_lock: Arc::new(Mutex::new(())),
@@ -142,8 +142,10 @@ impl RhizaKvMetaStore {
         self.full_loads.fetch_add(1, Ordering::SeqCst);
         let (loaded_root, bytes) = self.snapshot.load_at(root).await.map_err(snapshot_error)?;
         let state = Arc::new(RwLock::new(
-            rhiza_snapshot::decode(&bytes)
-                .map_err(|error| MetaStoreError::Serialization(error.to_string()))?,
+            self.records
+                .load(&self.snapshot.kv, &bytes)
+                .await
+                .map_err(snapshot_error)?,
         ));
         *self.cache.write().await = Some((loaded_root.clone(), Arc::clone(&state)));
         Ok(LoadedState {
@@ -196,12 +198,24 @@ impl RhizaKvMetaStore {
         let mut result = Err(MetaStoreError::RhizaContention {
             attempts: MAX_CAS_ATTEMPTS,
         });
+        // Only a successful root CAS can authorize a speculative result.
+        // A stale local rejection must also be evaluated on a fresh root.
+        let mut cached = self.cache.read().await.clone();
         for _ in 0..MAX_CAS_ATTEMPTS {
-            let loaded = match self.load_state().await {
-                Ok(loaded) => loaded,
-                Err(error) => {
-                    result = Err(error);
-                    break;
+            let speculative = cached.is_some();
+            let loaded = if let Some((root, state)) = cached.take() {
+                LoadedState {
+                    root: Some(root),
+                    state,
+                    cache_hit: true,
+                }
+            } else {
+                match self.load_state().await {
+                    Ok(loaded) => loaded,
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
                 }
             };
             cache_hit = Some(loaded.cache_hit);
@@ -210,6 +224,7 @@ impl RhizaKvMetaStore {
             let mut candidate = loaded.state.read().await.clone();
             let logical_tick = match candidate.partition_authority_now_unix_ms.checked_add(1) {
                 Some(tick) => tick,
+                None if speculative => continue,
                 None => {
                     result = Err(MetaStoreError::TimestampOverflow);
                     break;
@@ -219,16 +234,18 @@ impl RhizaKvMetaStore {
             let evaluator = InMemoryMetaStore::from_state_for_evaluation(candidate, logical_tick);
             let outcome = match evaluate(evaluator.clone()).await {
                 Ok(outcome) => outcome,
+                Err(_) if speculative => continue,
                 Err(error) => {
                     result = Err(error);
                     break;
                 }
             };
             let state = evaluator.snapshot_state().await;
-            let encoded = match rhiza_snapshot::encode(&state) {
+            let encoded = match self.records.stage(&self.snapshot.kv, &state).await {
                 Ok(encoded) => encoded,
+                Err(_) if speculative => continue,
                 Err(error) => {
-                    result = Err(MetaStoreError::Serialization(error.to_string()));
+                    result = Err(snapshot_error(error));
                     break;
                 }
             };
@@ -1139,7 +1156,7 @@ mod tests {
         let before = first.full_loads();
 
         second.store_relation_catalog(catalog("v2")).await.unwrap();
-        // A changed root causes one root read plus its immutable snapshot page.
+        // A changed root causes one root read plus the new immutable record.
         first.snapshot.reset_get_calls();
         let request = crate::ReadDemandMetadataBatchRequest {
             source_cuts: None,
@@ -1154,7 +1171,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.relation_catalogs, vec![catalog("v2")]);
-        assert_eq!(first.snapshot.get_calls(), 2);
+        assert_eq!(
+            first.snapshot.get_calls(),
+            2,
+            "one index plus only the new catalog record"
+        );
         assert!(first.full_loads() > before);
         first.snapshot.reset_get_calls();
         first.read_demand_metadata_batch(request).await.unwrap();
@@ -1168,6 +1189,35 @@ mod tests {
         let after_apply = store.full_loads();
         store.read_relation_catalog("orders", "v1").await.unwrap();
         assert_eq!(store.full_loads(), after_apply);
+        store.snapshot.reset_get_calls();
+        store.store_relation_catalog(catalog("v2")).await.unwrap();
+        assert_eq!(store.snapshot.get_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn speculative_writer_reloads_after_external_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = RhizaKvStore::open_config(
+            rhizadb::Config::new(dir.path())
+                .node_id("external-cas")
+                .local(),
+        )
+        .await
+        .unwrap();
+        let first = RhizaKvMetaStore::new(kv.clone());
+        let second = RhizaKvMetaStore::new(kv);
+        first.store_relation_catalog(catalog("v1")).await.unwrap();
+        second.store_relation_catalog(catalog("v2")).await.unwrap();
+        first.store_relation_catalog(catalog("v3")).await.unwrap();
+        for version in ["v1", "v2", "v3"] {
+            assert_eq!(
+                second
+                    .read_relation_catalog("orders", version)
+                    .await
+                    .unwrap(),
+                catalog(version)
+            );
+        }
     }
 
     #[tokio::test]

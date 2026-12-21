@@ -1,17 +1,32 @@
 # Rhiza KV MetaStore Upgrade and Local-init guidance
 
 Current source configuration is parsed in
-[main.rs](../../crates/velorix-meta/src/main.rs); KV metadata snapshot/root-CAS
+[main.rs](../../crates/velorix-meta/src/main.rs); KV metadata record/root-CAS
 behavior is in [rhiza_meta.rs](../../crates/velorix-meta/src/rhiza_meta.rs),
 [rhiza_kv_snapshot.rs](../../crates/velorix-meta/src/rhiza_kv_snapshot.rs),
-and [rhiza_snapshot.rs](../../crates/velorix-meta/src/rhiza_snapshot.rs).
+and [rhiza_records.rs](../../crates/velorix-meta/src/rhiza_records.rs).
 Historical release and test records below remain historical and are not
 re-verified by this source reconciliation. Run-local `target/` evidence is not
 a public repository artifact or provider/deployment qualification.
 
-## Current upstream release assessment: v0.37.0
+## Rhiza v0.49.2 integration candidate
 
-Velorix pins `rhizadb = "=0.37.0"`, crate SHA-256
+Cross-version compatibility is not supported. Use a fresh storage namespace per version. Recovery tests cover only restarts and restores on the same version; never reuse a previous version’s WAL or archive.
+
+The workspace pins rhizadb 0.49.2. Build its bundled native sources with Go 1.27.5; do not reuse older FFI archives. The checksum and tag commit are recorded in dependency-governance.json. Earlier recovery results do not qualify this version.
+
+Local Linux ARM64 verification used the 0.49.2 operator chart, supplemental
+`deploy/operator/guarded-recovery-rbac.yaml` scoped to the stable Service,
+and operator digest `sha256:ed4dd9d2039653f8ec0c5cac817501b0d571fa1dd6302f712069d589e4c7d941`.
+Managed App accepts `async-v1` or `before-ack-v1`; only async was run.
+Isolated single-host k3s with Floci S3, no PVC, automatic recovery OFF:
+3 → 5 → 3 voters, ten owner claims checked on all three remaining pods,
+then operator rollout and eleven claims checked across pods. This does not
+test voter restart, generation recovery, or production durability.
+
+## Historical upstream release assessment: v0.37.0
+
+Velorix previously pinned `rhizadb = "=0.37.0"`, crate SHA-256
 `6fd829795872f9cd012a23ca46e6b942b8db32329086dad1daf65d8718e0d51e`,
 from tag commit `c03e553dedb6b6449f1383c91fa756ee9ba75a14`.
 The published macOS ARM64 and Linux AMD64/ARM64 archives were downloaded and
@@ -121,7 +136,7 @@ counted as a passing rebased check.
 
 The Linux arm64/amd64 Velorix builds, Local GCS, v0.21.2-to-v0.23.0 SQL/archive
 compatibility, and production cloud/deployment qualification remain
-unverified. The opt-in `scripts/check-rhiza-local-cross-version.sh` built a
+unverified. A retired historical probe built a
 separate 0.21.2 writer and passed the 0.23.0 KV read/CAS/append/restart test
 (one test, 3.20 seconds). Both versions used the same node identity and
 checksum-verified matching native archives. The harness subsequently exited
@@ -356,13 +371,12 @@ not an authority clock and cannot replace the atomic epoch-safety primitive;
 expiry should therefore be treated as a liveness hint until an engine-sampled
 consensus timestamp is available.
 
-The KV snapshot stores its root manifest at `velorix/snapshot/root` and pages
-under `velorix/snapshot/page/<sha256-hex-digest>`. Pages are at most 64 KiB;
-the complete KV snapshot is at most 8 MiB (128 pages), and the root manifest
-is capped at 16 KiB. The snapshot codec is canonical JSON and independently
-caps its encoded snapshot at 16 MiB. Page writes precede root publication, and
-there is no page garbage collection: failed or superseded writes can leave
-orphan pages, a current storage limitation.
+The index root is at `velorix/snapshot/root`. Indexes over 32 KiB use pages
+under `velorix/snapshot/page/<sha256-hex-digest>` (8 MiB index limit).
+Records live under `velorix/record/<base64url-sha256>/<chunk>` with chunks
+of at most 64 KiB. Each index charges the larger of encoded and expanded
+bytes for each record against a combined 64 MiB budget. Old and uncommitted
+records and pages are not collected; pinned readers may still need them.
 
 ## Evidence and remaining gates
 

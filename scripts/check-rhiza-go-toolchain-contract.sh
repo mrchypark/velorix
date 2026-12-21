@@ -7,9 +7,9 @@ ci_workflow="$repo_root/.github/workflows/ci.yml"
 expected_version=1.27.5
 expected_sha=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
 
-# rhizadb 0.37.0's published native/go.mod requires Go 1.27.5. The checksum
+# rhizadb 0.49.2's published native/go.mod requires Go 1.27.5. The checksum
 # is the official go.dev/dl/?mode=json linux-amd64 archive entry for that release.
-grep -Fq 'rhizadb = { version = "=0.37.0"' "$rhiza_manifest" || {
+grep -Fq 'rhizadb = { version = "=0.49.2"' "$rhiza_manifest" || {
   echo "rhizadb pin changed; re-audit its native Go minimum before updating this contract" >&2
   exit 1
 }
@@ -36,4 +36,4 @@ for dockerfile in Dockerfile.meta Dockerfile.all-in-one; do
   done
 done
 
-echo "Dockerfiles match rhizadb 0.37.0 Go 1.27.5 minimum and official Go archive checksum"
+echo "Dockerfiles match rhizadb 0.49.2 Go 1.27.5 minimum and official Go archive checksum"

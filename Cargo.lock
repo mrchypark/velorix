@@ -4101,11 +4101,11 @@ dependencies = [
 
 [[package]]
 name = "rhizadb"
-version = "0.37.0"
+version = "0.49.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fd829795872f9cd012a23ca46e6b942b8db32329086dad1daf65d8718e0d51e"
+checksum = "e8fbdfe141156b980c8d11fb1a4ff1b631a4326941cde082052f847815ca3a92"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "serde",
  "serde_json",
 ]
@@ -5217,6 +5217,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "base64 0.23.1",
  "object_store 0.14.2",
  "prost",
