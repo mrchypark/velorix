@@ -1,0 +1,4 @@
+# Rhiza 0.49.2. Keep failure grace and durability in the runtime profile.
+pollInterval: "5s"
+image:
+  tag: "v0.49.2@sha256:ed4dd9d2039653f8ec0c5cac817501b0d571fa1dd6302f712069d589e4c7d941"

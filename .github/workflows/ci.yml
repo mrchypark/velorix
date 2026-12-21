@@ -73,6 +73,7 @@ jobs:
           sh scripts/check-rhiza-go-toolchain-contract.sh
           sh scripts/check-all-image-entrypoint-contract.sh
           sh scripts/check-rhiza-chaos-contract.sh
+          sh deploy/rhiza-k8s/managed/test-timeline.sh
           sh scripts/check-vendor-integrity.sh
 
   msrv:

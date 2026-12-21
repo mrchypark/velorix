@@ -1,0 +1,19 @@
+# JSON Patch against a fresh v1alpha2 embedded Velorix RhizaCluster.
+- op: test
+  path: /apiVersion
+  value: rhiza.mrchypark.dev/v1alpha2
+- op: test
+  path: /kind
+  value: RhizaCluster
+- op: test
+  path: /spec/workload/podTemplate/spec/containers/0/name
+  value: meta
+- op: add
+  path: /spec/workload/podTemplate/spec/containers/0/env/-
+  value: {name: TMPDIR, value: /var/lib/rhiza}
+- op: add
+  path: /spec/workload/podTemplate/spec/containers/0/readinessProbe/timeoutSeconds
+  value: 3
+- op: add
+  path: /spec/workload/podTemplate/spec/containers/0/readinessProbe/periodSeconds
+  value: 5
