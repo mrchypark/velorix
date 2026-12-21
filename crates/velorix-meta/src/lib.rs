@@ -43,6 +43,8 @@ pub mod rhiza_kv;
 pub mod rhiza_kv_snapshot;
 #[cfg(feature = "rhiza-backend")]
 pub mod rhiza_meta;
+#[cfg(feature = "rhiza-backend")]
+mod rhiza_records;
 mod rhiza_snapshot;
 mod source_cut;
 mod view_bootstrap;
@@ -6527,7 +6529,7 @@ impl GrpcMetaStore {
             })
             .map_err(|error| MetaStoreError::Remote(error.to_string()))?;
         if let Some(tls) = tls {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             if tls.domain_name.trim().is_empty() || tls.ca_cert_pem.is_empty() {
                 return Err(MetaStoreError::Serialization(
                     "metadata TLS requires a domain name and CA certificate".into(),

@@ -10,6 +10,7 @@ autobenches = false
 arrow = { workspace = true }
 bytes = { workspace = true }
 datafusion = { workspace = true }
+datafusion-functions-aggregate-common = { workspace = true }
 futures = { workspace = true }
 hex = "0.4"
 object_store = { workspace = true }

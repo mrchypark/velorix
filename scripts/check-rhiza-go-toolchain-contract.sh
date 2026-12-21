@@ -3,22 +3,30 @@ set -eu
 
 repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 rhiza_manifest="$repo_root/crates/velorix-meta/Cargo.toml"
-expected_version=1.27.3
-expected_sha=65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40
+ci_workflow="$repo_root/.github/workflows/ci.yml"
+expected_version=1.27.5
+expected_sha=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
 
-# rhizadb 0.23.3's published native/go.mod requires Go 1.27.3. The checksum
+# rhizadb 0.49.2's published native/go.mod requires Go 1.27.5. The checksum
 # is the official go.dev/dl/?mode=json linux-amd64 archive entry for that release.
-grep -Fq 'rhizadb = { version = "=0.23.3"' "$rhiza_manifest" || {
+grep -Fq 'rhizadb = { version = "=0.49.2"' "$rhiza_manifest" || {
   echo "rhizadb pin changed; re-audit its native Go minimum before updating this contract" >&2
   exit 1
 }
+
+for required in "Install Go $expected_version" "go-version: '$expected_version'"; do
+  grep -Fq -- "$required" "$ci_workflow" || {
+    echo "CI is missing Go/Rhiza toolchain contract: $required" >&2
+    exit 1
+  }
+done
 
 for dockerfile in Dockerfile.meta Dockerfile.all-in-one; do
   path="$repo_root/$dockerfile"
   for required in \
     "ARG GO_VERSION=$expected_version" \
     "ARG GO_TARBALL_SHA256=$expected_sha" \
-    "^go version go1\\.27\\.3 linux/amd64$" \
+    "^go version go1\\.27\\.5 linux/amd64$" \
     'GOTOOLCHAIN=local' \
     '--features "rhiza-backend"'; do
     grep -Fq -- "$required" "$path" || {
@@ -28,4 +36,4 @@ for dockerfile in Dockerfile.meta Dockerfile.all-in-one; do
   done
 done
 
-echo "Dockerfiles match rhizadb 0.23.3 Go 1.27.3 minimum and official Go archive checksum"
+echo "Dockerfiles match rhizadb 0.49.2 Go 1.27.5 minimum and official Go archive checksum"

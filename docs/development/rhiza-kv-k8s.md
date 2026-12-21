@@ -48,12 +48,15 @@ This contract follows the official [Rhiza v0.21.1 Local init-container
 recovery guide](https://raw.githubusercontent.com/mrchypark/rhiza/v0.21.1/docs/local-init-container-recovery.md),
 introduced by upstream commit
 [`66e2416b52e3d64aa86134b7b0c8b70c5ace88be`](https://github.com/mrchypark/rhiza/commit/66e2416b52e3d64aa86134b7b0c8b70c5ace88be).
-The active local Cargo pin is v0.21.2. Its published crate hash, relevant
-packaged source, Mac ARM64 and Linux AMD64 native sidecars, and Docker Go
-1.27.3 tarball pin are verified. The crate omits optional
-`.cargo_vcs_info.json`, which is a provenance gap but not a Velorix runtime
-artifact requirement. The
-v0.21.2 Local maintenance fix accepts a release only after
+The active Cargo pin is v0.49.2; CI and Rhiza-enabled Docker source builds
+use Go 1.27.5. Published macOS ARM64 and Linux AMD64/ARM64 native archives
+match their checksum sidecars. The existing embedded `Db` path is retained;
+neither the new `App` facade nor a new operator/CRD is enabled by this update.
+Keep a pre-upgrade backup: in-place binary rollback and mixed-version operation
+are not qualified. Existing user data and GCS archives are outside local test
+scope. See the [upgrade assessment](../architecture/rhiza-migration.md).
+
+The historical v0.21.2 Local maintenance fix accepts a release only after
 bounded stable readback sees the exact expected free control at a changed
 object version; uncertain work, errors, cancellation, and held controls remain
 fail-closed. It does not add archive/API changes or a manual unlock for an

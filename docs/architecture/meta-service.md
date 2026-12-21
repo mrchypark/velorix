@@ -10,9 +10,25 @@ gRPC methods and request shapes are defined in
 backend implementations are in
 [lib.rs](../../crates/velorix-meta/src/lib.rs) and
 [rhiza_meta.rs](../../crates/velorix-meta/src/rhiza_meta.rs). Rhiza's KV
-implementation stores Velorix metadata through a bounded snapshot-root/page
-protocol with CAS; the separate Rhiza Local archive is database recovery
-storage, not the runtime checkpoint body store.
+implementation stores each top-level map entry or set member as an immutable
+Arrow IPC record (including the family and logical key). See
+[rhiza_records.rs](../../crates/velorix-meta/src/rhiza_records.rs). The Rhiza
+archive is database recovery storage, not the runtime checkpoint body store.
+
+Changed records use Rhiza put-if-absent; a collision requires byte equality.
+The VKR1 index stores the logical tick, ingest epoch, and 40 bytes per record
+(SHA-256, encoded and expanded sizes). A generation-fenced CAS commits this
+index, inline through 32 KiB, then via immutable pages with the same generation
+sequence. The expected and replacement values both count against the
+replicated command size. A writer can speculatively evaluate against
+its cached root, but only an applied CAS publishes a result. A stale
+candidate or local evaluation error requires fresh evaluation. Reads start
+with a linearizable root lookup. Only immutable content pinned by that root uses
+Rhiza local reads. A miss retries linearizably; a bad length or SHA-256
+fails closed. Warm index changes fetch only missing records. The evaluator
+still copies and walks state and builds an in-memory serde value tree. The
+global CAS serializes mutations; small writes can require extra round trips.
+Use fresh storage: no legacy snapshot reader or in-place migration.
 
 `VELORIX_META_MODE` and `VELORIX_META_BACKEND` are explicit configuration
 inputs. Development permits memory, OSS, or Rhiza KV. Production rejects
@@ -38,17 +54,17 @@ objects do not configure or qualify the Rhiza archive. Foyer remains a
 non-authoritative local cache only.
 
 The product path is the embedded Rhiza KV backend, pinned locally to
-`rhizadb = "=0.21.2"` with Cargo.lock checksum
-`c913bfcb9a6c6c6b5340a92c320d08c4941ae07d985e6174de7d59ad12f03db0`.
-The current release is Rhiza v0.21.2, whose exact official source is
-[`8acb6da35a4c6fc83fa14ecec2fe2b64370fa4bd`](https://github.com/mrchypark/rhiza/commit/8acb6da35a4c6fc83fa14ecec2fe2b64370fa4bd).
-The downloaded crate SHA matches the lockfile checksum. The package's
-`.cargo_vcs_info.json` is absent, an optional provenance gap. Velorix verifies
-the crate version, release checksum, and relevant source; this missing file is
-not a runtime artifact requirement. The packaged `local.go` used for the
-maintenance fix matches the exact tag source (SHA-256 prefix `dfcf564`). Native
-Mac ARM64 and Linux AMD64 sidecars match the release, and the Docker Go 1.27.3
-tarball pin is available and verified. The v0.21.2 Meta Rhiza-feature suite
+`rhizadb = "=0.49.2"` with Cargo.lock checksum
+`e8fbdfe141156b980c8d11fb1a4ff1b631a4326941cde082052f847815ca3a92`.
+Its exact tag source is
+[`9cd0318b6f77f43b051f0a3b5351375a95af929f`](https://github.com/mrchypark/rhiza/commit/9cd0318b6f77f43b051f0a3b5351375a95af929f).
+CI and source-based image builds use Go 1.27.5. Direct mode uses `Db`;
+managed mode uses `App::open_from_env` and the SDK guard probe. See the
+[current upgrade assessment](rhiza-migration.md) for artifact and rollback
+scope. The public SQL adapter also consumes Rhiza but does not select Meta's
+production storage path.
+
+Historical v0.21.2 evidence below is not v0.49.2 verification. That Meta suite
 passed 196 tests, with 4 fixture-only tests ignored. The standalone native Local
 recovery probe and split-process service recovery also passed against a pinned
 local VersityGW fixture. These are local fixture results, not live-cloud or
@@ -62,8 +78,8 @@ The v0.21.0 release changes the archive format shared
 by filesystem, S3, GCS, and Azure storage. This is a greenfield format: startup
 must reject unsupported older database/archive formats without modifying
 them. Do not upgrade existing user data in place; use a new local data
-directory and a new archive prefix for verification. Historical crate
-checksums remain recorded alongside the current v0.21.2 pin in
+directory and a new archive prefix for verification. For the current
+v0.49.2 pin and crate checksum, see
 `dependency-governance.json`.
 
 Rhiza v0.21.2 reconciles an errored Local maintenance release only after
@@ -220,7 +236,7 @@ linearizable metadata read before opening its gRPC listener, so an unavailable
 Rhiza quorum fails startup. Rhiza's production fencing capability remains
 fail-closed until the separately recorded three-node recovery evidence exists.
 
-`VELORIX_RHIZA_MODE=local` explicitly selects Rhiza 0.21's native
+`VELORIX_RHIZA_MODE=local` explicitly selects Rhiza's native
 `Config::local()` mode. It is a single-writer local database, not a one-voter
 consensus cluster. It requires `VELORIX_RHIZA_DATA_DIR`,
 `VELORIX_RHIZA_NODE_ID`, and a stable `VELORIX_RHIZA_CLUSTER_ID`. When an
@@ -321,7 +337,7 @@ as well: `VELORIX_META_TLS_CA_FILE`,
 `https://` endpoint. Partial bundles and HTTPS without verification material
 fail closed.
 
-or containerized with:
+Build the Meta container image with:
 
 ```bash
 docker build -f Dockerfile.meta -t velorix-meta:dev .
@@ -333,6 +349,34 @@ Velorix product evidence must not depend on PVC-created local disk. Rhiza nodes
 keep their working state on ephemeral `emptyDir` volumes and rely on object
 storage for the durable archive, so a cluster loss is recovered by generation
 replacement rather than by restoring a volume.
+
+## Design choices and recovery risks
+
+- **Individual records vs. a full root.** Publishing the entire state as one
+  value would simplify reads but rewrite unchanged data on each mutation.
+  Immutable records let a writer reuse unchanged entries while publishing one
+  consistent index. Budget for index growth, in-memory evaluation and extra
+  reads. Exhausting local working space or archive capacity can interrupt
+  writes or recovery even when the changed record is small.
+- **Recovery vs. client admission.** Opening a recovered database does not
+  prove that clients can reach the intended generation securely. Keep traffic
+  closed until the serving endpoint passes an authenticated linearizable
+  readiness check. This is an operational check, not a guarantee from `/readyz`.
+  Check rejection of missing credentials separately; a
+  successful authorized request alone does not establish access enforcement.
+- **Operator authority vs. pod-driven promotion.** A replacement pod cannot
+  infer from a failed probe that the old writer has stopped. Keep promotion
+  authority with the operator, who must exclude the previous writer before
+  admitting a replacement. This can delay recovery but avoids treating a
+  network partition as permission to write. Restrict promotion credentials
+  to the operator.
+
+A lost acknowledgement leaves the commit outcome **unknown**. Check
+authoritative state before retrying; a timeout alone proves neither success
+nor loss. With asynchronous archiving, even an **acknowledged** write may be
+absent after archive-only recovery if the working state was lost before
+upload. Production requires before-ack durability for Rhiza; it does not
+resolve a lost client response.
 
 ## Required Product Semantics
 
