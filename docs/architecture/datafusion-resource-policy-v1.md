@@ -44,7 +44,7 @@ Setting
 `max_concurrent_queries` without a compatible runtime limiter still fails query
 execution.
 
-Current DataFusion 55.1.0 wiring (workspace-pinned in `Cargo.toml`):
+Current DataFusion 56.0.0 wiring (workspace-pinned in `Cargo.toml`):
 
 - `batch_size` maps to `SessionConfig::with_batch_size`.
 - `target_partitions` maps to `SessionConfig::with_target_partitions`.
@@ -71,7 +71,7 @@ opened. Local filesystem payloads are converted through the same stream path
 before metering.
 
 The documented DataFusion 54 memory-exhaustion result is historical and does
-not establish behavior for the currently pinned DataFusion 55.1.0. Object-backed
+not establish behavior for the currently pinned DataFusion 56.0.0. Object-backed
 scan preflight timeout evidence proves that cancellation drops the stalled list
 stream and releases the shared query limiter permit.
 `ProductionQueryRuntime` now owns the shared concurrency limiter derived from a
@@ -95,7 +95,7 @@ error shape is DataFusion-version-dependent.
 - Large joins, sorts, high-cardinality aggregations, many-file scans, and large
   Parquet scans are bounded by policy where the current DataFusion version
   honors the configured memory and spill limits.
-- DataFusion 55.1.0-specific memory-exhaustion behavior remains unverified here;
+- DataFusion 56.0.0-specific memory-exhaustion behavior remains unverified here;
   the older DataFusion 54 `ResourcesExhausted` result is not current-version
   evidence.
 - `LIMIT 1` does not bypass scan byte or object request limits.
