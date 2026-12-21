@@ -112,6 +112,21 @@ fn check_config_with_vars(vars: &HashMap<String, String>) -> anyhow::Result<Meta
     parse_meta_serve_config(vars)
 }
 
+// A disconnected HTTP client drops its JoinHandle, not the read. Keep the
+// shutdown receiver and readiness permit alive through the blocking KV work.
+#[cfg(feature = "rhiza-backend")]
+async fn tracked_readiness(
+    probe: tokio::sync::watch::Receiver<()>,
+    read: impl Future<Output = bool> + Send + 'static,
+) -> bool {
+    tokio::spawn(async move {
+        let _probe = probe;
+        read.await
+    })
+    .await
+    .unwrap_or(false)
+}
+
 // Startup already performs a quorum read and validates the complete index.
 // Do not run competing cold loads from kubelet. Never reuse a previous OK.
 #[cfg(feature = "rhiza-backend")]
@@ -218,11 +233,13 @@ async fn serve() -> anyhow::Result<()> {
         let weak = Arc::downgrade(&store);
         let gate = probe_gate.clone();
         let (probes, probe) = tokio::sync::watch::channel(());
+        let readiness = probe.clone();
         let app = Router::new()
             .route(
                 "/readyz",
                 get(move || async move {
-                    if managed_probe(&gate, &weak).await {
+                    let read = async move { managed_probe(&gate, &weak).await };
+                    if tracked_readiness(readiness, read).await {
                         return StatusCode::OK;
                     }
                     StatusCode::SERVICE_UNAVAILABLE
@@ -766,6 +783,7 @@ fn parse_meta_serve_config(vars: &HashMap<String, String>) -> anyhow::Result<Met
             &bearer_token,
             &transport_security,
             rhiza.as_ref(),
+            vars.get("RHIZA_GENERATION_GUARD").map(String::as_str),
             MetaTlsFiles {
                 cert: tls_cert_file.as_ref(),
                 key: tls_key_file.as_ref(),
@@ -838,6 +856,7 @@ fn validate_production_meta_serve_config(
     bearer_token: &Option<String>,
     transport_security: &Option<String>,
     rhiza: Option<&RhizaServeConfig>,
+    generation_guard: Option<&str>,
     tls: MetaTlsFiles<'_>,
 ) -> anyhow::Result<()> {
     if *backend == MetaBackendKind::Memory {
@@ -867,11 +886,17 @@ fn validate_production_meta_serve_config(
     }
     if *backend == MetaBackendKind::RhizaKv {
         let config = rhiza.expect("Rhiza config is parsed for the Rhiza backend");
-        // In Operator-managed mode the canonical `RHIZA_*` contract is validated
-        // by `rhiza_operator_managed_config`, which reads the same variables
-        // native will read.
-        let RhizaServeConfig::Explicit(config) = config else {
-            return Ok(());
+        let config = match config {
+            RhizaServeConfig::Managed(_) => {
+                anyhow::ensure!(
+                    generation_guard == Some("before-ack-v1"),
+                    "production managed Rhiza requires RHIZA_GENERATION_GUARD=before-ack-v1"
+                );
+                return Ok(());
+            }
+            // rhiza_operator_managed_config already requires before-ack.
+            RhizaServeConfig::OperatorManaged { .. } => return Ok(()),
+            RhizaServeConfig::Explicit(config) => config,
         };
         if !config.local && config.members.len() != 3 {
             anyhow::bail!(
@@ -2745,6 +2770,35 @@ mod tests {
 
     #[cfg(feature = "rhiza-backend")]
     #[tokio::test]
+    async fn cancelled_readiness_waiter_keeps_blocking_read_tracked() {
+        let (probes, probe) = tokio::sync::watch::channel(());
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let store = Arc::new(());
+        let held = store.clone();
+        let waiter = tokio::spawn(tracked_readiness(probe, async move {
+            tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                drop(held);
+            })
+            .await
+            .unwrap();
+            true
+        }));
+        running.await.unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert!(!probes.is_closed());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), probes.closed())
+            .await
+            .expect("readiness should drain after the blocking read");
+        Arc::try_unwrap(store).unwrap();
+    }
+
+    #[cfg(feature = "rhiza-backend")]
+    #[tokio::test]
     async fn managed_readiness_is_closed_during_bootstrap_and_never_caches_success() {
         let gate = tokio::sync::Semaphore::new(0);
         let store: Arc<dyn MetaStore> = Arc::new(InMemoryMetaStore::default());
@@ -3061,6 +3115,37 @@ mod tests {
                 .to_string()
                 .contains("RHIZA_GENERATION_GUARD"));
         }
+    }
+
+    #[test]
+    fn managed_requires_before_ack_generation_guard_only_in_production() {
+        let parse = |mode: &str, guard: &str| {
+            parse_meta_serve_config_from_pairs([
+                ("VELORIX_META_MODE", mode),
+                ("VELORIX_META_BIND", "127.0.0.1:9090"),
+                ("VELORIX_META_BACKEND", "rhiza-kv"),
+                ("VELORIX_META_BEARER_TOKEN", "secret"),
+                ("VELORIX_META_TRANSPORT_SECURITY", "native-mtls"),
+                ("VELORIX_META_TLS_CERT_FILE", "/tmp/meta.crt"),
+                ("VELORIX_META_TLS_KEY_FILE", "/tmp/meta.key"),
+                ("VELORIX_META_TLS_CLIENT_CA_FILE", "/tmp/meta-ca.crt"),
+                ("VELORIX_RHIZA_MODE", "managed"),
+                ("VELORIX_RHIZA_MANAGED_HTTP_BIND", "0.0.0.0:8080"),
+                ("RHIZA_GENERATION_GUARD", guard),
+            ])
+        };
+        assert!(parse("production", "async-v1")
+            .unwrap_err()
+            .to_string()
+            .contains("RHIZA_GENERATION_GUARD=before-ack-v1"));
+        assert!(matches!(
+            parse("production", "before-ack-v1").unwrap().rhiza,
+            Some(RhizaServeConfig::Managed(_))
+        ));
+        assert!(matches!(
+            parse("development", "async-v1").unwrap().rhiza,
+            Some(RhizaServeConfig::Managed(_))
+        ));
     }
 
     #[test]
