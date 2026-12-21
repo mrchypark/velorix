@@ -200,6 +200,33 @@
     },
     {
       "kind": "unmaintained",
+      "crate": "chrono",
+      "owner": "runtime",
+      "expires_on": "2027-01-08",
+      "reason": "Reviewed 2026-12-21: RUSTSEC-2026-0543 covers chrono 0.4.45 via velorix-runtime -> arrow 59.3.0 -> arrow-arith 59.3.0, DataFusion 55.1.0, Parquet and both object_store lines. Maintenance risk extends to timestamp handling outside the query engine.",
+      "replacement_plan": "Avoid new direct uses. Review coordinated Arrow, DataFusion, Parquet and object_store upgrades before expiry; verify timestamp precision, offsets and storage metadata round trips before migration. Recheck all reverse paths and remove the exception when cargo-deny clears.",
+      "promotion_rule": "deny_after_expiry_or_renew_with_owner_and_updated_plan"
+    },
+    {
+      "kind": "unmaintained",
+      "crate": "chrono-tz",
+      "owner": "runtime",
+      "expires_on": "2027-01-08",
+      "reason": "Reviewed 2026-12-21: RUSTSEC-2026-0555 covers chrono-tz 0.10.4 via velorix-runtime -> arrow 59.3.0 -> arrow-array 59.3.0 and via datafusion-functions. Stale zone rules could change named-zone conversions.",
+      "replacement_plan": "Avoid new direct uses. Review maintained timezone support in both Arrow and DataFusion before expiry. Test named-zone offsets and ambiguous and nonexistent local times across DST transitions before switching; retire the exception when both paths clear cargo-deny.",
+      "promotion_rule": "deny_after_expiry_or_renew_with_owner_and_updated_plan"
+    },
+    {
+      "kind": "unmaintained",
+      "crate": "humantime",
+      "owner": "storage",
+      "expires_on": "2027-01-08",
+      "reason": "Reviewed 2026-12-21: RUSTSEC-2026-0542 covers humantime 2.4.0 via velorix-storage -> object_store 0.14.2 and velorix-runtime -> DataFusion 55.1.0 -> object_store 0.13.2. Updating only the storage client leaves the query dependency in place.",
+      "replacement_plan": "Avoid new direct parsing dependencies on humantime. Review both object_store lines and DataFusion upgrades before expiry for a maintained replacement. Check duration units, invalid input and timeout configuration before switching; remove the exception when cargo-deny clears both paths.",
+      "promotion_rule": "deny_after_expiry_or_renew_with_owner_and_updated_plan"
+    },
+    {
+      "kind": "unmaintained",
       "crate": "paste",
       "owner": "runtime",
       "expires_on": "2027-01-08",
