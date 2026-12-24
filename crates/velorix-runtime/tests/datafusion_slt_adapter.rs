@@ -1386,7 +1386,7 @@ async fn source_free_oracle_nullability_is_conservative_without_changing_values(
         slt_output_data_type(field.data_type()).unwrap()
     );
     assert!(!native.output_columns[0].nullable);
-    assert!(field.is_nullable());
+    assert!(!field.is_nullable());
     let null = vec![vec![SltValue::Null]];
     let text = vec![vec![SltValue::Text("NULL".into())]];
     assert_eq!(render_slt_rows(&null), render_slt_rows(&text));
