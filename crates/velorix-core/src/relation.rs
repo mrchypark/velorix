@@ -98,6 +98,7 @@ pub enum VelorixRelationSourceV1 {
         producer_view_id: String,
         producer_view_generation: u64,
         output_stream_id: String,
+        output_schema_hash: String,
     },
 }
 
@@ -468,6 +469,8 @@ pub enum ArrowPhysicalTypeV1 {
         scale: u8,
     },
     Utf8,
+    LargeUtf8,
+    Utf8View,
     Binary,
     Date32,
     Time64Nanosecond,
@@ -526,6 +529,8 @@ impl ArrowPhysicalTypeV1 {
             | Self::Float32
             | Self::Float64
             | Self::Utf8
+            | Self::LargeUtf8
+            | Self::Utf8View
             | Self::Binary
             | Self::Date32
             | Self::Time64Nanosecond
@@ -1340,6 +1345,8 @@ fn data_type_for_arrow_physical_type(
             DataType::Decimal128(*precision, scale)
         }
         ArrowPhysicalTypeV1::Utf8 | ArrowPhysicalTypeV1::JsonUtf8 => DataType::Utf8,
+        ArrowPhysicalTypeV1::LargeUtf8 => DataType::LargeUtf8,
+        ArrowPhysicalTypeV1::Utf8View => DataType::Utf8View,
         ArrowPhysicalTypeV1::Binary => DataType::Binary,
         ArrowPhysicalTypeV1::Date32 => DataType::Date32,
         ArrowPhysicalTypeV1::Time64Nanosecond => DataType::Time64(TimeUnit::Nanosecond),
@@ -1596,6 +1603,8 @@ fn string_column<'a>(
 enum IncrementalKeyColumn<'a> {
     Boolean(&'a BooleanArray),
     Utf8(&'a StringArray),
+    LargeUtf8(&'a arrow::array::LargeStringArray),
+    Utf8View(&'a arrow::array::StringViewArray),
     JsonUtf8(&'a StringArray),
     Int8(&'a Int8Array),
     Int16(&'a Int16Array),
@@ -1624,6 +1633,7 @@ enum IncrementalValueColumn<'a> {
     Int64(&'a Int64Array),
     Float64(&'a Float64Array),
     Decimal128(&'a Decimal128Array, u8, u8),
+    Scalar(IncrementalKeyColumn<'a>),
 }
 
 impl IncrementalKeyColumn<'_> {
@@ -1631,6 +1641,8 @@ impl IncrementalKeyColumn<'_> {
         match self {
             Self::Boolean(column) => column.is_null(row),
             Self::Utf8(column) => column.is_null(row),
+            Self::LargeUtf8(column) => column.is_null(row),
+            Self::Utf8View(column) => column.is_null(row),
             Self::JsonUtf8(column) => column.is_null(row),
             Self::Int8(column) => column.is_null(row),
             Self::Int16(column) => column.is_null(row),
@@ -1670,6 +1682,8 @@ impl IncrementalKeyColumn<'_> {
         match self {
             Self::Boolean(column) => Ok(json!(column.value(row))),
             Self::Utf8(column) => Ok(json!(column.value(row))),
+            Self::LargeUtf8(column) => Ok(json!(column.value(row))),
+            Self::Utf8View(column) => Ok(json!(column.value(row))),
             Self::JsonUtf8(column) => serde_json::from_str(column.value(row)).map_err(|error| {
                 IncrementalInputAdapterError::MalformedArrowInput {
                     reason: format!("JsonUtf8 key column contains invalid JSON: {error}"),
@@ -1736,6 +1750,7 @@ impl IncrementalValueColumn<'_> {
             Self::Int64(column) => column.is_null(row),
             Self::Float64(column) => column.is_null(row),
             Self::Decimal128(column, _, _) => column.is_null(row),
+            Self::Scalar(column) => column.is_null(row),
         }
     }
 
@@ -1763,6 +1778,7 @@ impl IncrementalValueColumn<'_> {
                 *precision,
                 *scale
             )?)),
+            Self::Scalar(column) => column.json_value(row),
         }
     }
 }
@@ -1784,6 +1800,8 @@ fn incremental_key_column<'a>(
         ArrowPhysicalTypeV1::Int32 => {
             int32_column(batch, column.name.as_str()).map(IncrementalKeyColumn::Int32)
         }
+        ArrowPhysicalTypeV1::LargeUtf8 => batch.column_by_name(&column.name).and_then(|a| a.as_any().downcast_ref::<arrow::array::LargeStringArray>()).map(IncrementalKeyColumn::LargeUtf8).ok_or_else(|| IncrementalInputAdapterError::MalformedArrowInput { reason: format!("missing or invalid LargeUtf8 column {}",column.name) }),
+        ArrowPhysicalTypeV1::Utf8View => batch.column_by_name(&column.name).and_then(|a| a.as_any().downcast_ref::<arrow::array::StringViewArray>()).map(IncrementalKeyColumn::Utf8View).ok_or_else(|| IncrementalInputAdapterError::MalformedArrowInput { reason: format!("missing or invalid Utf8View column {}",column.name) }),
         ArrowPhysicalTypeV1::Utf8 => {
             string_column(batch, column.name.as_str()).map(IncrementalKeyColumn::Utf8)
         }
@@ -1866,12 +1884,7 @@ fn incremental_value_column<'a>(
             decimal128_column(batch, column.name.as_str())
                 .map(|array| IncrementalValueColumn::Decimal128(array, *precision, *scale))
         }
-        _ => Err(IncrementalInputAdapterError::MalformedArrowInput {
-            reason: format!(
-                "prototype adapter value column `{}` must be Utf8, Int64, Float64, or Decimal128",
-                column.name
-            ),
-        }),
+        _ => incremental_key_column(batch, column).map(IncrementalValueColumn::Scalar),
     }
 }
 
@@ -2141,7 +2154,12 @@ fn validate_logical_physical_type_pair(
                 scale: physical_scale,
             },
         ) => logical_precision == physical_precision && logical_scale == physical_scale,
-        (VelorixLogicalTypeV1::Utf8, ArrowPhysicalTypeV1::Utf8) => true,
+        (
+            VelorixLogicalTypeV1::Utf8,
+            ArrowPhysicalTypeV1::Utf8
+            | ArrowPhysicalTypeV1::Utf8View
+            | ArrowPhysicalTypeV1::LargeUtf8,
+        ) => true,
         (VelorixLogicalTypeV1::Utf8, ArrowPhysicalTypeV1::DictionaryUtf8 { .. }) => true,
         (VelorixLogicalTypeV1::Char { .. }, ArrowPhysicalTypeV1::Utf8) => true,
         (VelorixLogicalTypeV1::Char { .. }, ArrowPhysicalTypeV1::DictionaryUtf8 { .. }) => true,

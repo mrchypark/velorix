@@ -65,6 +65,45 @@ struct ScalarAggregateState {
     avg_counts: i64,
 }
 
+impl ScalarAggregateState {
+    fn current_avg(&self) -> Result<Option<Value>, StandingProgramRuntimeError> {
+        if self.avg_counts == 0 {
+            return Ok(None);
+        }
+        if self.avg_counts < 0 {
+            return Err(invalid_runtime_state());
+        }
+        Ok(Some(Value::from(
+            super::exact_integer_avg::exact_integer_avg(
+                i128::from(self.avg_sums),
+                i128::from(self.avg_counts),
+            ),
+        )))
+    }
+}
+
+#[cfg(test)]
+mod exact_avg_tests {
+    use super::*;
+
+    #[test]
+    fn scalar_avg_rounds_exact_integer_ratio_once() {
+        let state = ScalarAggregateState {
+            avg_sums: 9_007_199_254_740_993,
+            avg_counts: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            state.current_avg().unwrap().unwrap().as_f64(),
+            Some(3_002_399_751_580_331.0)
+        );
+        assert!(ScalarAggregateState::default()
+            .current_avg()
+            .unwrap()
+            .is_none());
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ScalarAggregateEntry {
@@ -179,10 +218,7 @@ impl ScalarAggregateFilterRuntime {
                 Value::Number(JsonNumber::from(self.scalar_state.sum))
             }
             LogicalPlanAggregateFunctionV1::Avg => {
-                if self.scalar_state.avg_counts == 0 {
-                    return Ok(None);
-                }
-                Value::from(self.scalar_state.avg_sums as f64 / self.scalar_state.avg_counts as f64)
+                return self.scalar_state.current_avg();
             }
             LogicalPlanAggregateFunctionV1::Min => self
                 .scalar_state
@@ -478,7 +514,7 @@ impl StandingProgramRuntime for ScalarAggregateFilterRuntime {
     }
 
     fn restore(checkpoint: RuntimeCheckpoint) -> Result<Self, StandingProgramRuntimeError> {
-        checkpoint.validate_identity(&checkpoint.identity)?;
+        validate_nonconstant_checkpoint_identity(&checkpoint)?;
         let Some(state_payload) = &checkpoint.state_payload else {
             return Err(invalid_checkpoint());
         };

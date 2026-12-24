@@ -8,11 +8,10 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use object_store::{aws::AmazonS3Builder, path::Path, prefix::PrefixStore, ObjectStore};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "rhiza-backend")]
 use serde_json::json;
-use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
+use tonic::transport::{server::TcpIncoming, Certificate, Identity, Server, ServerTlsConfig};
 use velorix_core::relation::{
     ArrowPhysicalTypeV1, DataFusionRegistrationModeV1, DataFusionRegistrationV1,
     IncrementalAdapterBindingV1, IncrementalRelationBindingV1, RelationColumnV1,
@@ -24,7 +23,7 @@ use velorix_meta::GrpcClientTlsConfig;
 use velorix_meta::{
     proto::velorix_meta_server::VelorixMetaServer, validate_bearer_token,
     AcquireStandingRuntimeOwnerOutcome, AcquireStandingRuntimeOwnerRequest, GrpcMetaStore,
-    InMemoryMetaStore, MetaGrpcService, MetaStore, MetaStoreError, OssMetaStore,
+    InMemoryMetaStore, MetaGrpcService, MetaStore, MetaStoreError,
     PublishStandingRuntimeCheckpointOutcome, PublishStandingRuntimeCheckpointRequest,
     StandingRuntimeCheckpointPointer, StandingRuntimeOwnerClaim, StandingRuntimeOwnerToken,
     MAX_META_GRPC_MESSAGE_BYTES,
@@ -112,11 +111,100 @@ fn check_config_with_vars(vars: &HashMap<String, String>) -> anyhow::Result<Meta
     parse_meta_serve_config(vars)
 }
 
+// A disconnected HTTP client drops its JoinHandle, not the read. Keep the
+// shutdown receiver and readiness permit alive through the blocking KV work.
+#[cfg(feature = "rhiza-backend")]
+async fn tracked_readiness(
+    probe: tokio::sync::watch::Receiver<()>,
+    read: impl Future<Output = bool> + Send + 'static,
+) -> bool {
+    tokio::spawn(async move {
+        let _probe = probe;
+        read.await
+    })
+    .await
+    .unwrap_or(false)
+}
+
+// Startup already performs a quorum read and validates the complete index.
+// Do not run competing cold loads from kubelet. Never reuse a previous OK.
+#[cfg(feature = "rhiza-backend")]
+async fn managed_probe(
+    gate: &tokio::sync::Semaphore,
+    store: &std::sync::Weak<dyn MetaStore>,
+) -> bool {
+    let Ok(_permit) = gate.try_acquire() else {
+        return false;
+    };
+    let Some(store) = store.upgrade() else {
+        return false;
+    };
+    store.read_meta_store_capabilities().await.is_ok()
+}
+
+#[cfg(feature = "rhiza-backend")]
+async fn serve_with_guard(
+    server: impl Future<Output = anyhow::Result<()>>,
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    probes: tokio::sync::watch::Sender<()>,
+) -> anyhow::Result<()> {
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let http = std::future::IntoFuture::into_future(
+        axum::serve(listener, app).with_graceful_shutdown(async move {
+            let _ = stopped.await;
+        }),
+    );
+    let mut http = Box::pin(http);
+    let result = tokio::select! {
+        result = server => result,
+        result = &mut http => {
+            result?;
+            anyhow::bail!("guard listener stopped");
+        }
+    };
+    let _ = stop.send(());
+    let drain = async {
+        http.await?;
+        // Disconnecting a client can detach its spawn_blocking probe.
+        probes.closed().await;
+        Ok::<_, anyhow::Error>(())
+    };
+    let drained = match tokio::time::timeout(Duration::from_secs(5), drain).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!("timed out draining managed HTTP probes")),
+    };
+    match (result, drained) {
+        (Err(server), Err(drain)) => Err(server.context(format!("guard drain failed: {drain:#}"))),
+        (result, drained) => result.and(drained),
+    }
+}
+
+fn bind_grpc(
+    addr: SocketAddr,
+    tls: Option<ServerTlsConfig>,
+    probe_gate: &tokio::sync::Semaphore,
+) -> anyhow::Result<(Server, TcpIncoming)> {
+    let mut server = Server::builder();
+    if let Some(tls) = tls {
+        server = server.tls_config(tls)?;
+    }
+    // Match tonic's serve_with_shutdown TCP_NODELAY default and keep the bound socket.
+    let incoming = TcpIncoming::bind(addr)?.with_nodelay(Some(true));
+    probe_gate.add_permits(1);
+    Ok((server, incoming))
+}
+
 async fn serve() -> anyhow::Result<()> {
     let config = parse_meta_serve_config_from_env()?;
     let mut shutdown = shutdown_receiver().await;
     #[cfg(feature = "rhiza-backend")]
     let (store, local_rhiza) = match config.rhiza.as_ref() {
+        Some(RhizaServeConfig::Managed(_)) => {
+            let kv = RhizaKvStore::open_managed().await?;
+            let store: Arc<dyn MetaStore> = Arc::new(RhizaKvMetaStore::new(kv.clone()));
+            (store, Some(kv))
+        }
         Some(RhizaServeConfig::Explicit(explicit)) if explicit.local => {
             let kv = rhiza_kv_store_from_config(explicit).await?;
             let store: Arc<dyn MetaStore> = Arc::new(RhizaKvMetaStore::new(kv.clone()));
@@ -131,62 +219,139 @@ async fn serve() -> anyhow::Result<()> {
     };
     #[cfg(not(feature = "rhiza-backend"))]
     let store = meta_store_from_config(&config).await?;
-    let server_result: anyhow::Result<()> = async move {
-    // Startup is only successful after a backend operation has completed. The
-    // Operator-managed Rhiza path already waited on native local readiness
-    // inside its constructor, because the Operator clones this binary for a
-    // learner that must start, and serve recovery endpoints, before it has a
-    // quorum. Velorix business traffic is a separate gate: it stays closed
-    // until a quorum-backed operation succeeds, so a learner that has not been
-    // promoted yet never answers metadata requests. That readiness distinction
-    // is the same one native reports on `/recovery/status`.
-    let Some(readiness) = shutdown_or(
-        shutdown_requested(&mut shutdown),
-        wait_for_meta_store_readiness(&config, &store),
-    )
-    .await
-    else {
-        return Ok(());
+    let probe_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    #[cfg(feature = "rhiza-backend")]
+    let guard = if let Some(RhizaServeConfig::Managed(addr)) = &config.rhiza {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+            routing::get,
+            Router,
+        };
+        let handle = local_rhiza.as_ref().unwrap().guard_handle();
+        let weak = Arc::downgrade(&store);
+        let gate = probe_gate.clone();
+        let (probes, probe) = tokio::sync::watch::channel(());
+        let readiness = probe.clone();
+        let app = Router::new()
+            .route(
+                "/readyz",
+                get(move || async move {
+                    let read = async move { managed_probe(&gate, &weak).await };
+                    if tracked_readiness(readiness, read).await {
+                        return StatusCode::OK;
+                    }
+                    StatusCode::SERVICE_UNAVAILABLE
+                }),
+            )
+            .route(
+                "/recovery/probe",
+                axum::routing::any(move |req: Request<Body>| async move {
+                    let (parts, _) = req.into_parts();
+                    let response = tokio::task::spawn_blocking(move || {
+                        let _probe = probe;
+                        let auth = parts
+                            .headers
+                            .get_all("authorization")
+                            .iter()
+                            .map(|v| v.to_str())
+                            .collect::<Result<Vec<_>, _>>()
+                            .ok()?;
+                        handle
+                            .upgrade()?
+                            .guard_probe(
+                                parts.method.as_str(),
+                                parts.uri.path_and_query()?.as_str(),
+                                &auth,
+                            )
+                            .ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    match response {
+                        Some(r) => (
+                            StatusCode::from_u16(r.status)
+                                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                            [
+                                ("content-type", "application/json"),
+                                ("cache-control", "no-store"),
+                            ],
+                            r.body,
+                        ),
+                        None => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [
+                                ("content-type", "application/json"),
+                                ("cache-control", "no-store"),
+                            ],
+                            String::new(),
+                        ),
+                    }
+                }),
+            );
+        Some((tokio::net::TcpListener::bind(addr).await, app, probes))
+    } else {
+        None
     };
-    if let Err(error) = readiness {
-        if !rhiza_operator_managed_learner(&config) {
-            return Err(error);
-        }
-        // Keep the recovery endpoints serving and keep re-probing for quorum.
-        // Promotion happens in place: the Operator promotes this same process
-        // with this same environment, so the only thing that changes is that
-        // native now has a quorum. Exiting removes exactly the endpoints the
-        // promotion needs, and parking forever leaves a promoted node serving
-        // recovery endpoints with Velorix traffic closed for the rest of its
-        // life. The store handle stays alive here, so the native recovery
-        // listener stays bound, and no Velorix gRPC listener exists until the
-        // quorum-backed probe below actually succeeds.
-        eprintln!(
+    let server_result = async move {
+        // Startup is only successful after a backend operation has completed. The
+        // Operator-managed Rhiza path already waited on native local readiness
+        // inside its constructor, because the Operator clones this binary for a
+        // learner that must start, and serve recovery endpoints, before it has a
+        // quorum. Velorix business traffic is a separate gate: it stays closed
+        // until a quorum-backed operation succeeds, so a learner that has not been
+        // promoted yet never answers metadata requests. That readiness distinction
+        // is the same one native reports on `/recovery/status`.
+        let Some(readiness) = shutdown_or(
+            shutdown_requested(&mut shutdown),
+            wait_for_meta_store_readiness(&config, &store),
+        )
+        .await
+        else {
+            return Ok(());
+        };
+        if let Err(error) = readiness {
+            if !rhiza_operator_managed_learner(&config) {
+                return Err(error);
+            }
+            // Keep the recovery endpoints serving and keep re-probing for quorum.
+            // Promotion happens in place: the Operator promotes this same process
+            // with this same environment, so the only thing that changes is that
+            // native now has a quorum. Exiting removes exactly the endpoints the
+            // promotion needs, and parking forever leaves a promoted node serving
+            // recovery endpoints with Velorix traffic closed for the rest of its
+            // life. The store handle stays alive here, so the native recovery
+            // listener stays bound, and no Velorix gRPC listener exists until the
+            // quorum-backed probe below actually succeeds.
+            eprintln!(
             "operator-managed learner has no quorum yet, so Velorix metadata traffic stays closed while it keeps re-probing: {error}"
         );
-        let probe_store = Arc::clone(&store);
-        let reached_quorum = await_meta_store_quorum_or_shutdown(
-            move || {
-                let store = Arc::clone(&probe_store);
-                async move { store.read_meta_store_capabilities().await.map(|_| ()) }
-            },
-            QUORUM_REPROBE_INITIAL_DELAY,
-            QUORUM_REPROBE_MAX_DELAY,
-            shutdown_requested(&mut shutdown),
-        )
-        .await?;
-        if !reached_quorum {
-            return Ok(());
+            let probe_store = Arc::clone(&store);
+            let reached_quorum = await_meta_store_quorum_or_shutdown(
+                move || {
+                    let store = Arc::clone(&probe_store);
+                    async move { store.read_meta_store_capabilities().await.map(|_| ()) }
+                },
+                QUORUM_REPROBE_INITIAL_DELAY,
+                QUORUM_REPROBE_MAX_DELAY,
+                shutdown_requested(&mut shutdown),
+            )
+            .await?;
+            if !reached_quorum {
+                return Ok(());
+            }
+            eprintln!(
+                "operator-managed learner now has a quorum, so Velorix metadata traffic opens"
+            );
         }
-        eprintln!("operator-managed learner now has a quorum, so Velorix metadata traffic opens");
-    }
-    let service = match config.bearer_token.clone() {
-        Some(token) => MetaGrpcService::with_bearer_token(store, token)?,
-        None => MetaGrpcService::new(store),
-    };
+        let service = match config.bearer_token.clone() {
+            Some(token) => MetaGrpcService::with_bearer_token(store, token)?,
+            None => MetaGrpcService::new(store),
+        };
 
-        if config.transport_security.as_deref() == Some("native-mtls") {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+        let tls = if config.transport_security.as_deref() == Some("native-mtls") {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let cert = std::fs::read(
                 config
                     .tls_cert_file
@@ -205,32 +370,38 @@ async fn serve() -> anyhow::Result<()> {
                     .as_ref()
                     .expect("native-mtls client CA path validated before serve"),
             )?;
-            Server::builder()
-                .tls_config(
-                    ServerTlsConfig::new()
-                        .identity(Identity::from_pem(cert, key))
-                        .client_ca_root(Certificate::from_pem(client_ca)),
-                )?
-                .add_service(
-                    VelorixMetaServer::new(service)
-                        .max_decoding_message_size(MAX_META_GRPC_MESSAGE_BYTES)
-                        .max_encoding_message_size(MAX_META_GRPC_MESSAGE_BYTES),
-                )
-                .serve_with_shutdown(config.bind, shutdown_requested(&mut shutdown))
-                .await?;
+            Some(
+                ServerTlsConfig::new()
+                    .identity(Identity::from_pem(cert, key))
+                    .client_ca_root(Certificate::from_pem(client_ca)),
+            )
         } else {
-            Server::builder()
-                .add_service(
-                    VelorixMetaServer::new(service)
-                        .max_decoding_message_size(MAX_META_GRPC_MESSAGE_BYTES)
-                        .max_encoding_message_size(MAX_META_GRPC_MESSAGE_BYTES),
-                )
-                .serve_with_shutdown(config.bind, shutdown_requested(&mut shutdown))
-                .await?;
+            None
+        };
+        let (mut server, incoming) = bind_grpc(config.bind, tls, &probe_gate)?;
+        server
+            .add_service(
+                VelorixMetaServer::new(service)
+                    .max_decoding_message_size(MAX_META_GRPC_MESSAGE_BYTES)
+                    .max_encoding_message_size(MAX_META_GRPC_MESSAGE_BYTES),
+            )
+            .serve_with_incoming_shutdown(incoming, shutdown_requested(&mut shutdown))
+            .await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    #[cfg(feature = "rhiza-backend")]
+    let server_result = match guard {
+        Some((Ok(listener), app, probes)) => {
+            serve_with_guard(server_result, listener, app, probes).await
         }
-        Ok(())
-    }
-    .await;
+        Some((Err(error), _, _)) => {
+            drop(server_result);
+            Err(error.into())
+        }
+        None => server_result.await,
+    };
+    #[cfg(not(feature = "rhiza-backend"))]
+    let server_result = server_result.await;
 
     #[cfg(feature = "rhiza-backend")]
     if let Some(store) = local_rhiza {
@@ -309,7 +480,6 @@ enum MetaServeMode {
 enum MetaBackendKind {
     Memory,
     RhizaKv,
-    Oss,
 }
 
 #[derive(Clone, Copy)]
@@ -370,6 +540,7 @@ impl fmt::Debug for RhizaMemberConfig {
 /// canonical `RHIZA_*` contract.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum RhizaServeConfig {
+    Managed(SocketAddr),
     /// Velorix-owned explicit configuration, translated into a
     /// `rhizadb::Config`. It supports fixed-membership cluster mode and the
     /// native standalone Local mode, without requiring the Rhiza Operator.
@@ -396,7 +567,7 @@ impl RhizaServeConfig {
     fn recovery_bind(&self) -> Option<&str> {
         match self {
             RhizaServeConfig::OperatorManaged { recovery_bind, .. } => Some(recovery_bind),
-            RhizaServeConfig::Explicit(_) => None,
+            RhizaServeConfig::Managed(_) | RhizaServeConfig::Explicit(_) => None,
         }
     }
 }
@@ -426,6 +597,8 @@ struct RhizaExplicitConfig {
     object_store_session_token: Option<String>,
     object_store_insecure: bool,
     object_store_durability: String,
+    object_store_archive_compression: bool,
+    object_store_archive_inline: bool,
 }
 
 /// Renders a secret as a presence marker only. Rhiza tokens, derived peer keys,
@@ -473,6 +646,14 @@ impl fmt::Debug for RhizaExplicitConfig {
             )
             .field("object_store_insecure", &self.object_store_insecure)
             .field("object_store_durability", &self.object_store_durability)
+            .field(
+                "object_store_archive_compression",
+                &self.object_store_archive_compression,
+            )
+            .field(
+                "object_store_archive_inline",
+                &self.object_store_archive_inline,
+            )
             .finish()
     }
 }
@@ -559,7 +740,26 @@ fn parse_meta_serve_config(vars: &HashMap<String, String>) -> anyhow::Result<Met
         .map(|value| parse_duration_seconds(&value))
         .transpose()?
         .unwrap_or_else(|| Duration::from_secs(60));
-    let rhiza = if backend == MetaBackendKind::RhizaKv {
+    let rhiza = if optional_config(vars, "VELORIX_RHIZA_MODE").as_deref() == Some("managed") {
+        anyhow::ensure!(
+            backend == MetaBackendKind::RhizaKv && !parse_rhiza_operator_managed_flag(vars)?,
+            "managed requires rhiza-kv and no operator listener"
+        );
+        anyhow::ensure!(
+            matches!(
+                vars.get("RHIZA_GENERATION_GUARD").map(String::as_str),
+                Some("async-v1" | "before-ack-v1")
+            ),
+            "managed requires an operator-injected RHIZA_GENERATION_GUARD"
+        );
+        let addr: SocketAddr =
+            required_nonempty_config(vars, "VELORIX_RHIZA_MANAGED_HTTP_BIND")?.parse()?;
+        anyhow::ensure!(
+            addr.port() != 0 && addr.port() != bind.port(),
+            "guard requires a dedicated port"
+        );
+        Some(RhizaServeConfig::Managed(addr))
+    } else if backend == MetaBackendKind::RhizaKv {
         let operator_managed = parse_rhiza_operator_managed_flag(vars)?;
         let local = match optional_config(vars, "VELORIX_RHIZA_MODE").as_deref() {
             None | Some("cluster") => false,
@@ -591,6 +791,7 @@ fn parse_meta_serve_config(vars: &HashMap<String, String>) -> anyhow::Result<Met
             &bearer_token,
             &transport_security,
             rhiza.as_ref(),
+            vars.get("RHIZA_GENERATION_GUARD").map(String::as_str),
             MetaTlsFiles {
                 cert: tls_cert_file.as_ref(),
                 key: tls_key_file.as_ref(),
@@ -637,9 +838,8 @@ fn parse_meta_backend(value: &str) -> anyhow::Result<MetaBackendKind> {
     match value {
         "memory" | "in-memory" => Ok(MetaBackendKind::Memory),
         "rhiza-kv" | "rhiza_kv" => Ok(MetaBackendKind::RhizaKv),
-        "oss" | "object-store" => Ok(MetaBackendKind::Oss),
         other => anyhow::bail!(
-            "unsupported VELORIX_META_BACKEND `{other}`; expected `memory`, `rhiza-kv`, or `oss`"
+            "unsupported VELORIX_META_BACKEND `{other}`; expected `memory` or `rhiza-kv`"
         ),
     }
 }
@@ -663,6 +863,7 @@ fn validate_production_meta_serve_config(
     bearer_token: &Option<String>,
     transport_security: &Option<String>,
     rhiza: Option<&RhizaServeConfig>,
+    generation_guard: Option<&str>,
     tls: MetaTlsFiles<'_>,
 ) -> anyhow::Result<()> {
     if *backend == MetaBackendKind::Memory {
@@ -692,11 +893,17 @@ fn validate_production_meta_serve_config(
     }
     if *backend == MetaBackendKind::RhizaKv {
         let config = rhiza.expect("Rhiza config is parsed for the Rhiza backend");
-        // In Operator-managed mode the canonical `RHIZA_*` contract is validated
-        // by `rhiza_operator_managed_config`, which reads the same variables
-        // native will read.
-        let RhizaServeConfig::Explicit(config) = config else {
-            return Ok(());
+        let config = match config {
+            RhizaServeConfig::Managed(_) => {
+                anyhow::ensure!(
+                    generation_guard == Some("before-ack-v1"),
+                    "production managed Rhiza requires RHIZA_GENERATION_GUARD=before-ack-v1"
+                );
+                return Ok(());
+            }
+            // rhiza_operator_managed_config already requires before-ack.
+            RhizaServeConfig::OperatorManaged { .. } => return Ok(()),
+            RhizaServeConfig::Explicit(config) => config,
         };
         if !config.local && config.members.len() != 3 {
             anyhow::bail!(
@@ -1031,6 +1238,27 @@ fn parse_rhiza_config(
             Some("1") => true,
             Some(_) => anyhow::bail!("VELORIX_RHIZA_OBJECT_STORE_INSECURE must be exactly 0 or 1"),
         };
+    let object_store_archive_compression =
+        match optional_config(vars, "VELORIX_RHIZA_OBJECT_STORE_ARCHIVE_COMPRESSION").as_deref() {
+            None | Some("0") => false,
+            Some("1") => true,
+            Some(_) => anyhow::bail!(
+                "VELORIX_RHIZA_OBJECT_STORE_ARCHIVE_COMPRESSION must be exactly 0 or 1"
+            ),
+        };
+    let object_store_archive_inline =
+        match optional_config(vars, "VELORIX_RHIZA_OBJECT_STORE_ARCHIVE_INLINE").as_deref() {
+            None | Some("0") => false,
+            Some("1") => true,
+            Some(_) => {
+                anyhow::bail!("VELORIX_RHIZA_OBJECT_STORE_ARCHIVE_INLINE must be exactly 0 or 1")
+            }
+        };
+    if object_store_archive_inline && !object_store_archive_compression {
+        anyhow::bail!(
+            "VELORIX_RHIZA_OBJECT_STORE_ARCHIVE_INLINE=1 requires VELORIX_RHIZA_OBJECT_STORE_ARCHIVE_COMPRESSION=1"
+        );
+    }
     if local {
         reject_local_rhiza_cluster_config(vars)?;
         return Ok(RhizaExplicitConfig {
@@ -1066,6 +1294,8 @@ fn parse_rhiza_config(
             .or_else(|| optional_raw_config(vars, "AWS_SESSION_TOKEN")),
             object_store_insecure,
             object_store_durability,
+            object_store_archive_compression,
+            object_store_archive_inline,
         });
     }
     let bind_addr = required_nonempty_config(vars, "VELORIX_RHIZA_BIND_ADDR")?;
@@ -1142,6 +1372,8 @@ fn parse_rhiza_config(
         .or_else(|| optional_raw_config(vars, "AWS_SESSION_TOKEN")),
         object_store_insecure,
         object_store_durability,
+        object_store_archive_compression,
+        object_store_archive_inline,
     })
 }
 
@@ -1831,6 +2063,7 @@ fn smoke_checkpoint_pointer(
     )?
     .to_string();
     Ok(StandingRuntimeCheckpointPointer {
+        no_input_cut: None,
         tenant_id: tenant_id.to_string(),
         program_id: program_id.to_string(),
         view_id: view_id.to_string(),
@@ -2022,9 +2255,6 @@ async fn meta_store_from_config(
             )
             .await
         }
-        MetaBackendKind::Oss => Ok(Some(Arc::new(OssMetaStore::new(
-            oss_object_store_from_env()?,
-        )))),
     }
 }
 
@@ -2042,7 +2272,6 @@ async fn meta_store_from_config(config: &MetaServeConfig) -> anyhow::Result<Arc<
             )
             .await
         }
-        MetaBackendKind::Oss => Ok(Arc::new(OssMetaStore::new(oss_object_store_from_env()?))),
     }
 }
 
@@ -2065,7 +2294,8 @@ async fn wait_for_meta_store_readiness(
             Ok(_) => return Ok(()),
             Err(error)
                 if config.backend == MetaBackendKind::RhizaKv
-                    && rhiza_readiness_error_is_retryable(&error)
+                    && (rhiza_readiness_error_is_retryable(&error)
+                        || managed_bootstrap_rejection(config, &error))
                     && Instant::now() < deadline =>
             {
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -2075,6 +2305,14 @@ async fn wait_for_meta_store_readiness(
             }
         }
     }
+}
+
+// During managed bootstrap the first KV read can race application evidence.
+// Retry this read only within the startup deadline; never replay a write.
+fn managed_bootstrap_rejection(config: &MetaServeConfig, error: &MetaStoreError) -> bool {
+    matches!(config.rhiza, Some(RhizaServeConfig::Managed(_)))
+        && matches!(error, MetaStoreError::Rhiza(detail)
+            if detail.ends_with("(internal): managed operation rejected"))
 }
 
 /// The first delay between quorum re-probes, and its cap. Short enough that a
@@ -2232,6 +2470,7 @@ fn rhiza_readiness_error_is_retryable(error: &MetaStoreError) -> bool {
     ) && [
         "quorum",
         "not ready",
+        "(not_ready)",
         "unavailable",
         "timeout",
         "deadline",
@@ -2240,48 +2479,6 @@ fn rhiza_readiness_error_is_retryable(error: &MetaStoreError) -> bool {
     ]
     .iter()
     .any(|marker| detail.contains(marker))
-}
-
-fn oss_object_store_from_env() -> anyhow::Result<Arc<dyn ObjectStore>> {
-    if env::var("VELORIX_S3_COMPAT").ok().as_deref() != Some("1") {
-        anyhow::bail!("VELORIX_META_BACKEND=oss requires VELORIX_S3_COMPAT=1");
-    }
-    let endpoint = required_env("AWS_ENDPOINT_URL")?;
-    let region = required_env("AWS_REGION")?;
-    let bucket = required_env("VELORIX_S3_BUCKET")?;
-    let access_key_id = required_env("AWS_ACCESS_KEY_ID")?;
-    let secret_access_key = required_env("AWS_SECRET_ACCESS_KEY")?;
-    let session_token = optional_nonempty_env("AWS_SESSION_TOKEN");
-    let prefix = env::var("VELORIX_S3_PREFIX").unwrap_or_else(|_| "meta".to_string());
-    let force_path_style = parse_bool(
-        &env::var("VELORIX_S3_FORCE_PATH_STYLE").unwrap_or_else(|_| "true".to_string()),
-    )?;
-    let mut builder = AmazonS3Builder::new()
-        .with_endpoint(&endpoint)
-        .with_region(&region)
-        .with_bucket_name(&bucket)
-        .with_access_key_id(&access_key_id)
-        .with_secret_access_key(&secret_access_key)
-        .with_virtual_hosted_style_request(!force_path_style);
-    if let Some(session_token) = session_token {
-        builder = builder.with_token(session_token);
-    }
-    if endpoint.starts_with("http://") {
-        builder = builder.with_allow_http(true);
-    }
-    let store = builder.build()?;
-    if prefix.trim().is_empty() {
-        Ok(Arc::new(store))
-    } else {
-        Ok(Arc::new(PrefixStore::new(
-            store,
-            Path::from(prefix.trim_matches('/')),
-        )))
-    }
-}
-
-fn required_env(name: &str) -> anyhow::Result<String> {
-    env::var(name).map_err(|_| anyhow::anyhow!("{name} is required"))
 }
 
 fn optional_nonempty_env(name: &str) -> Option<String> {
@@ -2423,6 +2620,8 @@ async fn rhiza_kv_store_from_config(
         object_store_session_token,
         object_store_insecure,
         object_store_durability,
+        object_store_archive_compression,
+        object_store_archive_inline,
     } = explicit;
     let members = members
         .iter()
@@ -2444,6 +2643,12 @@ async fn rhiza_kv_store_from_config(
     native = native
         .set_option("ObjStoreDurability", json!(object_store_durability))
         .set_option("ObjStoreInsecure", json!(object_store_insecure));
+    if *object_store_archive_compression {
+        native = native.set_option("ObjStoreArchiveCompression", json!(true));
+    }
+    if *object_store_archive_inline {
+        native = native.set_option("ObjStoreArchiveInline", json!(true));
+    }
     if let Some(value) = &peer_token {
         native = native.set_option("PeerToken", json!(value));
     }
@@ -2489,7 +2694,147 @@ async fn rhiza_meta_store_from_config(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "rhiza-backend")]
+    #[tokio::test]
+    async fn guard_reports_timeout_when_detached_probe_is_still_running() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (probes, detached) = tokio::sync::watch::channel(());
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            serve_with_guard(async { Ok(()) }, listener, axum::Router::new(), probes),
+        )
+        .await
+        .expect("a stuck probe must not block shutdown forever");
+        drop(detached);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "timed out draining managed HTTP probes"
+        );
+    }
+
+    #[cfg(feature = "rhiza-backend")]
+    #[tokio::test]
+    async fn guard_drains_active_probe_even_on_server_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store = Arc::new(());
+        let weak = Arc::downgrade(&store);
+        let (probes, probe) = tokio::sync::watch::channel(());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let (exiting, exit) = tokio::sync::oneshot::channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let wait = release.clone();
+        let app = axum::Router::new().route(
+            "/readyz",
+            axum::routing::get(move || async move {
+                let _probe = probe;
+                let _store = weak.upgrade().unwrap();
+                signal.notify_one();
+                wait.notified().await;
+                "ready"
+            }),
+        );
+        let server = async move {
+            started.notified().await;
+            exiting.send(()).unwrap();
+            anyhow::bail!("server failed")
+        };
+        let task = tokio::spawn(serve_with_guard(server, listener, app, probes));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            exit.await.unwrap();
+            assert!(!task.is_finished());
+            release.notify_one();
+            let error = task.await.unwrap().unwrap_err();
+            assert_eq!(error.to_string(), "server failed");
+            Arc::try_unwrap(store).unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(response.ends_with("ready"));
+        })
+        .await
+        .expect("guard should drain");
+    }
+
+    #[cfg(feature = "rhiza-backend")]
+    #[tokio::test]
+    async fn cancelled_readiness_waiter_keeps_blocking_read_tracked() {
+        let (probes, probe) = tokio::sync::watch::channel(());
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let store = Arc::new(());
+        let held = store.clone();
+        let waiter = tokio::spawn(tracked_readiness(probe, async move {
+            tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                drop(held);
+            })
+            .await
+            .unwrap();
+            true
+        }));
+        running.await.unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert!(!probes.is_closed());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), probes.closed())
+            .await
+            .expect("readiness should drain after the blocking read");
+        Arc::try_unwrap(store).unwrap();
+    }
+
+    #[cfg(feature = "rhiza-backend")]
+    #[tokio::test]
+    async fn managed_readiness_is_closed_during_bootstrap_and_never_caches_success() {
+        let gate = tokio::sync::Semaphore::new(0);
+        let store: Arc<dyn MetaStore> = Arc::new(InMemoryMetaStore::default());
+        let weak = Arc::downgrade(&store);
+        assert!(!managed_probe(&gate, &weak).await);
+        gate.add_permits(1);
+        assert!(managed_probe(&gate, &weak).await);
+        let busy = gate.try_acquire().unwrap();
+        assert!(!managed_probe(&gate, &weak).await);
+        drop(busy);
+        assert!(managed_probe(&gate, &weak).await);
+        drop(store);
+        assert!(!managed_probe(&gate, &weak).await);
+    }
     use super::*;
+
+    #[tokio::test]
+    async fn occupied_grpc_bind_keeps_probe_gate_closed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gate = tokio::sync::Semaphore::new(0);
+        let Err(error) = bind_grpc(listener.local_addr().unwrap(), None, &gate) else {
+            panic!("bound an occupied port");
+        };
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        assert_eq!(gate.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_grpc_tls_keeps_probe_gate_closed() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let gate = tokio::sync::Semaphore::new(0);
+        let tls = ServerTlsConfig::new().identity(Identity::from_pem("bad certificate", "bad key"));
+        let Err(error) = bind_grpc("127.0.0.1:0".parse().unwrap(), Some(tls), &gate) else {
+            panic!("accepted invalid TLS identity");
+        };
+        assert!(error.is::<tonic::transport::Error>());
+        assert_eq!(gate.available_permits(), 0);
+    }
 
     #[test]
     fn smoke_checkpoint_successors_bind_predecessor_commitments() {
@@ -2606,7 +2951,7 @@ mod tests {
     fn production_native_mtls_requires_explicit_certificate_files() {
         let error = parse_meta_serve_config_from_pairs([
             ("VELORIX_META_MODE", "production"),
-            ("VELORIX_META_BACKEND", "oss"),
+            ("VELORIX_META_BACKEND", "rhiza-kv"),
             ("VELORIX_META_BIND", "0.0.0.0:9090"),
             ("VELORIX_META_BEARER_TOKEN", "secret"),
             ("VELORIX_META_TRANSPORT_SECURITY", "native-mtls"),
@@ -2734,6 +3079,70 @@ mod tests {
         assert!(backend_error.to_string().contains("VELORIX_META_BACKEND"));
     }
 
+    #[cfg(feature = "rhiza-backend")]
+    #[test]
+    fn managed_generation_guard_matches_operator_profile() {
+        let parse = |guard: &str| {
+            parse_meta_serve_config_from_pairs([
+                ("VELORIX_META_MODE", "development"),
+                ("VELORIX_META_BACKEND", "rhiza-kv"),
+                ("VELORIX_RHIZA_MODE", "managed"),
+                ("VELORIX_RHIZA_MANAGED_HTTP_BIND", "0.0.0.0:8080"),
+                ("RHIZA_GENERATION_GUARD", guard),
+            ])
+        };
+        for guard in ["async-v1", "before-ack-v1"] {
+            let config = parse(guard).unwrap();
+            assert!(managed_bootstrap_rejection(
+                &config,
+                &MetaStoreError::Rhiza(
+                    "Rhiza KV operation failed (internal): managed operation rejected".into()
+                )
+            ));
+            assert!(!managed_bootstrap_rejection(
+                &config,
+                &MetaStoreError::Rhiza("permission denied".into())
+            ));
+        }
+        for guard in ["", "async-guard-v1", "before-ack-guard-v1", "unknown"] {
+            assert!(parse(guard)
+                .unwrap_err()
+                .to_string()
+                .contains("RHIZA_GENERATION_GUARD"));
+        }
+    }
+
+    #[test]
+    fn managed_requires_before_ack_generation_guard_only_in_production() {
+        let parse = |mode: &str, guard: &str| {
+            parse_meta_serve_config_from_pairs([
+                ("VELORIX_META_MODE", mode),
+                ("VELORIX_META_BIND", "127.0.0.1:9090"),
+                ("VELORIX_META_BACKEND", "rhiza-kv"),
+                ("VELORIX_META_BEARER_TOKEN", "secret"),
+                ("VELORIX_META_TRANSPORT_SECURITY", "native-mtls"),
+                ("VELORIX_META_TLS_CERT_FILE", "/tmp/meta.crt"),
+                ("VELORIX_META_TLS_KEY_FILE", "/tmp/meta.key"),
+                ("VELORIX_META_TLS_CLIENT_CA_FILE", "/tmp/meta-ca.crt"),
+                ("VELORIX_RHIZA_MODE", "managed"),
+                ("VELORIX_RHIZA_MANAGED_HTTP_BIND", "0.0.0.0:8080"),
+                ("RHIZA_GENERATION_GUARD", guard),
+            ])
+        };
+        assert!(parse("production", "async-v1")
+            .unwrap_err()
+            .to_string()
+            .contains("RHIZA_GENERATION_GUARD=before-ack-v1"));
+        assert!(matches!(
+            parse("production", "before-ack-v1").unwrap().rhiza,
+            Some(RhizaServeConfig::Managed(_))
+        ));
+        assert!(matches!(
+            parse("development", "async-v1").unwrap().rhiza,
+            Some(RhizaServeConfig::Managed(_))
+        ));
+    }
+
     #[test]
     fn development_memory_config_defaults_to_loopback_only() {
         let config = parse_meta_serve_config_from_pairs([
@@ -2757,10 +3166,26 @@ mod tests {
     }
 
     #[test]
-    fn development_object_store_config_allows_authenticated_cluster_bind() {
-        let config = parse_meta_serve_config_from_pairs([
+    fn retired_oss_backend_is_rejected() {
+        let error = parse_meta_serve_config_from_pairs([
             ("VELORIX_META_MODE", "development"),
             ("VELORIX_META_BACKEND", "oss"),
+        ])
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unsupported VELORIX_META_BACKEND"));
+    }
+
+    #[test]
+    fn development_rhiza_config_allows_authenticated_cluster_bind() {
+        let config = parse_meta_serve_config_from_pairs([
+            ("VELORIX_META_MODE", "development"),
+            ("VELORIX_META_BACKEND", "rhiza-kv"),
+            ("VELORIX_RHIZA_MODE", "local"),
+            ("VELORIX_RHIZA_CLUSTER_ID", "velorix-meta"),
+            ("VELORIX_RHIZA_NODE_ID", "node-dev"),
+            ("VELORIX_RHIZA_DATA_DIR", "/tmp/velorix-rhiza-dev"),
             ("VELORIX_META_BIND", "0.0.0.0:9090"),
             ("VELORIX_META_DEVELOPMENT_ALLOW_NON_LOOPBACK", "1"),
             ("VELORIX_META_BEARER_TOKEN", "secret"),
@@ -2768,7 +3193,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(config.mode, MetaServeMode::Development);
-        assert_eq!(config.backend, MetaBackendKind::Oss);
+        assert_eq!(config.backend, MetaBackendKind::RhizaKv);
         assert_eq!(config.bind, "0.0.0.0:9090".parse::<SocketAddr>().unwrap());
     }
 
@@ -2776,7 +3201,11 @@ mod tests {
     fn development_durable_cluster_bind_requires_bearer_authentication() {
         let error = parse_meta_serve_config_from_pairs([
             ("VELORIX_META_MODE", "development"),
-            ("VELORIX_META_BACKEND", "oss"),
+            ("VELORIX_META_BACKEND", "rhiza-kv"),
+            ("VELORIX_RHIZA_MODE", "local"),
+            ("VELORIX_RHIZA_CLUSTER_ID", "velorix-meta"),
+            ("VELORIX_RHIZA_NODE_ID", "node-dev"),
+            ("VELORIX_RHIZA_DATA_DIR", "/tmp/velorix-rhiza-dev"),
             ("VELORIX_META_BIND", "0.0.0.0:9090"),
             ("VELORIX_META_DEVELOPMENT_ALLOW_NON_LOOPBACK", "1"),
         ])
@@ -2789,7 +3218,7 @@ mod tests {
     fn development_non_loopback_opt_in_requires_exact_boolean_value() {
         let error = parse_meta_serve_config_from_pairs([
             ("VELORIX_META_MODE", "development"),
-            ("VELORIX_META_BACKEND", "oss"),
+            ("VELORIX_META_BACKEND", "rhiza-kv"),
             ("VELORIX_META_DEVELOPMENT_ALLOW_NON_LOOPBACK", "true"),
         ])
         .unwrap_err();
@@ -2875,7 +3304,7 @@ mod tests {
     fn expect_explicit(rhiza: Option<RhizaServeConfig>) -> RhizaExplicitConfig {
         match rhiza.expect("Rhiza configuration should be present") {
             RhizaServeConfig::Explicit(config) => *config,
-            RhizaServeConfig::OperatorManaged { .. } => {
+            RhizaServeConfig::Managed(_) | RhizaServeConfig::OperatorManaged { .. } => {
                 panic!("expected Velorix-owned explicit Rhiza configuration")
             }
         }
@@ -4232,7 +4661,13 @@ mod tests {
     fn production_config_requires_auth_and_native_transport_security() {
         let missing_auth_error = parse_meta_serve_config_from_pairs([
             ("VELORIX_META_MODE", "production"),
-            ("VELORIX_META_BACKEND", "oss"),
+            ("VELORIX_META_BACKEND", "rhiza-kv"),
+            ("VELORIX_RHIZA_MODE", "local"),
+            ("VELORIX_RHIZA_CLUSTER_ID", "velorix-meta"),
+            ("VELORIX_RHIZA_NODE_ID", "node-prod"),
+            ("VELORIX_RHIZA_DATA_DIR", "/tmp/velorix-rhiza-prod"),
+            ("VELORIX_RHIZA_OBJECT_STORE_PROVIDER", "s3"),
+            ("VELORIX_RHIZA_OBJECT_STORE_BUCKET", "velorix-meta"),
             ("VELORIX_META_BIND", "0.0.0.0:9090"),
             ("VELORIX_META_TRANSPORT_SECURITY", "service-mesh-mtls"),
             (
@@ -4247,7 +4682,13 @@ mod tests {
 
         let missing_transport_error = parse_meta_serve_config_from_pairs([
             ("VELORIX_META_MODE", "production"),
-            ("VELORIX_META_BACKEND", "oss"),
+            ("VELORIX_META_BACKEND", "rhiza-kv"),
+            ("VELORIX_RHIZA_MODE", "local"),
+            ("VELORIX_RHIZA_CLUSTER_ID", "velorix-meta"),
+            ("VELORIX_RHIZA_NODE_ID", "node-prod"),
+            ("VELORIX_RHIZA_DATA_DIR", "/tmp/velorix-rhiza-prod"),
+            ("VELORIX_RHIZA_OBJECT_STORE_PROVIDER", "s3"),
+            ("VELORIX_RHIZA_OBJECT_STORE_BUCKET", "velorix-meta"),
             ("VELORIX_META_BIND", "0.0.0.0:9090"),
             ("VELORIX_META_BEARER_TOKEN", "secret"),
         ])
@@ -4258,7 +4699,13 @@ mod tests {
 
         let unsupported_transport_error = parse_meta_serve_config_from_pairs([
             ("VELORIX_META_MODE", "production"),
-            ("VELORIX_META_BACKEND", "oss"),
+            ("VELORIX_META_BACKEND", "rhiza-kv"),
+            ("VELORIX_RHIZA_MODE", "local"),
+            ("VELORIX_RHIZA_CLUSTER_ID", "velorix-meta"),
+            ("VELORIX_RHIZA_NODE_ID", "node-prod"),
+            ("VELORIX_RHIZA_DATA_DIR", "/tmp/velorix-rhiza-prod"),
+            ("VELORIX_RHIZA_OBJECT_STORE_PROVIDER", "s3"),
+            ("VELORIX_RHIZA_OBJECT_STORE_BUCKET", "velorix-meta"),
             ("VELORIX_META_BIND", "0.0.0.0:9090"),
             ("VELORIX_META_BEARER_TOKEN", "secret"),
             ("VELORIX_META_TRANSPORT_SECURITY", "native-tls"),
@@ -4274,7 +4721,13 @@ mod tests {
 
         let missing_attestation_error = parse_meta_serve_config_from_pairs([
             ("VELORIX_META_MODE", "production"),
-            ("VELORIX_META_BACKEND", "oss"),
+            ("VELORIX_META_BACKEND", "rhiza-kv"),
+            ("VELORIX_RHIZA_MODE", "local"),
+            ("VELORIX_RHIZA_CLUSTER_ID", "velorix-meta"),
+            ("VELORIX_RHIZA_NODE_ID", "node-prod"),
+            ("VELORIX_RHIZA_DATA_DIR", "/tmp/velorix-rhiza-prod"),
+            ("VELORIX_RHIZA_OBJECT_STORE_PROVIDER", "s3"),
+            ("VELORIX_RHIZA_OBJECT_STORE_BUCKET", "velorix-meta"),
             ("VELORIX_META_BIND", "0.0.0.0:9090"),
             ("VELORIX_META_BEARER_TOKEN", "secret"),
             ("VELORIX_META_TRANSPORT_SECURITY", "service-mesh-mtls"),

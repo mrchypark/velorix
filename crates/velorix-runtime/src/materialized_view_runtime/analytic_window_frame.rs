@@ -116,7 +116,7 @@ impl AnalyticWindowFrameRuntime {
         let mut partitions: BTreeMap<String, Vec<&AnalyticFrameRow>> = BTreeMap::new();
         for row in self.rows.values() {
             partitions
-                .entry(canonical_json(&row.partition_value))
+                .entry(sql_equality_key(&row.partition_value))
                 .or_default()
                 .push(row);
         }
@@ -465,7 +465,7 @@ impl StandingProgramRuntime for AnalyticWindowFrameRuntime {
     }
 
     fn restore(checkpoint: RuntimeCheckpoint) -> Result<Self, StandingProgramRuntimeError> {
-        checkpoint.validate_identity(&checkpoint.identity)?;
+        validate_nonconstant_checkpoint_identity(&checkpoint)?;
         let Some(state_payload) = &checkpoint.state_payload else {
             return Err(invalid_checkpoint());
         };
@@ -743,8 +743,8 @@ impl OrderedWindowRuntime {
     }
 
     fn row_identity(&self, key: &Value) -> String {
-        if self.plan.schema_version == 1 {
-            canonical_json(key)
+        if self.plan.schema_version != 3 {
+            sql_equality_key(key)
         } else {
             velorix_core::delta::encode_key_ordered(key)
                 .as_bytes()
@@ -814,20 +814,9 @@ impl OrderedWindowRuntime {
             .plan
             .partition_column_ids
             .iter()
-            .map(|id| {
-                let value = values.get(id).cloned().ok_or_else(invalid_runtime_state)?;
-                // SQL equality groups both signs of floating-point zero.
-                if catalog_column_by_id(&self.catalog, id)?.physical_arrow_type
-                    == ArrowPhysicalTypeV1::Float64
-                    && value.as_f64() == Some(0.0)
-                {
-                    Ok(Value::from(0.0))
-                } else {
-                    Ok(value)
-                }
-            })
+            .map(|id| values.get(id).cloned().ok_or_else(invalid_runtime_state))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(canonical_json(&Value::Array(values)))
+        Ok(sql_equality_key(&Value::Array(values)))
     }
 
     fn compare_order_values(
@@ -1066,7 +1055,7 @@ impl OrderedWindowRuntime {
                 } else {
                     row.key.clone()
                 };
-                if key.is_null() || !output_keys.insert(canonical_json(&key)) {
+                if key.is_null() || !output_keys.insert(sql_equality_key(&key)) {
                     return Err(invalid_runtime_state());
                 }
                 values.remove(&self.plan.output_key_column_id);
@@ -1459,7 +1448,7 @@ impl StandingProgramRuntime for OrderedWindowRuntime {
         let mut output_keys = BTreeSet::new();
         for row in next_output.records() {
             if self.plan.schema_version != 3
-                && !output_keys.insert(canonical_json(row.key.as_json()))
+                && !output_keys.insert(sql_equality_key(row.key.as_json()))
             {
                 return Err(invalid_runtime_state());
             }
@@ -1637,7 +1626,7 @@ impl OrderedWindowRuntime {
         limits: RuntimeResourceLimits,
     ) -> Result<Self, StandingProgramRuntimeError> {
         limits.validate()?;
-        checkpoint.validate_identity(&checkpoint.identity)?;
+        validate_nonconstant_checkpoint_identity(&checkpoint)?;
         let state = checkpoint
             .state_payload
             .as_ref()
@@ -1727,7 +1716,8 @@ impl OrderedWindowRuntime {
         runtime.validate_output_types_in_chunks(&expected)?;
         let mut keys = BTreeSet::new();
         for row in expected.records() {
-            if runtime.plan.schema_version != 3 && !keys.insert(canonical_json(row.key.as_json())) {
+            if runtime.plan.schema_version != 3 && !keys.insert(sql_equality_key(row.key.as_json()))
+            {
                 return Err(invalid_checkpoint());
             }
         }

@@ -1,0 +1,3 @@
+# Overlay on operator-values.yaml; dedicated rehearsal namespace only.
+pollInterval: "3s"
+concurrency: 2

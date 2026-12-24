@@ -208,6 +208,7 @@ mod tests {
     #[test]
     fn pointer_progress_round_trips_json_and_proto_without_losing_legacy_none() {
         let pointer = StandingRuntimeCheckpointPointer {
+            no_input_cut: None,
             tenant_id: "tenant".into(),
             program_id: "consumer".into(),
             view_id: "consumer".into(),

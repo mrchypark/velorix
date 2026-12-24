@@ -11,7 +11,7 @@ check_product_docker_contexts() {
       return 1
     fi
   done
-  for crate in arrow-ipc-59.3.0 parquet-59.3.0 foyer-storage-0.22.6; do
+  for crate in foyer-storage-0.22.6; do
     if [ ! -f "$root/third_party/$crate/Cargo.toml" ] ||
       ! grep -F "path = \"third_party/$crate\"" "$root/Cargo.toml" >/dev/null; then
       echo "local Cargo patch source is missing from Docker build context: $crate" >&2
@@ -21,6 +21,26 @@ check_product_docker_contexts() {
 }
 
 check_product_docker_contexts "$repo_root"
+
+check_object_store_contract() {
+  awk '
+    /^\[/ { package_section = ($0 ~ /^\[\[package\]\][[:space:]]*$/) }
+    package_section && /^name[[:space:]]*=[[:space:]]*"object_store"[[:space:]]*$/ { count++ }
+    END { exit (count != 1) }
+  ' "$1/Cargo.lock" || {
+    echo "Cargo.lock must contain exactly one object_store package" >&2
+    return 1
+  }
+  jq -e '
+    (.exceptions | type == "array") and
+    all(.exceptions[]; .kind != "duplicate" or .crate != "object_store")
+  ' "$1/dependency-governance.json" >/dev/null || {
+    echo "dependency governance must not exempt duplicate object_store packages" >&2
+    return 1
+  }
+}
+
+check_object_store_contract "$repo_root"
 
 # Replay the reported missing-context failure against a tiny fixture, then
 # verify the corrected COPY contract accepts that same fixture.
@@ -32,11 +52,9 @@ for dockerfile in Dockerfile.api Dockerfile.meta Dockerfile.ingest-writer Docker
 done
 cat >"$docker_context_fixture/Cargo.toml" <<'EOF'
 [patch.crates-io]
-arrow-ipc = { path = "third_party/arrow-ipc-59.3.0" }
-parquet = { path = "third_party/parquet-59.3.0" }
 foyer-storage = { path = "third_party/foyer-storage-0.22.6" }
 EOF
-for crate in arrow-ipc-59.3.0 parquet-59.3.0 foyer-storage-0.22.6; do
+for crate in foyer-storage-0.22.6; do
   mkdir -p "$docker_context_fixture/third_party/$crate"
   : >"$docker_context_fixture/third_party/$crate/Cargo.toml"
 done
@@ -522,8 +540,6 @@ with open(repo_root / "docs" / "architecture" / "production-readiness-status.md"
     production_readiness_status = f.read()
 with open(repo_root / "docs" / "architecture" / "dependency-governance.md", "r", encoding="utf-8") as f:
     dependency_governance_doc = f.read()
-with open(repo_root / "dependency-governance.json", "r", encoding="utf-8") as f:
-    dependency_governance_manifest = json.load(f)
 with open(repo_root / "docs" / "architecture" / "s3-compatible-test-harness.md", "r", encoding="utf-8") as f:
     s3_compatible_test_harness = f.read()
 with open(release_copy_path, "r", encoding="utf-8") as f:
@@ -609,14 +625,6 @@ with open(repo_root / "crates" / "velorix-control" / "src" / "readiness.rs", "r"
     control_readiness = f.read()
 runtime_cargo = tomllib.loads((repo_root / "crates" / "velorix-runtime" / "Cargo.toml").read_text(encoding="utf-8"))
 api_cargo = tomllib.loads((repo_root / "crates" / "velorix-api" / "Cargo.toml").read_text(encoding="utf-8"))
-object_store_duplicate_exception = next(
-    (
-        item
-        for item in dependency_governance_manifest.get("exceptions", [])
-        if item.get("kind") == "duplicate" and item.get("crate") == "object_store"
-    ),
-    {},
-)
 with open(repo_root / "crates" / "velorix-runtime" / "src" / "lib.rs", "r", encoding="utf-8") as f:
     runtime_lib = f.read()
 readyz_source = api.split("async fn readyz", 1)[1].split("async fn", 1)[0]
@@ -3246,7 +3254,7 @@ checks["product ingress apply helper creates no-PVC Kubernetes ingress"] = (
 )
 
 required_rust_builder = (
-    "FROM rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922 AS builder"
+    "FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS builder"
 )
 required_dockerfiles = (
     "Dockerfile.api",
@@ -3430,17 +3438,8 @@ checks["crate-boundary policy passes strict mode"] = (
     in architecture_critique
 )
 
-checks["object_store duplicate is a governed DataFusion exception with non-empty expiry"] = (
-    object_store_duplicate_exception.get("owner") == "runtime"
-    and isinstance(object_store_duplicate_exception.get("expires_on"), str)
-    and object_store_duplicate_exception.get("expires_on") != ""
-    and "authority paths" in object_store_duplicate_exception.get("reason", "")
-    and "DataFusion's object_store 0.13" in object_store_duplicate_exception.get("reason", "")
-    and "Unify authority and scan object_store clients"
-    in object_store_duplicate_exception.get("replacement_plan", "")
-    and object_store_duplicate_exception.get("promotion_rule")
-    == "deny_after_expiry_or_renew_with_owner_and_updated_plan"
-    and "object_store_13" not in runtime_cargo.get("dependencies", {})
+checks["runtime excludes the old object_store alias"] = (
+    "object_store_13" not in runtime_cargo.get("dependencies", {})
 )
 
 checks["product Dockerfiles reject external runtime artifact paths"] = (
@@ -3968,7 +3967,7 @@ checks["SQL admission corpus rejects unsupported views without metadata or runti
     and "corpus_hop_window" in api
     and "corpus_session_window" in api
     and "corpus_rollup" in api
-    and "corpus_union_all" in api
+    and "corpus_mixed_union_all_distinct" in api
     and "corpus_cross_join" in api
     and "corpus_non_equi_join" in api
     and "corpus_three_table_join" in api

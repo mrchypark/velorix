@@ -1,18 +1,26 @@
 # syntax=docker/dockerfile:1.7
-FROM rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922 AS builder
+FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS builder
 
-RUN rustup toolchain install 1.98.1 --profile minimal --no-self-update \
-    && rustup default 1.98.1 \
-    && rustc --version | grep -Eq '^rustc 1\.98\.1 '
+RUN rustc --version | grep -Eq '^rustc 1\.100\.1 '
 
-# Keep build tools out of the runtime image. The SDK links a verified archive.
+# rhizadb's native FFI is built by its Cargo build script. Keep the
+# compiler in the image build stage; it is not part of the runtime image.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
+
+ARG GO_VERSION=1.27.5
+ARG GO_TARBALL_SHA256=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+RUN curl --fail --silent --show-error --location \
+      "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
+      --output /tmp/go.tar.gz \
+    && echo "${GO_TARBALL_SHA256}  /tmp/go.tar.gz" | sha256sum --check --strict \
+    && tar -C /usr/local -xzf /tmp/go.tar.gz \
+    && rm -f /tmp/go.tar.gz \
+    && /usr/local/go/bin/go version | grep -Eq '^go version go1\.27\.5 linux/amd64$'
+ENV PATH="/usr/local/go/bin:${PATH}"
+
 WORKDIR /workspace
-COPY scripts/fetch-rhiza-native.sh /tmp/fetch-rhiza-native.sh
-RUN sh /tmp/fetch-rhiza-native.sh /opt/rhiza-native
-ENV RHIZA_NATIVE_LIB_DIR=/opt/rhiza-native
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY third_party ./third_party

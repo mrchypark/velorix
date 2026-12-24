@@ -300,6 +300,7 @@ fn query_bind_value_to_scalar_value(value: &QueryBindValue) -> ScalarValue {
         QueryBindValue::Utf8(value) => ScalarValue::Utf8(Some(value.clone())),
         QueryBindValue::Json(value) => ScalarValue::Utf8(Some(value.clone())),
         QueryBindValue::Int64(value) => ScalarValue::Int64(Some(*value)),
+        QueryBindValue::UInt64(value) => ScalarValue::UInt64(Some(*value)),
         QueryBindValue::Float64(value) => ScalarValue::Float64(Some(*value)),
         QueryBindValue::Boolean(value) => ScalarValue::Boolean(Some(*value)),
         QueryBindValue::Date(value)
@@ -565,4 +566,17 @@ where
 
 fn map_datafusion_error(error: DataFusionError) -> QueryError {
     QueryError::engine(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uint64_query_bind_maps_to_native_datafusion_scalar() {
+        assert_eq!(
+            query_bind_value_to_scalar_value(&QueryBindValue::UInt64(u64::MAX)),
+            ScalarValue::UInt64(Some(u64::MAX))
+        );
+    }
 }

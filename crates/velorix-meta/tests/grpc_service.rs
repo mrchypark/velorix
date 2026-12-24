@@ -9,7 +9,6 @@ use std::{
     time::Duration,
 };
 
-use object_store::memory::InMemory as InMemoryObjectStore;
 #[cfg(feature = "rhiza-backend")]
 use tempfile::TempDir;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -41,9 +40,9 @@ use velorix_meta::{
     CaptureRelationIngestSourceCutRequest, CaptureRelationIngestSourceCutsRequest,
     CommitIngestRangeOutcome, DemandRelationCatalogLookup, FixViewBootstrapActivationCutOutcome,
     FixViewBootstrapActivationCutRequest, GrpcMetaStore, InMemoryMetaStore, IngestRangeReservation,
-    IngestSourceRelationIdentityV1, MetaGrpcService, MetaStore, OssMetaStore,
-    PartitionAuthorityKey, PartitionCheckpointPointer, PromoteViewBootstrapOutcome,
-    PromoteViewBootstrapRequest, PublishIngestReservationOutcome, PublishIngestReservationRequest,
+    IngestSourceRelationIdentityV1, MetaGrpcService, MetaStore, PartitionAuthorityKey,
+    PartitionCheckpointPointer, PromoteViewBootstrapOutcome, PromoteViewBootstrapRequest,
+    PublishIngestReservationOutcome, PublishIngestReservationRequest,
     PublishPartitionCheckpointPointerOutcome, PublishPartitionCheckpointPointerRequest,
     PublishRelationIngestReservationRequest, PublishStandingRuntimeCheckpointOutcome,
     ReadDemandMetadataBatchRequest, RelationPartitionAuthorityKey,
@@ -214,7 +213,7 @@ async fn grpc_rhiza_backend_requires_bearer_and_executes_linearizable_store_path
 #[cfg(feature = "rhiza-backend")]
 #[tokio::test]
 async fn grpc_rhiza_backend_native_mtls_requires_trusted_client_identity() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
         KeyUsagePurpose,
@@ -2035,20 +2034,6 @@ async fn grpc_relation_source_cuts_round_trip_relation_wide_publications() {
     assert!(batch.standing_runtime_checkpoint.is_none());
 }
 
-#[tokio::test]
-async fn grpc_partition_authority_unsupported_backend_fails_closed() {
-    let endpoint =
-        spawn_meta_service_for(OssMetaStore::new(Arc::new(InMemoryObjectStore::new()))).await;
-    let store = GrpcMetaStore::connect(endpoint).await.unwrap();
-
-    assert!(matches!(
-        store.read_partition_authority_capability().await,
-        Err(velorix_meta::MetaStoreError::UnsupportedCapability(
-            "partition_authority"
-        ))
-    ));
-}
-
 async fn spawn_meta_service() -> String {
     spawn_meta_service_for(InMemoryMetaStore::default()).await
 }
@@ -2119,6 +2104,7 @@ async fn spawn_authenticated_meta_service(token: &'static str) -> String {
 fn checkpoint_pointer(epoch: u64, hash_seed: &str) -> StandingRuntimeCheckpointPointer {
     let proto = proto_checkpoint_pointer(epoch, hash_seed);
     StandingRuntimeCheckpointPointer {
+        no_input_cut: None,
         tenant_id: proto.tenant_id,
         program_id: proto.program_id,
         view_id: proto.view_id,
@@ -2155,6 +2141,7 @@ fn proto_checkpoint_pointer(epoch: u64, hash_seed: &str) -> ProtoCheckpointPoint
         coverage_hash: String::new(),
         input_coverage_json: Vec::new(),
         published_input_bootstrap_json: Vec::new(),
+        no_input_cut_json: Vec::new(),
         previous_checkpoint_key: String::new(),
         previous_manifest_hash: String::new(),
     }
@@ -2305,4 +2292,47 @@ fn proto_publish_checkpoint_request(
         owner: Some(proto_owner_token("view", owner_id, owner_epoch)),
         expected_relation_source_cuts_json: Vec::new(),
     }
+}
+
+#[cfg(feature = "rhiza-backend")]
+#[tokio::test]
+async fn grpc_watch_root_changes_streams_rhiza_ephemeral_events() {
+    let directory = tempfile::tempdir().unwrap();
+    let kv = RhizaKvStore::open(
+        directory.path().display().to_string(),
+        "grpc-rhiza-watch-node",
+    )
+    .await
+    .unwrap();
+    let store = RhizaKvMetaStore::new(kv);
+    let service = MetaGrpcService::with_bearer_token(store, "grpc-watch-secret").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let incoming = TcpListenerStream::new(listener);
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(VelorixMetaServer::new(service))
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+
+    let client =
+        GrpcMetaStore::connect_with_bearer_token(format!("http://{address}"), "grpc-watch-secret")
+            .await
+            .unwrap();
+    let mut rx = client.subscribe_root_changes().await.unwrap();
+    client
+        .store_relation_catalog(common::orders_relation_catalog("v1"))
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for WatchRootChanges gRPC event")
+        .expect("WatchRootChanges stream closed");
+    assert_eq!(event.operation, "store_relation_catalog");
+    assert!(event.logical_tick >= 1);
+
+    drop(rx);
+    server.abort();
 }

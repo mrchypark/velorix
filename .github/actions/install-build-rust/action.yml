@@ -1,0 +1,11 @@
+name: Install Velorix build Rust
+description: Install the pinned build toolchain used by Velorix CI and image builds.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust 1.100.1
+      uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+      with:
+        toolchain: 1.100.1
+        components: clippy, rustfmt

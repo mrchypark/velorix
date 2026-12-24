@@ -1,0 +1,17 @@
+# Opt in on a fresh, three-voter, async A cluster only. Pair with the
+# same Policy.failureGraceSeconds in the immutable runtime profile.
+- op: test
+  path: /apiVersion
+  value: rhiza.mrchypark.dev/v1alpha2
+- op: test
+  path: /kind
+  value: RhizaCluster
+- op: test
+  path: /spec/automaticRecovery
+  value: A
+- op: test
+  path: /spec/replicas
+  value: 3
+- op: add
+  path: /spec/failureGraceSeconds
+  value: 15

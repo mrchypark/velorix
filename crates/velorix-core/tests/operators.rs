@@ -881,3 +881,153 @@ fn record(key: &str, value: serde_json::Value, weight: i64) -> DeltaRecord {
         weight,
     )
 }
+
+#[test]
+fn keyed_join_signed_zero_retractions_preserve_existing_physical_key() {
+    fn delta(key: f64, value: &str, weight: i64) -> DeltaBatch {
+        DeltaBatch::from_records([DeltaRecord::new(
+            DeltaKey::from_json(json!(key)),
+            DeltaValue::from_json(json!(value)),
+            weight,
+        )])
+    }
+    type JoinFn = fn(&DeltaValue, &DeltaValue) -> Result<DeltaValue, OperatorError>;
+    fn apply(
+        join: &mut KeyedEquiJoin<JoinFn>,
+        prepared: bool,
+        epoch: u64,
+        side: JoinInputSide,
+        input: &DeltaBatch,
+    ) -> DeltaBatch {
+        if prepared {
+            let pending = join.prepare_epoch(epoch, &[(side, input)]).unwrap();
+            let output = pending.output_changes().clone();
+            join.commit_prepared_epoch(pending).unwrap();
+            output
+        } else {
+            match side {
+                JoinInputSide::Left => join.apply_left(input).unwrap(),
+                JoinInputSide::Right => join.apply_right(input).unwrap(),
+            }
+        }
+    }
+    for prepared in [false, true] {
+        for left_first in [false, true] {
+            for sign in [-0.0f64, 0.0] {
+                let other = if sign.is_sign_negative() { 0.0 } else { -0.0 };
+                let mut join = KeyedEquiJoin::new(
+                    join_values
+                        as fn(&DeltaValue, &DeltaValue) -> Result<DeltaValue, OperatorError>,
+                );
+                let left = delta(sign, "left", 2);
+                let right = delta(other, "right", 1);
+                let mut output = DeltaBatch::default();
+                for (epoch, (side, rows)) in if left_first {
+                    [(JoinInputSide::Left, &left), (JoinInputSide::Right, &right)]
+                } else {
+                    [(JoinInputSide::Right, &right), (JoinInputSide::Left, &left)]
+                }
+                .into_iter()
+                .enumerate()
+                {
+                    output =
+                        output.combine(&apply(&mut join, prepared, epoch as u64 + 1, side, rows));
+                }
+                assert_eq!(output.net_rows().unwrap()[0].weight, 2);
+                let mut restored = KeyedEquiJoin::new(
+                    join_values
+                        as fn(&DeltaValue, &DeltaValue) -> Result<DeltaValue, OperatorError>,
+                );
+                restored
+                    .restore_state(&join.left_state(), &join.right_state())
+                    .unwrap();
+                let retract = delta(other, "left", -1);
+                output = output.combine(&apply(
+                    &mut restored,
+                    prepared,
+                    3,
+                    JoinInputSide::Left,
+                    &retract,
+                ));
+                let remaining = output.net_rows().unwrap();
+                assert_eq!(
+                    remaining.len(),
+                    1,
+                    "physical key changed during partial retraction"
+                );
+                assert_eq!(remaining[0].weight, 1);
+                assert_eq!(
+                    remaining[0].key.as_json().as_f64().unwrap().to_bits(),
+                    sign.to_bits()
+                );
+                output = output.combine(&apply(
+                    &mut restored,
+                    prepared,
+                    4,
+                    JoinInputSide::Left,
+                    &retract,
+                ));
+                assert!(
+                    output.net_rows().unwrap().is_empty(),
+                    "physical key changed during final retraction"
+                );
+                assert!(restored.left_state().records().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn keyed_join_zero_representative_tracks_same_batch_changes_and_reset() {
+    let row = |number: f64, weight| {
+        DeltaRecord::new(
+            DeltaKey::from_json(json!(number)),
+            DeltaValue::from_json(json!("left")),
+            weight,
+        )
+    };
+    let right = DeltaBatch::from_records([DeltaRecord::new(
+        DeltaKey::from_json(json!(0.0)),
+        DeltaValue::from_json(json!("right")),
+        1,
+    )]);
+    let left = DeltaBatch::from_records([
+        row(-0.0, 1),
+        row(0.0, 1),
+        row(0.0, -1),
+        row(0.0, -1),
+        row(0.0, 1),
+    ]);
+    for prepared in [false, true] {
+        let mut join = KeyedEquiJoin::new(join_values);
+        join.apply_right(&right).unwrap();
+        let output = if prepared {
+            let pending = join
+                .prepare_epoch(1, &[(JoinInputSide::Left, &left)])
+                .unwrap();
+            let output = pending.output_changes().clone();
+            join.commit_prepared_epoch(pending).unwrap();
+            output
+        } else {
+            join.apply_left(&left).unwrap()
+        };
+        let rows = output.net_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].weight, 1);
+        assert_eq!(
+            rows[0].key.as_json().as_f64().unwrap().to_bits(),
+            0.0f64.to_bits()
+        );
+        let stored = join.left_state();
+        assert_eq!(stored.records().len(), 1);
+        assert_eq!(
+            stored.records()[0]
+                .key
+                .as_json()
+                .as_f64()
+                .unwrap()
+                .to_bits(),
+            0.0f64.to_bits()
+        );
+    }
+}

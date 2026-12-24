@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -19,15 +18,7 @@ use tonic::{
 use velorix_core::relation::{RelationSchemaError, VelorixRelationCatalogV1};
 use velorix_core::standing_program::RuntimeCheckpointInputCoverageV1;
 use velorix_storage::{
-    log::{
-        DurableIngestAdmissionRecordV1, IngestAdmissionCoordinator,
-        ReserveIngestRangeAdmissionOutcome,
-    },
-    materialized_view_registry::ActiveMaterializedViewRecord,
-    object_key::ObjectKey,
-    relation_catalog_registry::{
-        CreateRelationCatalogOutcome, RelationCatalogRegistry, RelationCatalogRegistryError,
-    },
+    materialized_view_registry::ActiveMaterializedViewRecord, object_key::ObjectKey,
 };
 
 pub mod proto {
@@ -36,14 +27,11 @@ pub mod proto {
 
 mod published_input_bootstrap;
 #[cfg(feature = "rhiza-backend")]
-pub mod rhiza;
-#[cfg(feature = "rhiza-backend")]
 pub mod rhiza_kv;
 #[cfg(feature = "rhiza-backend")]
-pub mod rhiza_kv_snapshot;
-#[cfg(feature = "rhiza-backend")]
 pub mod rhiza_meta;
-mod rhiza_snapshot;
+#[cfg(feature = "rhiza-backend")]
+pub mod rhiza_sql_store;
 mod source_cut;
 mod view_bootstrap;
 pub use published_input_bootstrap::{
@@ -223,6 +211,8 @@ pub struct IngestRangeReservation {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StandingRuntimeCheckpointPointer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_input_cut: Option<velorix_core::standing_program::NoInputCutV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_input_bootstrap: Option<PublishedInputBootstrapProgressV1>,
     pub tenant_id: String,
@@ -571,7 +561,6 @@ pub struct PromoteViewBootstrapWithActiveViewRecordRequestV1 {
 struct ActiveViewRegistryStateV1 {
     initialized: bool,
     snapshot_revision: u64,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
     records: HashMap<String, ActiveViewRecordVersionV1>,
 }
 
@@ -916,6 +905,17 @@ pub enum MetaStoreError {
     DuplicateActiveViewId { view_id: String },
     #[error("active view registry contains duplicate normalized API path `{normalized_url_path}`")]
     DuplicateActiveViewApiPath { normalized_url_path: String },
+}
+
+/// Push notification emitted when a metadata store commits a new root state.
+///
+/// On `RhizaKvMetaStore` this is backed by Rhiza's zero-consensus QUIC
+/// ephemeral pub/sub (`ephemeral_publish` / `ephemeral_subscribe`) so wakeups
+/// incur zero consensus and zero object-store overhead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaRootChangeEvent {
+    pub operation: String,
+    pub logical_tick: u64,
 }
 
 #[async_trait]
@@ -1348,6 +1348,15 @@ pub trait MetaStore: Send + Sync + 'static {
         &self,
         tenant_id: &str,
     ) -> Result<u64, MetaStoreError>;
+
+    /// Subscribes to push notifications emitted whenever metadata root state
+    /// commits. Backends without push watch support return
+    /// `UnsupportedCapability("root_change_watch")`.
+    async fn subscribe_root_changes(
+        &self,
+    ) -> Result<tokio::sync::mpsc::Receiver<MetaRootChangeEvent>, MetaStoreError> {
+        Err(MetaStoreError::UnsupportedCapability("root_change_watch"))
+    }
 }
 
 #[async_trait]
@@ -1696,6 +1705,12 @@ where
     ) -> Result<Option<PartitionCheckpointPointer>, MetaStoreError> {
         (**self).read_partition_checkpoint_pointer(key).await
     }
+
+    async fn subscribe_root_changes(
+        &self,
+    ) -> Result<tokio::sync::mpsc::Receiver<MetaRootChangeEvent>, MetaStoreError> {
+        (**self).subscribe_root_changes().await
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1705,62 +1720,42 @@ pub struct InMemoryMetaStore {
     authority_clock_override: Option<u64>,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct InMemoryMetaState {
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    relation_catalogs: HashMap<(String, String), VelorixRelationCatalogV1>,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    ingest_reservations: HashMap<(String, u32), Vec<IngestRangeReservation>>,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    legacy_batch_keys: HashMap<String, IngestRangeReservation>,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    authoritative_ingest_reservation_keys: HashMap<IngestRangeReservation, PartitionAuthorityKey>,
-    committed_ingest_batch_keys: BTreeSet<String>,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    authoritative_ingest_publications: HashMap<String, InMemoryIngestPublication>,
-    ingest_catalog_epoch: u64,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    view_bootstraps: HashMap<(String, String, String), ViewBootstrapControlV1>,
-    #[serde(default, with = "crate::rhiza_snapshot::map_pairs")]
-    active_view_registries: HashMap<ActiveViewRegistryScopeV1, ActiveViewRegistryStateV1>,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    view_dependency_graph_revisions: HashMap<String, u64>,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    standing_runtime_owners: HashMap<(String, String, String), StandingRuntimeOwnerClaim>,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    standing_runtime_checkpoints:
+#[derive(Clone, Default)]
+pub(crate) struct InMemoryMetaState {
+    pub(crate) relation_catalogs: HashMap<(String, String), VelorixRelationCatalogV1>,
+    pub(crate) ingest_reservations: HashMap<(String, u32), Vec<IngestRangeReservation>>,
+    pub(crate) legacy_batch_keys: HashMap<String, IngestRangeReservation>,
+    pub(crate) authoritative_ingest_reservation_keys:
+        HashMap<IngestRangeReservation, PartitionAuthorityKey>,
+    pub(crate) committed_ingest_batch_keys: BTreeSet<String>,
+    pub(crate) authoritative_ingest_publications: HashMap<String, InMemoryIngestPublication>,
+    pub(crate) ingest_catalog_epoch: u64,
+    pub(crate) view_bootstraps: HashMap<(String, String, String), ViewBootstrapControlV1>,
+    pub(crate) active_view_registries:
+        HashMap<ActiveViewRegistryScopeV1, ActiveViewRegistryStateV1>,
+    pub(crate) view_dependency_graph_revisions: HashMap<String, u64>,
+    pub(crate) standing_runtime_owners:
+        HashMap<(String, String, String), StandingRuntimeOwnerClaim>,
+    pub(crate) standing_runtime_checkpoints:
         HashMap<(String, String, String), StandingRuntimeCheckpointPointer>,
-    /// Serialized logical tick; name retained for snapshot compatibility.
-    #[serde(
-        default,
-        rename = "partition_authority_logical_tick",
-        alias = "partition_authority_now_unix_ms"
-    )]
-    partition_authority_now_unix_ms: u64,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    partition_authorities: HashMap<PartitionAuthorityKey, PartitionAuthorityToken>,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    partition_checkpoint_pointers: HashMap<PartitionAuthorityKey, PartitionCheckpointPointer>,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    relation_partition_authorities:
+    pub(crate) partition_authority_now_unix_ms: u64,
+    pub(crate) partition_authorities: HashMap<PartitionAuthorityKey, PartitionAuthorityToken>,
+    pub(crate) partition_checkpoint_pointers:
+        HashMap<PartitionAuthorityKey, PartitionCheckpointPointer>,
+    pub(crate) relation_partition_authorities:
         HashMap<RelationPartitionAuthorityKey, RelationPartitionAuthorityToken>,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    relation_ingest_reservations: HashMap<(String, u32), Vec<IngestRangeReservation>>,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    relation_authority_reservation_keys:
+    pub(crate) relation_ingest_reservations: HashMap<(String, u32), Vec<IngestRangeReservation>>,
+    pub(crate) relation_authority_reservation_keys:
         HashMap<IngestRangeReservation, RelationPartitionAuthorityKey>,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    relation_batch_keys: HashMap<String, IngestRangeReservation>,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    relation_authoritative_ingest_publications:
+    pub(crate) relation_batch_keys: HashMap<String, IngestRangeReservation>,
+    pub(crate) relation_authoritative_ingest_publications:
         HashMap<String, RelationAuthoritativeIngestPublication>,
-    #[serde(with = "crate::rhiza_snapshot::map_pairs")]
-    relation_reservation_publications: HashMap<IngestRangeReservation, String>,
+    pub(crate) relation_reservation_publications: HashMap<IngestRangeReservation, String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct InMemoryIngestPublication {
-    publication: AuthoritativeIngestPublication,
+pub(crate) struct InMemoryIngestPublication {
+    pub(crate) publication: AuthoritativeIngestPublication,
 }
 
 impl InMemoryMetaStore {
@@ -2648,7 +2643,11 @@ impl MetaStore for InMemoryMetaStore {
         };
         if checkpoint.bootstrap_generation != control.bootstrap_generation
             || checkpoint.plan_hash != control.plan_hash
-            || !view_bootstrap::checkpoint_covers_source_cut(checkpoint, &control.bootstrap_cut)
+            || !view_bootstrap::checkpoint_covers_control(
+                checkpoint,
+                &control.bootstrap_cut,
+                &control,
+            )
         {
             return Ok(FixViewBootstrapActivationCutOutcome::Conflict);
         }
@@ -2717,7 +2716,11 @@ impl MetaStore for InMemoryMetaStore {
         if guard.standing_runtime_checkpoints.get(&key) != Some(&request.checkpoint)
             || request.checkpoint.bootstrap_generation != control.bootstrap_generation
             || request.checkpoint.plan_hash != control.plan_hash
-            || !view_bootstrap::checkpoint_covers_source_cut(&request.checkpoint, activation_cut)
+            || !view_bootstrap::checkpoint_covers_control(
+                &request.checkpoint,
+                activation_cut,
+                &control,
+            )
             || (!control.view_inputs.is_empty()
                 && !request
                     .checkpoint
@@ -2791,7 +2794,11 @@ impl MetaStore for InMemoryMetaStore {
         if guard.standing_runtime_checkpoints.get(&key) != Some(&bootstrap.checkpoint)
             || bootstrap.checkpoint.bootstrap_generation != control.bootstrap_generation
             || bootstrap.checkpoint.plan_hash != control.plan_hash
-            || !view_bootstrap::checkpoint_covers_source_cut(&bootstrap.checkpoint, activation_cut)
+            || !view_bootstrap::checkpoint_covers_control(
+                &bootstrap.checkpoint,
+                activation_cut,
+                &control,
+            )
             || (!control.view_inputs.is_empty()
                 && !bootstrap
                     .checkpoint
@@ -2928,6 +2935,27 @@ impl MetaStore for InMemoryMetaStore {
             self.evaluation_time_ms()?,
         )?;
         let current = guard.standing_runtime_checkpoints.get(&key);
+
+        if let Some(control) = guard.view_bootstraps.get(&key) {
+            let source_free =
+                control.bootstrap_cut.relations.is_empty() && control.view_inputs.is_empty();
+            if source_free {
+                if !request
+                    .candidate
+                    .no_input_cut
+                    .as_ref()
+                    .is_some_and(|proof| {
+                        view_bootstrap::no_input_proof_matches(proof, &request.candidate, control)
+                    })
+                {
+                    return Ok(PublishStandingRuntimeCheckpointOutcome::Conflict);
+                }
+            } else if request.candidate.no_input_cut.is_some() {
+                return Ok(PublishStandingRuntimeCheckpointOutcome::Conflict);
+            }
+        } else if request.candidate.no_input_cut.is_some() {
+            return Ok(PublishStandingRuntimeCheckpointOutcome::Conflict);
+        }
 
         if current == Some(&request.candidate) {
             return Ok(PublishStandingRuntimeCheckpointOutcome::Duplicate);
@@ -3189,14 +3217,15 @@ impl MetaStore for InMemoryMetaStore {
     ) -> Result<ReserveIngestRangeOutcome, MetaStoreError> {
         request.validate()?;
         let mut guard = self.inner.write().await;
-        if validate_current_relation_partition_authority(
-            guard
-                .relation_partition_authorities
-                .get(&request.authority.key),
-            &request.authority,
-            guard.partition_authority_now_unix_ms,
-        )
-        .is_err()
+        if request.reservation.writer_epoch != request.authority.owner_epoch
+            || validate_current_relation_partition_authority(
+                guard
+                    .relation_partition_authorities
+                    .get(&request.authority.key),
+                &request.authority,
+                guard.partition_authority_now_unix_ms,
+            )
+            .is_err()
         {
             return Ok(ReserveIngestRangeOutcome::Conflict);
         }
@@ -3225,6 +3254,63 @@ impl MetaStore for InMemoryMetaStore {
             } else {
                 ReserveIngestRangeOutcome::Conflict
             });
+        }
+        // A current, fenced owner may take over an identical reservation
+        // left uncommitted by an older owner. A committed reservation is
+        // immutable and is handled as a duplicate by the publisher instead.
+        if let Some(existing) = guard
+            .relation_batch_keys
+            .get(&request.reservation.batch_key)
+            .cloned()
+        {
+            let mut previous_epoch_request = request.reservation.clone();
+            previous_epoch_request.writer_epoch = existing.writer_epoch;
+            let published = guard
+                .relation_reservation_publications
+                .contains_key(&existing)
+                || guard
+                    .relation_authoritative_ingest_publications
+                    .values()
+                    .any(|publication| publication.reservation == existing);
+            let other_overlap = guard
+                .relation_ingest_reservations
+                .get(&relation_key)
+                .is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| entry != &existing && entry.overlaps(&request.reservation))
+                });
+            if existing == previous_epoch_request
+                && existing.writer_epoch < request.reservation.writer_epoch
+                && guard.relation_authority_reservation_keys.get(&existing)
+                    == Some(&request.authority.key)
+                && !legacy_conflict
+                && !other_overlap
+                && !guard
+                    .legacy_batch_keys
+                    .contains_key(&request.reservation.batch_key)
+                && !published
+            {
+                let entries = guard
+                    .relation_ingest_reservations
+                    .get_mut(&relation_key)
+                    .ok_or(MetaStoreError::UnsupportedCapability(
+                        "missing_relation_reservation",
+                    ))?;
+                let entry = entries.iter_mut().find(|entry| **entry == existing).ok_or(
+                    MetaStoreError::UnsupportedCapability("missing_relation_reservation"),
+                )?;
+                *entry = request.reservation.clone();
+                guard.relation_batch_keys.insert(
+                    request.reservation.batch_key.clone(),
+                    request.reservation.clone(),
+                );
+                guard.relation_authority_reservation_keys.remove(&existing);
+                guard
+                    .relation_authority_reservation_keys
+                    .insert(request.reservation, request.authority.key);
+                return Ok(ReserveIngestRangeOutcome::Reserved);
+            }
         }
         let relation_overlap = guard
             .relation_ingest_reservations
@@ -3274,14 +3360,15 @@ impl MetaStore for InMemoryMetaStore {
             object_key: request.object_key.clone(),
             object_digest: request.object_digest.clone(),
         };
-        if validate_current_relation_partition_authority(
-            guard
-                .relation_partition_authorities
-                .get(&request.authority.key),
-            &request.authority,
-            guard.partition_authority_now_unix_ms,
-        )
-        .is_err()
+        if request.reservation.writer_epoch != request.authority.owner_epoch
+            || validate_current_relation_partition_authority(
+                guard
+                    .relation_partition_authorities
+                    .get(&request.authority.key),
+                &request.authority,
+                guard.partition_authority_now_unix_ms,
+            )
+            .is_err()
         {
             return Ok(PublishIngestReservationOutcome::InvalidAuthority);
         }
@@ -3488,203 +3575,6 @@ async fn acquire_relation_partition_authority_inner(
                 .insert(request.key, token.clone());
             Ok(AcquireRelationPartitionAuthorityOutcome::Acquired(token))
         }
-    }
-}
-
-#[derive(Clone)]
-pub struct OssMetaStore {
-    relation_catalogs: RelationCatalogRegistry,
-    ingest_admission: IngestAdmissionCoordinator,
-}
-
-impl OssMetaStore {
-    pub fn new(store: Arc<dyn ObjectStore>) -> Self {
-        Self {
-            relation_catalogs: RelationCatalogRegistry::new(Arc::clone(&store)),
-            ingest_admission: IngestAdmissionCoordinator::new_object_store_meta_authority(store),
-        }
-    }
-}
-
-#[async_trait]
-impl MetaStore for OssMetaStore {
-    async fn read_meta_store_capabilities(&self) -> Result<MetaStoreCapabilities, MetaStoreError> {
-        Ok(MetaStoreCapabilities {
-            standing_runtime_fencing: standing_runtime_fencing_capability(
-                StandingRuntimeFencingCapabilityInput {
-                    backend_name: "oss",
-                    linearizable_owner_lease: false,
-                    durable_monotonic_owner_epoch: false,
-                    authoritative_backend_time: false,
-                    backend_time_source_kind: STANDING_RUNTIME_BACKEND_TIME_SOURCE_UNAVAILABLE,
-                    backend_time_blocked_reason:
-                        "oss_backend_has_no_standing_runtime_lease_authority",
-                    lease_authority_kind: STANDING_RUNTIME_LEASE_AUTHORITY_KIND_NONE,
-                    lease_expiry_semantics: STANDING_RUNTIME_LEASE_EXPIRY_SEMANTICS_UNAVAILABLE,
-                    bounded_wall_clock_failover: false,
-                    owner_validated_checkpoint_publish: false,
-                    publish_checks_owner_and_latest_atomically: false,
-                    publish_rejects_expired_owner: false,
-                    latest_read_linearizable: false,
-                    publish_rejects_scope_mismatch: false,
-                    control_plane_auth_enforced: false,
-                },
-            ),
-            partition_authority: PartitionAuthorityCapability::unsupported("oss"),
-            relation_ingest: RelationIngestCapability::default(),
-        })
-    }
-
-    async fn store_relation_catalog(
-        &self,
-        catalog: VelorixRelationCatalogV1,
-    ) -> Result<StoreRelationCatalogOutcome, MetaStoreError> {
-        match self
-            .relation_catalogs
-            .create(&catalog)
-            .await
-            .map_err(|error| oss_store_catalog_error(error, &catalog))?
-        {
-            CreateRelationCatalogOutcome::Created => Ok(StoreRelationCatalogOutcome::Created),
-            CreateRelationCatalogOutcome::Duplicate => Ok(StoreRelationCatalogOutcome::Duplicate),
-        }
-    }
-
-    async fn read_relation_catalog(
-        &self,
-        relation_id: &str,
-        relation_version: &str,
-    ) -> Result<VelorixRelationCatalogV1, MetaStoreError> {
-        self.relation_catalogs
-            .read(relation_id, relation_version)
-            .await
-            .map_err(|error| oss_read_catalog_error(error, relation_id, relation_version))
-    }
-
-    async fn reserve_ingest_range(
-        &self,
-        reservation: IngestRangeReservation,
-    ) -> Result<ReserveIngestRangeOutcome, MetaStoreError> {
-        reservation.validate()?;
-        let record = DurableIngestAdmissionRecordV1::for_external_admission(
-            reservation.stream_id,
-            reservation.partition_id,
-            reservation.start_offset_inclusive,
-            reservation.end_offset_exclusive,
-            reservation.payload_digest,
-            reservation.relation_id,
-            reservation.relation_version,
-            reservation.schema_fingerprint,
-        )
-        .map_err(|error| MetaStoreError::Oss(error.to_string()))?;
-        if reservation.batch_key != record.batch_key.as_str() {
-            return Err(MetaStoreError::Oss(format!(
-                "reservation batch_key `{}` does not match expected `{}`",
-                reservation.batch_key, record.batch_key
-            )));
-        }
-
-        match self
-            .ingest_admission
-            .reserve_external_ingest_range_admission(record)
-            .await
-            .map_err(|error| MetaStoreError::Oss(error.to_string()))?
-        {
-            ReserveIngestRangeAdmissionOutcome::Reserved => Ok(ReserveIngestRangeOutcome::Reserved),
-            ReserveIngestRangeAdmissionOutcome::Duplicate => {
-                Ok(ReserveIngestRangeOutcome::Duplicate)
-            }
-            ReserveIngestRangeAdmissionOutcome::Conflict { .. } => {
-                Ok(ReserveIngestRangeOutcome::Conflict)
-            }
-        }
-    }
-
-    async fn commit_ingest_range(
-        &self,
-        reservation: IngestRangeReservation,
-    ) -> Result<CommitIngestRangeOutcome, MetaStoreError> {
-        reservation.validate()?;
-        let committed = self
-            .ingest_admission
-            .list_committed()
-            .await
-            .map_err(|error| MetaStoreError::Oss(error.to_string()))?;
-        if committed.iter().any(|entry| {
-            entry.stream_id == reservation.stream_id
-                && entry.partition_id == reservation.partition_id
-                && entry.start_offset_inclusive == reservation.start_offset_inclusive
-                && entry.end_offset_exclusive == reservation.end_offset_exclusive
-                && entry.object_key.as_str() == reservation.batch_key
-        }) {
-            Ok(CommitIngestRangeOutcome::Duplicate)
-        } else {
-            Ok(CommitIngestRangeOutcome::Conflict)
-        }
-    }
-
-    async fn capture_ingest_source_cut(
-        &self,
-        request: CaptureIngestSourceCutRequest,
-    ) -> Result<IngestSourceCutV1, MetaStoreError> {
-        request.validate()?;
-        Err(MetaStoreError::UnsupportedCapability(
-            "committed_ingest_source_cut",
-        ))
-    }
-
-    async fn acquire_standing_runtime_owner(
-        &self,
-        request: AcquireStandingRuntimeOwnerRequest,
-    ) -> Result<AcquireStandingRuntimeOwnerOutcome, MetaStoreError> {
-        request.validate()?;
-        Err(MetaStoreError::UnsupportedCapability(
-            "linearizable_standing_runtime_owner_lease",
-        ))
-    }
-
-    async fn read_standing_runtime_owner(
-        &self,
-        tenant_id: &str,
-        program_id: &str,
-        view_id: &str,
-    ) -> Result<Option<StandingRuntimeOwnerClaim>, MetaStoreError> {
-        validate_standing_runtime_scope(tenant_id, program_id, view_id)?;
-        Err(MetaStoreError::UnsupportedCapability(
-            "linearizable_standing_runtime_owner_lease",
-        ))
-    }
-
-    async fn publish_standing_runtime_checkpoint(
-        &self,
-        request: PublishStandingRuntimeCheckpointRequest,
-    ) -> Result<PublishStandingRuntimeCheckpointOutcome, MetaStoreError> {
-        request.validate()?;
-        Err(MetaStoreError::UnsupportedCapability(
-            "linearizable_standing_runtime_checkpoint_publish",
-        ))
-    }
-
-    async fn read_standing_runtime_checkpoint(
-        &self,
-        tenant_id: &str,
-        program_id: &str,
-        view_id: &str,
-    ) -> Result<Option<StandingRuntimeCheckpointPointer>, MetaStoreError> {
-        validate_standing_runtime_scope(tenant_id, program_id, view_id)?;
-        Err(MetaStoreError::UnsupportedCapability(
-            "linearizable_standing_runtime_checkpoint_publish",
-        ))
-    }
-
-    async fn read_view_dependency_graph_revision(
-        &self,
-        tenant_id: &str,
-    ) -> Result<u64, MetaStoreError> {
-        require_non_empty("tenant_id", tenant_id)?;
-        Err(MetaStoreError::UnsupportedCapability(
-            "authoritative_view_bootstrap",
-        ))
     }
 }
 
@@ -4031,6 +3921,26 @@ impl PublishPartitionCheckpointPointerRequest {
 
 impl StandingRuntimeCheckpointPointer {
     fn validate(&self) -> Result<(), MetaStoreError> {
+        if let Some(proof) = &self.no_input_cut {
+            proof
+                .validate()
+                .map_err(|error| MetaStoreError::Serialization(error.to_string()))?;
+            if self.input_coverage.is_some()
+                || self.published_input_bootstrap.is_some()
+                || !self.coverage_hash.is_empty()
+                || proof.tenant_id != self.tenant_id
+                || proof.program_id != self.program_id
+                || proof.view_id != self.view_id
+                || proof.view_generation != self.bootstrap_generation
+                || proof.plan_hash != self.plan_hash
+                || proof.logical_epoch != self.logical_epoch
+                || proof.checkpoint_content_hash != self.content_hash
+            {
+                return Err(MetaStoreError::Serialization(
+                    "no-input checkpoint proof mismatch".into(),
+                ));
+            }
+        }
         if let Some(progress) = &self.published_input_bootstrap {
             progress.validate()?;
             if !progress.is_complete() && self.input_coverage.is_some() {
@@ -4094,6 +4004,7 @@ impl StandingRuntimeCheckpointPointer {
             None => {
                 if !self.coverage_hash.is_empty()
                     || (self.published_input_bootstrap.is_none()
+                        && self.no_input_cut.is_none()
                         && ((self.bootstrap_generation == 0) != self.plan_hash.is_empty()
                             || (self.bootstrap_generation != 0
                                 && self.previous_checkpoint_key.is_empty())))
@@ -4472,38 +4383,6 @@ pub fn validate_bearer_token(value: &str) -> Result<(), MetaStoreError> {
         });
     }
     Ok(())
-}
-
-fn oss_store_catalog_error(
-    error: RelationCatalogRegistryError,
-    catalog: &VelorixRelationCatalogV1,
-) -> MetaStoreError {
-    match error {
-        RelationCatalogRegistryError::RecordConflict { .. } => {
-            let (relation_id, relation_version) = relation_catalog_key(catalog);
-            MetaStoreError::RelationCatalogConflict {
-                relation_id,
-                relation_version,
-            }
-        }
-        other => MetaStoreError::Oss(other.to_string()),
-    }
-}
-
-fn oss_read_catalog_error(
-    error: RelationCatalogRegistryError,
-    relation_id: &str,
-    relation_version: &str,
-) -> MetaStoreError {
-    match error {
-        RelationCatalogRegistryError::ObjectStore(object_store::Error::NotFound { .. }) => {
-            MetaStoreError::RelationCatalogNotFound {
-                relation_id: relation_id.to_string(),
-                relation_version: relation_version.to_string(),
-            }
-        }
-        other => MetaStoreError::Oss(other.to_string()),
-    }
 }
 
 #[derive(Clone)]
@@ -5548,6 +5427,40 @@ where
             },
         ))
     }
+    type WatchRootChangesStream =
+        tokio_stream::wrappers::ReceiverStream<Result<proto::RootChangeEvent, Status>>;
+
+    async fn watch_root_changes(
+        &self,
+        request: Request<proto::WatchRootChangesRequest>,
+    ) -> Result<Response<Self::WatchRootChangesStream>, Status> {
+        self.authorize(&request)?;
+        let mut events =
+            self.store
+                .subscribe_root_changes()
+                .await
+                .map_err(|error| match error {
+                    MetaStoreError::UnsupportedCapability(cap) => {
+                        Status::unimplemented(format!("unsupported capability: {cap}"))
+                    }
+                    other => Status::internal(other.to_string()),
+                })?;
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                let msg = proto::RootChangeEvent {
+                    operation: event.operation,
+                    logical_tick: event.logical_tick,
+                };
+                if tx.send(Ok(msg)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            rx,
+        )))
+    }
 }
 
 fn store_relation_catalog_outcome(outcome: &StoreRelationCatalogOutcome) -> &'static str {
@@ -6333,6 +6246,14 @@ fn standing_runtime_checkpoint_pointer_from_proto(
         )
     };
     Ok(StandingRuntimeCheckpointPointer {
+        no_input_cut: if pointer.no_input_cut_json.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::from_slice(&pointer.no_input_cut_json)
+                    .map_err(|error| MetaStoreError::Serialization(error.to_string()))?,
+            )
+        },
         published_input_bootstrap: if pointer.published_input_bootstrap_json.is_empty() {
             None
         } else {
@@ -6362,6 +6283,12 @@ fn standing_runtime_checkpoint_pointer_to_proto(
     pointer: StandingRuntimeCheckpointPointer,
 ) -> proto::StandingRuntimeCheckpointPointer {
     proto::StandingRuntimeCheckpointPointer {
+        no_input_cut_json: pointer
+            .no_input_cut
+            .map(|proof| {
+                serde_json::to_vec(&proof).expect("no-input proof contains JSON-safe fields")
+            })
+            .unwrap_or_default(),
         published_input_bootstrap_json: pointer
             .published_input_bootstrap
             .map(|progress| {
@@ -6527,7 +6454,7 @@ impl GrpcMetaStore {
             })
             .map_err(|error| MetaStoreError::Remote(error.to_string()))?;
         if let Some(tls) = tls {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             if tls.domain_name.trim().is_empty() || tls.ca_cert_pem.is_empty() {
                 return Err(MetaStoreError::Serialization(
                     "metadata TLS requires a domain name and CA certificate".into(),
@@ -7678,6 +7605,35 @@ impl MetaStore for GrpcMetaStore {
             .into_inner();
         Ok(response.revision)
     }
+
+    async fn subscribe_root_changes(
+        &self,
+    ) -> Result<tokio::sync::mpsc::Receiver<MetaRootChangeEvent>, MetaStoreError> {
+        let mut stream = self
+            .client()
+            .watch_root_changes(self.request(proto::WatchRootChangesRequest {}))
+            .await
+            .map_err(|error| match error.code() {
+                tonic::Code::Unimplemented => {
+                    MetaStoreError::UnsupportedCapability("root_change_watch")
+                }
+                _ => MetaStoreError::Remote(error.to_string()),
+            })?
+            .into_inner();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            while let Ok(Some(event)) = stream.message().await {
+                let parsed = MetaRootChangeEvent {
+                    operation: event.operation,
+                    logical_tick: event.logical_tick,
+                };
+                if tx.send(parsed).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(rx)
+    }
 }
 
 #[cfg(test)]
@@ -8320,23 +8276,12 @@ mod standing_runtime_owner_endpoint_tests {
             owner_epoch: 2,
             expires_at_unix_ms: 100,
         };
-        let mut state = InMemoryMetaState::default();
-        state.standing_runtime_owners.insert(
-            standing_runtime_owner_scope_key("tenant", "program", "view"),
-            claim,
-        );
-        let snapshot = rhiza_snapshot::encode(&state).unwrap();
-        let snapshot_claim = rhiza_snapshot::decode(&snapshot)
-            .unwrap()
-            .standing_runtime_owners
-            .remove(&standing_runtime_owner_scope_key(
-                "tenant", "program", "view",
-            ))
-            .unwrap();
+        let json_claim: StandingRuntimeOwnerClaim =
+            serde_json::from_str(&serde_json::to_string(&claim).unwrap()).unwrap();
         let proto_claim = standing_runtime_owner_claim_from_proto(
-            standing_runtime_owner_claim_to_proto(snapshot_claim.clone()),
+            standing_runtime_owner_claim_to_proto(json_claim.clone()),
         );
-        assert_eq!(proto_claim, snapshot_claim);
+        assert_eq!(proto_claim, json_claim);
     }
 
     #[test]

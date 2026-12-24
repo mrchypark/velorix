@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use velorix_core::standing_program::CausalViewCursorV1;
+use velorix_core::standing_program::{CausalViewCursorV1, NoInputCutV1};
+use velorix_core::view_contract::{validate_materialized_standing_view_spec, StandingViewSpec};
 
 use crate::{
     require_non_empty, CaptureIngestSourceCutRequest, IngestSourceCutV1,
@@ -138,7 +139,7 @@ impl BeginViewBootstrapRequest {
             });
         }
         if self.relations.is_empty() && self.view_inputs.is_empty() {
-            return Err(MetaStoreError::EmptyField { field: "relations" });
+            validate_no_input_spec(&self.view_spec_json, &self.view_id, &self.plan_hash)?;
         }
         CaptureIngestSourceCutRequest {
             relations: self.relations.clone(),
@@ -212,6 +213,75 @@ impl BeginViewBootstrapRequest {
     }
 }
 
+fn validate_no_input_spec(
+    bytes: &[u8],
+    view_id: &str,
+    plan_hash: &str,
+) -> Result<StandingViewSpec, MetaStoreError> {
+    let spec: StandingViewSpec = serde_json::from_slice(bytes)
+        .map_err(|error| MetaStoreError::Serialization(error.to_string()))?;
+    validate_materialized_standing_view_spec(&spec)
+        .map_err(|error| MetaStoreError::Serialization(error.to_string()))?;
+    if !spec.input_relations.is_empty() || spec.view_id != view_id {
+        return Err(MetaStoreError::Serialization(
+            "invalid no-input view identity".into(),
+        ));
+    }
+    let [output] = spec.output_relations.as_slice() else {
+        return Err(MetaStoreError::Serialization(
+            "invalid no-input output".into(),
+        ));
+    };
+    if output.relation_id != view_id {
+        return Err(MetaStoreError::Serialization(
+            "invalid no-input output identity".into(),
+        ));
+    }
+    let plan = velorix_core::view_plan::lower_supported_sql_to_logical_plan(&spec.sql, &[], output)
+        .map_err(|error| MetaStoreError::Serialization(error.to_string()))?;
+    if plan.plan_hash.as_deref() != Some(plan_hash) {
+        return Err(MetaStoreError::Serialization(
+            "invalid no-input plan hash".into(),
+        ));
+    }
+    Ok(spec)
+}
+
+pub(crate) fn no_input_proof_matches(
+    proof: &NoInputCutV1,
+    checkpoint: &StandingRuntimeCheckpointPointer,
+    control: &ViewBootstrapControlV1,
+) -> bool {
+    let Ok(spec) = validate_no_input_spec(
+        &control.view_spec_json,
+        &control.view_id,
+        &control.plan_hash,
+    ) else {
+        return false;
+    };
+    let Ok(output_bytes) = serde_json::to_vec(&[&spec.output_relations[0]]) else {
+        return false;
+    };
+    proof.validate().is_ok()
+        && control.bootstrap_cut.relations.is_empty()
+        && control.view_inputs.is_empty()
+        && checkpoint.input_coverage.is_none()
+        && checkpoint.published_input_bootstrap.is_none()
+        && proof.tenant_id == control.tenant_id
+        && proof.program_id == control.program_id
+        && proof.view_id == control.view_id
+        && proof.view_generation == control.bootstrap_generation
+        && proof.plan_hash == control.plan_hash
+        && proof.output_schema_hash == velorix_core::view_contract::stable_bytes_hash(&output_bytes)
+        && proof.tenant_id == checkpoint.tenant_id
+        && proof.program_id == checkpoint.program_id
+        && proof.view_id == checkpoint.view_id
+        && proof.view_generation == checkpoint.bootstrap_generation
+        && proof.plan_hash == checkpoint.plan_hash
+        && proof.checkpoint_content_hash == checkpoint.content_hash
+        && proof.logical_epoch == checkpoint.logical_epoch
+}
+
 impl FixViewBootstrapActivationCutRequest {
     pub(crate) fn validate(&self) -> Result<(), MetaStoreError> {
         validate_activation_scope(
@@ -283,6 +353,9 @@ pub(crate) fn checkpoint_covers_source_cut(
     checkpoint: &StandingRuntimeCheckpointPointer,
     cut: &IngestSourceCutV1,
 ) -> bool {
+    if checkpoint.no_input_cut.is_some() {
+        return false;
+    }
     let Some(coverage) = checkpoint.input_coverage.as_ref() else {
         return false;
     };
@@ -310,6 +383,21 @@ pub(crate) fn checkpoint_covers_source_cut(
                 })
         })
     })
+}
+
+pub(crate) fn checkpoint_covers_control(
+    checkpoint: &StandingRuntimeCheckpointPointer,
+    cut: &IngestSourceCutV1,
+    control: &ViewBootstrapControlV1,
+) -> bool {
+    if control.bootstrap_cut.relations.is_empty() && control.view_inputs.is_empty() {
+        return cut.relations.is_empty()
+            && checkpoint
+                .no_input_cut
+                .as_ref()
+                .is_some_and(|proof| no_input_proof_matches(proof, checkpoint, control));
+    }
+    checkpoint_covers_source_cut(checkpoint, cut)
 }
 
 pub(crate) fn source_cut_covers(
@@ -354,6 +442,190 @@ mod tests {
 
     use super::*;
     use crate::{IngestSourcePartitionCutV1, IngestSourceRelationCutV1};
+
+    #[tokio::test]
+    async fn no_input_control_checks_spec_and_every_proof_binding() {
+        use velorix_core::view_contract::{
+            ColumnSchema, RelationSchema, SqlDataType, SqlDialect, SqlSourceKind, StandingViewShape,
+        };
+        let output = RelationSchema {
+            relation_id: "view".into(),
+            relation_name: "view".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: format!("sha256:{}", "a".repeat(64)),
+            columns: vec![ColumnSchema {
+                name: "n".into(),
+                data_type: SqlDataType::Int64,
+                nullable: false,
+            }],
+            primary_key: vec![],
+        };
+        let spec = StandingViewSpec {
+            view_id: "view".into(),
+            sql: "SELECT 1 AS n".into(),
+            dialect: SqlDialect::VelorixSql,
+            source_kind: SqlSourceKind::StandingView,
+            input_relations: vec![],
+            output_relations: vec![output.clone()],
+            shape: StandingViewShape {
+                is_materialized: true,
+                multi_input: false,
+                multi_output: false,
+            },
+        };
+        let plan =
+            velorix_core::view_plan::lower_supported_sql_to_logical_plan(&spec.sql, &[], &output)
+                .unwrap();
+        let request = BeginViewBootstrapRequest {
+            tenant_id: "default".into(),
+            program_id: "program".into(),
+            view_id: "view".into(),
+            plan_hash: plan.plan_hash.unwrap(),
+            view_spec_json: serde_json::to_vec(&spec).unwrap(),
+            relations: vec![],
+            view_inputs: vec![],
+            expected_graph_revision: 0,
+        };
+        request.validate().unwrap();
+        let mut invalid = request.clone();
+        invalid.plan_hash.push('x');
+        assert!(invalid.validate().is_err());
+        invalid = request.clone();
+        invalid.view_spec_json = b"{}".to_vec();
+        assert!(invalid.validate().is_err());
+        let empty_cut = IngestSourceCutV1 {
+            schema_version: 1,
+            input_catalog_epoch: 0,
+            relations: vec![],
+        };
+        let control = bootstrap_control(request, empty_cut.clone());
+        let mut pointer = pointer();
+        pointer.input_coverage = None;
+        pointer.coverage_hash.clear();
+        pointer.bootstrap_generation = 1;
+        pointer.plan_hash = control.plan_hash.clone();
+        let proof = NoInputCutV1 {
+            tenant_id: pointer.tenant_id.clone(),
+            program_id: pointer.program_id.clone(),
+            view_id: pointer.view_id.clone(),
+            view_generation: 1,
+            plan_hash: pointer.plan_hash.clone(),
+            output_schema_hash: velorix_core::view_contract::stable_bytes_hash(
+                &serde_json::to_vec(&[&output]).unwrap(),
+            ),
+            checkpoint_content_hash: pointer.content_hash.clone(),
+            logical_epoch: pointer.logical_epoch,
+        };
+        assert!(!checkpoint_covers_control(&pointer, &empty_cut, &control));
+        pointer.no_input_cut = Some(proof.clone());
+        assert!(checkpoint_covers_control(&pointer, &empty_cut, &control));
+        for field in 0..4 {
+            let mut bad = pointer.clone();
+            let proof = bad.no_input_cut.as_mut().unwrap();
+            match field {
+                0 => proof.view_generation += 1,
+                1 => proof.logical_epoch += 1,
+                2 => proof.plan_hash.push('x'),
+                _ => proof.output_schema_hash.push('x'),
+            }
+            assert!(!checkpoint_covers_control(&bad, &empty_cut, &control));
+        }
+        let mut bad = pointer.clone();
+        bad.input_coverage = Some(RuntimeCheckpointInputCoverageV1 {
+            schema_version: RUNTIME_CHECKPOINT_INPUT_COVERAGE_SCHEMA_VERSION_V1,
+            view_generation: 1,
+            plan_hash: control.plan_hash.clone(),
+            input_catalog_epoch: 0,
+            relations: vec![],
+        });
+        assert!(!checkpoint_covers_control(&bad, &empty_cut, &control));
+
+        // A pointer published before this bootstrap must not be accepted as a
+        // duplicate after the no-input control makes its proof mandatory.
+        use crate::{
+            AcquireStandingRuntimeOwnerOutcome, AcquireStandingRuntimeOwnerRequest,
+            InMemoryMetaStore, MetaStore, PublishStandingRuntimeCheckpointOutcome,
+            PublishStandingRuntimeCheckpointRequest, StandingRuntimeOwnerToken,
+        };
+        let store = InMemoryMetaStore::default();
+        let claim = match store
+            .acquire_standing_runtime_owner(AcquireStandingRuntimeOwnerRequest {
+                tenant_id: "default".into(),
+                program_id: "program".into(),
+                view_id: "view".into(),
+                owner_id: "owner".into(),
+                ttl_ms: 30_000,
+            })
+            .await
+            .unwrap()
+        {
+            AcquireStandingRuntimeOwnerOutcome::Acquired(claim) => claim,
+            other => panic!("{other:?}"),
+        };
+        let owner = StandingRuntimeOwnerToken {
+            tenant_id: claim.tenant_id,
+            program_id: claim.program_id,
+            view_id: claim.view_id,
+            owner_id: claim.owner_id,
+            owner_epoch: claim.owner_epoch,
+        };
+        let mut old = bad.clone();
+        old.no_input_cut = None;
+        old.input_coverage = None;
+        old.coverage_hash.clear();
+        old.bootstrap_generation = 0;
+        old.plan_hash.clear();
+        old.previous_checkpoint_key.clear();
+        old.previous_manifest_hash.clear();
+        let publish = PublishStandingRuntimeCheckpointRequest {
+            expected_previous: None,
+            candidate: old,
+            owner: owner.clone(),
+            expected_relation_source_cuts: None,
+        };
+        assert_eq!(
+            store
+                .publish_standing_runtime_checkpoint(publish.clone())
+                .await
+                .unwrap(),
+            PublishStandingRuntimeCheckpointOutcome::Published
+        );
+        store
+            .inner
+            .write()
+            .await
+            .view_bootstraps
+            .insert(("default".into(), "program".into(), "view".into()), control);
+        assert_eq!(
+            store
+                .publish_standing_runtime_checkpoint(publish)
+                .await
+                .unwrap(),
+            PublishStandingRuntimeCheckpointOutcome::Conflict
+        );
+        let mut forged = pointer.clone();
+        forged.no_input_cut.as_mut().unwrap().logical_epoch += 1;
+        for candidate in [forged, bad] {
+            store
+                .inner
+                .write()
+                .await
+                .standing_runtime_checkpoints
+                .insert(
+                    ("default".into(), "program".into(), "view".into()),
+                    candidate.clone(),
+                );
+            assert!(store
+                .publish_standing_runtime_checkpoint(PublishStandingRuntimeCheckpointRequest {
+                    expected_previous: None,
+                    candidate,
+                    owner: owner.clone(),
+                    expected_relation_source_cuts: None,
+                })
+                .await
+                .is_err());
+        }
+    }
 
     fn cut() -> IngestSourceCutV1 {
         IngestSourceCutV1 {
@@ -401,6 +673,7 @@ mod tests {
         };
         let coverage_hash = coverage.stable_hash().unwrap();
         StandingRuntimeCheckpointPointer {
+            no_input_cut: None,
             tenant_id: "default".to_string(),
             program_id: "program".to_string(),
             view_id: "view".to_string(),
@@ -416,8 +689,8 @@ mod tests {
             bootstrap_generation: 6,
             plan_hash: "sha256:plan".to_string(),
             coverage_hash,
-        input_coverage: Some(coverage),
-        published_input_bootstrap: None,
+            input_coverage: Some(coverage),
+            published_input_bootstrap: None,
             previous_checkpoint_key: String::new(),
             previous_manifest_hash: String::new(),
         }

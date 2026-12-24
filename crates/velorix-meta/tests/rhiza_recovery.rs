@@ -204,7 +204,11 @@ fn local_s3_config(root: &Path) -> rhizadb::Config {
         )
         .set_option(
             "ObjStorePrefix",
-            serde_json::json!(env_or("RHIZA_RECOVERY_S3_PREFIX", "recovery-test")),
+            // Local and voter drills must never share a genesis namespace.
+            serde_json::json!(format!(
+                "{}/local",
+                env_or("RHIZA_RECOVERY_S3_PREFIX", "recovery-test")
+            )),
         )
         .set_option("ObjStoreRegion", serde_json::json!("us-east-1"))
         .set_option("ObjStoreInsecure", serde_json::json!(true))
@@ -331,6 +335,7 @@ fn checkpoint_pointer(epoch: u64, hash_char: char) -> StandingRuntimeCheckpointP
         .expect("checkpoint object key")
         .to_string();
     StandingRuntimeCheckpointPointer {
+        no_input_cut: None,
         tenant_id: TENANT.into(),
         program_id: PROGRAM.into(),
         view_id: VIEW.into(),

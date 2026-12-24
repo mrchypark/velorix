@@ -235,11 +235,6 @@ pub fn validate_materialized_standing_view_spec(
             field: "shape.is_materialized",
         });
     }
-    if spec.input_relations.is_empty() {
-        return Err(ViewContractError::InvalidField {
-            field: "input_relations",
-        });
-    }
     if spec.output_relations.is_empty() {
         return Err(ViewContractError::InvalidField {
             field: "output_relations",
@@ -253,6 +248,22 @@ pub fn validate_materialized_standing_view_spec(
         .chain(spec.output_relations.iter())
     {
         validate_relation_schema(relation)?;
+    }
+    if spec.input_relations.is_empty() {
+        let [output] = spec.output_relations.as_slice() else {
+            return Err(ViewContractError::InvalidField {
+                field: "input_relations",
+            });
+        };
+        if spec.shape.multi_input
+            || spec.shape.multi_output
+            || crate::view_plan::lower_supported_sql_to_logical_plan(&spec.sql, &[], output)
+                .is_err()
+        {
+            return Err(ViewContractError::InvalidField {
+                field: "input_relations",
+            });
+        }
     }
     Ok(())
 }
@@ -503,6 +514,7 @@ pub fn catalog_from_published_relation_binding(
             producer_view_id: binding.producer_view_id.clone(),
             producer_view_generation: binding.producer_view_generation,
             output_stream_id: binding.output_stream_id.clone(),
+            output_schema_hash: binding.output_schema_hash.clone(),
         },
     };
     catalog
@@ -1196,6 +1208,50 @@ fn require_non_empty(field: &'static str, value: &str) -> Result<(), ViewContrac
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn no_input_spec_requires_a_native_constant_plan_and_exact_bag_schema() {
+        let mut spec = StandingViewSpec {
+            view_id: "constant_view".into(),
+            sql: "SELECT CAST(NULL AS BIGINT) AS n".into(),
+            dialect: SqlDialect::VelorixSql,
+            source_kind: SqlSourceKind::StandingView,
+            input_relations: vec![],
+            output_relations: vec![RelationSchema {
+                relation_id: "constant_view".into(),
+                relation_name: "constant_view".into(),
+                relation_version: "v1".into(),
+                schema_fingerprint: format!("sha256:{}", "1".repeat(64)),
+                columns: vec![ColumnSchema {
+                    name: "n".into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: true,
+                }],
+                primary_key: vec![],
+            }],
+            shape: StandingViewShape {
+                is_materialized: true,
+                multi_input: false,
+                multi_output: false,
+            },
+        };
+        validate_materialized_standing_view_spec(&spec).expect("native typed constant spec");
+        view_spec_hash(&spec).expect("constant spec can be hashed without evaluation");
+        let valid = spec.clone();
+        spec.sql = "SELECT n FROM missing".into();
+        assert!(validate_materialized_standing_view_spec(&spec).is_err());
+        spec = valid.clone();
+        spec.sql = "SELECT random() AS n".into();
+        assert!(validate_materialized_standing_view_spec(&spec).is_err());
+        spec = valid.clone();
+        spec.output_relations[0].columns[0].nullable = false;
+        assert!(validate_materialized_standing_view_spec(&spec).is_err());
+        spec = valid.clone();
+        spec.output_relations[0].primary_key.push("n".into());
+        assert!(validate_materialized_standing_view_spec(&spec).is_err());
+        spec = valid;
+        spec.shape.multi_input = true;
+        assert!(validate_materialized_standing_view_spec(&spec).is_err());
+    }
     #[test]
     fn view_spec_hash_uses_path_safe_namespaced_hex() {
         let spec = StandingViewSpec {

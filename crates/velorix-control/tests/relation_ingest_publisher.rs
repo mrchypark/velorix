@@ -1,5 +1,5 @@
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
 
@@ -88,6 +88,8 @@ struct FaultMeta {
     mode: FaultMode,
     supports_relation: bool,
     publish_calls: AtomicUsize,
+    takeover_on_publication_read: AtomicBool,
+    takeover_epoch: AtomicUsize,
 }
 
 impl FaultMeta {
@@ -97,6 +99,8 @@ impl FaultMeta {
             mode,
             supports_relation: true,
             publish_calls: AtomicUsize::new(0),
+            takeover_on_publication_read: AtomicBool::new(false),
+            takeover_epoch: AtomicUsize::new(0),
         }
     }
 
@@ -106,6 +110,8 @@ impl FaultMeta {
             mode: FaultMode::PassThrough,
             supports_relation: false,
             publish_calls: AtomicUsize::new(0),
+            takeover_on_publication_read: AtomicBool::new(false),
+            takeover_epoch: AtomicUsize::new(0),
         }
     }
 
@@ -299,6 +305,35 @@ impl MetaStore for FaultMeta {
             .inner
             .read_relation_authoritative_ingest_publication(request_id)
             .await?;
+        if self
+            .takeover_on_publication_read
+            .swap(false, Ordering::SeqCst)
+        {
+            let record = publication
+                .as_ref()
+                .expect("committed publication required");
+            let current = self
+                .inner
+                .read_relation_partition_authority(&record.authority_key)
+                .await?
+                .expect("active authority required");
+            let outcome = self
+                .inner
+                .reacquire_relation_partition_authority(AcquireRelationPartitionAuthorityRequest {
+                    key: current.key.clone(),
+                    owner_id: current.owner_id.clone(),
+                    current_token: Some(current.clone()),
+                    ttl_ms: 100,
+                })
+                .await?;
+            let next = match outcome {
+                AcquireRelationPartitionAuthorityOutcome::Acquired(next) => next,
+                other => panic!("expected test takeover: {other:?}"),
+            };
+            assert_eq!(next.owner_epoch, current.owner_epoch + 1);
+            self.takeover_epoch
+                .store(next.owner_epoch as usize, Ordering::SeqCst);
+        }
         if matches!(self.mode, FaultMode::MismatchOnRead) {
             Ok(publication.map(|mut publication| {
                 publication.object_digest = "sha256:mismatch".into();
@@ -559,5 +594,250 @@ async fn restart_reacquire_rejects_old_server_renewal_response() {
             .owner_epoch,
         old_token.owner_epoch,
         "a legacy Renewed response must not be accepted as a new fence"
+    );
+}
+
+#[tokio::test]
+async fn committed_retry_after_restart_preserves_fence_and_rejects_changed_content() {
+    let meta = Arc::new(FaultMeta::new(FaultMode::PassThrough));
+    let startup = startup_components().await;
+    let old = RelationIngestPublisher::new(meta.clone(), &startup, config("writer-a")).unwrap();
+    let old_token = old.start().await.unwrap();
+    let original = old
+        .publish(0, 1, Bytes::from_static(b"same-bytes"))
+        .await
+        .unwrap();
+    assert_eq!(original.outcome, PublishIngestReservationOutcome::Committed);
+    let restarted =
+        RelationIngestPublisher::new(meta.clone(), &startup, config("writer-a")).unwrap();
+    let current = restarted.start_after_restart().await.unwrap();
+    assert_eq!(current.owner_epoch, old_token.owner_epoch + 1);
+    assert!(matches!(
+        old.publish(0, 1, Bytes::from_static(b"same-bytes")).await,
+        Err(RelationIngestPublisherError::AuthorityLost { .. })
+    ));
+    let duplicate = restarted
+        .publish(0, 1, Bytes::from_static(b"same-bytes"))
+        .await
+        .unwrap();
+    assert_eq!(
+        duplicate.outcome,
+        PublishIngestReservationOutcome::Duplicate
+    );
+    assert_eq!(duplicate.reservation, original.reservation);
+    assert_eq!(duplicate.object_key, original.object_key);
+    assert_eq!(duplicate.request_id, original.request_id);
+    assert_eq!(duplicate.reservation.writer_epoch, old_token.owner_epoch);
+    assert!(matches!(
+        restarted
+            .publish(0, 1, Bytes::from_static(b"changed-bytes"))
+            .await,
+        Err(RelationIngestPublisherError::RangeConflict { .. })
+    ));
+    assert_eq!(
+        meta.inner
+            .read_relation_partition_authority(&current.key)
+            .await
+            .unwrap(),
+        Some(current)
+    );
+}
+
+#[tokio::test]
+async fn restart_safely_adopts_uncommitted_same_content_reservation() {
+    use sha2::{Digest, Sha256};
+    let meta = Arc::new(FaultMeta::new(FaultMode::PassThrough));
+    let startup = startup_components().await;
+    let old = RelationIngestPublisher::new(meta.clone(), &startup, config("writer-a")).unwrap();
+    let token = old.start().await.unwrap();
+    let payload = Bytes::from_static(b"uncommitted");
+    let digest = format!(
+        "sha256:{}",
+        Sha256::digest(&payload)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    let reservation = IngestRangeReservation {
+        stream_id: "orders-stream".into(),
+        partition_id: 0,
+        start_offset_inclusive: 0,
+        end_offset_exclusive: 1,
+        batch_key: ObjectKey::ingest_batch("orders-stream", 0, 0, 1)
+            .unwrap()
+            .to_string(),
+        payload_digest: digest,
+        relation_id: "orders".into(),
+        relation_version: "v1".into(),
+        schema_fingerprint: "sha256:schema".into(),
+        writer_epoch: token.owner_epoch,
+    };
+    assert_eq!(
+        meta.inner
+            .reserve_relation_authoritative_ingest_range(
+                ReserveRelationAuthoritativeIngestRangeRequest {
+                    reservation,
+                    authority: token
+                }
+            )
+            .await
+            .unwrap(),
+        ReserveIngestRangeOutcome::Reserved
+    );
+    let restarted =
+        RelationIngestPublisher::new(meta.clone(), &startup, config("writer-a")).unwrap();
+    let authority = restarted.start_after_restart().await.unwrap();
+    assert!(matches!(
+        old.publish(0, 1, payload.clone()).await,
+        Err(RelationIngestPublisherError::AuthorityLost { .. })
+    ));
+    assert!(matches!(
+        restarted
+            .publish(0, 1, Bytes::from_static(b"different"))
+            .await,
+        Err(RelationIngestPublisherError::RangeConflict { .. })
+    ));
+    let result = restarted.publish(0, 1, payload).await.unwrap();
+    assert_eq!(result.outcome, PublishIngestReservationOutcome::Committed);
+    assert_eq!(result.reservation.writer_epoch, authority.owner_epoch);
+    assert_eq!(meta.calls(), 1);
+}
+
+#[tokio::test]
+async fn committed_retry_rejects_missing_or_corrupt_staged_object() {
+    use object_store::{path::Path, ObjectStoreExt};
+    for missing in [true, false] {
+        let meta = Arc::new(FaultMeta::new(FaultMode::PassThrough));
+        let startup = startup_components().await;
+        let old = RelationIngestPublisher::new(meta.clone(), &startup, config("writer-a")).unwrap();
+        old.start().await.unwrap();
+        let committed = old
+            .publish(0, 1, Bytes::from_static(b"same-bytes"))
+            .await
+            .unwrap();
+        let next =
+            RelationIngestPublisher::new(meta.clone(), &startup, config("writer-a")).unwrap();
+        next.start_after_restart().await.unwrap();
+        let path = Path::from(committed.object_key.as_str());
+        if missing {
+            startup.store().delete(&path).await.unwrap();
+        } else {
+            startup
+                .store()
+                .put(&path, Bytes::from_static(b"corrupted").into())
+                .await
+                .unwrap();
+        }
+        assert!(
+            matches!(
+                next.publish(0, 1, Bytes::from_static(b"same-bytes")).await,
+                Err(RelationIngestPublisherError::Storage(_))
+            ),
+            "missing={missing}"
+        );
+        assert_eq!(
+            meta.calls(),
+            1,
+            "retry must not publish or replace the object"
+        );
+        let persisted = meta
+            .inner
+            .read_relation_authoritative_ingest_publication(&committed.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.object_digest, committed.object_digest);
+    }
+}
+
+#[tokio::test]
+async fn committed_retry_rejects_takeover_during_publication_read() {
+    let meta = Arc::new(FaultMeta::new(FaultMode::PassThrough));
+    let startup = startup_components().await;
+    let old = RelationIngestPublisher::new(meta.clone(), &startup, config("writer-a")).unwrap();
+    old.start().await.unwrap();
+    let committed = old
+        .publish(0, 1, Bytes::from_static(b"same-bytes"))
+        .await
+        .unwrap();
+    let next = RelationIngestPublisher::new(meta.clone(), &startup, config("writer-a")).unwrap();
+    let current = next.start_after_restart().await.unwrap();
+    meta.takeover_on_publication_read
+        .store(true, Ordering::SeqCst);
+    assert!(matches!(
+        next.publish(0, 1, Bytes::from_static(b"same-bytes")).await,
+        Err(RelationIngestPublisherError::AuthorityLost { .. })
+    ));
+    assert!(
+        !meta.takeover_on_publication_read.load(Ordering::SeqCst),
+        "fault was not consumed"
+    );
+    assert_eq!(
+        meta.takeover_epoch.load(Ordering::SeqCst),
+        current.owner_epoch as usize + 1
+    );
+    assert!(next.session().token().await.is_none());
+    assert_eq!(meta.calls(), 1);
+    let persisted = meta
+        .inner
+        .read_relation_authoritative_ingest_publication(&committed.request_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.reservation, committed.reservation);
+}
+
+#[tokio::test]
+async fn current_authority_cannot_reserve_or_publish_with_old_writer_epoch() {
+    let meta = Arc::new(FaultMeta::new(FaultMode::PassThrough));
+    let startup = startup_components().await;
+    let old = RelationIngestPublisher::new(meta.clone(), &startup, config("writer-a")).unwrap();
+    let old_token = old.start().await.unwrap();
+    let committed = old
+        .publish(0, 1, Bytes::from_static(b"same-bytes"))
+        .await
+        .unwrap();
+    let next = RelationIngestPublisher::new(meta.clone(), &startup, config("writer-a")).unwrap();
+    let current = next.start_after_restart().await.unwrap();
+    assert_eq!(current.owner_epoch, old_token.owner_epoch + 1);
+    assert_eq!(
+        meta.inner
+            .reserve_relation_authoritative_ingest_range(
+                ReserveRelationAuthoritativeIngestRangeRequest {
+                    reservation: committed.reservation.clone(),
+                    authority: current.clone(),
+                }
+            )
+            .await
+            .unwrap(),
+        ReserveIngestRangeOutcome::Conflict
+    );
+    assert_eq!(
+        meta.inner
+            .publish_relation_ingest_reservation(PublishRelationIngestReservationRequest {
+                reservation: committed.reservation.clone(),
+                authority: current.clone(),
+                request_id: committed.request_id.clone(),
+                request_digest: committed.request_digest.clone(),
+                object_key: committed.object_key.to_string(),
+                object_digest: committed.object_digest.clone(),
+            })
+            .await
+            .unwrap(),
+        PublishIngestReservationOutcome::InvalidAuthority
+    );
+    let persisted = meta
+        .inner
+        .read_relation_authoritative_ingest_publication(&committed.request_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.reservation, committed.reservation);
+    assert_eq!(
+        meta.inner
+            .read_relation_partition_authority(&current.key)
+            .await
+            .unwrap(),
+        Some(current)
     );
 }
