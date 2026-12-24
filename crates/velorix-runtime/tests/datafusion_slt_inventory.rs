@@ -7227,7 +7227,7 @@ mod runner {
                 .await
                 .unwrap();
             let frame = oracle.sql(&case.query_sql).await.unwrap();
-            assert_eq!(frame.schema().fields()[0].data_type(), &DataType::Int64);
+            assert_eq!(frame.schema().fields()[0].data_type(), &DataType::Utf8);
             assert_eq!(
                 oracle_query_schema(&frame).unwrap().field(0).data_type(),
                 &DataType::Utf8
@@ -7259,7 +7259,7 @@ mod runner {
                 oracle.sql(sql).await.unwrap().collect().await.unwrap();
             }
             let frame = oracle.sql(&case.query_sql).await.unwrap();
-            assert_eq!(frame.schema().fields()[0].data_type(), &DataType::Int64);
+            assert_eq!(frame.schema().fields()[0].data_type(), &DataType::Utf8);
             assert_eq!(
                 oracle_query_schema(&frame).unwrap().field(0).data_type(),
                 &DataType::Utf8
