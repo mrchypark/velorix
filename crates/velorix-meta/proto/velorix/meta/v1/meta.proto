@@ -44,6 +44,7 @@ service VelorixMeta {
   rpc ListRelationAuthoritativeIngestPublications(ListRelationAuthoritativeIngestPublicationsRequest) returns (ListRelationAuthoritativeIngestPublicationsResponse);
   rpc PublishPartitionCheckpointPointer(PublishPartitionCheckpointPointerRequest) returns (PublishPartitionCheckpointPointerResponse);
   rpc ReadPartitionCheckpointPointer(ReadPartitionCheckpointPointerRequest) returns (ReadPartitionCheckpointPointerResponse);
+  rpc WatchRootChanges(WatchRootChangesRequest) returns (stream RootChangeEvent);
 }
 
 message ReadViewDependencyGraphRevisionRequest {
@@ -404,6 +405,7 @@ message StandingRuntimeCheckpointPointer {
   string previous_checkpoint_key = 13;
   string previous_manifest_hash = 14;
   bytes published_input_bootstrap_json = 15;
+  bytes no_input_cut_json = 16;
 }
 
 message StandingRuntimeOwnerClaim {
@@ -483,4 +485,11 @@ message ReadStandingRuntimeCheckpointRequest {
 message ReadStandingRuntimeCheckpointResponse {
   bool found = 1;
   StandingRuntimeCheckpointPointer pointer = 2;
+}
+
+message WatchRootChangesRequest {}
+
+message RootChangeEvent {
+  string operation = 1;
+  uint64 logical_tick = 2;
 }

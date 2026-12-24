@@ -35,6 +35,7 @@ fn reservation(start: u64, end: u64, batch: &str) -> velorix_meta::IngestRangeRe
 fn pointer(epoch: u64, seed: char) -> StandingRuntimeCheckpointPointer {
     let hash = seed.to_string().repeat(64);
     StandingRuntimeCheckpointPointer {
+        no_input_cut: None,
         tenant_id: "default".into(),
         program_id: "program".into(),
         view_id: "view".into(),

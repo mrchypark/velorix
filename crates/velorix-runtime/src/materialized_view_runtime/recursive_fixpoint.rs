@@ -520,7 +520,7 @@ impl StandingProgramRuntime for RecursiveFixpointRuntime {
     }
 
     fn restore(checkpoint: RuntimeCheckpoint) -> Result<Self, StandingProgramRuntimeError> {
-        checkpoint.validate_identity(&checkpoint.identity)?;
+        validate_nonconstant_checkpoint_identity(&checkpoint)?;
         let Some(state_payload) = &checkpoint.state_payload else {
             return Err(invalid_checkpoint());
         };

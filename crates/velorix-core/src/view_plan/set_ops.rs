@@ -34,6 +34,7 @@ pub struct SeriesProjectionV1 {
 #[serde(deny_unknown_fields)]
 pub struct SupportedUnionAllPlanV1 {
     pub schema_version: u32,
+    pub distinct: bool,
     /// SQL encounter order is the branch identity, including repeated relations.
     pub branches: Vec<UnionAllBranchV1>,
     pub output_columns: Vec<ColumnSchema>,
@@ -46,6 +47,7 @@ pub struct UnionAllBranchV1 {
     pub input_column_names: BTreeMap<String, String>,
     /// Positional expressions; names come exclusively from the first branch.
     pub projection: Vec<TypedExprProgramV1>,
+    pub predicate: Option<TypedExprProgramV1>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -269,14 +271,15 @@ pub fn validate_supported_union_all_sql(
     let query = parse_single_query(sql)?;
     validate_stage_query(&query)?;
     let mut selects = Vec::new();
-    union_selects(&query.body, &mut selects)?;
+    let mut distinct = None;
+    union_selects(&query.body, &mut selects, &mut distinct)?;
     if selects.len() < 2 {
         return unsupported("UNION ALL requires at least two SELECT branches");
     }
     let mut branches = Vec::new();
     let mut output_columns: Vec<ColumnSchema> = Vec::new();
     for select in selects {
-        validate_stage_select(select)?;
+        validate_union_select(select)?;
         let [from] = select.from.as_slice() else {
             return unsupported("each UNION ALL branch requires one registered relation");
         };
@@ -318,6 +321,11 @@ pub fn validate_supported_union_all_sql(
             input_schema: stage_input_schema(catalog)?,
             input_column_names: input_column_names(catalog),
             projection,
+            predicate: select
+                .selection
+                .as_ref()
+                .map(|expr| stage_expr(expr, catalog, &table.alias))
+                .transpose()?,
         });
     }
     if branches
@@ -329,7 +337,8 @@ pub fn validate_supported_union_all_sql(
         return unsupported("UNION ALL catalogs must match the referenced input relations exactly");
     }
     let plan = SupportedUnionAllPlanV1 {
-        schema_version: 1,
+        schema_version: 2,
+        distinct: distinct.unwrap_or(false),
         branches,
         output_columns,
     };
@@ -376,6 +385,12 @@ fn validate_stage_select(select: &Select) -> Result<(), ViewPlanError> {
         return unsupported("set/series stages require plain projections; declare filters and aggregates as separate views");
     }
     Ok(())
+}
+
+fn validate_union_select(select: &Select) -> Result<(), ViewPlanError> {
+    let mut plain = select.clone();
+    plain.selection = None;
+    validate_stage_select(&plain)
 }
 
 fn stage_table(factor: &TableFactor) -> Result<SqlTableRef, ViewPlanError> {
@@ -465,16 +480,29 @@ fn projection_item(item: &SelectItem) -> Result<(&Expr, String), ViewPlanError> 
     }
 }
 
-fn union_selects<'a>(body: &'a SetExpr, out: &mut Vec<&'a Select>) -> Result<(), ViewPlanError> {
+fn union_selects<'a>(
+    body: &'a SetExpr,
+    out: &mut Vec<&'a Select>,
+    distinct: &mut Option<bool>,
+) -> Result<(), ViewPlanError> {
     match body {
         SetExpr::SetOperation {
             op: SetOperator::Union,
-            set_quantifier: SetQuantifier::All,
+            set_quantifier,
             left,
             right,
         } => {
-            union_selects(left, out)?;
-            union_selects(right, out)
+            let current = match set_quantifier {
+                SetQuantifier::All => false,
+                SetQuantifier::None | SetQuantifier::Distinct => true,
+                _ => return unsupported("unsupported UNION quantifier"),
+            };
+            if distinct.is_some_and(|previous| previous != current) {
+                return unsupported("mixed UNION ALL and UNION DISTINCT trees are unsupported");
+            }
+            *distinct = Some(current);
+            union_selects(left, out, distinct)?;
+            union_selects(right, out, distinct)
         }
         SetExpr::Select(select) => {
             out.push(select);
@@ -482,7 +510,7 @@ fn union_selects<'a>(body: &'a SetExpr, out: &mut Vec<&'a Select>) -> Result<(),
         }
         SetExpr::Query(query) => {
             validate_stage_query(query)?;
-            union_selects(&query.body, out)
+            union_selects(&query.body, out, distinct)
         }
         _ => unsupported("only positional UNION ALL of SELECT branches is supported"),
     }
@@ -491,6 +519,14 @@ fn union_selects<'a>(body: &'a SetExpr, out: &mut Vec<&'a Select>) -> Result<(),
 pub(super) fn scalar_sql_type(value: &RuntimeScalarTypeV1) -> Result<SqlDataType, ViewPlanError> {
     Ok(match value {
         RuntimeScalarTypeV1::Boolean => SqlDataType::Bool,
+        RuntimeScalarTypeV1::Int8 => SqlDataType::Int8,
+        RuntimeScalarTypeV1::Int16 => SqlDataType::Int16,
+        RuntimeScalarTypeV1::Int32 => SqlDataType::Int32,
+        RuntimeScalarTypeV1::UInt8 => SqlDataType::UInt8,
+        RuntimeScalarTypeV1::UInt16 => SqlDataType::UInt16,
+        RuntimeScalarTypeV1::UInt32 => SqlDataType::UInt32,
+        RuntimeScalarTypeV1::UInt64 => SqlDataType::UInt64,
+        RuntimeScalarTypeV1::Float32 => SqlDataType::Float32,
         RuntimeScalarTypeV1::Int64 => SqlDataType::Int64,
         RuntimeScalarTypeV1::Float64 => SqlDataType::Float64,
         RuntimeScalarTypeV1::Decimal128 { precision, scale } => SqlDataType::Decimal {
@@ -598,6 +634,14 @@ pub(super) fn stage_logical_plan(
     let mut nodes = Vec::new();
     let mut input_relations = Vec::new();
     let stage_id = match &execution {
+        VelorixLogicalViewExecutionV1::Constant { plan } => {
+            nodes.push(VelorixLogicalViewPlanNodeV1::Constant {
+                node_id: "constant".into(),
+                plan: plan.clone(),
+                output_schema: output_schema.clone(),
+            });
+            "constant"
+        }
         VelorixLogicalViewExecutionV1::TypedMap { plan } => {
             let relation = logical_relation_from_schema(&plan.input_schema);
             input_relations.push(relation.clone());
@@ -646,13 +690,18 @@ pub(super) fn stage_logical_plan(
                     required_columns: schema_columns(&branch.input_schema),
                 });
             }
+            let node_id = if plan.distinct {
+                "union_distinct"
+            } else {
+                "union_all"
+            };
             nodes.push(VelorixLogicalViewPlanNodeV1::UnionAll {
-                node_id: "union_all".into(),
+                node_id: node_id.into(),
                 inputs,
                 plan: plan.clone(),
                 output_schema: output_schema.clone(),
             });
-            "union_all"
+            node_id
         }
         _ => return invalid_logical_plan("expected typed-map, series or UNION ALL execution"),
     };
@@ -838,13 +887,19 @@ fn series_literal(program: &TypedExprProgramV1) -> Option<i64> {
 
 fn validate_union_plan(plan: &SupportedUnionAllPlanV1) -> Result<(), ViewPlanError> {
     validate_output_columns(&plan.output_columns)?;
-    if plan.schema_version != 1 || plan.branches.len() < 2 {
+    if plan.schema_version != 2 || plan.branches.len() < 2 {
         return unsupported("invalid UNION ALL plan contract");
     }
     let mut schemas = BTreeMap::new();
     let mut nullable = vec![false; plan.output_columns.len()];
     for branch in &plan.branches {
         validate_input_bindings(&branch.input_schema, &branch.input_column_names)?;
+        if let Some(predicate) = &branch.predicate {
+            validate_bound_program(predicate, &branch.input_schema, &branch.input_column_names)?;
+            if predicate.root.result_type != RuntimeScalarTypeV1::Boolean {
+                return unsupported("UNION branch WHERE must produce Boolean; only TRUE passes");
+            }
+        }
         if schemas
             .insert(
                 &branch.input_schema.relation_id,
@@ -883,6 +938,10 @@ pub(super) fn validate_set_operation_binding(
     logical: &VelorixLogicalViewPlanV1,
 ) -> Result<(), ViewPlanError> {
     let expected_columns = match &logical.execution {
+        VelorixLogicalViewExecutionV1::Constant { plan } => {
+            validate_supported_constant_binding(&logical.view_sql, plan)?;
+            &plan.output_columns
+        }
         VelorixLogicalViewExecutionV1::TypedMap { plan } => {
             validate_supported_typed_map_plan(plan)?;
             &plan.output_columns
@@ -899,7 +958,8 @@ pub(super) fn validate_set_operation_binding(
             if logical.nodes.iter().any(|node| {
                 matches!(
                     node,
-                    VelorixLogicalViewPlanNodeV1::TypedMap { .. }
+                    VelorixLogicalViewPlanNodeV1::Constant { .. }
+                        | VelorixLogicalViewPlanNodeV1::TypedMap { .. }
                         | VelorixLogicalViewPlanNodeV1::Series { .. }
                         | VelorixLogicalViewPlanNodeV1::UnionAll { .. }
                 )
@@ -913,7 +973,8 @@ pub(super) fn validate_set_operation_binding(
         .nodes
         .iter()
         .find_map(|node| match node {
-            VelorixLogicalViewPlanNodeV1::TypedMap { output_schema, .. }
+            VelorixLogicalViewPlanNodeV1::Constant { output_schema, .. }
+            | VelorixLogicalViewPlanNodeV1::TypedMap { output_schema, .. }
             | VelorixLogicalViewPlanNodeV1::Series { output_schema, .. }
             | VelorixLogicalViewPlanNodeV1::UnionAll { output_schema, .. } => Some(output_schema),
             _ => None,
@@ -933,20 +994,20 @@ pub(super) fn validate_set_operation_binding(
     Ok(())
 }
 
-pub(super) fn is_union_all_sql(sql: &str) -> Result<bool, ViewPlanError> {
+pub(super) fn is_union_all_sql(sql: &str, keyless: bool) -> Result<bool, ViewPlanError> {
     let query = parse_single_query(sql)?;
-    fn is_union(body: &SetExpr) -> bool {
+    fn is_union(body: &SetExpr, keyless: bool) -> bool {
         match body {
             SetExpr::SetOperation {
                 op: SetOperator::Union,
-                set_quantifier: SetQuantifier::All,
+                set_quantifier,
                 ..
-            } => true,
-            SetExpr::Query(query) => is_union(&query.body),
+            } => keyless || matches!(set_quantifier, SetQuantifier::All),
+            SetExpr::Query(query) => is_union(&query.body, keyless),
             _ => false,
         }
     }
-    Ok(is_union(&query.body))
+    Ok(is_union(&query.body, keyless))
 }
 
 pub(super) fn is_series_sql(sql: &str) -> Result<bool, ViewPlanError> {
@@ -1206,6 +1267,70 @@ mod tests {
     }
 
     #[test]
+    fn distinct_branches_have_predicates_and_mixed_trees_are_rejected() {
+        let catalogs = vec![
+            catalog("input_a", false, false),
+            catalog("input_b", false, false),
+        ];
+        let sql = "SELECT lo FROM input_a WHERE lo > 0 UNION SELECT lo FROM input_b UNION DISTINCT SELECT hi FROM input_a WHERE hi >= 10";
+        let plan = validate_supported_union_all_sql(sql, &catalogs).unwrap();
+        assert!(plan.distinct);
+        assert_eq!(plan.branches.len(), 3);
+        assert!(plan.branches[0].predicate.is_some());
+        assert!(plan.branches[1].predicate.is_none());
+        assert!(plan.branches[2].predicate.is_some());
+        let logical = lower_supported_sql_to_logical_plan(
+            sql,
+            &catalogs,
+            &output(plan.output_columns.clone()),
+        )
+        .unwrap();
+        let operator = logical
+            .operator_dag_contract
+            .operators
+            .iter()
+            .find(|operator| operator.operator.kind == "union_distinct")
+            .unwrap();
+        assert_eq!(
+            operator.outputs[0].uniqueness,
+            UniquenessGuaranteeV1::CandidateKeys
+        );
+        assert_eq!(
+            operator.outputs[0].candidate_keys[0].equality,
+            KeyEqualityV1::SqlNotDistinct
+        );
+        assert_eq!(
+            operator.outputs[0].candidate_keys[0].columns.len(),
+            plan.output_columns.len()
+        );
+        assert_eq!(
+            logical
+                .execution_implementation
+                .as_ref()
+                .unwrap()
+                .implementation_id,
+            "velorix-union-distinct-v1"
+        );
+        let mixed = sql.replacen(" UNION SELECT", " UNION ALL SELECT", 1);
+        assert!(validate_supported_union_all_sql(&mixed, &catalogs)
+            .unwrap_err()
+            .to_string()
+            .contains("mixed UNION"));
+        for mixed in [
+            "SELECT lo FROM input_a UNION ALL SELECT lo FROM input_b UNION SELECT hi FROM input_a",
+            "SELECT lo FROM input_a UNION SELECT lo FROM input_b UNION ALL SELECT hi FROM input_a",
+            "SELECT lo FROM input_a UNION (SELECT lo FROM input_b UNION ALL SELECT hi FROM input_a)",
+        ] {
+            let error = lower_supported_sql_to_logical_plan(mixed, &catalogs, &output(plan.output_columns.clone())).unwrap_err();
+            assert!(error.to_string().contains("mixed UNION"), "{error}");
+        }
+        let invalid = "SELECT lo FROM input_a WHERE lo UNION SELECT lo FROM input_b";
+        assert!(validate_supported_union_all_sql(invalid, &catalogs).is_err());
+        let series = "SELECT g.n FROM input_a CROSS JOIN LATERAL generate_series(lo, hi, 1) AS g(n) WHERE lo > 0";
+        assert!(validate_supported_series_sql(series, &catalogs[0]).is_err());
+    }
+
+    #[test]
     fn union_preserves_branch_order_repetition_and_positional_nullability() {
         let catalogs = vec![
             catalog("input_a", false, false),
@@ -1235,10 +1360,8 @@ mod tests {
     fn union_fails_closed_for_non_bag_or_incompatible_shapes() {
         let catalogs = vec![catalog("input_a", false, false)];
         for sql in [
-            "SELECT lo FROM input_a UNION SELECT hi FROM input_a",
             "SELECT lo FROM input_a UNION ALL SELECT id, hi FROM input_a",
             "SELECT lo FROM input_a UNION ALL SELECT 'x' AS hi FROM input_a",
-            "SELECT lo FROM input_a UNION ALL SELECT hi FROM input_a WHERE id > 1",
             "SELECT lo FROM input_a UNION ALL SELECT hi FROM input_a ORDER BY 1",
         ] {
             assert!(

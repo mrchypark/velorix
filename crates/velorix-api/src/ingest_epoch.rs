@@ -420,17 +420,31 @@ pub(super) async fn ingest_epoch(
                     .is_some();
                 }
             }
-            if known_retry && authoritative_ingest_is_published(&state, prepared).await? {
-                publication_outcomes.push(PublishIngestReservationOutcome::Duplicate);
-                continue;
-            }
             let publisher = state
                 .relation_ingest_publisher(&prepared.catalog, &prepared.request)
                 .await?;
-            publisher
+            let authority = publisher
                 .start()
                 .await
                 .map_err(relation_ingest_publisher_error_to_api)?;
+            if known_retry && authoritative_ingest_is_published(&state, prepared).await? {
+                let current = state
+                    .meta_store
+                    .as_ref()
+                    .ok_or_else(|| {
+                        ApiError::service_unavailable("authoritative ingest requires metadata")
+                    })?
+                    .read_relation_partition_authority(&authority.key)
+                    .await
+                    .map_err(meta_error_to_api)?;
+                if current.as_ref() != Some(&authority) {
+                    return Err(ApiError::conflict(
+                        "authoritative ingest retry owner lost its fence",
+                    ));
+                }
+                publication_outcomes.push(PublishIngestReservationOutcome::Duplicate);
+                continue;
+            }
             let publication = publisher
                 .publish(
                     prepared.request.start_offset_inclusive,
@@ -1868,8 +1882,22 @@ pub(super) async fn is_demand_managed_view(
     state: &ApiState,
     active: &ActiveMaterializedView,
 ) -> Result<bool, ApiError> {
+    is_demand_managed_view_with_snapshot(state, active, None).await
+}
+
+pub(super) async fn is_demand_managed_view_with_snapshot(
+    state: &ApiState,
+    active: &ActiveMaterializedView,
+    snapshot: Option<&view_dependencies::ActiveViewReadSnapshot>,
+) -> Result<bool, ApiError> {
+    if view_admission::is_verified_source_free_plan(active) {
+        return Ok(true);
+    }
     if !state.authoritative_relation_ingest_enabled() {
-        return Ok(false);
+        return view_dependencies::is_source_free_published_closure_with_snapshot(
+            state, active, snapshot,
+        )
+        .await;
     }
     let Some(identity) = active_standing_runtime_identity(active) else {
         return Ok(false);

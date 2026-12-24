@@ -76,8 +76,17 @@
       "crate": "base64",
       "owner": "metadata",
       "expires_on": "2027-01-08",
-      "reason": "base64 0.22.1 via k8s-openapi 0.29.0, tonic 0.14.11 and tower-http 0.7.1; base64 0.23.1 via velorix-meta, rhizadb 0.49.2, kube-client 5.3.0 and object_store 0.14.3.",
+      "reason": "base64 0.22.1 via k8s-openapi 0.29.0, tonic 0.14.11 and tower-http 0.7.1; base64 0.23.1 via velorix-meta, rhizadb 0.54.0, kube-client 5.3.0 and object_store 0.14.3.",
       "replacement_plan": "Track k8s-openapi, tonic and tower-http upgrades. Retain padded wire-format tests and remove only after a single base64 version remains.",
+      "promotion_rule": "deny_after_expiry_or_renew_with_owner_and_updated_plan"
+    },
+    {
+      "kind": "duplicate",
+      "crate": "block-buffer",
+      "owner": "metadata",
+      "expires_on": "2027-01-08",
+      "reason": "block-buffer 0.10.4 is required by digest 0.10.7 via crc-fast 1.10.0 (object_store 0.14.3); block-buffer 0.12.3 is required by digest 0.11.3 via md-5 0.11.0 and sha2 0.11.3.",
+      "replacement_plan": "Retire together with the digest and crypto-common exceptions once object_store 0.14.x moves crc-fast to a digest 0.11 line. Verify with `cargo tree -i block-buffer` in the same pass as `cargo tree -i digest`.",
       "promotion_rule": "deny_after_expiry_or_renew_with_owner_and_updated_plan"
     },
     {
@@ -231,6 +240,15 @@
       "expires_on": "2027-01-08",
       "reason": "Reviewed 2026-12-21: RUSTSEC-2026-0555 covers chrono-tz 0.10.4 via velorix-runtime -> arrow 60.2.0 -> arrow-array 60.2.0 and via datafusion-functions. Stale zone rules could change named-zone conversions.",
       "replacement_plan": "Avoid new direct uses. Review maintained timezone support in both Arrow and DataFusion before expiry. Test named-zone offsets and ambiguous and nonexistent local times across DST transitions before switching; retire the exception when both paths clear cargo-deny.",
+      "promotion_rule": "deny_after_expiry_or_renew_with_owner_and_updated_plan"
+    },
+    {
+      "kind": "unmaintained",
+      "crate": "humantime",
+      "owner": "runtime",
+      "expires_on": "2027-01-08",
+      "reason": "humantime 2.4.0 is pulled exclusively through dev-dependency sqllogictest 0.29.1 in velorix-runtime for SQL logic test corpus qualification; it is not linked into production binaries.",
+      "replacement_plan": "Track upstream sqllogictest replacement of humantime with jiff or a maintained duration formatter, and remove this exception once cargo-deny clears.",
       "promotion_rule": "deny_after_expiry_or_renew_with_owner_and_updated_plan"
     },
     {

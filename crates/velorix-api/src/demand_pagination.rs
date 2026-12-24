@@ -430,8 +430,9 @@ pub(super) async fn prepare_page(
     request: &QueryViewRequest,
     scope_sql: Option<&str>,
     first_record: Option<StandingRuntimeCheckpointRecord>,
-    policy: QueryPolicy,
+    context: (QueryPolicy, &view_dependencies::ActiveViewReadSnapshot),
 ) -> Result<PreparedPage, ApiError> {
+    let (policy, registry_snapshot) = context;
     let identity = active_standing_runtime_identity(active).ok_or_else(invalid)?;
     let schema = active
         .spec
@@ -534,14 +535,65 @@ pub(super) async fn prepare_page(
         .and_then(|binding| binding.logical_plan.as_ref())
         .and_then(|plan| plan.plan_hash.as_ref())
         .ok_or_else(invalid)?;
+    let certified_scope = progress
+        .certificates
+        .iter()
+        .any(|certificate| certificate.scope_hash == cursor.scope_hash);
+    let complete_constant = if view_admission::is_verified_source_free_plan(active) {
+        let meta = state.meta_store.as_ref().ok_or_else(invalid)?;
+        let control = meta
+            .read_view_bootstrap(
+                &identity.tenant_id,
+                &identity.program_id,
+                &active.spec.view_id,
+            )
+            .await
+            .map_err(meta_error_to_api)?
+            .ok_or_else(invalid)?;
+        demand_materialization::validate_no_input_checkpoint(
+            &record,
+            active,
+            control.bootstrap_generation,
+            &control.plan_hash,
+        )?;
+        true
+    } else {
+        false
+    };
+    let full_scope_hash = demand_materialization::scope_hash(None)?;
+    let complete_published = if !certified_scope
+        && !complete_constant
+        && progress.full_complete
+        && progress.certificates.iter().any(|certificate| {
+            certificate.scope_sql.is_none() && certificate.scope_hash == full_scope_hash
+        }) {
+        let snapshot = view_dependencies::ActiveViewReadSnapshot::resolve_demand_closure(
+            state,
+            registry_snapshot.registry_snapshot(),
+            &active.spec.view_id,
+            std::time::Duration::ZERO,
+        )
+        .await?;
+        demand_materialization::demand_root_from_snapshot(active, &snapshot)?;
+        demand_materialization::completed_published_preflight(
+            state,
+            active,
+            scope_sql,
+            &snapshot,
+            Some(&record),
+            request.page_token.is_none(),
+            true,
+        )
+        .await?
+        .is_some()
+    } else {
+        false
+    };
     if record.checkpoint.identity != *identity
         || record.manifest_hash.is_empty()
         || progress.spec_hash != active.spec_hash
         || &progress.plan_hash != plan_hash
-        || !progress
-            .certificates
-            .iter()
-            .any(|certificate| certificate.scope_hash == cursor.scope_hash)
+        || !(certified_scope || complete_constant || complete_published)
     {
         return Err(invalid());
     }

@@ -618,6 +618,26 @@ object_inventory() {
 
 . "$repo_root/scripts/rhiza-service-recovery-payloads.sh"
 rhiza_service_recovery_write_payloads "$evidence_dir/payloads"
+cat >"$evidence_dir/payloads/view-qualified.json" <<'JSON'
+{
+  "view_id":"sample_qualified",
+  "input_relation_id":"samples",
+  "input_relation_version":"v1",
+  "sql":"SELECT s.*, arrow_typeof(s.reading) AS physical FROM samples AS s WHERE s.reading > 0",
+  "response_formats":["json"]
+}
+JSON
+
+check_qualified_rows() {
+    qualified_result="$evidence_dir/query-$1-qualified.json"
+    api_query sample_qualified "$qualified_result"
+    jq -e --argjson readings "$2" '
+        (.rows | sort_by(.reading)) == ($readings | map({reading:.,physical:"Float64"}))
+    ' "$qualified_result" >/dev/null || {
+        echo "qualified projection result mismatch: $qualified_result" >&2
+        return 1
+    }
+}
 
 printf '%s\n' "evidence_dir=$evidence_dir" "versitygw_commit=$gateway_commit" "rhizadb_version=$rhizadb_version" >"$evidence_dir/run.json.tmp"
 mv "$evidence_dir/run.json.tmp" "$evidence_dir/run.txt"
@@ -628,9 +648,11 @@ start_worker_api 1
 api_post /v1/relations "$evidence_dir/payloads/relation.json" "$evidence_dir/register-response.json"
 api_post /v1/views "$evidence_dir/payloads/view-sum.json" "$evidence_dir/view-sum-response.json"
 api_post /v1/views "$evidence_dir/payloads/view-count.json" "$evidence_dir/view-count-response.json"
+api_post /v1/views "$evidence_dir/payloads/view-qualified.json" "$evidence_dir/view-qualified-response.json"
 api_post /v1/relations/samples/ingest "$evidence_dir/payloads/ingest.json" "$evidence_dir/ingest-initial-response.json"
 api_query sample_sum "$evidence_dir/query-initial-sum.json"
 api_query sample_count "$evidence_dir/query-initial-count.json"
+check_qualified_rows initial '[2.5]'
 jq -e '.rows[0].result == 2.5' "$evidence_dir/query-initial-sum.json" >/dev/null
 jq -e '.rows[0].result == 1' "$evidence_dir/query-initial-count.json" >/dev/null
 object_inventory s3-before-recovery
@@ -647,6 +669,8 @@ start_meta
 start_worker_api 2
 api_query sample_sum "$evidence_dir/query-after-recovery-sum.json"
 api_query sample_count "$evidence_dir/query-after-recovery-count.json"
+check_qualified_rows after-recovery '[2.5]'
+assert_query_epoch_unchanged "$evidence_dir/query-initial-qualified.json" "$evidence_dir/query-after-recovery-qualified.json" sample_qualified
 jq -e '.rows[0].result == 2.5' "$evidence_dir/query-after-recovery-sum.json" >/dev/null
 jq -e '.rows[0].result == 1' "$evidence_dir/query-after-recovery-count.json" >/dev/null
 assert_query_epoch_unchanged "$evidence_dir/query-initial-sum.json" "$evidence_dir/query-after-recovery-sum.json" sample_sum
@@ -668,6 +692,7 @@ api_post /v1/relations/samples/ingest "$evidence_dir/payloads/ingest-post-restor
 gateway_lines_before_incremental_query=$(wc -l <"$evidence_dir/gateway.log" | tr -d ' ')
 api_query sample_sum "$evidence_dir/query-incremental-sum.json"
 api_query sample_count "$evidence_dir/query-incremental-count.json"
+check_qualified_rows incremental '[1.5,2.5]'
 jq -e '.rows[0].result == 4' "$evidence_dir/query-incremental-sum.json" >/dev/null
 jq -e '.rows[0].result == 2' "$evidence_dir/query-incremental-count.json" >/dev/null
 tail -n +$((gateway_lines_before_incremental_query + 1)) "$evidence_dir/gateway.log" >"$evidence_dir/s3-incremental-query-audit.log"
@@ -696,6 +721,8 @@ jq -e -s '
     "$evidence_dir/ingest-idempotent-retry-response.json" "$evidence_dir/ingest-post-restore-response.json" >/dev/null
 api_query sample_sum "$evidence_dir/query-after-retry-sum.json"
 api_query sample_count "$evidence_dir/query-after-retry-count.json"
+check_qualified_rows after-retry '[1.5,2.5]'
+assert_query_epoch_unchanged "$evidence_dir/query-incremental-qualified.json" "$evidence_dir/query-after-retry-qualified.json" sample_qualified
 jq -e '.rows[0].result == 4' "$evidence_dir/query-after-retry-sum.json" >/dev/null
 jq -e '.rows[0].result == 2' "$evidence_dir/query-after-retry-count.json" >/dev/null
 
@@ -706,21 +733,32 @@ meta_pid=
 mv "$evidence_dir/rhiza" "$evidence_dir/rhiza-before-second-emptydir-restore"
 mkdir "$evidence_dir/rhiza"
 generation=2
+gateway_lines_before_second_restore=$(wc -l <"$evidence_dir/gateway.log" | tr -d ' ')
 start_meta
 start_worker_api 3
 api_query sample_sum "$evidence_dir/query-after-second-recovery-sum.json"
 api_query sample_count "$evidence_dir/query-after-second-recovery-count.json"
+check_qualified_rows after-second-recovery '[1.5,2.5]'
+assert_query_epoch_unchanged "$evidence_dir/query-incremental-qualified.json" "$evidence_dir/query-after-second-recovery-qualified.json" sample_qualified
 jq -e '.rows[0].result == 4' "$evidence_dir/query-after-second-recovery-sum.json" >/dev/null
 jq -e '.rows[0].result == 2' "$evidence_dir/query-after-second-recovery-count.json" >/dev/null
 assert_query_epoch_unchanged "$evidence_dir/query-incremental-sum.json" "$evidence_dir/query-after-second-recovery-sum.json" sample_sum
 assert_query_epoch_unchanged "$evidence_dir/query-incremental-count.json" "$evidence_dir/query-after-second-recovery-count.json" sample_count
 object_inventory s3-after-second-recovery
-
-if ! rg -q 'GET.*standing-runtime-checkpoints.*/sample_sum/sample_sum/epochs/[0-9]+/sha256/[0-9a-f]+\.checkpoint\.arrow' "$evidence_dir/s3-first-restore-boot-query-audit.log" \
-    || ! rg -q 'GET.*standing-runtime-checkpoints.*/sample_count/sample_count/epochs/[0-9]+/sha256/[0-9a-f]+\.checkpoint\.arrow' "$evidence_dir/s3-first-restore-boot-query-audit.log"; then
-    echo 'S3 request audit has no checkpoint body GET for both restored views' >&2
-    exit 1
-fi
+tail -n +$((gateway_lines_before_second_restore + 1)) "$evidence_dir/gateway.log" >"$evidence_dir/s3-second-restore-boot-query-audit.log"
+for restore in first second; do
+    audit="$evidence_dir/s3-$restore-restore-boot-query-audit.log"
+    for restored_view in sample_sum sample_count sample_qualified; do
+        rg -q "GET.*standing-runtime-checkpoints.*/$restored_view/$restored_view/epochs/[0-9]+/sha256/[0-9a-f]+[.]checkpoint[.]arrow" "$audit" || {
+            echo "$restore restore missing checkpoint GET for $restored_view" >&2
+            exit 1
+        }
+    done
+    if rg -q 'GET.*ingest-staging/samples-stream/' "$audit"; then
+        echo "$restore restore reread an input batch" >&2
+        exit 1
+    fi
+done
 checkpoint_codec_count=0
 for checkpoint in $(find "$evidence_dir/versity-data" -type f -name '*.checkpoint.arrow'); do
     if rg -a -q 'velorix-arrow-ipc-zstd3-v1' "$checkpoint"; then checkpoint_codec_count=$((checkpoint_codec_count + 1)); fi
@@ -772,5 +810,5 @@ jq -n \
     --argjson local_graceful_close_passed "$local_graceful_close_passed" \
     --argjson local_init_failure_passed "$local_init_failure_passed" \
     --arg qualification "Production mode was applied to meta service admission only; API and worker retained the harness local-development and logical-fencing setup" \
-    '{evidence_kind:"real_split_process_generic_view_recovery",scope:("local API and worker binaries plus one Rhiza " + $rhizadb_version + " meta process; pinned local VersityGW; no Kubernetes"),evidence_dir:$evidence_dir,versitygw_commit:$versitygw_commit,rhizadb_version:$rhizadb_version,service_mode:$service_mode,rhiza_mode:$service_mode,meta_mode:$meta_mode,qualification:$qualification,distinct_process_roles:true,public_http_registration_ingest_and_query:true,local_init_before_every_meta_start:$local_init_passed,local_init_real_storage_failure_fails_closed:$local_init_failure_passed,local_sigterm_graceful_close:$local_graceful_close_passed,initial_outputs:{sum:2.5,count:1},after_first_emptydir_restore:{sum:2.5,count:1},post_restore_unique_input:{sum:4,count:2},same_offset_retry_outputs:{sum:4,count:2},duplicate_retry_outcome:"duplicate",duplicate_retry_descriptor_unchanged:true,after_second_emptydir_restore:{sum:4,count:2},checkpoint_body_s3_get_for_both_views:true,checkpoint_codec_identity:"velorix-arrow-ipc-zstd3-v1",checkpoint_bodies_with_codec_identity:$checkpoint_codec_count,restored_query_epoch_pinned:false,restored_query_epoch_unchanged:true,restored_query_source_preparation:0,first_restore_boot_query_old_source_batch_gets:$restore_old_source_gets,incremental_new_source_batch_gets:$new_source_gets,incremental_old_source_batch_gets:$old_source_gets,service_fencing_mode:"logical-fencing",logical_fencing_capabilities_verified:true,logical_clock_kind:"root_cas_logical_clock",lease_expiry_semantics:"operation_driven_logical",owner_lease_ttl_parameter:30000,owner_lease_ttl_units:"logical_ticks",stable_worker_operator_id:"recovery-worker",stable_api_operator_id:"recovery-api",stable_relation_ingest_owner_id:"recovery-ingest",production_bounded_failover_safe:false,production_multi_writer_safe:false,s3_objects:{before:$s3_before,after_first_restore:$s3_after,after_second_restore:$s3_after_second}}' >"$evidence_dir/result.json"
+    '{evidence_kind:"real_split_process_generic_view_recovery",scope:("local API and worker binaries plus one Rhiza " + $rhizadb_version + " meta process; pinned local VersityGW; no Kubernetes"),evidence_dir:$evidence_dir,versitygw_commit:$versitygw_commit,rhizadb_version:$rhizadb_version,service_mode:$service_mode,rhiza_mode:$service_mode,meta_mode:$meta_mode,qualification:$qualification,distinct_process_roles:true,public_http_registration_ingest_and_query:true,local_init_before_every_meta_start:$local_init_passed,local_init_real_storage_failure_fails_closed:$local_init_failure_passed,local_sigterm_graceful_close:$local_graceful_close_passed,initial_outputs:{sum:2.5,count:1},after_first_emptydir_restore:{sum:2.5,count:1},post_restore_unique_input:{sum:4,count:2},same_offset_retry_outputs:{sum:4,count:2},duplicate_retry_outcome:"duplicate",duplicate_retry_descriptor_unchanged:true,after_second_emptydir_restore:{sum:4,count:2},checkpoint_gets_on_both_restores:["sample_sum","sample_count","sample_qualified"],qualified_readings_after_retry_and_second_restore:[1.5,2.5],checkpoint_codec_identity:"velorix-arrow-ipc-zstd3-v1",checkpoint_bodies_with_codec_identity:$checkpoint_codec_count,restored_query_epoch_pinned:false,restored_query_epoch_unchanged:true,restored_query_source_preparation:0,first_restore_boot_query_old_source_batch_gets:$restore_old_source_gets,incremental_new_source_batch_gets:$new_source_gets,incremental_old_source_batch_gets:$old_source_gets,service_fencing_mode:"logical-fencing",logical_fencing_capabilities_verified:true,logical_clock_kind:"root_cas_logical_clock",lease_expiry_semantics:"operation_driven_logical",owner_lease_ttl_parameter:30000,owner_lease_ttl_units:"logical_ticks",stable_worker_operator_id:"recovery-worker",stable_api_operator_id:"recovery-api",stable_relation_ingest_owner_id:"recovery-ingest",production_bounded_failover_safe:false,production_multi_writer_safe:false,s3_objects:{before:$s3_before,after_first_restore:$s3_after,after_second_restore:$s3_after_second}}' >"$evidence_dir/result.json"
 printf 'generic Rhiza service recovery passed (service_mode=%s meta_mode=%s); evidence: %s\n' "$service_mode" "$meta_mode" "$evidence_dir"

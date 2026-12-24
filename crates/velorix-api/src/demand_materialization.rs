@@ -47,6 +47,11 @@ fn demand_preflight_result(result: &'static str) {
 #[path = "demand_materialization_published.rs"]
 mod published;
 
+pub(super) use published::completed_published_preflight;
+
+#[cfg(test)]
+pub(super) use published::validate_source_free_completed_control;
+
 #[path = "demand_migration.rs"]
 mod migration;
 
@@ -654,6 +659,55 @@ async fn fresh_complete_demand_preflight(
     request: &DemandRequest,
     snapshot: &ActiveViewReadSnapshot,
 ) -> Result<Option<DemandOutcome>, ApiError> {
+    if view_admission::is_verified_source_free_plan(active) {
+        let identity = active_standing_runtime_identity(active)
+            .ok_or_else(|| ApiError::bad_request("constant view identity missing"))?;
+        let meta = state
+            .meta_store
+            .as_ref()
+            .ok_or_else(|| ApiError::service_unavailable("constant views require metadata"))?;
+        // This reads the authoritative pointer and hydrates the referenced state,
+        // checking pointer/body commitments and output manifests before reuse.
+        let Some(record) =
+            read_latest_standing_runtime_checkpoint(state, identity, &active.spec.view_id).await?
+        else {
+            return Ok(None);
+        };
+        let control = meta
+            .read_view_bootstrap(
+                &identity.tenant_id,
+                &identity.program_id,
+                &active.spec.view_id,
+            )
+            .await
+            .map_err(meta_error_to_api)?
+            .ok_or_else(|| ApiError::bad_request("constant bootstrap control missing"))?;
+        validate_no_input_checkpoint(
+            &record,
+            active,
+            control.bootstrap_generation,
+            &control.plan_hash,
+        )?;
+        if record.checkpoint.state_payload.is_none() {
+            return Err(ApiError::bad_request(
+                "constant checkpoint state payload missing",
+            ));
+        }
+        // Only the existing fenced activation may promote a bootstrap.
+        if control.lifecycle != ViewBootstrapLifecycleV1::Active {
+            return Ok(None);
+        }
+        return Ok(Some(DemandOutcome {
+            checkpoint_epoch: Some(record.checkpoint.logical_epoch),
+            work_units: 0,
+            status: "complete".into(),
+            complete: true,
+            processed_rows: 0,
+            read_bytes: 0,
+            remaining_rows: 0,
+            dependency_mode: "full_closure".into(),
+        }));
+    }
     if active
         .runtime
         .as_ref()
@@ -888,6 +942,9 @@ async fn materialize_demand_step_inner(
         }
     };
     lease.ensure_owned()?;
+    if view_admission::is_verified_source_free_plan(active) {
+        return materialize_no_input_demand(state, active, order, lease, compute_slot).await;
+    }
     if active
         .runtime
         .as_ref()
@@ -914,6 +971,158 @@ async fn materialize_demand_step_inner(
         )
         .await
     }
+}
+
+async fn materialize_no_input_demand(
+    state: &ApiState,
+    active: &ActiveMaterializedView,
+    order: DemandOrder,
+    lease: Arc<owner_lease::BackfillOwnerLease>,
+    compute_slot: ComputeSlot,
+) -> Result<DemandOutcome, ApiError> {
+    let identity = active_standing_runtime_identity(active)
+        .ok_or_else(|| ApiError::bad_request("constant view identity missing"))?;
+    let plan_hash = active
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.logical_plan.as_ref())
+        .and_then(|plan| plan.plan_hash.as_deref())
+        .ok_or_else(|| ApiError::bad_request("constant view plan hash missing"))?;
+    let operation = state.standing_runtime_operation_lock(identity, &active.spec.view_id)?;
+    let guard = operation.lock_owned().await;
+    lease.ensure_owned()?;
+    let previous =
+        read_latest_standing_runtime_checkpoint(state, identity, &active.spec.view_id).await?;
+    if let Some(record) = previous {
+        let meta = state
+            .meta_store
+            .as_ref()
+            .ok_or_else(|| ApiError::service_unavailable("constant views require metadata"))?;
+        let control = meta
+            .read_view_bootstrap(
+                &identity.tenant_id,
+                &identity.program_id,
+                &active.spec.view_id,
+            )
+            .await
+            .map_err(meta_error_to_api)?
+            .ok_or_else(|| ApiError::bad_request("constant bootstrap control missing"))?;
+        validate_no_input_checkpoint(
+            &record,
+            active,
+            control.bootstrap_generation,
+            &control.plan_hash,
+        )?;
+        if state
+            .standing_runtime(identity, &active.spec.view_id)?
+            .is_none()
+        {
+            restore_standing_runtime_resident_locked(state, active)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::service_unavailable("constant runtime restore unavailable")
+                })?;
+        }
+        drop(guard);
+        activate_authoritative_view_bootstrap(state, identity, &active.spec.view_id).await?;
+        return Ok(DemandOutcome {
+            checkpoint_epoch: Some(record.checkpoint.logical_epoch),
+            work_units: 0,
+            status: "complete".into(),
+            complete: true,
+            processed_rows: 0,
+            read_bytes: 0,
+            remaining_rows: 0,
+            dependency_mode: "full_closure".into(),
+        });
+    }
+    let progress = DemandCheckpoint {
+        schema_version: 1,
+        spec_hash: active.spec_hash.clone(),
+        plan_hash: plan_hash.to_owned(),
+        output_schema_hash: identity.output_schema_hash.clone(),
+        paused: false,
+        order,
+        artifacts: BTreeMap::new(),
+        certificates: Vec::new(),
+        full_complete: true,
+        event_time_replay_id: None,
+        event_time_output_readiness: Vec::new(),
+    };
+    let guard = commit_demand_unit_locked(
+        state,
+        active,
+        None,
+        progress,
+        Vec::new(),
+        DemandPublication {
+            compute_slot,
+            ..DemandPublication::default()
+        },
+        lease,
+        guard,
+    )
+    .await?;
+    drop(guard);
+    activate_authoritative_view_bootstrap(state, identity, &active.spec.view_id).await?;
+    let checkpoint = read_latest_standing_runtime_checkpoint(state, identity, &active.spec.view_id)
+        .await?
+        .ok_or_else(|| ApiError::bad_request("constant checkpoint publication missing"))?;
+    Ok(DemandOutcome {
+        checkpoint_epoch: Some(checkpoint.checkpoint.logical_epoch),
+        work_units: 1,
+        status: "complete".into(),
+        complete: true,
+        processed_rows: 0,
+        read_bytes: 0,
+        remaining_rows: 0,
+        dependency_mode: "full_closure".into(),
+    })
+}
+
+pub(super) fn validate_no_input_checkpoint(
+    record: &StandingRuntimeCheckpointRecord,
+    active: &ActiveMaterializedView,
+    generation: u64,
+    control_plan_hash: &str,
+) -> Result<(), ApiError> {
+    let identity = active_standing_runtime_identity(active)
+        .ok_or_else(|| ApiError::bad_request("constant view identity missing"))?;
+    let plan_hash = active
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.logical_plan.as_ref())
+        .and_then(|plan| plan.plan_hash.as_deref())
+        .ok_or_else(|| ApiError::bad_request("constant view plan hash missing"))?;
+    record
+        .checkpoint
+        .validate_identity(identity)
+        .map_err(ApiError::bad_request)?;
+    let proof = record
+        .checkpoint
+        .causal_cut
+        .as_ref()
+        .and_then(|cut| cut.no_input.as_ref())
+        .ok_or_else(|| ApiError::bad_request("constant checkpoint has no no-input proof"))?;
+    if proof.plan_hash != plan_hash
+        || proof.view_generation != generation
+        || control_plan_hash != plan_hash
+        || record
+            .demand_materialization
+            .as_ref()
+            .is_none_or(|progress| {
+                !progress.full_complete
+                    || progress.spec_hash != active.spec_hash
+                    || progress.plan_hash != plan_hash
+                    || progress.output_schema_hash != identity.output_schema_hash
+                    || progress.validate_checkpoint(&record.checkpoint).is_err()
+            })
+    {
+        return Err(ApiError::bad_request(
+            "constant checkpoint proof or demand identity mismatch",
+        ));
+    }
+    Ok(())
 }
 
 fn empty_source_batch_from_internal_catalog(

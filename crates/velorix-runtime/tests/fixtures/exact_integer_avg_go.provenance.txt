@@ -1,0 +1,7 @@
+Oracle: Go standard library math/big.Rat.Float64, nearest representable float64.
+Go version: go1.27.4 darwin/arm64; GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOWORK=off GOMAXPROCS=1 GOFLAGS=-p=1.
+Generator source: scripts/exact-avg-oracle-src/main.go; SHA-256 904be732f5139c5455a5b298656a1d3c6c220a30c1d33fd7cd44457f0b230f15.
+Fixture SHA-256: 8568906bb1556ccf276f0dc180fc8cbf0450cd6cbceb71c506cb2ac3ea837cc6.
+There are 1190 data rows: the first 1034 preserve the original observations in order, followed by 156 exponent and tie cases; original header and rows were compared byte-for-byte with cmp.
+Original fixture SHA-256: f0c45027df0cda1202ffc04525c8a1c138727649c600dbcdd28960788ca16a0f.
+The original seeded random sequence uses math/rand seed 185. See the generator source for the exact row order.

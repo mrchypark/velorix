@@ -348,8 +348,10 @@ async fn persist_standing_runtime_checkpoint_inner(
         let snapshot_key = checkpoint_key.clone();
         let limits = state.runtime_resource_limits();
         let allow_generic_native = state.meta_store.is_some();
+        // Production callers pass the checkpoint obtained from the just-applied
+        // runtime; read/compaction builders do not have this provenance.
         tokio::task::spawn_blocking(move || {
-            standing_runtime_output_manifest_record_for_checkpoint_with_limits(
+            standing_runtime_output_manifest_record_for_new_runtime_checkpoint(
                 &snapshot_checkpoint,
                 &snapshot_view,
                 &snapshot_key,
@@ -658,6 +660,13 @@ fn standing_runtime_checkpoint_with_prior_input_coverage(
     previous_coverage: Option<&RuntimeCheckpointInputCoverageV1>,
     published_relation: Option<&PublishedRelationBindingV1>,
 ) -> Result<RuntimeCheckpoint, ApiError> {
+    if checkpoint
+        .causal_cut
+        .as_ref()
+        .is_some_and(|cut| cut.no_input.is_some())
+    {
+        return Ok(checkpoint.clone());
+    }
     if checkpoint.input_coverage.is_some() || published_relation.is_none() {
         return Ok(checkpoint.clone());
     }
@@ -704,6 +713,18 @@ fn standing_runtime_checkpoint_with_causal_cut(
     direct_view_cursors: &[ResolvedCausalViewCursorV1],
     published_relation: Option<&PublishedRelationBindingV1>,
 ) -> Result<RuntimeCheckpoint, ApiError> {
+    if checkpoint
+        .causal_cut
+        .as_ref()
+        .is_some_and(|cut| cut.no_input.is_some())
+    {
+        if !direct_view_cursors.is_empty() {
+            return Err(ApiError::bad_request(
+                "no-input checkpoint cannot have view cursors",
+            ));
+        }
+        return Ok(checkpoint.clone());
+    }
     if published_relation.is_none() {
         return Ok(checkpoint.clone());
     }
@@ -1212,6 +1233,23 @@ async fn standing_runtime_checkpoint_with_authoritative_input_coverage(
     else {
         return Ok(checkpoint.clone());
     };
+    if control.bootstrap_cut.relations.is_empty() && control.view_inputs.is_empty() {
+        let proof = velorix_runtime::materialized_view_runtime::verify_no_input_checkpoint(
+            checkpoint,
+            control.bootstrap_generation,
+            &control.plan_hash,
+        )
+        .map_err(ApiError::bad_request)?;
+        let mut checkpoint = checkpoint.clone();
+        checkpoint.causal_cut = Some(CausalCutV1 {
+            schema_version: velorix_core::standing_program::CAUSAL_CUT_SCHEMA_VERSION_V1,
+            direct_source_catalog_epoch: 0,
+            direct_source_frontiers: Vec::new(),
+            direct_view_cursors: Vec::new(),
+            no_input: Some(proof),
+        });
+        return Ok(checkpoint);
+    }
     // Published-only consumers have no physical source cut to refresh. Their
     // progress is carried by the direct producer cursors. Recapturing the
     // global catalog epoch here changes an otherwise identical retry's causal
@@ -1633,11 +1671,68 @@ pub(super) fn standing_runtime_output_manifest_record_for_checkpoint_with_limits
     limits: velorix_runtime::materialized_view_runtime::RuntimeResourceLimits,
     allow_generic_native: bool,
 ) -> Result<Option<StandingRuntimeOutputPublication>, ApiError> {
-    let bag_output =
-        velorix_runtime::materialized_view_runtime::bag_checkpoint_published_output_with_limits(
-            checkpoint, limits,
-        )
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    standing_runtime_output_manifest_record_inner(
+        checkpoint,
+        view_id,
+        checkpoint_key,
+        limits,
+        allow_generic_native,
+        None,
+    )
+}
+
+// This entry point is exclusively for persist_standing_runtime_checkpoint's
+// freshly produced runtime checkpoint; query/bootstrap use the full-restore path.
+fn standing_runtime_output_manifest_record_for_new_runtime_checkpoint(
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    checkpoint_key: &ObjectKey,
+    limits: velorix_runtime::materialized_view_runtime::RuntimeResourceLimits,
+    allow_generic_native: bool,
+) -> Result<Option<StandingRuntimeOutputPublication>, ApiError> {
+    let is_native_dag = checkpoint
+        .state_payload
+        .as_ref()
+        .and_then(|payload| {
+            payload
+                .payload
+                .field::<String>("runtime_kind")
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|kind| kind == "native_dag_v1");
+    let output = if is_native_dag {
+        Some(velorix_runtime::materialized_view_runtime::native_dag_checkpoint_publication_output_with_limits(checkpoint, limits).map_err(|error| ApiError::internal(error.to_string()))?)
+    } else {
+        None
+    };
+    standing_runtime_output_manifest_record_inner(
+        checkpoint,
+        view_id,
+        checkpoint_key,
+        limits,
+        allow_generic_native,
+        output,
+    )
+}
+
+fn standing_runtime_output_manifest_record_inner(
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    checkpoint_key: &ObjectKey,
+    limits: velorix_runtime::materialized_view_runtime::RuntimeResourceLimits,
+    allow_generic_native: bool,
+    trusted_output: Option<DeltaBatch>,
+) -> Result<Option<StandingRuntimeOutputPublication>, ApiError> {
+    let bag_output = match trusted_output {
+        Some(output) => Some(output),
+        None => {
+            velorix_runtime::materialized_view_runtime::bag_checkpoint_published_output_with_limits(
+                checkpoint, limits,
+            )
+            .map_err(|error| ApiError::internal(error.to_string()))?
+        }
+    };
     let has_bag_output = bag_output.is_some();
     if let Some(output) = bag_output {
         if !materialized_output_pages::fits_page_index(&output)? {
@@ -2021,6 +2116,36 @@ struct StandingRuntimeProducerCommitDigestInputV1<'a> {
     causal_cut_digest: &'a str,
 }
 
+pub(super) fn producer_checkpoint_lineage<'a>(
+    checkpoint: &'a RuntimeCheckpoint,
+    binding: &PublishedRelationBindingV1,
+) -> Result<(u64, &'a str), ApiError> {
+    let proof = checkpoint
+        .causal_cut
+        .as_ref()
+        .and_then(|cut| cut.no_input.as_ref());
+    match (&checkpoint.input_coverage, proof) {
+        (Some(coverage), None) => Ok((coverage.view_generation, &coverage.plan_hash)),
+        (None, Some(proof)) => {
+            checkpoint
+                .validate_identity(&checkpoint.identity)
+                .map_err(ApiError::bad_request)?;
+            let output = serde_json::to_vec(&[&binding.relation]).map_err(ApiError::internal)?;
+            if proof.view_id != binding.producer_view_id
+                || proof.output_schema_hash != stable_bytes_hash(&output)
+            {
+                return Err(ApiError::bad_request(
+                    "no-input producer output binding mismatch",
+                ));
+            }
+            Ok((proof.view_generation, &proof.plan_hash))
+        }
+        _ => Err(ApiError::bad_request(
+            "producer requires input coverage or a no-input proof",
+        )),
+    }
+}
+
 fn standing_runtime_producer_commit_v1(
     checkpoint: &RuntimeCheckpoint,
     checkpoint_key: &ObjectKey,
@@ -2029,14 +2154,12 @@ fn standing_runtime_producer_commit_v1(
     delta_content_hash: &str,
 ) -> Result<StandingRuntimeProducerCommitV1, ApiError> {
     validate_published_relation_binding_v1(binding).map_err(ApiError::bad_request)?;
-    let coverage = checkpoint.input_coverage.as_ref().ok_or_else(|| {
-        ApiError::bad_request("published relation output commit requires checkpoint input coverage")
-    })?;
+    let (generation, plan_hash) = producer_checkpoint_lineage(checkpoint, binding)?;
     if binding.schema_version != PUBLISHED_RELATION_BINDING_SCHEMA_VERSION_V1
         || binding.producer_view_id != output_delta.view_id
         || binding.relation.schema_fingerprint != output_delta.schema_fingerprint
-        || binding.producer_view_generation != coverage.view_generation
-        || binding.producer_plan_hash != coverage.plan_hash
+        || binding.producer_view_generation != generation
+        || binding.producer_plan_hash != plan_hash
         || checkpoint_key.as_str()
             != ObjectKey::standing_runtime_checkpoint(
                 &checkpoint.identity.tenant_id,
@@ -2107,12 +2230,9 @@ pub(super) fn producer_cursor_digest_from_header(
 ) -> Result<String, ApiError> {
     validate_published_relation_binding_v1(binding).map_err(ApiError::bad_request)?;
     let checkpoint = &record.checkpoint;
-    let coverage = checkpoint
-        .input_coverage
-        .as_ref()
-        .ok_or_else(|| ApiError::bad_request("producer coverage missing"))?;
-    if coverage.view_generation != binding.producer_view_generation
-        || coverage.plan_hash != binding.producer_plan_hash
+    let (generation, plan_hash) = producer_checkpoint_lineage(checkpoint, binding)?;
+    if generation != binding.producer_view_generation
+        || plan_hash != binding.producer_plan_hash
         || record.view_id != binding.producer_view_id
     {
         return Err(ApiError::bad_request("producer header binding mismatch"));
@@ -2508,6 +2628,11 @@ pub(super) fn standing_runtime_checkpoint_pointer_from_record(
     let (bootstrap_generation, plan_hash, coverage_hash, input_coverage) =
         standing_runtime_checkpoint_coverage_commitment(record);
     StandingRuntimeCheckpointPointer {
+        no_input_cut: record
+            .checkpoint
+            .causal_cut
+            .as_ref()
+            .and_then(|cut| cut.no_input.clone()),
         published_input_bootstrap: record.published_input_bootstrap.clone(),
         tenant_id: record.checkpoint.identity.tenant_id.clone(),
         program_id: record.checkpoint.identity.program_id.clone(),
@@ -2550,6 +2675,19 @@ fn standing_runtime_checkpoint_coverage_commitment(
     String,
     Option<RuntimeCheckpointInputCoverageV1>,
 ) {
+    if let Some(proof) = record
+        .checkpoint
+        .causal_cut
+        .as_ref()
+        .and_then(|cut| cut.no_input.as_ref())
+    {
+        return (
+            proof.view_generation,
+            proof.plan_hash.clone(),
+            String::new(),
+            None,
+        );
+    }
     let Some(coverage) = record.checkpoint.input_coverage.clone() else {
         if let Some((demand, previous)) = record
             .demand_materialization
@@ -2711,6 +2849,11 @@ async fn read_latest_standing_runtime_checkpoint_inner(
     let (bootstrap_generation, plan_hash, coverage_hash, input_coverage) =
         standing_runtime_checkpoint_coverage_commitment(&record);
     let pointer = StandingRuntimeCheckpointPointer {
+        no_input_cut: record
+            .checkpoint
+            .causal_cut
+            .as_ref()
+            .and_then(|cut| cut.no_input.clone()),
         published_input_bootstrap: record.published_input_bootstrap.clone(),
         tenant_id: checkpoint_key_parts.tenant_id,
         program_id: checkpoint_key_parts.program_id,
@@ -3038,6 +3181,12 @@ pub(super) fn validate_standing_runtime_checkpoint_record(
         || pointer.plan_hash != plan_hash
         || pointer.coverage_hash != coverage_hash
         || pointer.input_coverage != input_coverage
+        || pointer.no_input_cut
+            != record
+                .checkpoint
+                .causal_cut
+                .as_ref()
+                .and_then(|cut| cut.no_input.clone())
         || pointer.published_input_bootstrap != record.published_input_bootstrap
         || pointer.previous_checkpoint_key
             != record
@@ -3210,9 +3359,59 @@ pub(super) async fn validate_standing_runtime_checkpoint_output_manifest_records
     state: &ApiState,
     record: &StandingRuntimeCheckpointRecord,
 ) -> Result<(), ApiError> {
-    validate_standing_runtime_checkpoint_output_manifest_records_with_deltas(state, record, false)
-        .await
-        .map(|_| ())
+    // This entry point also validates unpublished and discovered records.
+    let mut uncached_state = state.clone();
+    uncached_state.materialized_read_cache = None;
+    validate_standing_runtime_checkpoint_output_manifest_records_with_deltas(
+        &uncached_state,
+        record,
+        false,
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn full_proof_cached_bytes(
+    state: &ApiState,
+    record: &StandingRuntimeCheckpointRecord,
+    path: &str,
+    content_hash: &str,
+    codec: &str,
+    max_bytes: Option<u64>,
+    validate: impl Fn(&[u8]) -> Result<(), ApiError>,
+) -> Result<Vec<u8>, ApiError> {
+    let identity = &record.checkpoint.identity;
+    let key = materialized_read_cache::MaterializedReadCacheKey {
+        store_id: state.materialized_read_cache_store_id().to_owned(),
+        namespace: state.materialized_read_cache_namespace().to_owned(),
+        tenant_id: identity.tenant_id.clone(),
+        program_id: identity.program_id.clone(),
+        output_id: record.view_id.clone(),
+        object_path: path.to_owned(),
+        content_hash: content_hash.to_owned(),
+        codec: codec.to_owned(),
+        checkpoint_epoch: record.checkpoint.logical_epoch,
+        root_hash: record.manifest_hash.clone(),
+    };
+    if let Some(cache) = &state.materialized_read_cache {
+        if let Some(bytes) = cache.get(&key, &validate).await {
+            if max_bytes.is_some_and(|limit| bytes.len() as u64 > limit) {
+                return Err(ApiError::bad_request(
+                    "native read exceeds query scan or memory byte budget",
+                ));
+            }
+            if let Some(account) = &state.materialized_read_cache_hit_accountant {
+                account(path, bytes.len() as u64)?;
+            }
+            return Ok(bytes);
+        }
+        let bytes = read_object_bytes_bounded(state, &ObjectPath::from(path), max_bytes).await?;
+        cache.insert(key, bytes.clone(), validate)?;
+        return Ok(bytes);
+    }
+    let bytes = read_object_bytes_bounded(state, &ObjectPath::from(path), max_bytes).await?;
+    validate(&bytes)?;
+    Ok(bytes)
 }
 
 async fn validate_standing_runtime_checkpoint_output_manifest_records_with_deltas(
@@ -3242,9 +3441,34 @@ async fn validate_standing_runtime_checkpoint_output_manifest_records_with_delta
                 record.checkpoint.logical_epoch,
                 "commit_get_decode_validate",
             );
-            let (_key, delta) =
-                read_standing_runtime_output_delta_record(state, output_ref, &record.view_id)
-                    .await?;
+            let path = output_ref
+                .strip_prefix(STANDING_RUNTIME_OUTPUT_COMMIT_REF_PREFIX)
+                .or_else(|| output_ref.strip_prefix(STANDING_RUNTIME_OUTPUT_DELTA_REF_PREFIX))
+                .ok_or_else(|| ApiError::bad_request("invalid proof delta reference"))?;
+            let (key, parts) = ObjectKey::parse_standing_runtime_output_delta(path.to_owned())
+                .map_err(ApiError::bad_request)?;
+            let validate = |bytes: &[u8]| {
+                let delta = output_delta_record::decode(
+                    bytes,
+                    state.max_standing_runtime_state_payload_bytes,
+                )?;
+                validate_standing_runtime_output_delta_record(&key, &delta)
+            };
+            let bytes = full_proof_cached_bytes(
+                state,
+                record,
+                path,
+                &parts.delta_content_hash,
+                "proof-output-delta",
+                Some(state.max_standing_runtime_expansion_bytes as u64),
+                validate,
+            )
+            .await?;
+            let delta = output_delta_record::decode(
+                &bytes,
+                state.max_standing_runtime_state_payload_bytes,
+            )?;
+            validate_standing_runtime_output_delta_record(&key, &delta)?;
             if delta.tenant_id != record.checkpoint.identity.tenant_id
                 || delta.program_id != record.checkpoint.identity.program_id
                 || delta.view_id != record.view_id
@@ -3292,9 +3516,29 @@ async fn validate_standing_runtime_checkpoint_output_manifest_records_with_delta
             validated_deltas.push(delta);
             continue;
         }
-        let (_key, manifest) =
-            read_standing_runtime_output_manifest_record(state, output_ref, &record.view_id)
-                .await?;
+        let path = output_ref
+            .strip_prefix(STANDING_RUNTIME_OUTPUT_MANIFEST_REF_PREFIX)
+            .ok_or_else(|| ApiError::bad_request("invalid proof manifest reference"))?;
+        let (key, parts) = ObjectKey::parse_standing_runtime_output_manifest(path.to_owned())
+            .map_err(ApiError::bad_request)?;
+        let validate = |bytes: &[u8]| {
+            let manifest: StandingRuntimeOutputManifestRecord =
+                serde_json::from_slice(bytes).map_err(ApiError::bad_request)?;
+            validate_standing_runtime_output_manifest_record(&key, &manifest)
+        };
+        let bytes = full_proof_cached_bytes(
+            state,
+            record,
+            path,
+            &parts.output_content_hash,
+            "proof-output-manifest",
+            None,
+            validate,
+        )
+        .await?;
+        let manifest: StandingRuntimeOutputManifestRecord =
+            serde_json::from_slice(&bytes).map_err(ApiError::bad_request)?;
+        validate_standing_runtime_output_manifest_record(&key, &manifest)?;
         if manifest.tenant_id != record.checkpoint.identity.tenant_id
             || manifest.program_id != record.checkpoint.identity.program_id
             || manifest.view_id != record.view_id
@@ -3332,8 +3576,36 @@ async fn validate_standing_runtime_checkpoint_output_manifest_records_with_delta
             }
         }
         for page in &manifest.pages {
-            let (_page_key, page_record) =
-                read_standing_runtime_output_page_record(state, page, &record.view_id).await?;
+            let (key, parts) = ObjectKey::parse_standing_runtime_output_page(page.page_key.clone())
+                .map_err(ApiError::bad_request)?;
+            let validate = |bytes: &[u8]| {
+                let body = materialized_output_pages::decode_page(bytes, &page.output_encoding)?;
+                validate_standing_runtime_output_page_ref(page, &record.view_id)?;
+                validate_standing_runtime_output_page_record(&key, &body)?;
+                if page.page_index != body.page_index
+                    || page.page_content_hash != body.page_content_hash
+                    || page.row_count != body.row_count
+                    || page.output_encoding != body.output_encoding
+                {
+                    return Err(ApiError::bad_request(
+                        "standing runtime output page ref/body mismatch",
+                    ));
+                }
+                Ok(())
+            };
+            let bytes = full_proof_cached_bytes(
+                state,
+                record,
+                &page.page_key,
+                &parts.page_content_hash,
+                "proof-output-page",
+                None,
+                validate,
+            )
+            .await?;
+            let page_record =
+                materialized_output_pages::decode_page(&bytes, &page.output_encoding)?;
+            validate(&bytes)?;
             if generic {
                 let rows =
                     materialized_output_pages::validate_page_binding(&manifest, &page_record)?;
@@ -3790,6 +4062,18 @@ pub(super) fn checkpoint_record_heap_weight(
         let mut size = std::mem::size_of_val(value).saturating_add(
             value.direct_view_cursors.capacity() * std::mem::size_of::<sp::CausalViewCursorV1>(),
         );
+        if let Some(proof) = &value.no_input {
+            for capacity in [
+                proof.tenant_id.capacity(),
+                proof.program_id.capacity(),
+                proof.view_id.capacity(),
+                proof.plan_hash.capacity(),
+                proof.output_schema_hash.capacity(),
+                proof.checkpoint_content_hash.capacity(),
+            ] {
+                add(&mut size, capacity);
+            }
+        }
         add(
             &mut size,
             relation_coverage_weight(
@@ -3844,6 +4128,18 @@ pub(super) fn checkpoint_record_heap_weight(
         }
         if let Some(value) = &pointer.published_input_bootstrap {
             add(&mut size, bootstrap_weight(value));
+        }
+        if let Some(proof) = &pointer.no_input_cut {
+            for capacity in [
+                proof.tenant_id.capacity(),
+                proof.program_id.capacity(),
+                proof.view_id.capacity(),
+                proof.plan_hash.capacity(),
+                proof.output_schema_hash.capacity(),
+                proof.checkpoint_content_hash.capacity(),
+            ] {
+                add(&mut size, capacity);
+            }
         }
     }
     let checkpoint = &record.checkpoint;
@@ -4798,6 +5094,326 @@ pub(super) fn prepared_batch_is_covered_by_replay_plan(
 mod published_bag_count_tests {
     use super::*;
     use velorix_core::delta::{DeltaKey, DeltaRecord, DeltaValue};
+
+    #[test]
+    #[ignore = "explicit bounded publication component measurement; no S3 or HTTP"]
+    fn native_dag_publication_component_same_checkpoint_benchmark() {
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use std::{hint::black_box, time::Instant};
+        use velorix_core::standing_program::{
+            BuiltinRuntimeIdentity, NativeCodePolicy, RelationInputBatch,
+        };
+        use velorix_core::view_plan::generic_dag::{
+            infer_generic_dag_output_columns, lower_native_dag_to_logical_plan,
+        };
+
+        let catalogs = [crate::example_fixtures::default_scores_relation_catalog().unwrap()];
+        let sql = "SELECT COUNT(*) AS n FROM (SELECT score FROM scores UNION ALL SELECT score FROM scores)";
+        let output = RelationSchema {
+            relation_id: "result".into(),
+            relation_name: "result".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: stable_bytes_hash(b"native-publication-component-bench"),
+            columns: infer_generic_dag_output_columns(sql, &catalogs).unwrap(),
+            primary_key: Vec::new(),
+        };
+        let logical = lower_native_dag_to_logical_plan(sql, &catalogs, &output).unwrap();
+        let input_schema =
+            velorix_core::view_contract::catalog_input_relation_schema(&catalogs[0]).unwrap();
+        let identity = StandingProgramIdentity {
+            tenant_id: "tenant".into(),
+            program_id: "native-publication-bench".into(),
+            view_ids: vec!["result".into()],
+            sql_hash: stable_bytes_hash(sql.as_bytes()),
+            input_catalog_hash: catalogs[0].schema_fingerprint.to_string(),
+            output_schema_hash: stable_bytes_hash(&serde_json::to_vec(&[&output]).unwrap()),
+            planner_identity: "velorix-logical-view-planner".into(),
+            builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+                name: velorix_runtime::materialized_view_runtime::CRATE_NAME.into(),
+                version: "test".into(),
+            }],
+            runtime_capabilities: vec!["materialized-view-runtime-v1".into()],
+            runtime_compatibility: "velorix-materialized-view-runtime-v1".into(),
+            checkpoint_codec_identity: "velorix-materialized-view-state-v1".into(),
+            native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+        };
+        let limits = velorix_runtime::materialized_view_runtime::RuntimeResourceLimits::default();
+        for n in [32_usize, 256, 2048] {
+            let mut runtime = velorix_runtime::materialized_view_runtime::create_standing_runtime_with_logical_plan_and_catalogs(&identity, &catalogs, logical.clone(), std::slice::from_ref(&input_schema), std::slice::from_ref(&output)).unwrap();
+            let ids: Vec<String> = (0..n).map(|i| format!("user-{i}")).collect();
+            let batch = RecordBatch::try_new(
+                velorix_core::relation::datafusion_schema_from_catalog(&catalogs[0]).unwrap(),
+                vec![
+                    Arc::new(StringArray::from_iter_values(
+                        ids.iter().map(String::as_str),
+                    )),
+                    Arc::new(Int64Array::from_iter_values((0..n).map(|i| i as i64))),
+                    Arc::new(Int64Array::from(vec![1; n])),
+                ],
+            )
+            .unwrap();
+            let input = RelationInputBatch::source_relation(
+                catalogs[0].relation_schema.relation_id.clone(),
+                catalogs[0].relation_schema.relation_version.clone(),
+                "stream".into(),
+                0,
+                catalogs[0].schema_fingerprint.to_string(),
+                0,
+                n as u64,
+                None,
+                vec![batch],
+            );
+            runtime
+                .apply_changes(
+                    1,
+                    EpochIdempotencyKey::new(format!("bench-{n}")).unwrap(),
+                    vec![input],
+                )
+                .unwrap();
+            let checkpoint = runtime.checkpoint().unwrap();
+            let key = ObjectKey::standing_runtime_checkpoint(
+                &identity.tenant_id,
+                &identity.program_id,
+                "result",
+                checkpoint.logical_epoch,
+                &checkpoint.state_root.content_hash,
+            )
+            .unwrap();
+            let run = |fast: bool| {
+                if fast {
+                    standing_runtime_output_manifest_record_for_new_runtime_checkpoint(
+                        black_box(&checkpoint),
+                        "result",
+                        &key,
+                        limits,
+                        true,
+                    )
+                } else {
+                    standing_runtime_output_manifest_record_for_checkpoint_with_limits(
+                        black_box(&checkpoint),
+                        "result",
+                        &key,
+                        limits,
+                        true,
+                    )
+                }
+                .unwrap()
+                .expect("publication")
+            };
+            let verify = |slow: &StandingRuntimeOutputPublication,
+                          fast: &StandingRuntimeOutputPublication| {
+                assert_eq!(slow.manifest_key.as_str(), fast.manifest_key.as_str());
+                assert_eq!(
+                    serde_json::to_value(&slow.manifest_record).unwrap(),
+                    serde_json::to_value(&fast.manifest_record).unwrap()
+                );
+                assert_eq!(slow.page_records.len(), fast.page_records.len());
+                for ((slow_key, slow_page), (fast_key, fast_page)) in
+                    slow.page_records.iter().zip(&fast.page_records)
+                {
+                    assert_eq!(slow_key.as_str(), fast_key.as_str());
+                    assert_eq!(
+                        materialized_output_pages::encode_page(slow_page).unwrap(),
+                        materialized_output_pages::encode_page(fast_page).unwrap()
+                    );
+                    let delta = materialized_output_pages::validate_page_binding(
+                        &fast.manifest_record,
+                        fast_page,
+                    )
+                    .unwrap();
+                    let batch = velorix_runtime::materialized_view_runtime::materialized_bag_canonical_batch(&output, &delta).unwrap();
+                    assert_eq!(
+                        crate::record_batches_to_json_rows(&[batch]).unwrap(),
+                        vec![json!({"n": n * 2})]
+                    );
+                }
+            };
+            let mut observations = Vec::with_capacity(12);
+            for sample in 0..6 {
+                let mut results = Vec::with_capacity(2);
+                for (order, fast) in (if sample % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                })
+                .into_iter()
+                .enumerate()
+                {
+                    let start = Instant::now();
+                    let result = run(fast);
+                    let elapsed_ns = start.elapsed().as_nanos();
+                    let mut rows = Vec::new();
+                    for (_, page) in &result.page_records {
+                        let delta = materialized_output_pages::validate_page_binding(
+                            &result.manifest_record,
+                            page,
+                        )
+                        .unwrap();
+                        let batch = velorix_runtime::materialized_view_runtime::materialized_bag_canonical_batch(&output, &delta).unwrap();
+                        rows.extend(crate::record_batches_to_json_rows(&[batch]).unwrap());
+                    }
+                    assert_eq!(rows, vec![json!({"n": n * 2})]);
+                    let observation = json!({"measurement":"native_dag_publication_component_observation", "source_rows":n, "sequence":sample, "phase":if sample == 0 {"first_call"} else {"subsequent"}, "order":order, "path":if fast {"output_only"} else {"full_restore"}, "wall_ns":elapsed_ns.to_string(), "result_rows":rows, "output_content_hash":result.manifest_record.output_content_hash, "manifest_row_count":result.manifest_record.output_row_count, "page_count":result.page_records.len(), "checkpoint_hash":checkpoint.state_root.content_hash});
+                    eprintln!("{observation}");
+                    observations.push(observation);
+                    results.push((fast, result));
+                }
+                let slow = &results.iter().find(|(fast, _)| !fast).unwrap().1;
+                let fast = &results.iter().find(|(fast, _)| *fast).unwrap().1;
+                verify(slow, fast);
+            }
+            let payload = &checkpoint.state_payload.as_ref().unwrap().payload;
+            eprintln!(
+                "{}",
+                json!({"measurement":"native_dag_publication_component_complete", "source_rows":n, "output_count":n * 2, "checkpoint_hash":checkpoint.state_root.content_hash, "checkpoint_outer_expanded_bytes":payload.len(), "checkpoint_encoded_bytes":payload.as_bytes().len(), "sample_count_per_path":6, "warmups_per_path":0, "observations":observations, "s3_calls":null, "network_http":false, "sdk_retries":null, "cpu":null, "rss":null, "release_gate":false})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn new_runtime_checkpoint_persist_uses_bounded_output_without_replay() {
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use velorix_core::standing_program::{
+            BuiltinRuntimeIdentity, NativeCodePolicy, RelationInputBatch,
+        };
+        use velorix_core::view_plan::generic_dag::{
+            infer_generic_dag_output_columns, lower_native_dag_to_logical_plan,
+        };
+        let catalog = crate::example_fixtures::default_scores_relation_catalog().unwrap();
+        let catalogs = [catalog];
+        let sql = "SELECT COUNT(*) AS n FROM (SELECT score FROM scores UNION ALL SELECT score FROM scores)";
+        let schema = RelationSchema {
+            relation_id: "result".into(),
+            relation_name: "result".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: stable_bytes_hash(b"native-publish-test"),
+            columns: infer_generic_dag_output_columns(sql, &catalogs).unwrap(),
+            primary_key: Vec::new(),
+        };
+        let logical = lower_native_dag_to_logical_plan(sql, &catalogs, &schema).unwrap();
+        assert!(matches!(
+            &logical.execution,
+            VelorixLogicalViewExecutionV1::NativeDag { .. }
+        ));
+        let input_schema =
+            velorix_core::view_contract::catalog_input_relation_schema(&catalogs[0]).unwrap();
+        let identity = StandingProgramIdentity {
+            tenant_id: "tenant".into(),
+            program_id: "native-publish".into(),
+            view_ids: vec!["result".into()],
+            sql_hash: stable_bytes_hash(sql.as_bytes()),
+            input_catalog_hash: catalogs[0].schema_fingerprint.to_string(),
+            output_schema_hash: stable_bytes_hash(&serde_json::to_vec(&[&schema]).unwrap()),
+            planner_identity: "velorix-logical-view-planner".into(),
+            builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+                name: velorix_runtime::materialized_view_runtime::CRATE_NAME.into(),
+                version: "test".into(),
+            }],
+            runtime_capabilities: vec!["materialized-view-runtime-v1".into()],
+            runtime_compatibility: "velorix-materialized-view-runtime-v1".into(),
+            checkpoint_codec_identity: "velorix-materialized-view-state-v1".into(),
+            native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+        };
+        let mut runtime = velorix_runtime::materialized_view_runtime::create_standing_runtime_with_logical_plan_and_catalogs(&identity, &catalogs, logical, &[input_schema], &[schema]).unwrap();
+        let source_value = "x".repeat(128 * 1024);
+        let byte_limit = 64 * 1024;
+        assert!(source_value.len() > byte_limit);
+        let batch = RecordBatch::try_new(
+            velorix_core::relation::datafusion_schema_from_catalog(&catalogs[0]).unwrap(),
+            vec![
+                Arc::new(StringArray::from(vec![source_value.as_str()])),
+                Arc::new(Int64Array::from(vec![7])),
+                Arc::new(Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        let input = RelationInputBatch::source_relation(
+            catalogs[0].relation_schema.relation_id.clone(),
+            catalogs[0].relation_schema.relation_version.clone(),
+            "stream".into(),
+            0,
+            catalogs[0].schema_fingerprint.to_string(),
+            0,
+            1,
+            None,
+            vec![batch],
+        );
+        let commit = runtime
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("epoch-one").unwrap(),
+                vec![input],
+            )
+            .unwrap();
+        let checkpoint = runtime.checkpoint().unwrap();
+        let limits = velorix_runtime::materialized_view_runtime::RuntimeResourceLimits {
+            max_expansion_bytes: byte_limit,
+            ..Default::default()
+        };
+        let error =
+            match velorix_runtime::materialized_view_runtime::restore_standing_runtime_with_limits(
+                checkpoint.clone(),
+                limits,
+            ) {
+                Ok(_) => panic!("source replay must exceed the byte limit"),
+                Err(error) => error,
+            };
+        assert!(error.to_string().contains("DAG work byte limit"), "{error}");
+        let checkpoint_key = ObjectKey::standing_runtime_checkpoint(
+            &identity.tenant_id,
+            &identity.program_id,
+            "result",
+            checkpoint.logical_epoch,
+            &checkpoint.state_root.content_hash,
+        )
+        .unwrap();
+        assert!(
+            standing_runtime_output_manifest_record_for_checkpoint_with_limits(
+                &checkpoint,
+                "result",
+                &checkpoint_key,
+                limits,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            standing_runtime_output_manifest_record_for_new_runtime_checkpoint(
+                &checkpoint,
+                "result",
+                &checkpoint_key,
+                limits,
+                true
+            )
+            .unwrap()
+            .is_some()
+        );
+
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let mut state =
+            crate::tests::test_api_state_with_store(store, "native-publication-test", false).await;
+        state.max_standing_runtime_expansion_bytes = byte_limit;
+        let owner = state
+            .acquire_standing_runtime_owner(&identity, "result")
+            .await
+            .unwrap();
+        let summary = persist_standing_runtime_checkpoint(
+            &state,
+            "result",
+            &checkpoint,
+            &commit.output_deltas,
+            StandingRuntimeCheckpointPersistContext::new(None, Vec::new(), owner),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(summary
+            .output_refs
+            .iter()
+            .any(|reference| reference.starts_with(STANDING_RUNTIME_OUTPUT_MANIFEST_REF_PREFIX)));
+    }
 
     fn snapshot(weights: &[i64]) -> Value {
         serde_json::to_value(DeltaBatch::from_records(weights.iter().enumerate().map(

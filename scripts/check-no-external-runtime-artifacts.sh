@@ -99,7 +99,7 @@ def scan_file(path, label, forbidden_terms):
             if (
                 term == "rustc"
                 and line.strip()
-                == "&& rustc --version | grep -Eq '^rustc 1\\.98\\.1 '"
+                == "RUN rustc --version | grep -Eq '^rustc 1\\.100\\.1 '"
             ):
                 continue
             if term.lower() in lowered:

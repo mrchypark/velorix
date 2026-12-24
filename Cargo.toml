@@ -27,14 +27,13 @@ axum-server = { version = "0.9.2", features = ["tls-rustls"] }
 base64 = "0.23.1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
-datafusion = { version = "56.0.0", default-features = false, features = ["sql", "parquet"] }
+datafusion = { version = "56.0.0", default-features = false, features = ["sql", "parquet", "nested_expressions", "unicode_expressions"] }
 datafusion-functions-aggregate-common = "=56.0.0"
 foyer = "0.22"
 futures = "0.3"
 k8s-openapi = "0.29.0"
 kube = { version = "5.3.0", default-features = false }
 object_store = "0.14.3"
-parquet = "60.2.0"
 percent-encoding = "2"
 proptest = "1"
 schemars = "1.2.1"
@@ -42,13 +41,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
 sqlparser = "0.63.0"
-ring = "0.17"
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rcgen = "0.14"
-sigstore-trust-root = { version = "0.11", default-features = false }
-sigstore-types = "0.11"
-sigstore-verify = { version = "0.11", default-features = false, features = ["rustls"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
@@ -59,7 +54,6 @@ prost = "0.14"
 protoc-bin-vendored = "3.2.0"
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
-url = "2"
 uuid = { version = "1", features = ["v7", "serde"] }
 
 [patch.crates-io]

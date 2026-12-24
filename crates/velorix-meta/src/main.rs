@@ -8,7 +8,6 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use object_store::{aws::AmazonS3Builder, path::Path, prefix::PrefixStore, ObjectStore};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "rhiza-backend")]
 use serde_json::json;
@@ -24,7 +23,7 @@ use velorix_meta::GrpcClientTlsConfig;
 use velorix_meta::{
     proto::velorix_meta_server::VelorixMetaServer, validate_bearer_token,
     AcquireStandingRuntimeOwnerOutcome, AcquireStandingRuntimeOwnerRequest, GrpcMetaStore,
-    InMemoryMetaStore, MetaGrpcService, MetaStore, MetaStoreError, OssMetaStore,
+    InMemoryMetaStore, MetaGrpcService, MetaStore, MetaStoreError,
     PublishStandingRuntimeCheckpointOutcome, PublishStandingRuntimeCheckpointRequest,
     StandingRuntimeCheckpointPointer, StandingRuntimeOwnerClaim, StandingRuntimeOwnerToken,
     MAX_META_GRPC_MESSAGE_BYTES,
@@ -481,7 +480,6 @@ enum MetaServeMode {
 enum MetaBackendKind {
     Memory,
     RhizaKv,
-    Oss,
 }
 
 #[derive(Clone, Copy)]
@@ -599,6 +597,8 @@ struct RhizaExplicitConfig {
     object_store_session_token: Option<String>,
     object_store_insecure: bool,
     object_store_durability: String,
+    object_store_archive_compression: bool,
+    object_store_archive_inline: bool,
 }
 
 /// Renders a secret as a presence marker only. Rhiza tokens, derived peer keys,
@@ -646,6 +646,14 @@ impl fmt::Debug for RhizaExplicitConfig {
             )
             .field("object_store_insecure", &self.object_store_insecure)
             .field("object_store_durability", &self.object_store_durability)
+            .field(
+                "object_store_archive_compression",
+                &self.object_store_archive_compression,
+            )
+            .field(
+                "object_store_archive_inline",
+                &self.object_store_archive_inline,
+            )
             .finish()
     }
 }
@@ -830,9 +838,8 @@ fn parse_meta_backend(value: &str) -> anyhow::Result<MetaBackendKind> {
     match value {
         "memory" | "in-memory" => Ok(MetaBackendKind::Memory),
         "rhiza-kv" | "rhiza_kv" => Ok(MetaBackendKind::RhizaKv),
-        "oss" | "object-store" => Ok(MetaBackendKind::Oss),
         other => anyhow::bail!(
-            "unsupported VELORIX_META_BACKEND `{other}`; expected `memory`, `rhiza-kv`, or `oss`"
+            "unsupported VELORIX_META_BACKEND `{other}`; expected `memory` or `rhiza-kv`"
         ),
     }
 }
@@ -1231,6 +1238,27 @@ fn parse_rhiza_config(
             Some("1") => true,
             Some(_) => anyhow::bail!("VELORIX_RHIZA_OBJECT_STORE_INSECURE must be exactly 0 or 1"),
         };
+    let object_store_archive_compression =
+        match optional_config(vars, "VELORIX_RHIZA_OBJECT_STORE_ARCHIVE_COMPRESSION").as_deref() {
+            None | Some("0") => false,
+            Some("1") => true,
+            Some(_) => anyhow::bail!(
+                "VELORIX_RHIZA_OBJECT_STORE_ARCHIVE_COMPRESSION must be exactly 0 or 1"
+            ),
+        };
+    let object_store_archive_inline =
+        match optional_config(vars, "VELORIX_RHIZA_OBJECT_STORE_ARCHIVE_INLINE").as_deref() {
+            None | Some("0") => false,
+            Some("1") => true,
+            Some(_) => {
+                anyhow::bail!("VELORIX_RHIZA_OBJECT_STORE_ARCHIVE_INLINE must be exactly 0 or 1")
+            }
+        };
+    if object_store_archive_inline && !object_store_archive_compression {
+        anyhow::bail!(
+            "VELORIX_RHIZA_OBJECT_STORE_ARCHIVE_INLINE=1 requires VELORIX_RHIZA_OBJECT_STORE_ARCHIVE_COMPRESSION=1"
+        );
+    }
     if local {
         reject_local_rhiza_cluster_config(vars)?;
         return Ok(RhizaExplicitConfig {
@@ -1266,6 +1294,8 @@ fn parse_rhiza_config(
             .or_else(|| optional_raw_config(vars, "AWS_SESSION_TOKEN")),
             object_store_insecure,
             object_store_durability,
+            object_store_archive_compression,
+            object_store_archive_inline,
         });
     }
     let bind_addr = required_nonempty_config(vars, "VELORIX_RHIZA_BIND_ADDR")?;
@@ -1342,6 +1372,8 @@ fn parse_rhiza_config(
         .or_else(|| optional_raw_config(vars, "AWS_SESSION_TOKEN")),
         object_store_insecure,
         object_store_durability,
+        object_store_archive_compression,
+        object_store_archive_inline,
     })
 }
 
@@ -2031,6 +2063,7 @@ fn smoke_checkpoint_pointer(
     )?
     .to_string();
     Ok(StandingRuntimeCheckpointPointer {
+        no_input_cut: None,
         tenant_id: tenant_id.to_string(),
         program_id: program_id.to_string(),
         view_id: view_id.to_string(),
@@ -2222,9 +2255,6 @@ async fn meta_store_from_config(
             )
             .await
         }
-        MetaBackendKind::Oss => Ok(Some(Arc::new(OssMetaStore::new(
-            oss_object_store_from_env()?,
-        )))),
     }
 }
 
@@ -2242,7 +2272,6 @@ async fn meta_store_from_config(config: &MetaServeConfig) -> anyhow::Result<Arc<
             )
             .await
         }
-        MetaBackendKind::Oss => Ok(Arc::new(OssMetaStore::new(oss_object_store_from_env()?))),
     }
 }
 
@@ -2452,48 +2481,6 @@ fn rhiza_readiness_error_is_retryable(error: &MetaStoreError) -> bool {
     .any(|marker| detail.contains(marker))
 }
 
-fn oss_object_store_from_env() -> anyhow::Result<Arc<dyn ObjectStore>> {
-    if env::var("VELORIX_S3_COMPAT").ok().as_deref() != Some("1") {
-        anyhow::bail!("VELORIX_META_BACKEND=oss requires VELORIX_S3_COMPAT=1");
-    }
-    let endpoint = required_env("AWS_ENDPOINT_URL")?;
-    let region = required_env("AWS_REGION")?;
-    let bucket = required_env("VELORIX_S3_BUCKET")?;
-    let access_key_id = required_env("AWS_ACCESS_KEY_ID")?;
-    let secret_access_key = required_env("AWS_SECRET_ACCESS_KEY")?;
-    let session_token = optional_nonempty_env("AWS_SESSION_TOKEN");
-    let prefix = env::var("VELORIX_S3_PREFIX").unwrap_or_else(|_| "meta".to_string());
-    let force_path_style = parse_bool(
-        &env::var("VELORIX_S3_FORCE_PATH_STYLE").unwrap_or_else(|_| "true".to_string()),
-    )?;
-    let mut builder = AmazonS3Builder::new()
-        .with_endpoint(&endpoint)
-        .with_region(&region)
-        .with_bucket_name(&bucket)
-        .with_access_key_id(&access_key_id)
-        .with_secret_access_key(&secret_access_key)
-        .with_virtual_hosted_style_request(!force_path_style);
-    if let Some(session_token) = session_token {
-        builder = builder.with_token(session_token);
-    }
-    if endpoint.starts_with("http://") {
-        builder = builder.with_allow_http(true);
-    }
-    let store = builder.build()?;
-    if prefix.trim().is_empty() {
-        Ok(Arc::new(store))
-    } else {
-        Ok(Arc::new(PrefixStore::new(
-            store,
-            Path::from(prefix.trim_matches('/')),
-        )))
-    }
-}
-
-fn required_env(name: &str) -> anyhow::Result<String> {
-    env::var(name).map_err(|_| anyhow::anyhow!("{name} is required"))
-}
-
 fn optional_nonempty_env(name: &str) -> Option<String> {
     env::var(name)
         .ok()
@@ -2633,6 +2620,8 @@ async fn rhiza_kv_store_from_config(
         object_store_session_token,
         object_store_insecure,
         object_store_durability,
+        object_store_archive_compression,
+        object_store_archive_inline,
     } = explicit;
     let members = members
         .iter()
@@ -2654,6 +2643,12 @@ async fn rhiza_kv_store_from_config(
     native = native
         .set_option("ObjStoreDurability", json!(object_store_durability))
         .set_option("ObjStoreInsecure", json!(object_store_insecure));
+    if *object_store_archive_compression {
+        native = native.set_option("ObjStoreArchiveCompression", json!(true));
+    }
+    if *object_store_archive_inline {
+        native = native.set_option("ObjStoreArchiveInline", json!(true));
+    }
     if let Some(value) = &peer_token {
         native = native.set_option("PeerToken", json!(value));
     }
@@ -2956,7 +2951,7 @@ mod tests {
     fn production_native_mtls_requires_explicit_certificate_files() {
         let error = parse_meta_serve_config_from_pairs([
             ("VELORIX_META_MODE", "production"),
-            ("VELORIX_META_BACKEND", "oss"),
+            ("VELORIX_META_BACKEND", "rhiza-kv"),
             ("VELORIX_META_BIND", "0.0.0.0:9090"),
             ("VELORIX_META_BEARER_TOKEN", "secret"),
             ("VELORIX_META_TRANSPORT_SECURITY", "native-mtls"),
@@ -3171,10 +3166,26 @@ mod tests {
     }
 
     #[test]
-    fn development_object_store_config_allows_authenticated_cluster_bind() {
-        let config = parse_meta_serve_config_from_pairs([
+    fn retired_oss_backend_is_rejected() {
+        let error = parse_meta_serve_config_from_pairs([
             ("VELORIX_META_MODE", "development"),
             ("VELORIX_META_BACKEND", "oss"),
+        ])
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unsupported VELORIX_META_BACKEND"));
+    }
+
+    #[test]
+    fn development_rhiza_config_allows_authenticated_cluster_bind() {
+        let config = parse_meta_serve_config_from_pairs([
+            ("VELORIX_META_MODE", "development"),
+            ("VELORIX_META_BACKEND", "rhiza-kv"),
+            ("VELORIX_RHIZA_MODE", "local"),
+            ("VELORIX_RHIZA_CLUSTER_ID", "velorix-meta"),
+            ("VELORIX_RHIZA_NODE_ID", "node-dev"),
+            ("VELORIX_RHIZA_DATA_DIR", "/tmp/velorix-rhiza-dev"),
             ("VELORIX_META_BIND", "0.0.0.0:9090"),
             ("VELORIX_META_DEVELOPMENT_ALLOW_NON_LOOPBACK", "1"),
             ("VELORIX_META_BEARER_TOKEN", "secret"),
@@ -3182,7 +3193,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(config.mode, MetaServeMode::Development);
-        assert_eq!(config.backend, MetaBackendKind::Oss);
+        assert_eq!(config.backend, MetaBackendKind::RhizaKv);
         assert_eq!(config.bind, "0.0.0.0:9090".parse::<SocketAddr>().unwrap());
     }
 
@@ -3190,7 +3201,11 @@ mod tests {
     fn development_durable_cluster_bind_requires_bearer_authentication() {
         let error = parse_meta_serve_config_from_pairs([
             ("VELORIX_META_MODE", "development"),
-            ("VELORIX_META_BACKEND", "oss"),
+            ("VELORIX_META_BACKEND", "rhiza-kv"),
+            ("VELORIX_RHIZA_MODE", "local"),
+            ("VELORIX_RHIZA_CLUSTER_ID", "velorix-meta"),
+            ("VELORIX_RHIZA_NODE_ID", "node-dev"),
+            ("VELORIX_RHIZA_DATA_DIR", "/tmp/velorix-rhiza-dev"),
             ("VELORIX_META_BIND", "0.0.0.0:9090"),
             ("VELORIX_META_DEVELOPMENT_ALLOW_NON_LOOPBACK", "1"),
         ])
@@ -3203,7 +3218,7 @@ mod tests {
     fn development_non_loopback_opt_in_requires_exact_boolean_value() {
         let error = parse_meta_serve_config_from_pairs([
             ("VELORIX_META_MODE", "development"),
-            ("VELORIX_META_BACKEND", "oss"),
+            ("VELORIX_META_BACKEND", "rhiza-kv"),
             ("VELORIX_META_DEVELOPMENT_ALLOW_NON_LOOPBACK", "true"),
         ])
         .unwrap_err();
@@ -4646,7 +4661,13 @@ mod tests {
     fn production_config_requires_auth_and_native_transport_security() {
         let missing_auth_error = parse_meta_serve_config_from_pairs([
             ("VELORIX_META_MODE", "production"),
-            ("VELORIX_META_BACKEND", "oss"),
+            ("VELORIX_META_BACKEND", "rhiza-kv"),
+            ("VELORIX_RHIZA_MODE", "local"),
+            ("VELORIX_RHIZA_CLUSTER_ID", "velorix-meta"),
+            ("VELORIX_RHIZA_NODE_ID", "node-prod"),
+            ("VELORIX_RHIZA_DATA_DIR", "/tmp/velorix-rhiza-prod"),
+            ("VELORIX_RHIZA_OBJECT_STORE_PROVIDER", "s3"),
+            ("VELORIX_RHIZA_OBJECT_STORE_BUCKET", "velorix-meta"),
             ("VELORIX_META_BIND", "0.0.0.0:9090"),
             ("VELORIX_META_TRANSPORT_SECURITY", "service-mesh-mtls"),
             (
@@ -4661,7 +4682,13 @@ mod tests {
 
         let missing_transport_error = parse_meta_serve_config_from_pairs([
             ("VELORIX_META_MODE", "production"),
-            ("VELORIX_META_BACKEND", "oss"),
+            ("VELORIX_META_BACKEND", "rhiza-kv"),
+            ("VELORIX_RHIZA_MODE", "local"),
+            ("VELORIX_RHIZA_CLUSTER_ID", "velorix-meta"),
+            ("VELORIX_RHIZA_NODE_ID", "node-prod"),
+            ("VELORIX_RHIZA_DATA_DIR", "/tmp/velorix-rhiza-prod"),
+            ("VELORIX_RHIZA_OBJECT_STORE_PROVIDER", "s3"),
+            ("VELORIX_RHIZA_OBJECT_STORE_BUCKET", "velorix-meta"),
             ("VELORIX_META_BIND", "0.0.0.0:9090"),
             ("VELORIX_META_BEARER_TOKEN", "secret"),
         ])
@@ -4672,7 +4699,13 @@ mod tests {
 
         let unsupported_transport_error = parse_meta_serve_config_from_pairs([
             ("VELORIX_META_MODE", "production"),
-            ("VELORIX_META_BACKEND", "oss"),
+            ("VELORIX_META_BACKEND", "rhiza-kv"),
+            ("VELORIX_RHIZA_MODE", "local"),
+            ("VELORIX_RHIZA_CLUSTER_ID", "velorix-meta"),
+            ("VELORIX_RHIZA_NODE_ID", "node-prod"),
+            ("VELORIX_RHIZA_DATA_DIR", "/tmp/velorix-rhiza-prod"),
+            ("VELORIX_RHIZA_OBJECT_STORE_PROVIDER", "s3"),
+            ("VELORIX_RHIZA_OBJECT_STORE_BUCKET", "velorix-meta"),
             ("VELORIX_META_BIND", "0.0.0.0:9090"),
             ("VELORIX_META_BEARER_TOKEN", "secret"),
             ("VELORIX_META_TRANSPORT_SECURITY", "native-tls"),
@@ -4688,7 +4721,13 @@ mod tests {
 
         let missing_attestation_error = parse_meta_serve_config_from_pairs([
             ("VELORIX_META_MODE", "production"),
-            ("VELORIX_META_BACKEND", "oss"),
+            ("VELORIX_META_BACKEND", "rhiza-kv"),
+            ("VELORIX_RHIZA_MODE", "local"),
+            ("VELORIX_RHIZA_CLUSTER_ID", "velorix-meta"),
+            ("VELORIX_RHIZA_NODE_ID", "node-prod"),
+            ("VELORIX_RHIZA_DATA_DIR", "/tmp/velorix-rhiza-prod"),
+            ("VELORIX_RHIZA_OBJECT_STORE_PROVIDER", "s3"),
+            ("VELORIX_RHIZA_OBJECT_STORE_BUCKET", "velorix-meta"),
             ("VELORIX_META_BIND", "0.0.0.0:9090"),
             ("VELORIX_META_BEARER_TOKEN", "secret"),
             ("VELORIX_META_TRANSPORT_SECURITY", "service-mesh-mtls"),

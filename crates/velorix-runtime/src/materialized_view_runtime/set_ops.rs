@@ -1,7 +1,10 @@
 use super::*;
-use velorix_core::delta::{encode_kv_ordered, TypedBinaryKey};
+use velorix_core::delta::{encode_kv_ordered, encode_sql_kv_ordered, TypedBinaryKey};
 
 type Bag = BTreeMap<TypedBinaryKey, DeltaRecord>;
+type GroupBag = BTreeMap<TypedBinaryKey, DeltaRecord>;
+// Arrow order bytes followed by canonical bag identity for stable ties.
+type RankIndex = BTreeMap<(Vec<u8>, TypedBinaryKey), DeltaRecord>;
 
 pub(super) const RUNTIME_KIND: &str = "generic_set_ops_v1";
 
@@ -9,6 +12,8 @@ pub(super) const RUNTIME_KIND: &str = "generic_set_ops_v1";
 struct Checkpoint {
     schema_version: u32,
     runtime_kind: String,
+    #[serde(default)]
+    initialized: bool,
     catalogs: Vec<VelorixRelationCatalogV1>,
     input_schemas: Vec<RelationSchema>,
     output_schema: RelationSchema,
@@ -24,6 +29,7 @@ struct Checkpoint {
 struct CheckpointRef<'a> {
     schema_version: u32,
     runtime_kind: &'a str,
+    initialized: bool,
     catalogs: &'a [VelorixRelationCatalogV1],
     input_schemas: &'a [RelationSchema],
     output_schema: &'a RelationSchema,
@@ -62,12 +68,62 @@ pub(super) struct SetOpsRuntime {
     input_schemas: Vec<RelationSchema>,
     output_schema: RelationSchema,
     logical_plan: VelorixLogicalViewPlanV1,
+    initialized: bool,
     epochs: EpochState,
     sources: Vec<Bag>,
+    // Group membership counts are derivable from the checkpointed source bags.
+    // Their keys remain hidden from the public (keyless) output schema.
+    group_counts: Vec<GroupBag>,
+    distinct_counts: Bag,
+    // Derived from retained inputs, never published or checkpointed separately.
+    rank_candidates: std::sync::Arc<RankIndex>,
+    rank_bytes: usize,
+    // One-shot handoff of the exact Arrow payload validated before commit.
+    // Clones of this generation can race to consume it; a miss re-encodes.
+    validated_checkpoint: Option<std::sync::Arc<std::sync::Mutex<Option<RuntimeCheckpoint>>>>,
     output: Bag,
 }
 
 impl SetOpsRuntime {
+    pub(super) fn verify_no_input_checkpoint(
+        checkpoint: &RuntimeCheckpoint,
+        generation: u64,
+        plan_hash: &str,
+    ) -> Result<velorix_core::standing_program::NoInputCutV1, StandingProgramRuntimeError> {
+        if checkpoint.causal_cut.is_some() || checkpoint.input_coverage.is_some() {
+            return Err(invalid_checkpoint());
+        }
+        let runtime =
+            Self::restore_with_limits(checkpoint.clone(), RuntimeResourceLimits::default())?;
+        if !runtime.initialized
+            || checkpoint.logical_epoch == 0
+            || !runtime.catalogs.is_empty()
+            || !runtime.input_schemas.is_empty()
+            || !runtime.sources.is_empty()
+            || !matches!(
+                runtime.logical_plan.execution,
+                VelorixLogicalViewExecutionV1::Constant { .. }
+            )
+            || runtime.logical_plan.plan_hash.as_deref() != Some(plan_hash)
+        {
+            return Err(invalid_checkpoint());
+        }
+        let [view_id] = checkpoint.identity.view_ids.as_slice() else {
+            return Err(invalid_checkpoint());
+        };
+        let proof = velorix_core::standing_program::NoInputCutV1 {
+            tenant_id: checkpoint.identity.tenant_id.clone(),
+            program_id: checkpoint.identity.program_id.clone(),
+            view_id: view_id.clone(),
+            view_generation: generation,
+            plan_hash: plan_hash.to_owned(),
+            output_schema_hash: checkpoint.identity.output_schema_hash.clone(),
+            checkpoint_content_hash: checkpoint.state_root.content_hash.clone(),
+            logical_epoch: checkpoint.logical_epoch,
+        };
+        proof.validate()?;
+        Ok(proof)
+    }
     #[cfg(test)]
     pub(super) fn new(
         identity: StandingProgramIdentity,
@@ -103,7 +159,8 @@ impl SetOpsRuntime {
             .nodes
             .iter()
             .filter_map(|node| match node {
-                VelorixLogicalViewPlanNodeV1::TypedMap { output_schema, .. }
+                VelorixLogicalViewPlanNodeV1::Constant { output_schema, .. }
+                | VelorixLogicalViewPlanNodeV1::TypedMap { output_schema, .. }
                 | VelorixLogicalViewPlanNodeV1::Series { output_schema, .. }
                 | VelorixLogicalViewPlanNodeV1::UnionAll { output_schema, .. } => {
                     Some(output_schema)
@@ -119,6 +176,25 @@ impl SetOpsRuntime {
             });
         }
         let (schemas, columns) = match &logical_plan.execution {
+            VelorixLogicalViewExecutionV1::Constant { plan } => {
+                if !catalogs.is_empty() || !input_schemas.is_empty() {
+                    return Err(invalid_runtime_state());
+                }
+                velorix_core::view_plan::validate_supported_constant_binding(
+                    &logical_plan.view_sql,
+                    plan,
+                )
+                .map_err(|_| invalid_runtime_state())?;
+                let expected_output = stable_bytes_hash(
+                    &serde_json::to_vec(&[&output_schema]).map_err(|_| invalid_runtime_state())?,
+                );
+                if identity.input_catalog_hash != stable_bytes_hash(b"[]")
+                    || identity.output_schema_hash != expected_output
+                {
+                    return Err(invalid_runtime_state());
+                }
+                (Vec::new(), &plan.output_columns)
+            }
             VelorixLogicalViewExecutionV1::TypedMap { plan } => {
                 let [catalog] = catalogs.as_slice() else {
                     return Err(invalid_runtime_state());
@@ -155,7 +231,7 @@ impl SetOpsRuntime {
                 (vec![&plan.input_schema], &plan.output_columns)
             }
             VelorixLogicalViewExecutionV1::UnionAll { plan } => {
-                if plan.schema_version != 1 || plan.branches.len() < 2 {
+                if plan.schema_version != 2 || plan.branches.len() < 2 {
                     return Err(invalid_runtime_state());
                 }
                 if velorix_core::view_plan::validate_supported_union_all_sql(
@@ -199,6 +275,33 @@ impl SetOpsRuntime {
             }
         }
         let sources = vec![Bag::new(); input_schemas.len()];
+        let group_counts = vec![GroupBag::new(); input_schemas.len()];
+        let mut output = Bag::new();
+        if let VelorixLogicalViewExecutionV1::TypedMap { plan } = &logical_plan.execution {
+            if plan.global_group {
+                let get = |_column_id: &str| None;
+                let projected =
+                    typed_projection(&plan.projection, &plan.output_columns, None, &get)?
+                        .ok_or_else(invalid_runtime_state)?;
+                let record = DeltaRecord::new(
+                    DeltaKey::from_json(Value::Null),
+                    DeltaValue::from_json(Value::Object(projected)),
+                    1,
+                );
+                let mut emitted_bytes = 0;
+                let mut emitted_rows = 0;
+                limits.charge_expansion(
+                    &mut emitted_bytes,
+                    &mut emitted_rows,
+                    resource_limits::row_width(&record)?,
+                    1,
+                )?;
+                output.insert(
+                    encode_kv_ordered(record.key.as_json(), record.value.as_json()),
+                    record,
+                );
+            }
+        }
         Ok(Self {
             limits,
             identity,
@@ -206,9 +309,15 @@ impl SetOpsRuntime {
             input_schemas,
             output_schema,
             logical_plan,
+            initialized: false,
             epochs: EpochState::default(),
             sources,
-            output: Bag::new(),
+            group_counts,
+            distinct_counts: Bag::new(),
+            rank_candidates: Default::default(),
+            rank_bytes: 0,
+            validated_checkpoint: None,
+            output,
         })
     }
 
@@ -218,6 +327,36 @@ impl SetOpsRuntime {
 
     pub(super) fn into_materialized_delta(self) -> DeltaBatch {
         DeltaBatch::from_records(self.output.into_values())
+    }
+
+    fn constant_delta(&self) -> Result<DeltaBatch, StandingProgramRuntimeError> {
+        let VelorixLogicalViewExecutionV1::Constant { plan } = &self.logical_plan.execution else {
+            return Err(invalid_runtime_state());
+        };
+        let mut records = Vec::new();
+        let mut emitted_bytes = 0;
+        let mut emitted_rows = 0;
+        for row in &plan.rows {
+            if let Some(projected) =
+                typed_projection(row, &plan.output_columns, plan.predicate.as_ref(), &|_| {
+                    None
+                })?
+            {
+                let record = DeltaRecord::new(
+                    DeltaKey::from_json(Value::Null),
+                    DeltaValue::from_json(Value::Object(projected)),
+                    1,
+                );
+                self.limits.charge_expansion(
+                    &mut emitted_bytes,
+                    &mut emitted_rows,
+                    resource_limits::row_width(&record)?,
+                    1,
+                )?;
+                records.push(record);
+            }
+        }
+        Ok(DeltaBatch::from_records(records))
     }
 
     fn decode(
@@ -251,10 +390,40 @@ impl SetOpsRuntime {
                     .iter()
                     .filter(|column| column.column_id != catalog.relation_schema.weight_column_id)
                     .map(|column| {
-                        Ok((
-                            column.column_id.clone(),
-                            two_input_join::typed_join_arrow_value(batch, column, index)?,
-                        ))
+                        let value = match column.physical_arrow_type {
+                            ArrowPhysicalTypeV1::Float32 => {
+                                let array = batch
+                                    .column_by_name(&column.name)
+                                    .and_then(|array| {
+                                        array.as_any().downcast_ref::<arrow::array::Float32Array>()
+                                    })
+                                    .ok_or_else(invalid_runtime_state)?;
+                                if array.is_null(index) {
+                                    Value::Null
+                                } else {
+                                    typed_scalar_value_to_json(RuntimeScalarValue::Float32(
+                                        array.value(index),
+                                    ))?
+                                }
+                            }
+                            ArrowPhysicalTypeV1::Float64 => {
+                                let array = batch
+                                    .column_by_name(&column.name)
+                                    .and_then(|array| {
+                                        array.as_any().downcast_ref::<arrow::array::Float64Array>()
+                                    })
+                                    .ok_or_else(invalid_runtime_state)?;
+                                if array.is_null(index) {
+                                    Value::Null
+                                } else {
+                                    typed_scalar_value_to_json(RuntimeScalarValue::Float64(
+                                        array.value(index),
+                                    ))?
+                                }
+                            }
+                            _ => two_input_join::typed_join_arrow_value(batch, column, index)?,
+                        };
+                        Ok((column.column_id.clone(), value))
                     })
                     .collect::<Result<Map<_, _>, StandingProgramRuntimeError>>()?;
                 rows.push(DeltaRecord::new(
@@ -276,6 +445,158 @@ impl SetOpsRuntime {
     ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
         self.project_bag(index, input.records(), emitted_bytes, emitted_rows)
             .map(|rows| DeltaBatch::from_records(rows.into_values()))
+    }
+
+    fn group_projection_delta(
+        &self,
+        index: usize,
+        delta: &DeltaBatch,
+        emitted_bytes: &mut usize,
+        emitted_rows: &mut usize,
+        per_group_budget: bool,
+    ) -> Result<(GroupBag, DeltaBatch), StandingProgramRuntimeError> {
+        let (plan, catalog) = match (&self.logical_plan.execution, self.catalogs.get(index)) {
+            (VelorixLogicalViewExecutionV1::TypedMap { plan }, Some(catalog))
+                if !plan.group_key_column_ids.is_empty() =>
+            {
+                (plan, catalog)
+            }
+            _ => return Err(invalid_runtime_state()),
+        };
+        let mut changes = GroupBag::new();
+        for row in delta.records() {
+            let input_values = row
+                .value
+                .as_json()
+                .as_object()
+                .ok_or_else(invalid_runtime_state)?;
+            let group_values = plan
+                .group_key_column_ids
+                .iter()
+                .map(|id| {
+                    input_values
+                        .get(id)
+                        .cloned()
+                        .map(|value| (id.clone(), value))
+                        .ok_or_else(invalid_runtime_state)
+                })
+                .collect::<Result<Map<_, _>, _>>()?;
+            let get = |id: &str| {
+                let column = catalog_column(catalog, id).ok()?;
+                let value = input_values.get(id)?.clone();
+                if let ArrowPhysicalTypeV1::Decimal128 { precision, scale } =
+                    column.physical_arrow_type
+                {
+                    return if value.is_null() {
+                        Some(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Decimal128 {
+                            precision,
+                            scale: i8::try_from(scale).ok()?,
+                        }))
+                    } else {
+                        Some(RuntimeScalarValue::Decimal128 {
+                            unscaled: parse_decimal128(value.as_str()?, precision, scale)?,
+                            scale: i8::try_from(scale).ok()?,
+                        })
+                    };
+                }
+                typed_json_value_to_scalar(value, Some(&column.physical_arrow_type))
+            };
+            let Some(projected) = typed_projection(
+                &plan.projection,
+                &plan.output_columns,
+                plan.predicate.as_ref(),
+                &get,
+            )?
+            else {
+                continue;
+            };
+            let group_key = DeltaKey::from_json(Value::Object(group_values));
+            let group_value = DeltaValue::from_json(Value::Object(projected));
+            let identity = encode_sql_kv_ordered(group_key.as_json(), &Value::Null);
+            if let Some(existing) = changes.get_mut(&identity) {
+                if encode_sql_kv_ordered(existing.key.as_json(), existing.value.as_json())
+                    != encode_sql_kv_ordered(group_key.as_json(), group_value.as_json())
+                {
+                    return Err(invalid_runtime_state());
+                }
+                existing.weight = existing
+                    .weight
+                    .checked_add(row.weight)
+                    .ok_or_else(invalid_runtime_state)?;
+            } else {
+                changes.insert(
+                    identity,
+                    DeltaRecord::new(group_key, group_value, row.weight),
+                );
+            }
+        }
+
+        let mut next_groups = self.group_counts[index].clone();
+        let mut output = Vec::new();
+        for (identity, change) in changes {
+            if change.weight == 0 {
+                continue;
+            }
+            let previous = next_groups.get(&identity).cloned();
+            let next_count = previous
+                .as_ref()
+                .map_or(0_i64, |record| record.weight)
+                .checked_add(change.weight)
+                .filter(|count| *count >= 0)
+                .ok_or_else(invalid_runtime_state)?;
+            match (previous, next_count) {
+                (None, 0) => return Err(invalid_runtime_state()),
+                (None, count) => {
+                    let group = DeltaRecord {
+                        weight: count,
+                        ..change.clone()
+                    };
+                    let projected = DeltaRecord {
+                        weight: 1,
+                        ..group.clone()
+                    };
+                    if per_group_budget {
+                        *emitted_bytes = 0;
+                        *emitted_rows = 0;
+                    }
+                    self.limits.charge_expansion(
+                        emitted_bytes,
+                        emitted_rows,
+                        resource_limits::row_width(&projected)?,
+                        1,
+                    )?;
+                    next_groups.insert(identity, group.clone());
+                    output.push(projected);
+                }
+                (Some(previous), 0) => {
+                    if encode_sql_kv_ordered(previous.key.as_json(), previous.value.as_json())
+                        != encode_sql_kv_ordered(change.key.as_json(), change.value.as_json())
+                    {
+                        return Err(invalid_runtime_state());
+                    }
+                    next_groups.remove(&identity);
+                    output.push(DeltaRecord {
+                        weight: -1,
+                        ..previous
+                    });
+                }
+                (Some(previous), count) => {
+                    if encode_sql_kv_ordered(previous.key.as_json(), previous.value.as_json())
+                        != encode_sql_kv_ordered(change.key.as_json(), change.value.as_json())
+                    {
+                        return Err(invalid_runtime_state());
+                    }
+                    next_groups.insert(
+                        identity,
+                        DeltaRecord {
+                            weight: count,
+                            ..previous
+                        },
+                    );
+                }
+            }
+        }
+        Ok((next_groups, DeltaBatch::from_records(output)))
     }
 
     fn project_bag(
@@ -380,9 +701,12 @@ impl SetOpsRuntime {
                         if branch.input_schema != self.input_schemas[index] {
                             continue;
                         }
-                        if let Some(projected) =
-                            typed_projection(&branch.projection, &plan.output_columns, None, &get)?
-                        {
+                        if let Some(projected) = typed_projection(
+                            &branch.projection,
+                            &plan.output_columns,
+                            branch.predicate.as_ref(),
+                            &get,
+                        )? {
                             emit(projected)?;
                         }
                     }
@@ -393,13 +717,134 @@ impl SetOpsRuntime {
         Ok(rows)
     }
 
+    fn output_order(&self) -> &[velorix_core::view_plan::OutputSortKey] {
+        match &self.logical_plan.execution {
+            VelorixLogicalViewExecutionV1::TypedMap { plan } => &plan.output_order,
+            _ => &[],
+        }
+    }
+
+    fn rank_slice(&self) -> Option<(usize, usize)> {
+        match &self.logical_plan.execution {
+            VelorixLogicalViewExecutionV1::TypedMap { plan } => plan.output_slice,
+            _ => None,
+        }
+    }
+
+    // Only encode changed values. Keep zero weights as tombstones until the
+    // candidate checkpoint has passed every validation step.
+    fn rank_updates(
+        &self,
+        delta: &DeltaBatch,
+    ) -> Result<(RankIndex, usize), StandingProgramRuntimeError> {
+        let rows = delta.net_rows().map_err(|_| invalid_runtime_state())?;
+        if rows.is_empty() {
+            return Ok((RankIndex::new(), self.rank_bytes));
+        }
+        let units = DeltaBatch::from_records(rows.iter().map(|row| DeltaRecord {
+            weight: 1,
+            ..row.clone()
+        }));
+        let (batch, _) = output::materialized_bag_delta_page_batch(
+            &self.output_schema,
+            &units,
+            self.epochs.logical_epoch,
+            SnapshotPageRequest::default(),
+        )?;
+        let mut fields = Vec::new();
+        let mut columns = Vec::new();
+        for key in self.output_order() {
+            let column = batch
+                .column_by_name(&key.column)
+                .ok_or_else(invalid_runtime_state)?;
+            fields.push(SortField::new_with_options(
+                column.data_type().clone(),
+                arrow::compute::SortOptions {
+                    descending: key.descending,
+                    nulls_first: key.nulls_first,
+                },
+            ));
+            columns.push(column.clone());
+        }
+        let converter = RowConverter::new(fields).map_err(|_| invalid_runtime_state())?;
+        let encoded = converter
+            .convert_columns(&columns)
+            .map_err(|_| invalid_runtime_state())?;
+        let mut updates = RankIndex::new();
+        let mut bytes = self.rank_bytes;
+        for (i, mut row) in rows.into_iter().enumerate() {
+            let identity = encode_kv_ordered(row.key.as_json(), row.value.as_json());
+            let key = (encoded.row(i).as_ref().to_vec(), identity);
+            let previous = self.rank_candidates.get(&key).map_or(0, |old| old.weight);
+            row.weight = previous
+                .checked_add(row.weight)
+                .filter(|n| *n >= 0)
+                .ok_or_else(invalid_runtime_state)?;
+            if previous == 0 || row.weight == 0 {
+                let size = resource_limits::row_width(&row)?;
+                bytes = if previous == 0 {
+                    bytes.checked_add(size)
+                } else {
+                    bytes.checked_sub(size)
+                }
+                .ok_or_else(invalid_runtime_state)?;
+            }
+            updates.insert(key, row);
+        }
+        if bytes > self.limits.max_snapshot_bytes {
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "runtime_snapshot_bytes",
+            });
+        }
+        Ok((updates, bytes))
+    }
+
+    // Merge the committed prefix with staged replacements. Never enumerate
+    // the remaining tail once the requested rank interval is covered.
+    fn ranked_output(
+        &self,
+        updates: &RankIndex,
+        (start, end): (usize, usize),
+    ) -> Result<Bag, StandingProgramRuntimeError> {
+        let mut old = self.rank_candidates.iter().peekable();
+        let mut changes = updates.iter().peekable();
+        let mut result = Bag::new();
+        let mut pos = 0usize;
+        while pos < end {
+            let next = match (old.peek(), changes.peek()) {
+                (Some((a, _)), Some((b, _))) if a == b => {
+                    old.next();
+                    changes.next()
+                }
+                (Some((a, _)), Some((b, _))) if a < b => old.next(),
+                (_, Some(_)) => changes.next(),
+                _ => old.next(),
+            };
+            let Some(((_, key), row)) = next else { break };
+            let copies = usize::try_from(row.weight).map_err(|_| invalid_runtime_state())?;
+            let next = pos.saturating_add(copies).min(end);
+            let take = next.saturating_sub(pos.max(start));
+            if take > 0 {
+                result.insert(
+                    key.clone(),
+                    DeltaRecord {
+                        weight: take as i64,
+                        ..row.clone()
+                    },
+                );
+            }
+            pos = next;
+        }
+        Ok(result)
+    }
+
     fn batch(&self, output: &DeltaBatch) -> Result<RecordBatch, StandingProgramRuntimeError> {
         self.limits.validate_page(
             output,
             self.epochs.logical_epoch,
             &SnapshotPageRequest::default(),
         )?;
-        output::materialized_bag_delta_page_batch(
+        output::ordered_bag_page(
             &self.output_schema,
             output,
             self.epochs.logical_epoch,
@@ -408,6 +853,7 @@ impl SetOpsRuntime {
                 page_token: None,
                 committed_epoch: None,
             },
+            self.output_order(),
         )
         .map(|(batch, _)| batch)
     }
@@ -419,6 +865,13 @@ impl SetOpsRuntime {
         inputs: Vec<RelationInputBatch>,
         snapshot: bool,
     ) -> Result<EpochCommit, StandingProgramRuntimeError> {
+        if matches!(
+            &self.logical_plan.execution,
+            VelorixLogicalViewExecutionV1::Constant { .. }
+        ) && !inputs.is_empty()
+        {
+            return Err(invalid_runtime_state());
+        }
         let Some(next) = self
             .epochs
             .prepare(epoch, &key, &inputs, &self.input_schemas)?
@@ -469,25 +922,88 @@ impl SetOpsRuntime {
             deltas[index] = deltas[index].combine(&self.decode(index, input)?);
         }
         let mut updates = Vec::new();
+        let mut group_updates = Vec::new();
         let mut output_delta = DeltaBatch::default();
         let mut emitted_bytes = 0;
         let mut emitted_rows = 0;
+        if matches!(
+            &self.logical_plan.execution,
+            VelorixLogicalViewExecutionV1::Constant { .. }
+        ) && !self.initialized
+        {
+            output_delta = self.constant_delta()?;
+        }
         for (index, delta) in deltas.iter().enumerate() {
             let delta =
                 DeltaBatch::from_records(delta.net_rows().map_err(|_| invalid_runtime_state())?);
             updates.push(prepare_bag(&self.sources[index], &delta)?);
-            output_delta = output_delta.combine(&self.project(
-                index,
-                &delta,
-                &mut emitted_bytes,
-                &mut emitted_rows,
-            )?);
+            let (global_group, grouped) = match &self.logical_plan.execution {
+                VelorixLogicalViewExecutionV1::TypedMap { plan } => {
+                    (plan.global_group, !plan.group_key_column_ids.is_empty())
+                }
+                _ => (false, false),
+            };
+            if global_group {
+                // GROUP BY () owns one output group regardless of input
+                // cardinality. The singleton projection is initialized once.
+            } else if grouped {
+                let (groups, projected) = self.group_projection_delta(
+                    index,
+                    &delta,
+                    &mut emitted_bytes,
+                    &mut emitted_rows,
+                    false,
+                )?;
+                group_updates.push((index, groups));
+                output_delta = output_delta.combine(&projected);
+            } else {
+                output_delta = output_delta.combine(&self.project(
+                    index,
+                    &delta,
+                    &mut emitted_bytes,
+                    &mut emitted_rows,
+                )?);
+            }
         }
         let output_delta = DeltaBatch::from_records(
             output_delta
                 .net_rows()
                 .map_err(|_| invalid_runtime_state())?,
         );
+        let distinct = matches!(&self.logical_plan.execution,
+            VelorixLogicalViewExecutionV1::UnionAll { plan } if plan.distinct);
+        let count_updates = if distinct {
+            Some(prepare_sql_bag(&self.distinct_counts, &output_delta)?)
+        } else {
+            None
+        };
+        let output_delta = if let Some(count_updates) = &count_updates {
+            DeltaBatch::from_records(count_updates.iter().filter_map(|(key, row)| {
+                let was = self.distinct_counts.contains_key(key);
+                let now = row.weight > 0;
+                (was != now).then(|| DeltaRecord {
+                    weight: if now { 1 } else { -1 },
+                    ..row.clone()
+                })
+            }))
+        } else {
+            output_delta
+        };
+        let mut candidate = self.clone();
+        let mut staged_rank = None;
+        let output_delta = if let Some(bounds) = self.rank_slice() {
+            let (updates, bytes) = self.rank_updates(&output_delta)?;
+            candidate.rank_bytes = bytes;
+            let ranked = self.ranked_output(&updates, bounds)?;
+            staged_rank = Some(updates);
+            let diff = self
+                .materialized_delta()
+                .diff(&DeltaBatch::from_records(ranked.into_values()))
+                .map_err(|_| invalid_runtime_state())?;
+            DeltaBatch::from_records(diff.net_rows().map_err(|_| invalid_runtime_state())?)
+        } else {
+            output_delta
+        };
         let output_updates = prepare_bag(&self.output, &output_delta)?;
         let units =
             DeltaBatch::from_records(output_delta.records().iter().map(|row| DeltaRecord {
@@ -521,14 +1037,40 @@ impl SetOpsRuntime {
         } else {
             Vec::new()
         };
-        let mut candidate = self.clone();
+        if matches!(
+            &candidate.logical_plan.execution,
+            VelorixLogicalViewExecutionV1::Constant { .. }
+        ) {
+            candidate.initialized = true;
+        }
         for (source, update) in candidate.sources.iter_mut().zip(updates) {
             commit_bag(source, update);
         }
+        for (index, groups) in group_updates {
+            candidate.group_counts[index] = groups;
+        }
+        if let Some(count_updates) = count_updates {
+            commit_bag(&mut candidate.distinct_counts, count_updates);
+        }
         commit_bag(&mut candidate.output, output_updates);
         candidate.epochs = next;
-        candidate.checkpoint()?;
+        // Detach from the prior generation without consuming a sibling's
+        // payload. A rejected candidate leaves the committed handoff intact.
+        candidate.validated_checkpoint = None;
+        let checked = candidate.checkpoint()?;
+        candidate.validated_checkpoint =
+            Some(std::sync::Arc::new(std::sync::Mutex::new(Some(checked))));
         *self = candidate;
+        if let Some(updates) = staged_rank.filter(|u| !u.is_empty()) {
+            let index = std::sync::Arc::make_mut(&mut self.rank_candidates);
+            for (key, row) in updates {
+                if row.weight == 0 {
+                    index.remove(&key);
+                } else {
+                    index.insert(key, row);
+                }
+            }
+        }
         Ok(EpochCommit {
             logical_epoch: epoch,
             idempotency_key: key,
@@ -544,6 +1086,24 @@ impl SetOpsRuntime {
     }
 }
 
+fn projection_error(
+    error: expression_eval::ExpressionEvaluationError,
+) -> StandingProgramRuntimeError {
+    // Keep user values and internal bindings out of public error strings.
+    match error {
+        expression_eval::ExpressionEvaluationError::IntegerAbsOverflow { data_type } => {
+            StandingProgramRuntimeError::IntegerAbsOverflow { data_type }
+        }
+        expression_eval::ExpressionEvaluationError::IntegerRoundOverflow { data_type } => {
+            StandingProgramRuntimeError::IntegerRoundOverflow { data_type }
+        }
+        expression_eval::ExpressionEvaluationError::Utf8OffsetOverflow { function, target } => {
+            StandingProgramRuntimeError::ScalarUtf8OffsetOverflow { function, target }
+        }
+        _ => invalid_runtime_state(),
+    }
+}
+
 fn typed_projection(
     projection: &[TypedExprProgramV1],
     columns: &[velorix_core::view_contract::ColumnSchema],
@@ -554,7 +1114,7 @@ fn typed_projection(
         return Err(invalid_runtime_state());
     }
     if let Some(predicate) = predicate {
-        match evaluate_typed_expr(predicate, get).map_err(|_| invalid_runtime_state())? {
+        match evaluate_typed_expr(predicate, get).map_err(projection_error)? {
             RuntimeScalarValue::Boolean(true) => {}
             RuntimeScalarValue::Boolean(false)
             | RuntimeScalarValue::Null(RuntimeScalarTypeV1::Boolean) => return Ok(None),
@@ -565,7 +1125,7 @@ fn typed_projection(
         .iter()
         .zip(columns)
         .map(|(expr, column)| {
-            let value = evaluate_typed_expr(expr, get).map_err(|_| invalid_runtime_state())?;
+            let value = evaluate_typed_expr(expr, get).map_err(projection_error)?;
             Ok((column.name.clone(), scalar_json(value)?))
         })
         .collect::<Result<Map<_, _>, StandingProgramRuntimeError>>()
@@ -636,13 +1196,24 @@ impl StandingProgramRuntime for SetOpsRuntime {
                 view_id: view.view_id,
             });
         }
-        self.limits
-            .validate_page(&self.materialized_delta(), self.epochs.logical_epoch, &page)?;
-        let (batch, next_page_token) = output::materialized_bag_delta_page_batch(
+        let output = self.materialized_delta();
+        let order = self.output_order();
+        let full = SnapshotPageRequest {
+            page_token: None,
+            max_rows: None,
+            committed_epoch: None,
+        };
+        self.limits.validate_page(
+            &output,
+            self.epochs.logical_epoch,
+            if order.is_empty() { &page } else { &full },
+        )?;
+        let (batch, next_page_token) = output::ordered_bag_page(
             &self.output_schema,
-            &self.materialized_delta(),
+            &output,
             self.epochs.logical_epoch,
             page,
+            order,
         )?;
         Ok(MaterializedViewPage {
             view,
@@ -653,9 +1224,23 @@ impl StandingProgramRuntime for SetOpsRuntime {
         })
     }
     fn checkpoint(&self) -> Result<RuntimeCheckpoint, StandingProgramRuntimeError> {
+        if let Some(handoff) = &self.validated_checkpoint {
+            let mut slot = handoff.lock().map_err(|_| invalid_runtime_state())?;
+            if let Some(checkpoint) = slot.as_ref() {
+                self.limits.validate_checkpoint(
+                    &checkpoint
+                        .state_payload
+                        .as_ref()
+                        .ok_or_else(invalid_runtime_state)?
+                        .payload,
+                )?;
+                return slot.take().ok_or_else(invalid_runtime_state);
+            }
+        }
         let payload = self.limits.checkpoint_arrow(&CheckpointRef {
             schema_version: 1,
             runtime_kind: RUNTIME_KIND,
+            initialized: self.initialized,
             catalogs: &self.catalogs,
             input_schemas: &self.input_schemas,
             output_schema: &self.output_schema,
@@ -725,6 +1310,10 @@ impl SetOpsRuntime {
             &payload.catalogs,
             limits,
         )?;
+        let no_input_proof = checkpoint
+            .causal_cut
+            .as_ref()
+            .and_then(|cut| cut.no_input.clone());
         let mut runtime = Self::new_with_limits(
             checkpoint.identity,
             payload.catalogs,
@@ -736,38 +1325,172 @@ impl SetOpsRuntime {
         if payload.sources.len() != runtime.sources.len() {
             return Err(invalid_checkpoint());
         }
+        let constant = matches!(
+            &runtime.logical_plan.execution,
+            VelorixLogicalViewExecutionV1::Constant { .. }
+        );
+        if (payload.initialized && !constant)
+            || (constant && payload.initialized != (payload.epochs.logical_epoch > 0))
+        {
+            return Err(invalid_checkpoint());
+        }
+        if let Some(proof) = no_input_proof {
+            if !constant
+                || !payload.initialized
+                || payload.epochs.logical_epoch == 0
+                || !runtime.catalogs.is_empty()
+                || !runtime.input_schemas.is_empty()
+                || !runtime.sources.is_empty()
+                || !runtime.logical_plan.input_relations.is_empty()
+                || runtime.logical_plan.plan_hash.as_deref() != Some(proof.plan_hash.as_str())
+                || runtime.identity.output_schema_hash != proof.output_schema_hash
+            {
+                return Err(invalid_checkpoint());
+            }
+        }
+        runtime.initialized = payload.initialized;
+        let global_grouped_typed_map = matches!(
+            &runtime.logical_plan.execution,
+            VelorixLogicalViewExecutionV1::TypedMap { plan } if plan.global_group
+        );
+        let mut expected = if constant && payload.initialized {
+            prepare_bag(
+                &Bag::new(),
+                &runtime.constant_delta().map_err(|_| invalid_checkpoint())?,
+            )
+            .map_err(|_| invalid_checkpoint())?
+        } else if global_grouped_typed_map {
+            runtime.output.clone()
+        } else {
+            Bag::new()
+        };
         runtime.sources = payload
             .sources
             .iter()
             .map(restore_bag)
             .collect::<Result<_, _>>()?;
         runtime.output = restore_bag(&payload.output)?;
-        let mut expected: Bag = BTreeMap::new();
-        for (index, source) in payload.sources.iter().enumerate() {
-            // Restore may cover many committed epochs; bound each retained input separately.
-            for row in source.records() {
-                let projected =
-                    runtime.project_bag(index, std::slice::from_ref(row), &mut 0, &mut 0)?;
-                // Projection already encoded the exact canonical bag key.
-                // Move it and the row instead of re-encoding and cloning them.
-                for (key, row) in projected {
-                    let weight = expected
-                        .get(&key)
-                        .map_or(0, |row| row.weight)
-                        .checked_add(row.weight)
-                        .ok_or_else(invalid_checkpoint)?;
-                    if weight
-                        > runtime
-                            .output
-                            .get(&key)
-                            .ok_or_else(invalid_checkpoint)?
-                            .weight
-                    {
-                        return Err(invalid_checkpoint());
-                    }
-                    expected.insert(key, DeltaRecord { weight, ..row });
+        let grouped_typed_map = matches!(
+            &runtime.logical_plan.execution,
+            VelorixLogicalViewExecutionV1::TypedMap { plan }
+                if !plan.global_group && !plan.group_key_column_ids.is_empty()
+        );
+        let distinct = matches!(&runtime.logical_plan.execution,
+            VelorixLogicalViewExecutionV1::UnionAll { plan } if plan.distinct);
+        let mut representatives = BTreeMap::new();
+        if grouped_typed_map || distinct {
+            for row in runtime.output.values() {
+                let key = encode_sql_kv_ordered(row.key.as_json(), row.value.as_json());
+                if representatives.insert(key, row).is_some() {
+                    return Err(invalid_checkpoint());
                 }
             }
+        }
+        for index in 0..runtime.sources.len() {
+            if global_grouped_typed_map {
+                // The singleton result is independent of retained source rows.
+            } else if grouped_typed_map {
+                // Group counts are reconstructed from checkpointed source bags.
+                // The projected bag retains one output copy per distinct group.
+                {
+                    let source_delta =
+                        DeltaBatch::from_records(runtime.sources[index].values().cloned());
+                    let mut emitted_bytes = 0;
+                    let mut emitted_rows = 0;
+                    let (mut groups, projected) = runtime.group_projection_delta(
+                        index,
+                        &source_delta,
+                        &mut emitted_bytes,
+                        &mut emitted_rows,
+                        true,
+                    )?;
+                    for group in groups.values_mut() {
+                        let identity =
+                            encode_sql_kv_ordered(group.key.as_json(), group.value.as_json());
+                        let representative = representatives
+                            .get(&identity)
+                            .ok_or_else(invalid_checkpoint)?;
+                        group.key = representative.key.clone();
+                        group.value = representative.value.clone();
+                    }
+                    let projected = DeltaBatch::from_records(
+                        projected
+                            .records()
+                            .iter()
+                            .map(|row| {
+                                let identity =
+                                    encode_sql_kv_ordered(row.key.as_json(), row.value.as_json());
+                                let representative = *representatives
+                                    .get(&identity)
+                                    .ok_or_else(invalid_checkpoint)?;
+                                Ok(DeltaRecord {
+                                    weight: row.weight,
+                                    ..representative.clone()
+                                })
+                            })
+                            .collect::<Result<Vec<_>, StandingProgramRuntimeError>>()?,
+                    );
+                    runtime.group_counts[index] = groups;
+                    let updates = prepare_bag(&expected, &projected)?;
+                    commit_bag(&mut expected, updates);
+                }
+            } else {
+                // Restore may cover many committed epochs; bound each retained input separately.
+                for row in runtime.sources[index].values() {
+                    let projected =
+                        runtime.project_bag(index, std::slice::from_ref(row), &mut 0, &mut 0)?;
+                    // Projection already encoded the exact canonical bag key.
+                    // Move it and the row instead of re-encoding and cloning them.
+                    for (key, row) in projected {
+                        let key = if distinct {
+                            encode_sql_kv_ordered(row.key.as_json(), row.value.as_json())
+                        } else {
+                            key
+                        };
+                        let weight = expected
+                            .get(&key)
+                            .map_or(0, |row| row.weight)
+                            .checked_add(row.weight)
+                            .ok_or_else(invalid_checkpoint)?;
+                        if !distinct
+                            && runtime.rank_slice().is_none()
+                            && weight
+                                > runtime
+                                    .output
+                                    .get(&key)
+                                    .ok_or_else(invalid_checkpoint)?
+                                    .weight
+                        {
+                            return Err(invalid_checkpoint());
+                        }
+                        let row = if distinct {
+                            (*representatives.get(&key).ok_or_else(invalid_checkpoint)?).clone()
+                        } else {
+                            row
+                        };
+                        expected.insert(key, DeltaRecord { weight, ..row });
+                    }
+                }
+            }
+        }
+        if matches!(&runtime.logical_plan.execution,
+            VelorixLogicalViewExecutionV1::UnionAll { plan } if plan.distinct)
+        {
+            runtime.distinct_counts = expected.clone();
+            expected = expected
+                .into_values()
+                .map(|row| {
+                    let key = encode_kv_ordered(row.key.as_json(), row.value.as_json());
+                    (key, DeltaRecord { weight: 1, ..row })
+                })
+                .collect();
+        }
+        if let Some(bounds) = runtime.rank_slice() {
+            let (updates, bytes) =
+                runtime.rank_updates(&DeltaBatch::from_records(expected.into_values()))?;
+            runtime.rank_bytes = bytes;
+            runtime.rank_candidates = std::sync::Arc::new(updates);
+            expected = runtime.ranked_output(&RankIndex::new(), bounds)?;
         }
         if expected != runtime.output {
             return Err(invalid_checkpoint());
@@ -802,6 +1525,31 @@ fn prepare_bag(bag: &Bag, delta: &DeltaBatch) -> Result<Bag, StandingProgramRunt
         updates.insert(key, DeltaRecord { weight, ..row });
     }
     Ok(updates)
+}
+
+fn prepare_sql_bag(bag: &Bag, delta: &DeltaBatch) -> Result<Bag, StandingProgramRuntimeError> {
+    let mut changes: BTreeMap<TypedBinaryKey, (DeltaRecord, i128)> = BTreeMap::new();
+    for row in delta.records() {
+        let key = encode_sql_kv_ordered(row.key.as_json(), row.value.as_json());
+        let entry = changes.entry(key).or_insert_with(|| (row.clone(), 0));
+        entry.1 = entry
+            .1
+            .checked_add(i128::from(row.weight))
+            .ok_or_else(invalid_runtime_state)?;
+    }
+    changes
+        .into_iter()
+        .map(|(key, (row, change))| {
+            let previous = bag.get(&key);
+            let weight = i128::from(previous.map_or(0, |row| row.weight))
+                .checked_add(change)
+                .and_then(|n| i64::try_from(n).ok())
+                .filter(|n| *n >= 0)
+                .ok_or_else(invalid_runtime_state)?;
+            let row = previous.cloned().unwrap_or(row);
+            Ok((key, DeltaRecord { weight, ..row }))
+        })
+        .collect()
 }
 
 fn commit_bag(bag: &mut Bag, updates: Bag) {
@@ -1069,7 +1817,7 @@ mod tests {
     }
 
     fn runtime(sql: &str, catalogs: Vec<VelorixRelationCatalogV1>) -> SetOpsRuntime {
-        let columns = if sql.contains("UNION ALL") {
+        let columns = if sql.contains("UNION") {
             velorix_core::view_plan::supported_union_all_output_columns(sql, &catalogs).unwrap()
         } else {
             velorix_core::view_plan::supported_series_output_columns(sql, &catalogs[0]).unwrap()
@@ -1096,8 +1844,16 @@ mod tests {
             program_id: "set-ops".into(),
             view_ids: vec!["result".into()],
             sql_hash: stable_bytes_hash(sql.as_bytes()),
-            input_catalog_hash: format!("sha256:{}", "1".repeat(64)),
-            output_schema_hash: format!("sha256:{}", "2".repeat(64)),
+            input_catalog_hash: if catalogs.is_empty() {
+                stable_bytes_hash(b"[]")
+            } else {
+                format!("sha256:{}", "1".repeat(64))
+            },
+            output_schema_hash: if catalogs.is_empty() {
+                stable_bytes_hash(&serde_json::to_vec(&[&output]).unwrap())
+            } else {
+                format!("sha256:{}", "2".repeat(64))
+            },
             planner_identity: "velorix-logical-view-planner@1".into(),
             builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
                 name: CRATE_NAME.into(),
@@ -1113,6 +1869,318 @@ mod tests {
             .map(|catalog| catalog_input_relation_schema(catalog).unwrap())
             .collect();
         SetOpsRuntime::new(identity, catalogs, schemas, output, logical).unwrap()
+    }
+
+    #[test]
+    fn constant_float_output_preserves_zero_sign_across_arrow_restore() {
+        fn bits(batch: &RecordBatch) -> u64 {
+            assert_eq!(batch.num_rows(), 1);
+            let values = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Float64Array>()
+                .unwrap();
+            assert!(!values.is_null(0));
+            values.value(0).to_bits()
+        }
+
+        let mut observed = Vec::new();
+        for sql in [
+            "SELECT TRY_CAST('0.0' AS DOUBLE) AS n",
+            "SELECT TRY_CAST('-0.0' AS DOUBLE) AS n",
+        ] {
+            let columns = velorix_core::view_plan::validate_supported_constant_sql(sql)
+                .unwrap()
+                .output_columns;
+            let seed = runtime_with_columns(sql, Vec::new(), columns);
+            let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+                &seed.identity,
+                &[],
+                sql,
+                &[],
+                std::slice::from_ref(&seed.output_schema),
+            )
+            .unwrap();
+            let page = ScopedViewId {
+                tenant_id: seed.identity.tenant_id.clone(),
+                program_id: seed.identity.program_id.clone(),
+                view_id: "result".into(),
+            };
+            let commit = runtime
+                .apply_changes(1, EpochIdempotencyKey::new("first").unwrap(), Vec::new())
+                .unwrap();
+            let initial = bits(&commit.output_batches[0].batches[0]);
+            let checkpoint = runtime.checkpoint().unwrap();
+            let payload = &checkpoint.state_payload.as_ref().unwrap().payload;
+            velorix_core::arrow_state::ArrowState::from_ipc(payload.as_bytes(), usize::MAX)
+                .unwrap();
+            let restored = restore_standing_runtime(checkpoint).unwrap();
+            let page = restored
+                .materialized_view_page(page, SnapshotPageRequest::default())
+                .unwrap();
+            observed.push((initial, bits(&page.batches[0])));
+        }
+        assert_eq!(
+            observed,
+            vec![
+                (0.0f64.to_bits(), 0.0f64.to_bits()),
+                ((-0.0f64).to_bits(), (-0.0f64).to_bits())
+            ]
+        );
+    }
+
+    #[test]
+    fn constant_runtime_initializes_once_and_restores_arrow_checkpoint() {
+        let sql = "VALUES (1), (1), (NULL)";
+        let columns = velorix_core::view_plan::validate_supported_constant_sql(sql)
+            .unwrap()
+            .output_columns;
+        let mut runtime = runtime_with_columns(sql, Vec::new(), columns);
+        assert!(runtime.input_schemas().is_empty());
+        assert!(runtime.logical_plan.input_relations.is_empty());
+        assert!(runtime
+            .logical_plan
+            .operator_dag_contract
+            .operators
+            .iter()
+            .any(|node| node.operator.kind == "constant" && node.inputs.is_empty()));
+        let mut wrong_sql = runtime.logical_plan.clone();
+        wrong_sql.view_sql = "VALUES (2), (2), (NULL)".into();
+        wrong_sql.plan_hash =
+            Some(velorix_core::view_plan::logical_view_plan_hash(&wrong_sql).unwrap());
+        assert!(validate_logical_view_plan(&wrong_sql).is_err());
+        assert!(runtime.materialized_delta().records().is_empty());
+        assert!(!runtime.initialized);
+        let before = runtime.checkpoint().unwrap();
+        let plan_hash = runtime.logical_plan.plan_hash.clone().unwrap();
+        assert!(verify_no_input_checkpoint(&before, 1, &plan_hash).is_err());
+        let mut untouched =
+            restore_standing_runtime(before.clone()).expect("restore before initialization");
+        let key = EpochIdempotencyKey::new("initial").unwrap();
+        let result = runtime
+            .apply_changes(1, key.clone(), Vec::new())
+            .expect("initialization");
+        assert_eq!(result.output_batches[0].batches[0].num_rows(), 3);
+        let array = result.output_batches[0].batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(array.null_count(), 1);
+        assert_eq!(
+            runtime
+                .materialized_delta()
+                .records()
+                .iter()
+                .map(|row| row.weight)
+                .sum::<i64>(),
+            3
+        );
+        assert_eq!(runtime.materialized_delta().records().len(), 2);
+        let checkpoint = runtime.checkpoint().unwrap();
+        let proof = verify_no_input_checkpoint(&checkpoint, 1, &plan_hash)
+            .expect("initialized constant checkpoint proof");
+        assert_eq!(
+            proof.checkpoint_content_hash,
+            checkpoint.state_root.content_hash
+        );
+        assert_eq!(proof.logical_epoch, 1);
+        assert!(verify_no_input_checkpoint(&checkpoint, 0, &plan_hash).is_err());
+        assert!(verify_no_input_checkpoint(&checkpoint, 1, "wrong-plan").is_err());
+        let mut attested = checkpoint.clone();
+        let payload_bytes = checkpoint
+            .state_payload
+            .as_ref()
+            .unwrap()
+            .payload
+            .as_bytes();
+        assert_eq!(
+            stable_bytes_hash(payload_bytes),
+            checkpoint.state_root.content_hash
+        );
+        attested.causal_cut = Some(velorix_core::standing_program::CausalCutV1 {
+            schema_version: velorix_core::standing_program::CAUSAL_CUT_SCHEMA_VERSION_V1,
+            direct_source_catalog_epoch: 0,
+            direct_source_frontiers: vec![],
+            direct_view_cursors: vec![],
+            no_input: Some(proof),
+        });
+        assert_eq!(
+            attested.state_payload.as_ref().unwrap().payload.as_bytes(),
+            payload_bytes
+        );
+        assert_eq!(
+            stable_bytes_hash(attested.state_payload.as_ref().unwrap().payload.as_bytes()),
+            attested.state_root.content_hash
+        );
+        restore_standing_runtime(attested.clone()).expect("restore correctly attested checkpoint");
+        attested
+            .causal_cut
+            .as_mut()
+            .unwrap()
+            .no_input
+            .as_mut()
+            .unwrap()
+            .plan_hash
+            .push('x');
+        assert!(
+            restore_standing_runtime(attested).is_err(),
+            "proof must match actual plan hash"
+        );
+        let state = checkpoint.state_payload.as_ref().unwrap();
+        velorix_core::arrow_state::ArrowState::from_ipc(state.payload.as_bytes(), usize::MAX)
+            .expect("Arrow IPC checkpoint");
+        let mut restored =
+            restore_standing_runtime(checkpoint.clone()).expect("actual runtime restore");
+        let page = ScopedViewId {
+            tenant_id: runtime.identity.tenant_id.clone(),
+            program_id: runtime.identity.program_id.clone(),
+            view_id: "result".into(),
+        };
+        assert_eq!(
+            restored
+                .materialized_view_page(page.clone(), SnapshotPageRequest::default())
+                .unwrap()
+                .batches[0]
+                .num_rows(),
+            3
+        );
+        assert!(restored
+            .apply_changes_delta_only(1, key, Vec::new())
+            .unwrap()
+            .output_deltas
+            .is_empty());
+        restored
+            .apply_changes_delta_only(2, EpochIdempotencyKey::new("next").unwrap(), Vec::new())
+            .unwrap();
+        assert_eq!(
+            restored
+                .materialized_view_page(page, SnapshotPageRequest::default())
+                .unwrap()
+                .batches[0]
+                .num_rows(),
+            3
+        );
+        untouched
+            .apply_changes_delta_only(1, EpochIdempotencyKey::new("fresh").unwrap(), Vec::new())
+            .unwrap();
+        assert_eq!(untouched.logical_epoch(), 1);
+
+        let source = catalog("forbidden", ["id", "amount"]);
+        let before_error = runtime.checkpoint().unwrap();
+        assert!(runtime
+            .apply_changes_delta_only(
+                2,
+                EpochIdempotencyKey::new("bad").unwrap(),
+                vec![input(&source, 0, &[(1, 2, 1)])]
+            )
+            .is_err());
+        assert_eq!(runtime.checkpoint().unwrap(), before_error);
+
+        let mut tampered = checkpoint.clone();
+        tampered.identity.sql_hash = stable_bytes_hash(b"other");
+        assert!(restore_standing_runtime(tampered).is_err());
+        let mut tampered = checkpoint.clone();
+        tampered.identity.output_schema_hash = stable_bytes_hash(b"other");
+        assert!(restore_standing_runtime(tampered).is_err());
+        let mut tampered = checkpoint.clone();
+        let state = tampered.state_payload.as_mut().unwrap();
+        let mut body: Checkpoint = velorix_core::arrow_state::from_state(&state.payload).unwrap();
+        body.logical_plan.view_sql = "VALUES (2)".into();
+        state.payload = velorix_core::arrow_state::to_state(&body).unwrap();
+        tampered.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
+        assert!(restore_standing_runtime(tampered).is_err());
+        let mut tampered = checkpoint;
+        let state = tampered.state_payload.as_mut().unwrap();
+        let mut body: Checkpoint = velorix_core::arrow_state::from_state(&state.payload).unwrap();
+        body.initialized = false;
+        state.payload = velorix_core::arrow_state::to_state(&body).unwrap();
+        tampered.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
+        assert!(restore_standing_runtime(tampered).is_err());
+    }
+
+    #[test]
+    fn source_bound_checkpoint_cannot_carry_no_input_proof() {
+        let source = catalog("measurements", ["id", "amount"]);
+        let mut runtime = runtime_with_columns(
+            "SELECT amount AS value FROM measurements",
+            vec![source],
+            vec![velorix_core::view_contract::ColumnSchema {
+                name: "value".into(),
+                data_type: SqlDataType::Int64,
+                nullable: false,
+            }],
+        );
+        runtime
+            .apply_changes_delta_only(1, EpochIdempotencyKey::new("empty").unwrap(), vec![])
+            .unwrap();
+        let mut checkpoint = runtime.checkpoint().unwrap();
+        assert!(checkpoint.input_frontiers.is_empty());
+        restore_standing_runtime(checkpoint.clone())
+            .expect("source checkpoint restores before proof forgery");
+        let proof = velorix_core::standing_program::NoInputCutV1 {
+            tenant_id: checkpoint.identity.tenant_id.clone(),
+            program_id: checkpoint.identity.program_id.clone(),
+            view_id: checkpoint.identity.view_ids[0].clone(),
+            view_generation: 1,
+            plan_hash: runtime.logical_plan.plan_hash.clone().unwrap(),
+            output_schema_hash: checkpoint.identity.output_schema_hash.clone(),
+            checkpoint_content_hash: checkpoint.state_root.content_hash.clone(),
+            logical_epoch: checkpoint.logical_epoch,
+        };
+        checkpoint.causal_cut = Some(velorix_core::standing_program::CausalCutV1 {
+            schema_version: velorix_core::standing_program::CAUSAL_CUT_SCHEMA_VERSION_V1,
+            direct_source_catalog_epoch: 0,
+            direct_source_frontiers: vec![],
+            direct_view_cursors: vec![],
+            no_input: Some(proof),
+        });
+        assert!(restore_standing_runtime(checkpoint).is_err());
+    }
+
+    #[test]
+    fn constant_predicates_preserve_empty_initialization_across_restore() {
+        for (sql, expected) in [
+            ("SELECT 1 AS n WHERE true", 1),
+            ("SELECT 1 AS n WHERE false", 0),
+            ("SELECT 1 AS n WHERE TRY_CAST('bad' AS BOOLEAN)", 0),
+        ] {
+            let columns = velorix_core::view_plan::validate_supported_constant_sql(sql)
+                .unwrap()
+                .output_columns;
+            let mut runtime = runtime_with_columns(sql, Vec::new(), columns);
+            assert!(runtime.materialized_delta().records().is_empty());
+            runtime
+                .apply_changes_delta_only(1, EpochIdempotencyKey::new("first").unwrap(), Vec::new())
+                .unwrap();
+            assert!(runtime.initialized);
+            assert_eq!(runtime.materialized_delta().records().len(), expected);
+            let mut restored = SetOpsRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
+            assert!(restored.initialized);
+            restored
+                .apply_changes_delta_only(
+                    2,
+                    EpochIdempotencyKey::new("second").unwrap(),
+                    Vec::new(),
+                )
+                .unwrap();
+            assert_eq!(restored.materialized_delta().records().len(), expected);
+        }
+    }
+
+    #[test]
+    fn constant_evaluation_failure_is_atomic() {
+        let sql = "SELECT 9223372036854775807 + 1 AS n";
+        let columns = velorix_core::view_plan::validate_supported_constant_sql(sql)
+            .unwrap()
+            .output_columns;
+        let mut runtime = runtime_with_columns(sql, Vec::new(), columns);
+        let before = runtime.checkpoint().unwrap();
+        assert!(runtime
+            .apply_changes_delta_only(1, EpochIdempotencyKey::new("overflow").unwrap(), Vec::new())
+            .is_err());
+        assert!(!runtime.initialized);
+        assert_eq!(runtime.checkpoint().unwrap(), before);
     }
 
     #[test]
@@ -1140,6 +2208,7 @@ mod tests {
             let owned = Checkpoint {
                 schema_version: 1,
                 runtime_kind: RUNTIME_KIND.into(),
+                initialized: runtime.initialized,
                 catalogs: runtime.catalogs.clone(),
                 input_schemas: runtime.input_schemas.clone(),
                 output_schema: runtime.output_schema.clone(),
@@ -1332,6 +2401,489 @@ mod tests {
     }
 
     #[test]
+    fn typed_map_float_zero_bits_survive_projection_and_restore() {
+        for is_f32 in [true, false] {
+            let mut source = catalog("measurements", ["id", "amount"]);
+            let column = &mut source.relation_schema.columns[1];
+            (column.logical_type, column.physical_arrow_type) = if is_f32 {
+                (VelorixLogicalTypeV1::Float32, ArrowPhysicalTypeV1::Float32)
+            } else {
+                (VelorixLogicalTypeV1::Float64, ArrowPhysicalTypeV1::Float64)
+            };
+            let fingerprint =
+                SchemaFingerprintV1::for_relation_schema(&source.relation_schema).unwrap();
+            source.schema_fingerprint = fingerprint.clone();
+            source.incremental_relation.schema_fingerprint = fingerprint;
+            let data_type = if is_f32 {
+                arrow::datatypes::DataType::Float32
+            } else {
+                arrow::datatypes::DataType::Float64
+            };
+            let values: arrow::array::ArrayRef = if is_f32 {
+                Arc::new(arrow::array::Float32Array::from(vec![0.0f32, -0.0]))
+            } else {
+                Arc::new(arrow::array::Float64Array::from(vec![0.0f64, -0.0]))
+            };
+            let batch = RecordBatch::try_new(
+                Arc::new(arrow::datatypes::Schema::new(vec![
+                    arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
+                    arrow::datatypes::Field::new("amount", data_type, false),
+                    arrow::datatypes::Field::new(
+                        "weight",
+                        arrow::datatypes::DataType::Int64,
+                        false,
+                    ),
+                ])),
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2])),
+                    values,
+                    Arc::new(Int64Array::from(vec![1, 1])),
+                ],
+            )
+            .unwrap();
+            let mut runtime = runtime_with_columns(
+                "SELECT amount AS value FROM measurements",
+                vec![source.clone()],
+                vec![velorix_core::view_contract::ColumnSchema {
+                    name: "value".into(),
+                    data_type: if is_f32 {
+                        SqlDataType::Float32
+                    } else {
+                        SqlDataType::Float64
+                    },
+                    nullable: false,
+                }],
+            );
+            let input = RelationInputBatch {
+                relation_id: source.relation_schema.relation_id.clone(),
+                relation_version: "v1".into(),
+                schema_fingerprint: source.schema_fingerprint.to_string(),
+                stream_id: "rows".into(),
+                partition_id: 0,
+                start_offset_inclusive: 0,
+                end_offset_exclusive: 2,
+                event_time_watermark: None,
+                encoding: RelationInputEncodingV1::SourceRelationV1,
+                batches: vec![batch],
+            };
+            let grouped_input = input.clone();
+            let commit = runtime
+                .apply_changes(1, EpochIdempotencyKey::new("first").unwrap(), vec![input])
+                .unwrap();
+            let restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+            let page = restored
+                .materialized_view_page(
+                    ScopedViewId {
+                        tenant_id: runtime.identity.tenant_id.clone(),
+                        program_id: runtime.identity.program_id.clone(),
+                        view_id: "result".into(),
+                    },
+                    SnapshotPageRequest::default(),
+                )
+                .unwrap();
+            for batch in [&commit.output_batches[0].batches[0], &page.batches[0]] {
+                assert_eq!(batch.num_rows(), 2);
+                if is_f32 {
+                    let values = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow::array::Float32Array>()
+                        .unwrap();
+                    let mut bits = (0..2)
+                        .map(|i| values.value(i).to_bits())
+                        .collect::<Vec<_>>();
+                    bits.sort_unstable();
+                    assert_eq!(bits, vec![0.0f32.to_bits(), (-0.0f32).to_bits()]);
+                } else {
+                    let values = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow::array::Float64Array>()
+                        .unwrap();
+                    let mut bits = (0..2)
+                        .map(|i| values.value(i).to_bits())
+                        .collect::<Vec<_>>();
+                    bits.sort_unstable();
+                    assert_eq!(bits, vec![0.0f64.to_bits(), (-0.0f64).to_bits()]);
+                }
+            }
+            let mut grouped = runtime_with_columns(
+                "SELECT amount AS value FROM measurements GROUP BY amount",
+                vec![source.clone()],
+                runtime.output_schema.columns.clone(),
+            );
+            let original = grouped_input.batches[0].clone();
+            for (epoch, index) in [(1, 1), (2, 0)] {
+                let mut one = grouped_input.clone();
+                one.start_offset_inclusive = epoch - 1;
+                one.end_offset_exclusive = epoch;
+                one.batches = vec![original.slice(index, 1)];
+                grouped
+                    .apply_changes_delta_only(
+                        epoch,
+                        EpochIdempotencyKey::new(format!("group-{epoch}")).unwrap(),
+                        vec![one],
+                    )
+                    .unwrap();
+            }
+            assert_eq!(grouped.materialized_delta().records().len(), 1);
+            assert_eq!(
+                grouped.materialized_delta().records()[0].value.as_json()["value"]
+                    .as_f64()
+                    .unwrap()
+                    .to_bits(),
+                (-0.0f64).to_bits()
+            );
+            let mut grouped = SetOpsRuntime::restore(grouped.checkpoint().unwrap()).unwrap();
+            let mut retract = grouped_input;
+            retract.start_offset_inclusive = 2;
+            retract.end_offset_exclusive = 3;
+            retract.batches = vec![RecordBatch::try_new(
+                original.schema(),
+                vec![
+                    original.column(0).slice(1, 1),
+                    original.column(1).slice(1, 1),
+                    Arc::new(Int64Array::from(vec![-1])),
+                ],
+            )
+            .unwrap()];
+            assert!(grouped
+                .apply_changes_delta_only(
+                    3,
+                    EpochIdempotencyKey::new("retract-group").unwrap(),
+                    vec![retract]
+                )
+                .unwrap()
+                .output_deltas[0]
+                .delta
+                .records()
+                .is_empty());
+            assert_eq!(grouped.materialized_delta().records().len(), 1);
+            let grouped = SetOpsRuntime::restore(grouped.checkpoint().unwrap()).unwrap();
+            assert_eq!(
+                grouped.materialized_delta().records()[0].value.as_json()["value"]
+                    .as_f64()
+                    .unwrap()
+                    .to_bits(),
+                (-0.0f64).to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_restore_accepts_many_independently_bounded_epochs() {
+        let source = catalog("measurements", ["id", "amount"]);
+        let mut runtime = runtime_with_columns(
+            "SELECT amount AS value FROM measurements GROUP BY amount",
+            vec![source.clone()],
+            vec![velorix_core::view_contract::ColumnSchema {
+                name: "value".into(),
+                data_type: SqlDataType::Int64,
+                nullable: false,
+            }],
+        );
+        for epoch in 1..=32 {
+            runtime
+                .apply_changes_delta_only(
+                    epoch,
+                    EpochIdempotencyKey::new(format!("epoch-{epoch}")).unwrap(),
+                    vec![input(
+                        &source,
+                        epoch - 1,
+                        &[(epoch as i64, epoch as i64, 1)],
+                    )],
+                )
+                .unwrap();
+        }
+        let limits = RuntimeResourceLimits {
+            max_expansion_rows: 1,
+            ..RuntimeResourceLimits::default()
+        };
+        let restored =
+            SetOpsRuntime::restore_with_limits(runtime.checkpoint().unwrap(), limits).unwrap();
+        assert_eq!(restored.materialized_delta().records().len(), 32);
+        assert_eq!(restored.materialized_delta(), runtime.materialized_delta());
+    }
+
+    #[test]
+    #[ignore = "isolated local rank profile; run with --ignored --exact --nocapture"]
+    fn profile_ranked_map_updates() {
+        use std::time::Instant;
+        for n in [1_000i64, 10_000] {
+            let source = catalog("measurements", ["id", "amount"]);
+            let mut runtime = runtime_with_columns(
+                "SELECT id, amount FROM measurements ORDER BY amount DESC, id ASC LIMIT 20 OFFSET 10",
+                vec![source.clone()],
+                ["id","amount"].into_iter().map(|name|velorix_core::view_contract::ColumnSchema {
+                    name:name.into(),data_type:SqlDataType::Int64,nullable:false,
+                }).collect(),
+            );
+            let seed = (0..n)
+                .map(|id| (id, (id * 137) % 997, 1))
+                .collect::<Vec<_>>();
+            let batch = input(&source, 0, &seed);
+            let start = Instant::now();
+            runtime
+                .apply_changes_delta_only(
+                    1,
+                    EpochIdempotencyKey::new("initial").unwrap(),
+                    vec![batch],
+                )
+                .unwrap();
+            let initial = start.elapsed();
+            let mut reference = runtime
+                .rank_candidates
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(reference.len(), n as usize);
+            println!("rank_seed {n} {}", initial.as_nanos());
+            for i in 0..101i64 {
+                let id = n + i;
+                let amount = if i % 2 == 0 { id + 1000 } else { -id };
+                let change = DeltaRecord::new(
+                    DeltaKey::from_json(serde_json::json!({"id":id,"amount":amount})),
+                    DeltaValue::from_json(Value::Null),
+                    1,
+                );
+                reference.push(change.clone());
+                let delta = DeltaBatch::from_records([change]);
+                let full = DeltaBatch::from_records(reference.iter().cloned());
+                let indexed = || {
+                    let start = Instant::now();
+                    let (updates, _) = runtime.rank_updates(&delta).unwrap();
+                    let ranked = runtime.ranked_output(&updates, (10, 30)).unwrap();
+                    let result = runtime
+                        .batch(&DeltaBatch::from_records(ranked.into_values()))
+                        .unwrap();
+                    (result, start.elapsed())
+                };
+                let recompute = || {
+                    let start = Instant::now();
+                    let (result, _) = output::ordered_bag_page(
+                        &runtime.output_schema,
+                        &full,
+                        runtime.epochs.logical_epoch,
+                        SnapshotPageRequest {
+                            max_rows: Some(20),
+                            page_token: Some(
+                                serde_json::to_string(&(runtime.epochs.logical_epoch, 10usize))
+                                    .unwrap(),
+                            ),
+                            committed_epoch: None,
+                        },
+                        runtime.output_order(),
+                    )
+                    .unwrap();
+                    (result, start.elapsed())
+                };
+                let ((actual, index_time), (expected, full_time)) = if i % 4 < 2 {
+                    (indexed(), recompute())
+                } else {
+                    let baseline = recompute();
+                    (indexed(), baseline)
+                };
+                assert_eq!(actual, expected);
+                let batch = input(&source, id as u64, &[(id, amount, 1)]);
+                let key = EpochIdempotencyKey::new(format!("update-{i}")).unwrap();
+                let start = Instant::now();
+                runtime
+                    .apply_changes_delta_only(i as u64 + 2, key, vec![batch])
+                    .unwrap();
+                let epoch_time = start.elapsed();
+                assert_eq!(
+                    runtime.batch(&runtime.materialized_delta()).unwrap(),
+                    expected
+                );
+                let start = Instant::now();
+                let checkpoint = runtime.checkpoint().unwrap();
+                let checkpoint_time = start.elapsed();
+                std::hint::black_box(checkpoint);
+                println!(
+                    "rank_sample {n} {i} {} {} {} {}",
+                    index_time.as_nanos(),
+                    full_time.as_nanos(),
+                    epoch_time.as_nanos(),
+                    checkpoint_time.as_nanos()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validated_checkpoint_handoff_is_generation_local_and_limit_checked() {
+        let source = catalog("measurements", ["id", "amount"]);
+        let mut runtime = runtime_with_columns(
+            "SELECT amount AS value FROM measurements WHERE amount > 0",
+            vec![source.clone()],
+            vec![velorix_core::view_contract::ColumnSchema {
+                name: "value".into(),
+                data_type: SqlDataType::Int64,
+                nullable: false,
+            }],
+        );
+        runtime
+            .apply_changes_delta_only(
+                1,
+                EpochIdempotencyKey::new("one").unwrap(),
+                vec![input(&source, 0, &[(1, 10, 1)])],
+            )
+            .unwrap();
+        let mut sibling = runtime.clone();
+        let limit = runtime.limits.max_checkpoint_bytes;
+        runtime.limits.max_checkpoint_bytes = 1;
+        assert!(runtime.checkpoint().is_err());
+        assert!(runtime
+            .apply_changes_delta_only(
+                2,
+                EpochIdempotencyKey::new("two").unwrap(),
+                vec![input(&source, 1, &[(2, 20, 1)])]
+            )
+            .is_err());
+        runtime.limits.max_checkpoint_bytes = limit;
+        sibling
+            .apply_changes_delta_only(
+                2,
+                EpochIdempotencyKey::new("two").unwrap(),
+                vec![input(&source, 1, &[(2, 20, 1)])],
+            )
+            .unwrap();
+        for (generation, expected) in [(runtime, 1), (sibling, 2)] {
+            let handoff = generation.validated_checkpoint.as_ref().unwrap();
+            assert!(handoff.lock().unwrap().is_some());
+            let first = generation.checkpoint().unwrap();
+            assert_eq!(first.logical_epoch, expected);
+            assert!(handoff.lock().unwrap().is_none());
+            assert_eq!(first, generation.checkpoint().unwrap());
+            let restored = SetOpsRuntime::restore(first).unwrap();
+            assert_eq!(
+                restored.materialized_delta(),
+                generation.materialized_delta()
+            );
+        }
+    }
+
+    #[test]
+    fn ranked_index_matches_full_sort_across_retractions_and_failed_commit() {
+        let source = catalog("measurements", ["id", "amount"]);
+        let mut runtime = runtime_with_columns(
+            "SELECT id, amount FROM measurements ORDER BY amount DESC, id ASC LIMIT 7 OFFSET 3",
+            vec![source.clone()],
+            ["id", "amount"]
+                .into_iter()
+                .map(|name| velorix_core::view_contract::ColumnSchema {
+                    name: name.into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                })
+                .collect(),
+        );
+        let mut all = Vec::new();
+        let mut offset = 0;
+        for epoch in 1..=24 {
+            let id = epoch as i64;
+            let amount = id % 5 - 2;
+            let mut changes = vec![(id, amount, 2)];
+            all.extend([(amount, id); 2]);
+            if id > 5 {
+                let old = id - 5;
+                changes.push((old, amount, -2));
+                all.retain(|&(_, key)| key != old);
+            }
+            let key = EpochIdempotencyKey::new(format!("rank-{epoch}")).unwrap();
+            if epoch == 10 {
+                let before = runtime.clone();
+                let limits = runtime.limits;
+                runtime.limits.max_checkpoint_bytes = 1;
+                assert!(runtime
+                    .apply_changes_delta_only(
+                        epoch,
+                        key.clone(),
+                        vec![input(&source, offset, &changes)]
+                    )
+                    .is_err());
+                runtime.limits = limits;
+                assert!(Arc::ptr_eq(
+                    &runtime.rank_candidates,
+                    &before.rank_candidates
+                ));
+                assert_eq!(runtime.rank_bytes, before.rank_bytes);
+                assert_eq!(runtime.materialized_delta(), before.materialized_delta());
+            }
+            runtime
+                .apply_changes_delta_only(epoch, key, vec![input(&source, offset, &changes)])
+                .unwrap();
+            offset += changes.len() as u64;
+            all.sort_by_key(|&(score, k)| (std::cmp::Reverse(score), k));
+            let expected = all.iter().skip(3).take(7).copied().collect::<Vec<_>>();
+            if epoch % 4 == 0 {
+                let rebuilt = SetOpsRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
+                assert_eq!(rebuilt.rank_candidates, runtime.rank_candidates);
+                assert_eq!(rebuilt.rank_bytes, runtime.rank_bytes);
+                runtime = rebuilt;
+            }
+            let batch = runtime.batch(&runtime.materialized_delta()).unwrap();
+            let column = |i| {
+                batch
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+            };
+            let actual = (0..batch.num_rows())
+                .map(|i| (column(1).value(i), column(0).value(i)))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "epoch {epoch}");
+        }
+    }
+
+    #[test]
+    fn ranked_map_slices_weights_and_replaces_rows_after_restore() {
+        let source = catalog("measurements", ["id", "amount"]);
+        let mut runtime=runtime_with_columns(
+            "SELECT amount AS value FROM measurements WHERE amount > 0 ORDER BY value DESC LIMIT 2 OFFSET 1",
+            vec![source.clone()],
+            vec![velorix_core::view_contract::ColumnSchema{name:"value".into(),data_type:SqlDataType::Int64,nullable:false}],
+        );
+        let values = |batch: &DeltaBatch| {
+            let mut rows: Vec<_> = batch
+                .records()
+                .iter()
+                .map(|r| (r.key.as_json()["value"].as_i64().unwrap(), r.weight))
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        runtime
+            .apply_changes_delta_only(
+                1,
+                EpochIdempotencyKey::new("initial").unwrap(),
+                vec![input(&source, 0, &[(1, 10, 1), (2, 20, 2), (3, 30, 1)])],
+            )
+            .unwrap();
+        assert_eq!(values(&runtime.materialized_delta()), [(20, 2)]);
+        let mut runtime = SetOpsRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
+        let change = runtime
+            .apply_changes_delta_only(
+                2,
+                EpochIdempotencyKey::new("late").unwrap(),
+                vec![input(&source, 3, &[(4, 40, 1)])],
+            )
+            .unwrap();
+        assert_eq!(values(&change.output_deltas[0].delta), [(20, -1), (30, 1)]);
+        let mut runtime = SetOpsRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
+        assert_eq!(values(&runtime.materialized_delta()), [(20, 1), (30, 1)]);
+        runtime
+            .apply_changes_delta_only(
+                3,
+                EpochIdempotencyKey::new("retract").unwrap(),
+                vec![input(&source, 4, &[(2, 20, -2)])],
+            )
+            .unwrap();
+        assert_eq!(values(&runtime.materialized_delta()), [(10, 1), (30, 1)]);
+    }
+
+    #[test]
     fn typed_map_keyless_projection_preserves_bags_and_filtered_source_state() {
         let source = catalog("measurements", ["id", "amount"]);
         let mut runtime = runtime_with_columns(
@@ -1488,6 +3040,409 @@ mod tests {
         SetOpsRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
     }
 
+    #[test]
+    fn union_distinct_null_duplicates_restore_and_retract() {
+        let mut source = catalog("alpha", ["id", "amount"]);
+        source.relation_schema.columns[1].nullable = true;
+        let fingerprint =
+            SchemaFingerprintV1::for_relation_schema(&source.relation_schema).unwrap();
+        source.schema_fingerprint = fingerprint.clone();
+        source.incremental_relation.schema_fingerprint = fingerprint;
+        let mut runtime = runtime(
+            "SELECT amount AS value FROM alpha UNION SELECT amount FROM alpha WHERE amount > 0",
+            vec![source.clone()],
+        );
+        let batch = |offset, weight| {
+            let mut input = input(&source, offset, &[(1, 0, weight)]);
+            let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+                arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
+                arrow::datatypes::Field::new("amount", arrow::datatypes::DataType::Int64, true),
+                arrow::datatypes::Field::new("weight", arrow::datatypes::DataType::Int64, false),
+            ]));
+            input.batches = vec![RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int64Array::from(vec![Some(1)])),
+                    Arc::new(Int64Array::from(vec![None::<i64>])),
+                    Arc::new(Int64Array::from(vec![Some(weight)])),
+                ],
+            )
+            .unwrap()];
+            input
+        };
+        runtime
+            .apply_changes_delta_only(
+                1,
+                EpochIdempotencyKey::new("nulls").unwrap(),
+                vec![batch(0, 2)],
+            )
+            .unwrap();
+        assert_eq!(runtime.materialized_delta().records()[0].weight, 1);
+        assert!(runtime.materialized_delta().records()[0].key.as_json()["value"].is_null());
+        let mut runtime = SetOpsRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
+        runtime
+            .apply_changes_delta_only(
+                2,
+                EpochIdempotencyKey::new("one-null").unwrap(),
+                vec![batch(1, -1)],
+            )
+            .unwrap();
+        assert_eq!(runtime.materialized_delta().records()[0].weight, 1);
+        runtime
+            .apply_changes_delta_only(
+                3,
+                EpochIdempotencyKey::new("no-nulls").unwrap(),
+                vec![batch(2, -1)],
+            )
+            .unwrap();
+        assert!(runtime.materialized_delta().records().is_empty());
+    }
+
+    #[test]
+    fn union_distinct_two_copies_survive_partial_retraction_and_replace() {
+        let source = catalog("alpha", ["id", "amount"]);
+        let mut runtime = runtime(
+            "SELECT amount AS value FROM alpha WHERE amount > 0 UNION DISTINCT SELECT amount FROM alpha WHERE amount >= 10",
+            vec![source.clone()],
+        );
+        let error = create_common_dag_reference_standing_runtime_with_logical_plan_and_catalogs(
+            &runtime.identity,
+            &runtime.catalogs,
+            runtime.logical_plan.clone(),
+            &runtime.input_schemas,
+            std::slice::from_ref(&runtime.output_schema),
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("supports admitted two-input joins only"));
+        let first = runtime
+            .apply_changes_delta_only(
+                1,
+                EpochIdempotencyKey::new("two").unwrap(),
+                vec![input(&source, 0, &[(1, 7, 2)])],
+            )
+            .unwrap();
+        assert_eq!(first.output_deltas[0].delta.records()[0].weight, 1);
+        assert_eq!(runtime.distinct_counts.values().next().unwrap().weight, 2);
+        let partial = runtime
+            .apply_changes_delta_only(
+                2,
+                EpochIdempotencyKey::new("one").unwrap(),
+                vec![input(&source, 1, &[(1, 7, -1)])],
+            )
+            .unwrap();
+        assert!(partial.output_deltas[0].delta.records().is_empty());
+        assert_eq!(runtime.materialized_delta().records()[0].weight, 1);
+        let mut runtime = SetOpsRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
+        let before = runtime.checkpoint().unwrap().state_root.content_hash;
+        assert!(runtime
+            .apply_changes_delta_only(
+                3,
+                EpochIdempotencyKey::new("underflow").unwrap(),
+                vec![input(&source, 2, &[(1, 7, -2)])],
+            )
+            .is_err());
+        assert_eq!(
+            runtime.checkpoint().unwrap().state_root.content_hash,
+            before
+        );
+        let replacement = runtime
+            .apply_changes_delta_only(
+                3,
+                EpochIdempotencyKey::new("replace").unwrap(),
+                vec![input(&source, 2, &[(1, 7, -1), (1, 8, 1)])],
+            )
+            .unwrap();
+        let mut weights = replacement.output_deltas[0]
+            .delta
+            .records()
+            .iter()
+            .map(|row| row.weight)
+            .collect::<Vec<_>>();
+        weights.sort_unstable();
+        assert_eq!(weights, [-1, 1]);
+        assert_eq!(runtime.materialized_delta().records().len(), 1);
+        assert_eq!(runtime.materialized_delta().records()[0].weight, 1);
+        let last = runtime
+            .apply_changes_delta_only(
+                4,
+                EpochIdempotencyKey::new("last").unwrap(),
+                vec![input(&source, 4, &[(1, 8, -1)])],
+            )
+            .unwrap();
+        assert_eq!(last.output_deltas[0].delta.records()[0].weight, -1);
+        assert!(runtime.materialized_delta().records().is_empty());
+    }
+
+    #[test]
+    fn union_distinct_keeps_counts_across_retractions_retry_and_restore() {
+        let left = catalog("alpha", ["id", "amount"]);
+        let right = catalog("beta", ["code", "reading"]);
+        let mut runtime = runtime(
+            "SELECT a.amount AS value FROM alpha a WHERE a.amount > 0 UNION SELECT b.reading FROM beta b UNION DISTINCT SELECT a.amount FROM alpha a WHERE a.amount >= 10",
+            vec![left.clone(), right.clone()],
+        );
+        assert!(runtime.materialized_delta().records().is_empty());
+        runtime
+            .apply_changes_delta_only(
+                1,
+                EpochIdempotencyKey::new("first").unwrap(),
+                vec![
+                    input(&left, 0, &[(1, 10, 2), (2, -1, 1)]),
+                    input(&right, 0, &[(3, 10, 1)]),
+                ],
+            )
+            .unwrap();
+        assert_eq!(runtime.materialized_delta().records()[0].weight, 1);
+        assert_eq!(runtime.distinct_counts.values().next().unwrap().weight, 5);
+        let mut runtime = SetOpsRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
+        assert!(runtime
+            .apply_changes_delta_only(1, EpochIdempotencyKey::new("first").unwrap(), Vec::new())
+            .unwrap()
+            .output_deltas
+            .is_empty());
+        runtime
+            .apply_changes_delta_only(
+                2,
+                EpochIdempotencyKey::new("partial").unwrap(),
+                vec![input(&left, 2, &[(1, 10, -1)])],
+            )
+            .unwrap();
+        assert_eq!(runtime.materialized_delta().records()[0].weight, 1);
+        assert_eq!(runtime.distinct_counts.values().next().unwrap().weight, 3);
+        let mut runtime = SetOpsRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
+        runtime
+            .apply_changes_delta_only(
+                3,
+                EpochIdempotencyKey::new("last").unwrap(),
+                vec![
+                    input(&left, 3, &[(1, 10, -1)]),
+                    input(&right, 1, &[(3, 10, -1)]),
+                ],
+            )
+            .unwrap();
+        assert!(runtime.materialized_delta().records().is_empty());
+        assert!(runtime.distinct_counts.is_empty());
+        assert!(SetOpsRuntime::restore(runtime.checkpoint().unwrap())
+            .unwrap()
+            .materialized_delta()
+            .records()
+            .is_empty());
+    }
+
+    #[test]
+    fn union_distinct_sql_not_distinct_float_zero_and_uint64_max() {
+        let sql = "SELECT amount AS value FROM alpha UNION DISTINCT SELECT amount FROM alpha";
+        let make_input = |catalog: &VelorixRelationCatalogV1,
+                          offset: u64,
+                          ids: Vec<i64>,
+                          value_type: arrow::datatypes::DataType,
+                          values: arrow::array::ArrayRef,
+                          weights: Vec<i64>| {
+            let count = ids.len() as u64;
+            let batch = RecordBatch::try_new(
+                Arc::new(arrow::datatypes::Schema::new(vec![
+                    arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
+                    arrow::datatypes::Field::new("amount", value_type, false),
+                    arrow::datatypes::Field::new(
+                        "weight",
+                        arrow::datatypes::DataType::Int64,
+                        false,
+                    ),
+                ])),
+                vec![
+                    Arc::new(arrow::array::Int64Array::from(ids)),
+                    values,
+                    Arc::new(arrow::array::Int64Array::from(weights)),
+                ],
+            )
+            .unwrap();
+            RelationInputBatch {
+                relation_id: catalog.relation_schema.relation_id.clone(),
+                relation_version: "v1".into(),
+                schema_fingerprint: catalog.schema_fingerprint.to_string(),
+                stream_id: "rows".into(),
+                partition_id: 0,
+                start_offset_inclusive: offset,
+                end_offset_exclusive: offset + count,
+                event_time_watermark: None,
+                encoding: RelationInputEncodingV1::SourceRelationV1,
+                batches: vec![batch],
+            }
+        };
+
+        let float_cases = vec![
+            (
+                VelorixLogicalTypeV1::Float32,
+                ArrowPhysicalTypeV1::Float32,
+                arrow::datatypes::DataType::Float32,
+                Arc::new(arrow::array::Float32Array::from(vec![0.0f32, -0.0]))
+                    as arrow::array::ArrayRef,
+            ),
+            (
+                VelorixLogicalTypeV1::Float64,
+                ArrowPhysicalTypeV1::Float64,
+                arrow::datatypes::DataType::Float64,
+                Arc::new(arrow::array::Float64Array::from(vec![0.0f64, -0.0]))
+                    as arrow::array::ArrayRef,
+            ),
+        ];
+        for (logical_type, physical_type, arrow_type, values) in float_cases {
+            let mut floats = catalog("alpha", ["id", "amount"]);
+            floats.relation_schema.columns[1].logical_type = logical_type;
+            floats.relation_schema.columns[1].physical_arrow_type = physical_type;
+            let fingerprint =
+                SchemaFingerprintV1::for_relation_schema(&floats.relation_schema).unwrap();
+            floats.schema_fingerprint = fingerprint.clone();
+            floats.incremental_relation.schema_fingerprint = fingerprint;
+            let mut float_runtime = runtime(sql, vec![floats.clone()]);
+            float_runtime
+                .apply_changes_delta_only(
+                    1,
+                    EpochIdempotencyKey::new("signed-zero").unwrap(),
+                    vec![make_input(
+                        &floats,
+                        0,
+                        vec![1, 2],
+                        arrow_type.clone(),
+                        values.clone(),
+                        vec![1, 1],
+                    )],
+                )
+                .unwrap();
+            assert_eq!(float_runtime.materialized_delta().records().len(), 1);
+            let representative = float_runtime.materialized_delta().records()[0]
+                .key
+                .as_json()["value"]
+                .as_f64()
+                .unwrap()
+                .to_bits();
+            assert_eq!(
+                float_runtime
+                    .distinct_counts
+                    .values()
+                    .next()
+                    .unwrap()
+                    .weight,
+                4
+            );
+            let restored = SetOpsRuntime::restore(float_runtime.checkpoint().unwrap()).unwrap();
+            assert_eq!(restored.distinct_counts.values().next().unwrap().weight, 4);
+            let mut duplicate = float_runtime.checkpoint().unwrap();
+            let state = duplicate.state_payload.as_mut().unwrap();
+            let mut body: Checkpoint =
+                velorix_core::arrow_state::from_state(&state.payload).unwrap();
+            let original = &body.output.records()[0];
+            let mut key = original.key.as_json().clone();
+            let value = key.get_mut("value").unwrap();
+            *value = Value::from(if value.as_f64().unwrap().is_sign_negative() {
+                0.0
+            } else {
+                -0.0
+            });
+            let extra = DeltaRecord::new(DeltaKey::from_json(key), original.value.clone(), 1);
+            body.output = body.output.combine(&DeltaBatch::from_records([extra]));
+            state.payload = velorix_core::arrow_state::to_state(&body).unwrap();
+            duplicate.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
+            assert!(SetOpsRuntime::restore(duplicate).is_err());
+            assert_eq!(
+                restored.materialized_delta().records()[0].key.as_json()["value"]
+                    .as_f64()
+                    .unwrap()
+                    .to_bits(),
+                representative
+            );
+            let mut restored = restored;
+            let first_retraction = restored
+                .apply_changes_delta_only(
+                    2,
+                    EpochIdempotencyKey::new("signed-zero-first-retraction").unwrap(),
+                    vec![make_input(
+                        &floats,
+                        2,
+                        vec![1],
+                        arrow_type.clone(),
+                        values.slice(0, 1),
+                        vec![-1],
+                    )],
+                )
+                .unwrap();
+            assert!(first_retraction.output_deltas[0].delta.records().is_empty());
+            assert_eq!(restored.distinct_counts.values().next().unwrap().weight, 2);
+            assert_eq!(restored.materialized_delta().records().len(), 1);
+            assert_eq!(
+                restored.materialized_delta().records()[0].key.as_json()["value"]
+                    .as_f64()
+                    .unwrap()
+                    .to_bits(),
+                representative
+            );
+
+            let mut restored = SetOpsRuntime::restore(restored.checkpoint().unwrap()).unwrap();
+            let last_retraction = restored
+                .apply_changes_delta_only(
+                    3,
+                    EpochIdempotencyKey::new("signed-zero-last-retraction").unwrap(),
+                    vec![make_input(
+                        &floats,
+                        3,
+                        vec![2],
+                        arrow_type,
+                        values.slice(1, 1),
+                        vec![-1],
+                    )],
+                )
+                .unwrap();
+            assert_eq!(
+                last_retraction.output_deltas[0].delta.records()[0].weight,
+                -1
+            );
+            assert!(restored.distinct_counts.is_empty());
+            assert!(restored.materialized_delta().records().is_empty());
+        }
+
+        let mut unsigned = catalog("alpha", ["id", "amount"]);
+        unsigned.relation_schema.columns[1].logical_type = VelorixLogicalTypeV1::UInt64;
+        unsigned.relation_schema.columns[1].physical_arrow_type = ArrowPhysicalTypeV1::UInt64;
+        let fingerprint =
+            SchemaFingerprintV1::for_relation_schema(&unsigned.relation_schema).unwrap();
+        unsigned.schema_fingerprint = fingerprint.clone();
+        unsigned.incremental_relation.schema_fingerprint = fingerprint;
+        let mut unsigned_runtime = runtime(sql, vec![unsigned.clone()]);
+        unsigned_runtime
+            .apply_changes_delta_only(
+                1,
+                EpochIdempotencyKey::new("uint64-max").unwrap(),
+                vec![make_input(
+                    &unsigned,
+                    0,
+                    vec![1],
+                    arrow::datatypes::DataType::UInt64,
+                    Arc::new(arrow::array::UInt64Array::from(vec![u64::MAX])),
+                    vec![2],
+                )],
+            )
+            .unwrap();
+        assert_eq!(unsigned_runtime.materialized_delta().records().len(), 1);
+        assert_eq!(
+            unsigned_runtime
+                .distinct_counts
+                .values()
+                .next()
+                .unwrap()
+                .weight,
+            4
+        );
+        assert_eq!(
+            unsigned_runtime.materialized_delta().records()[0]
+                .key
+                .as_json()["value"]
+                .as_u64(),
+            Some(u64::MAX)
+        );
+        let restored = SetOpsRuntime::restore(unsigned_runtime.checkpoint().unwrap()).unwrap();
+        assert_eq!(restored.distinct_counts.values().next().unwrap().weight, 4);
+    }
     #[test]
     fn union_two_schemas_duplicates_late_retractions_restart_and_rollback() {
         let left = catalog("alpha", ["id", "amount"]);

@@ -14,7 +14,46 @@ pub(super) async fn create_view(
         .map(|input| input.catalog())
         .collect::<Result<Vec<_>, ApiError>>()?;
     validate_public_view_feature_admission(&state, &request)?;
-    let spec = view_spec_from_request(&state, &request, &catalogs)?;
+    let (spec, datafusion_planned) = match view_spec_from_request(&state, &request, &catalogs) {
+        Ok(spec) => (spec, None),
+        Err(original_err)
+            if catalogs.len() == 1
+                && request.correction_horizon_ns.is_none()
+                && resolved_sql_source_kind_for_create_view(&request)
+                    == SqlSourceKind::StandingView =>
+        {
+            match velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_scalar_view(
+                &request.sql,
+                &catalogs[0],
+                &request.view_id,
+                state.runtime_resource_limits(),
+            )
+            .await
+            {
+                Ok(Some(planned)) => {
+                    let input_relation = catalog_input_relation_schema(&catalogs[0])
+                        .map_err(ApiError::bad_request)?;
+                    let spec = StandingViewSpec {
+                        view_id: request.view_id.clone(),
+                        sql: request.sql.clone(),
+                        dialect: SqlDialect::VelorixSql,
+                        source_kind: SqlSourceKind::StandingView,
+                        input_relations: vec![input_relation],
+                        output_relations: vec![planned.output_schema.clone()],
+                        shape: StandingViewShape {
+                            is_materialized: true,
+                            multi_input: false,
+                            multi_output: false,
+                        },
+                    };
+                    (spec, Some(planned))
+                }
+                Ok(None) => return Err(original_err),
+                Err(error) => return Err(ApiError::bad_request(error.to_string())),
+            }
+        }
+        Err(original_err) => return Err(original_err),
+    };
     let has_published_inputs = resolved_inputs
         .iter()
         .any(ResolvedAdmissionInputV1::is_published_view);
@@ -37,8 +76,17 @@ pub(super) async fn create_view(
                 .await,
         );
     }
-    let demand_managed = state.authoritative_relation_ingest_enabled();
+    let source_free_published = has_published_inputs && history_spec.input_relations.is_empty();
+    let demand_managed = state.authoritative_relation_ingest_enabled()
+        || spec.input_relations.is_empty()
+        || source_free_published;
+    let metadata_only = demand_managed && (!has_published_inputs || source_free_published);
     validate_materialized_runtime_spec_admission(&spec)?;
+    if spec.input_relations.is_empty() && state.meta_store.is_none() {
+        return Err(ApiError::service_unavailable(
+            "constant views require metadata",
+        ));
+    }
     state.validate_standing_runtime_fencing_or_evict().await?;
     let spec_hash = view_spec_hash(&spec).map_err(ApiError::bad_request)?;
     let existing = view_dependencies::list_active_from_meta(&state)
@@ -75,18 +123,74 @@ pub(super) async fn create_view(
         // output cursor is payload work and waits for the consumer's lease.
         input_bindings_for_resolved_inputs(&state, "default", &resolved_inputs, false).await?
     };
-    let mut runtime_binding = materialized_view_runtime_binding_for_spec(
-        &catalogs,
-        &spec,
-        &input_bindings,
-        request.correction_horizon_ns,
-    )?;
+    let mut runtime_binding = if let Some(planned) = datafusion_planned {
+        let input_relation =
+            catalog_input_relation_schema(&catalogs[0]).map_err(ApiError::bad_request)?;
+        let mut identity = standing_program_identity_from_materialized_view_runtime(
+            &catalogs,
+            &spec,
+            &input_bindings,
+        )?;
+        identity.checkpoint_codec_identity =
+            velorix_core::view_plan::DATAFUSION_SCALAR_STATE_CODEC_V1.to_string();
+        identity.planner_identity = planned.backend_id.clone();
+        identity.builtin_runtime_identities = vec![BuiltinRuntimeIdentity {
+            name: "datafusion-stateless-physical-expr".to_string(),
+            version: "55.1.0".to_string(),
+        }];
+        let logical_plan = velorix_core::view_plan::build_datafusion_scalar_logical_plan(
+            &request.sql,
+            &input_relation,
+            &planned.output_schema,
+            planned.backend_id,
+            planned.projection_sql,
+            planned.filter_sql,
+        )
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        MaterializedViewRuntimeBinding {
+            runtime_kind: MATERIALIZED_VIEW_RUNTIME_NAME.to_string(),
+            runtime_version: "builtin-v1".to_string(),
+            standing_program_identity: identity,
+            logical_plan: Some(logical_plan),
+            published_relations: Vec::new(),
+            input_bindings: input_bindings.clone(),
+        }
+    } else {
+        materialized_view_runtime_binding_for_spec(
+            &catalogs,
+            &spec,
+            &input_bindings,
+            request.correction_horizon_ns,
+        )?
+    };
     validate_public_runtime_plan_admission(
         &state,
         runtime_binding.logical_plan.as_ref().ok_or_else(|| {
             ApiError::bad_request("materialized view runtime binding is missing a logical plan")
         })?,
     )?;
+    if let Some(VelorixLogicalViewPlanV1 {
+        execution:
+            VelorixLogicalViewExecutionV1::NativeDag {
+                plan,
+                catalogs: embedded,
+            },
+        ..
+    }) = runtime_binding.logical_plan.as_ref()
+    {
+        if !metadata_only {
+            return Err(ApiError::bad_request(
+                "native DAG declaration requires metadata-only demand materialization",
+            ));
+        }
+        if embedded != &catalogs
+            || &plan.output_schema != only_output_relation_for_runtime_binding(&spec)?
+        {
+            return Err(ApiError::bad_request(
+                "native DAG catalog or output binding mismatch",
+            ));
+        }
+    }
     let api_metadata = api_metadata_from_create_view_request(&request);
     validate_view_api_metadata(&api_metadata)?;
     validate_query_policy_reference(&state, &api_metadata).await?;
@@ -105,7 +209,6 @@ pub(super) async fn create_view(
         )
         .await;
     }
-    let metadata_only = demand_managed && !has_published_inputs;
     let admission_lease = worker_role::AdmissionLease::start(
         &state,
         &runtime_binding.standing_program_identity,
@@ -560,7 +663,11 @@ pub(super) fn validate_public_runtime_plan_admission(
     let policy = state.public_view_feature_policy;
     let event_time_enabled = policy.event_time_windows == FeatureAdmissionModeV1::Enabled;
     let analytic_enabled = policy.analytic_windows == FeatureAdmissionModeV1::Enabled;
-    if plan.input_relations.len() > PUBLIC_1_0_MAX_JOIN_INPUT_RELATIONS {
+    if !matches!(
+        &plan.execution,
+        VelorixLogicalViewExecutionV1::NativeDag { .. }
+    ) && plan.input_relations.len() > PUBLIC_1_0_MAX_JOIN_INPUT_RELATIONS
+    {
         return Err(ApiError::bad_request(format!(
             "materialized view uses {} input relations; public 1.0 supports at most {}",
             plan.input_relations.len(),
@@ -568,6 +675,20 @@ pub(super) fn validate_public_runtime_plan_admission(
         )));
     }
     match &plan.execution {
+        VelorixLogicalViewExecutionV1::DataFusionScalar { .. } => Ok(()),
+        VelorixLogicalViewExecutionV1::NativeDag {
+            plan: dag,
+            catalogs,
+        } => velorix_runtime::materialized_view_runtime::validate_native_dag_capability(
+            plan,
+            catalogs,
+            &dag.output_schema,
+            state.runtime_resource_limits(),
+        )
+        .map_err(ApiError::bad_request),
+        VelorixLogicalViewExecutionV1::Constant { .. } => {
+            velorix_core::view_plan::validate_logical_view_plan(plan).map_err(ApiError::bad_request)
+        }
         VelorixLogicalViewExecutionV1::AnalyticRowNumber { .. } if !analytic_enabled => {
             Err(ApiError::bad_request(
                 "analytic window execution is experimental and disabled for the public 1.0 API",
@@ -606,6 +727,48 @@ pub(super) fn validate_public_runtime_plan_admission(
         | VelorixLogicalViewExecutionV1::TypedMap { .. }
         | VelorixLogicalViewExecutionV1::TypedJoinProject { .. } => Ok(()),
     }
+}
+
+pub(super) fn is_verified_source_free_plan(active: &ActiveMaterializedView) -> bool {
+    active
+        .runtime
+        .as_ref()
+        .is_some_and(|binding| is_verified_source_free_binding(&active.spec, binding))
+}
+
+fn is_verified_source_free_binding(
+    spec: &StandingViewSpec,
+    binding: &MaterializedViewRuntimeBinding,
+) -> bool {
+    let Some(plan) = binding.logical_plan.as_ref() else {
+        return false;
+    };
+    if !spec.input_relations.is_empty()
+        || !binding.input_bindings.is_empty()
+        || !plan.input_relations.is_empty()
+        || plan.view_sql != spec.sql
+        || velorix_core::view_plan::validate_logical_view_plan(plan).is_err()
+    {
+        return false;
+    }
+    let source_free = match &plan.execution {
+        VelorixLogicalViewExecutionV1::Constant { .. } => true,
+        VelorixLogicalViewExecutionV1::NativeDag {
+            plan: dag,
+            catalogs,
+        } => {
+            catalogs.is_empty()
+                && velorix_core::view_plan::generic_dag::generic_dag_is_source_free(dag)
+        }
+        _ => false,
+    };
+    let [output] = spec.output_relations.as_slice() else {
+        return false;
+    };
+    source_free
+        && validate_materialized_standing_view_spec(spec).is_ok()
+        && lower_supported_sql_to_logical_plan(&spec.sql, &[], output)
+            .is_ok_and(|expected| expected == *plan)
 }
 
 pub(super) fn validate_public_top_k_limit(
@@ -1101,7 +1264,11 @@ pub(super) async fn restore_or_build_standing_runtime_for_runtime_binding(
         .logical_plan
         .as_ref()
         .ok_or_else(|| ApiError::bad_request("standing runtime binding is missing logical plan"))?;
-    let catalogs = if runtime_binding.input_bindings.is_empty() {
+    let catalogs = if expected_input_schemas.is_empty()
+        && is_verified_source_free_binding(spec, runtime_binding)
+    {
+        Vec::new()
+    } else if runtime_binding.input_bindings.is_empty() {
         read_relation_catalogs_for_input_schemas(state, expected_input_schemas).await?
     } else {
         catalogs_for_input_bindings(state, runtime_binding).await?
@@ -1138,10 +1305,11 @@ pub(super) async fn restore_or_build_standing_runtime_for_runtime_binding(
                 .map_err(ApiError::internal)?,
                 replay_plan,
             )
-        } else if runtime_binding
-            .input_bindings
-            .iter()
-            .any(|binding| matches!(binding, StandingInputBindingV1::PublishedView { .. }))
+        } else if expected_input_schemas.is_empty()
+            || runtime_binding
+                .input_bindings
+                .iter()
+                .any(|binding| matches!(binding, StandingInputBindingV1::PublishedView { .. }))
         {
             // A published-input consumer checkpoint without its state payload
             // cannot be rebuilt from an empty runtime: history would silently

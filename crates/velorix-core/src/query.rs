@@ -104,6 +104,7 @@ pub fn materialized_page_predicate(
 pub enum PageScalar {
     Utf8(String),
     Int(i64),
+    UInt(u64),
     Float(f64),
     Bool(bool),
     Timestamp(i64),
@@ -193,16 +194,22 @@ fn extract_predicate(
             Expr::Value(v) => match &v.value {
                 Value::SingleQuotedString(s) => Some(PageScalar::Utf8(s.clone())),
                 Value::Boolean(b) => Some(PageScalar::Bool(*b)),
-                Value::Number(n, _) => n.parse::<i64>().ok().map(PageScalar::Int).or_else(|| {
-                    n.parse::<f64>()
-                        .ok()
-                        .filter(|n| n.is_finite() && n.abs() <= (1u64 << 53) as f64)
-                        .map(PageScalar::Float)
-                }),
+                Value::Number(n, _) => n
+                    .parse::<i64>()
+                    .ok()
+                    .map(PageScalar::Int)
+                    .or_else(|| n.parse::<u64>().ok().map(PageScalar::UInt))
+                    .or_else(|| {
+                        n.parse::<f64>()
+                            .ok()
+                            .filter(|n| n.is_finite() && n.abs() <= (1u64 << 53) as f64)
+                            .map(PageScalar::Float)
+                    }),
                 Value::Placeholder(p) => {
                     match binds.get(p.strip_prefix('$')?.parse::<usize>().ok()?.checked_sub(1)?)? {
                         QueryBindValue::Utf8(s) => Some(PageScalar::Utf8(s.clone())),
                         QueryBindValue::Int64(n) => Some(PageScalar::Int(*n)),
+                        QueryBindValue::UInt64(n) => Some(PageScalar::UInt(*n)),
                         QueryBindValue::Float64(n) if n.is_finite() => Some(PageScalar::Float(*n)),
                         QueryBindValue::Boolean(b) => Some(PageScalar::Bool(*b)),
                         QueryBindValue::Timestamp(t) => {
@@ -259,6 +266,10 @@ fn extract_predicate(
                 | SqlDataType::UInt32,
                 PageScalar::Int(_),
             ) => (),
+            (SqlDataType::UInt64, PageScalar::UInt(_)) => (),
+            (SqlDataType::UInt64, PageScalar::Int(n)) if *n >= 0 => {
+                value = PageScalar::UInt(*n as u64)
+            }
             (SqlDataType::Float64, PageScalar::Float(_)) => (),
             (SqlDataType::Timestamp { timezone: None }, PageScalar::Timestamp(_)) => (),
             (SqlDataType::Float64, PageScalar::Int(n)) if n.unsigned_abs() <= 1u64 << 53 => {
@@ -339,6 +350,7 @@ pub enum QueryBindValue {
     Utf8(String),
     Json(String),
     Int64(i64),
+    UInt64(u64),
     Float64(f64),
     Boolean(bool),
     Date(String),

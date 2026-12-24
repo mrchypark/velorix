@@ -1,0 +1,2679 @@
+//! Stateless vectorized scalar expression boundary powered by Apache DataFusion.
+//!
+//! This module follows the Arroyo / ArkFlow architecture boundary:
+//! - Apache DataFusion handles SQL parsing, type inference, Arrow physical type
+//!   support (`LargeUtf8`, `Utf8View`, `Dictionary`, `Decimal128`, arrays,
+//!   structs, timestamps with timezones, etc.), and vectorized
+//!   `Arc<dyn PhysicalExpr>` evaluation over Arrow `RecordBatch` slices.
+//! - Velorix owns all stateful streaming concerns outside this module:
+//!   delta/retraction weights, incremental joins/aggregates, event-time
+//!   watermarks/windows, `exact_integer_avg`, `exact_percentile`, checkpoint
+//!   recovery, and metadata.
+//!
+//! To prevent silent semantic drift across DataFusion upgrades, every compiled
+//! expression carries a deterministic `identity_hash` pinned to
+//! [`DATAFUSION_SCALAR_BACKEND_ID`], the input Arrow schema, the output Arrow
+//! schema, and the canonical SQL projection/predicate text.
+
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, BooleanArray};
+use arrow::compute::{concat_batches, filter_record_batch};
+use arrow::datatypes::SchemaRef;
+use arrow::record_batch::RecordBatch;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::datasource::empty::EmptyTable;
+use datafusion::logical_expr::{Expr, LogicalPlan, Volatility};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::prelude::{SessionConfig, SessionContext};
+use thiserror::Error;
+use velorix_core::view_contract::stable_bytes_hash;
+
+/// Pinned backend identity included in every compiled expression's
+/// `identity_hash`. Bump this identifier whenever DataFusion is upgraded or
+/// admission rules change so incompatible checkpoints fail closed on restore.
+pub const DATAFUSION_SCALAR_BACKEND_ID: &str = "datafusion-55.1.0-stateless-physical-expr-v1";
+
+/// Conservative allowlist policy for stateless DataFusion expression execution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StatelessExprPolicy {
+    /// Maximum input rows evaluated per synchronous `PhysicalExpr::evaluate`
+    /// call. Input batches larger than this value are sliced deterministically.
+    pub max_batch_rows: usize,
+    /// Hard cap on cumulative Arrow buffer bytes retained by output batches
+    /// (checked via `Array::get_array_memory_size`).
+    pub max_output_bytes: usize,
+}
+
+impl Default for StatelessExprPolicy {
+    fn default() -> Self {
+        Self {
+            max_batch_rows: 4_096,
+            max_output_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// Errors returned when compiling or evaluating a stateless DataFusion
+/// expression. Admission errors fail closed before any runtime state mutates.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum StatelessExprError {
+    #[error("stateless expression policy invalid: {0}")]
+    InvalidPolicy(String),
+    #[error("stateless expression rejected during admission: {0}")]
+    AdmissionRejected(String),
+    #[error("stateless expression planning failed: {0}")]
+    PlanningFailed(String),
+    #[error("stateless expression evaluation failed: {0}")]
+    EvaluationFailed(String),
+    #[error("stateless expression input schema mismatch: expected {expected}, got {actual}")]
+    SchemaMismatch { expected: String, actual: String },
+    #[error("stateless expression output bytes {actual} exceeded limit {limit}")]
+    OutputBytesExceeded { actual: usize, limit: usize },
+}
+
+/// A single stage of a stateless DataFusion projection. DataFusion's Common
+/// Subexpression Elimination (CSE) optimizer may emit stacked `Projection`
+/// nodes over a single `TableScan`.
+#[derive(Clone)]
+struct ProjectionStage {
+    output_schema: SchemaRef,
+    exprs: Vec<Arc<dyn PhysicalExpr>>,
+}
+
+/// Compiled stateless projection (`SELECT <expr1>, <expr2>, ... FROM input`)
+/// backed by DataFusion `Arc<dyn PhysicalExpr>`.
+#[derive(Clone)]
+pub struct CompiledStatelessProjection {
+    input_schema: SchemaRef,
+    scan_projection: Option<Vec<usize>>,
+    output_schema: SchemaRef,
+    stages: Vec<ProjectionStage>,
+    policy: StatelessExprPolicy,
+    identity_hash: String,
+    canonical_sql: String,
+}
+
+impl std::fmt::Debug for CompiledStatelessProjection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledStatelessProjection")
+            .field("backend_id", &DATAFUSION_SCALAR_BACKEND_ID)
+            .field("identity_hash", &self.identity_hash)
+            .field("canonical_sql", &self.canonical_sql)
+            .field("policy", &self.policy)
+            .field("input_fields", &self.input_schema.fields().len())
+            .field("output_fields", &self.output_schema.fields().len())
+            .finish()
+    }
+}
+
+impl CompiledStatelessProjection {
+    /// Compiles a stateless SQL projection list against `input_schema` using
+    /// DataFusion's SQL planner and physical expression compiler.
+    ///
+    /// Example: `compile_async(schema, "arrow_cast(s, 'LargeUtf8') AS s_large, s || '!' AS bang", policy)`.
+    ///
+    /// Only pure, immutable scalar expressions are admitted. Volatile functions
+    /// (`random()`, `now()`, `uuid()`, etc.), aggregates, window functions,
+    /// subqueries, joins, `LIMIT`, and `ORDER BY` fail closed.
+    pub async fn compile_async(
+        input_schema: SchemaRef,
+        projection_sql: &str,
+        policy: StatelessExprPolicy,
+    ) -> Result<Self, StatelessExprError> {
+        validate_policy(policy)?;
+        let trimmed = projection_sql.trim();
+        if trimmed.is_empty() {
+            return Err(StatelessExprError::AdmissionRejected(
+                "projection SQL must not be empty".into(),
+            ));
+        }
+        let full_sql = format!("SELECT {trimmed} FROM __velorix_input");
+        let ctx = build_stateless_session(Arc::clone(&input_schema))?;
+        let unoptimized = ctx
+            .sql(&full_sql)
+            .await
+            .map_err(|e| StatelessExprError::PlanningFailed(e.strip_backtrace()))?
+            .into_unoptimized_plan();
+
+        let unoptimized_proj = match unoptimized {
+            LogicalPlan::Projection(proj) => match proj.input.as_ref() {
+                LogicalPlan::TableScan(_) => proj,
+                other => {
+                    return Err(StatelessExprError::AdmissionRejected(format!(
+                        "stateless projection forbids non-scan input plan: {}",
+                        other.display()
+                    )));
+                }
+            },
+            other => {
+                return Err(StatelessExprError::AdmissionRejected(format!(
+                    "expected pure Projection plan, got: {}",
+                    other.display()
+                )));
+            }
+        };
+
+        for expr in &unoptimized_proj.expr {
+            validate_stateless_expr(expr)?;
+        }
+
+        let state = ctx.state();
+        let optimized = state
+            .optimize(&LogicalPlan::Projection(unoptimized_proj))
+            .map_err(|e| StatelessExprError::PlanningFailed(e.strip_backtrace()))?;
+
+        let mut logical_stages = Vec::new();
+        let mut cursor = &optimized;
+        let (scan_projection, scan_output_schema) = loop {
+            match cursor {
+                LogicalPlan::Projection(proj) => {
+                    logical_stages.push(proj);
+                    cursor = proj.input.as_ref();
+                }
+                LogicalPlan::TableScan(scan) => {
+                    break (
+                        scan.projection.clone(),
+                        Arc::new(scan.projected_schema.as_arrow().clone()),
+                    );
+                }
+                other => {
+                    return Err(StatelessExprError::AdmissionRejected(format!(
+                        "optimized projection forbids non-scan input plan: {}",
+                        other.display()
+                    )));
+                }
+            }
+        };
+        logical_stages.reverse();
+
+        let mut stages = Vec::with_capacity(logical_stages.len());
+        for proj in &logical_stages {
+            let stage_input_df_schema = proj.input.schema();
+            let stage_output_schema: SchemaRef = Arc::new(proj.schema.as_arrow().clone());
+            let mut exprs = Vec::with_capacity(proj.expr.len());
+            for expr in &proj.expr {
+                let physical = state
+                    .create_physical_expr(expr.clone(), stage_input_df_schema)
+                    .map_err(|e| StatelessExprError::PlanningFailed(e.strip_backtrace()))?;
+                exprs.push(physical);
+            }
+            stages.push(ProjectionStage {
+                output_schema: stage_output_schema,
+                exprs,
+            });
+        }
+
+        // DataFusion's optimizer can fold an identity projection (e.g.
+        // `SELECT *` or `SELECT a, b` with no expressions) directly into
+        // `TableScan.projection`, leaving zero `Projection` stages.
+        let (output_schema, canonical_sql) = match (stages.last(), logical_stages.last()) {
+            (Some(stage), Some(logical)) => (
+                stage.output_schema.clone(),
+                logical
+                    .expr
+                    .iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+            _ => {
+                let sql = scan_output_schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (scan_output_schema, sql)
+            }
+        };
+        let identity_hash =
+            compute_identity_hash(&input_schema, &output_schema, &canonical_sql, "projection");
+
+        Ok(Self {
+            input_schema,
+            scan_projection,
+            output_schema,
+            stages,
+            policy,
+            identity_hash,
+            canonical_sql,
+        })
+    }
+
+    pub fn input_schema(&self) -> &SchemaRef {
+        &self.input_schema
+    }
+
+    pub fn output_schema(&self) -> &SchemaRef {
+        &self.output_schema
+    }
+
+    /// Deterministic hash pinned to [`DATAFUSION_SCALAR_BACKEND_ID`], schemas,
+    /// and canonical expression text for checkpoint compatibility verification.
+    pub fn identity_hash(&self) -> &str {
+        &self.identity_hash
+    }
+
+    pub fn canonical_sql(&self) -> &str {
+        &self.canonical_sql
+    }
+
+    /// Synchronously evaluates the compiled projection over `batch` using
+    /// vectorized Arrow `PhysicalExpr::evaluate` calls, slicing by
+    /// `policy.max_batch_rows` and enforcing `policy.max_output_bytes`.
+    pub fn evaluate_batch(&self, batch: &RecordBatch) -> Result<RecordBatch, StatelessExprError> {
+        ensure_schema_matches(&self.input_schema, batch.schema_ref())?;
+        if batch.num_rows() == 0 {
+            return Ok(RecordBatch::new_empty(Arc::clone(&self.output_schema)));
+        }
+
+        let mut total_bytes = 0usize;
+        let mut slices = Vec::new();
+        let mut offset = 0usize;
+        while offset < batch.num_rows() {
+            let len = (batch.num_rows() - offset).min(self.policy.max_batch_rows);
+            let slice = batch.slice(offset, len);
+            let mut current = match &self.scan_projection {
+                Some(indices) => slice
+                    .project(indices)
+                    .map_err(|e| StatelessExprError::EvaluationFailed(e.to_string()))?,
+                None => slice,
+            };
+            for (stage_idx, stage) in self.stages.iter().enumerate() {
+                let mut columns: Vec<ArrayRef> = Vec::with_capacity(stage.exprs.len());
+                for expr in &stage.exprs {
+                    let value = expr
+                        .evaluate(&current)
+                        .map_err(|e| StatelessExprError::EvaluationFailed(e.strip_backtrace()))?;
+                    let array = value
+                        .into_array(len)
+                        .map_err(|e| StatelessExprError::EvaluationFailed(e.strip_backtrace()))?;
+                    if stage_idx + 1 == self.stages.len() {
+                        total_bytes = total_bytes.saturating_add(array.get_array_memory_size());
+                        if total_bytes > self.policy.max_output_bytes {
+                            return Err(StatelessExprError::OutputBytesExceeded {
+                                actual: total_bytes,
+                                limit: self.policy.max_output_bytes,
+                            });
+                        }
+                    }
+                    columns.push(array);
+                }
+                current = RecordBatch::try_new(Arc::clone(&stage.output_schema), columns)
+                    .map_err(|e| StatelessExprError::EvaluationFailed(e.to_string()))?;
+            }
+            if self.stages.is_empty() {
+                total_bytes = total_bytes.saturating_add(current.get_array_memory_size());
+                if total_bytes > self.policy.max_output_bytes {
+                    return Err(StatelessExprError::OutputBytesExceeded {
+                        actual: total_bytes,
+                        limit: self.policy.max_output_bytes,
+                    });
+                }
+            }
+            slices.push(current);
+            offset += len;
+        }
+
+        if slices.len() == 1 {
+            Ok(slices.pop().expect("single slice"))
+        } else {
+            concat_batches(&self.output_schema, &slices)
+                .map_err(|e| StatelessExprError::EvaluationFailed(e.to_string()))
+        }
+    }
+
+    /// Evaluates the stateless projection over a weighted batch, preserving
+    /// signed delta/retraction weights 1:1 without copying the weight buffer.
+    pub fn evaluate_weighted(
+        &self,
+        batch: &RecordBatch,
+        weights: &arrow::array::Int64Array,
+    ) -> Result<(RecordBatch, arrow::array::Int64Array), StatelessExprError> {
+        use arrow::array::Array;
+        if batch.num_rows() != weights.len() || weights.null_count() != 0 {
+            return Err(StatelessExprError::EvaluationFailed(
+                "weight array must match batch row count and contain no NULLs".into(),
+            ));
+        }
+        let projected = self.evaluate_batch(batch)?;
+        Ok((projected, weights.clone()))
+    }
+
+    /// Evaluates the stateless projection over a [`super::native_dag_engine::ChangeBatch`]
+    /// so multi-relation joins, aggregates, and window operators can reuse
+    /// DataFusion scalar expressions without altering delta semantics.
+    pub(crate) fn evaluate_change_batch(
+        &self,
+        input: &super::native_dag_engine::ChangeBatch,
+    ) -> Result<super::native_dag_engine::ChangeBatch, StatelessExprError> {
+        let (rows, weights) = self.evaluate_weighted(&input.rows, &input.weights)?;
+        super::native_dag_engine::ChangeBatch::new(rows, weights)
+            .map_err(StatelessExprError::EvaluationFailed)
+    }
+}
+
+/// Compiled stateless boolean predicate (`WHERE <expr>`) backed by DataFusion
+/// `Arc<dyn PhysicalExpr>`.
+#[derive(Clone)]
+pub struct CompiledStatelessFilter {
+    input_schema: SchemaRef,
+    scan_projection: Option<Vec<usize>>,
+    predicate: Arc<dyn PhysicalExpr>,
+    policy: StatelessExprPolicy,
+    identity_hash: String,
+    canonical_sql: String,
+}
+
+impl std::fmt::Debug for CompiledStatelessFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledStatelessFilter")
+            .field("backend_id", &DATAFUSION_SCALAR_BACKEND_ID)
+            .field("identity_hash", &self.identity_hash)
+            .field("canonical_sql", &self.canonical_sql)
+            .field("policy", &self.policy)
+            .finish()
+    }
+}
+
+impl CompiledStatelessFilter {
+    pub async fn compile_async(
+        input_schema: SchemaRef,
+        predicate_sql: &str,
+        policy: StatelessExprPolicy,
+    ) -> Result<Self, StatelessExprError> {
+        validate_policy(policy)?;
+        let trimmed = predicate_sql.trim();
+        if trimmed.is_empty() {
+            return Err(StatelessExprError::AdmissionRejected(
+                "filter predicate SQL must not be empty".into(),
+            ));
+        }
+        let full_sql = format!("SELECT * FROM __velorix_input WHERE {trimmed}");
+        let ctx = build_stateless_session(Arc::clone(&input_schema))?;
+        let plan = ctx
+            .sql(&full_sql)
+            .await
+            .map_err(|e| StatelessExprError::PlanningFailed(e.strip_backtrace()))?
+            .into_unoptimized_plan();
+
+        let filter = match plan {
+            LogicalPlan::Filter(f) => match f.input.as_ref() {
+                LogicalPlan::TableScan(_) => f,
+                other => {
+                    return Err(StatelessExprError::AdmissionRejected(format!(
+                        "stateless filter forbids non-scan input plan: {}",
+                        other.display()
+                    )));
+                }
+            },
+            LogicalPlan::Projection(proj) => match proj.input.as_ref() {
+                LogicalPlan::Filter(f) if matches!(f.input.as_ref(), LogicalPlan::TableScan(_)) => {
+                    f.clone()
+                }
+                other => {
+                    return Err(StatelessExprError::AdmissionRejected(format!(
+                        "expected pure Filter plan, got: {}",
+                        other.display()
+                    )));
+                }
+            },
+            other => {
+                return Err(StatelessExprError::AdmissionRejected(format!(
+                    "expected pure Filter plan, got: {}",
+                    other.display()
+                )));
+            }
+        };
+
+        validate_stateless_expr(&filter.predicate)?;
+
+        let state = ctx.state();
+        let optimized = state
+            .optimize(&LogicalPlan::Filter(filter))
+            .map_err(|e| StatelessExprError::PlanningFailed(e.strip_backtrace()))?;
+        let (filter, scan_projection) = match optimized {
+            LogicalPlan::Filter(f) => match f.input.as_ref() {
+                LogicalPlan::TableScan(scan) => (f.clone(), scan.projection.clone()),
+                other => {
+                    return Err(StatelessExprError::AdmissionRejected(format!(
+                        "optimized filter plan forbids non-scan input: {}",
+                        other.display()
+                    )));
+                }
+            },
+            other => {
+                return Err(StatelessExprError::AdmissionRejected(format!(
+                    "optimized filter plan is not a pure Filter: {}",
+                    other.display()
+                )));
+            }
+        };
+
+        let input_df_schema = filter.input.schema();
+        let predicate = state
+            .create_physical_expr(filter.predicate.clone(), input_df_schema)
+            .map_err(|e| StatelessExprError::PlanningFailed(e.strip_backtrace()))?;
+
+        let canonical_sql = filter.predicate.to_string();
+        let identity_hash =
+            compute_identity_hash(&input_schema, &input_schema, &canonical_sql, "filter");
+
+        Ok(Self {
+            input_schema,
+            scan_projection,
+            predicate,
+            policy,
+            identity_hash,
+            canonical_sql,
+        })
+    }
+
+    pub fn identity_hash(&self) -> &str {
+        &self.identity_hash
+    }
+
+    pub fn canonical_sql(&self) -> &str {
+        &self.canonical_sql
+    }
+
+    fn eval_mask(&self, slice: &RecordBatch) -> Result<BooleanArray, StatelessExprError> {
+        let eval_input = match &self.scan_projection {
+            Some(indices) => slice
+                .project(indices)
+                .map_err(|e| StatelessExprError::EvaluationFailed(e.to_string()))?,
+            None => slice.clone(),
+        };
+        let array = self
+            .predicate
+            .evaluate(&eval_input)
+            .map_err(|e| StatelessExprError::EvaluationFailed(e.strip_backtrace()))?
+            .into_array(slice.num_rows())
+            .map_err(|e| StatelessExprError::EvaluationFailed(e.strip_backtrace()))?;
+        array
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .cloned()
+            .ok_or_else(|| {
+                StatelessExprError::EvaluationFailed(format!(
+                    "filter predicate must evaluate to Boolean, got {}",
+                    array.data_type()
+                ))
+            })
+    }
+
+    /// Filters `batch` synchronously using DataFusion's vectorized boolean
+    /// evaluation. `NULL` predicate results are treated as `false` per SQL.
+    pub fn filter_batch(&self, batch: &RecordBatch) -> Result<RecordBatch, StatelessExprError> {
+        ensure_schema_matches(&self.input_schema, batch.schema_ref())?;
+        if batch.num_rows() == 0 {
+            return Ok(RecordBatch::new_empty(Arc::clone(&self.input_schema)));
+        }
+
+        let mut total_bytes = 0usize;
+        let mut slices = Vec::new();
+        let mut offset = 0usize;
+        while offset < batch.num_rows() {
+            let len = (batch.num_rows() - offset).min(self.policy.max_batch_rows);
+            let slice = batch.slice(offset, len);
+            let mask = self.eval_mask(&slice)?;
+            let filtered = filter_record_batch(&slice, &mask)
+                .map_err(|e| StatelessExprError::EvaluationFailed(e.to_string()))?;
+            total_bytes = total_bytes.saturating_add(filtered.get_array_memory_size());
+            if total_bytes > self.policy.max_output_bytes {
+                return Err(StatelessExprError::OutputBytesExceeded {
+                    actual: total_bytes,
+                    limit: self.policy.max_output_bytes,
+                });
+            }
+            slices.push(filtered);
+            offset += len;
+        }
+
+        if slices.len() == 1 {
+            Ok(slices.pop().expect("single slice"))
+        } else {
+            concat_batches(&self.input_schema, &slices)
+                .map_err(|e| StatelessExprError::EvaluationFailed(e.to_string()))
+        }
+    }
+
+    /// Filters both `batch` and its aligned signed delta/retraction `weights`
+    /// with the exact same SQL boolean mask (`NULL` predicates drop rows).
+    pub fn filter_weighted(
+        &self,
+        batch: &RecordBatch,
+        weights: &arrow::array::Int64Array,
+    ) -> Result<(RecordBatch, arrow::array::Int64Array), StatelessExprError> {
+        use arrow::array::Array;
+        if batch.num_rows() != weights.len() || weights.null_count() != 0 {
+            return Err(StatelessExprError::EvaluationFailed(
+                "weight array must match batch row count and contain no NULLs".into(),
+            ));
+        }
+        ensure_schema_matches(&self.input_schema, batch.schema_ref())?;
+        if batch.num_rows() == 0 {
+            return Ok((
+                RecordBatch::new_empty(Arc::clone(&self.input_schema)),
+                arrow::array::Int64Array::from(Vec::<i64>::new()),
+            ));
+        }
+
+        let mut total_bytes = 0usize;
+        let mut row_slices = Vec::new();
+        let mut weight_slices = Vec::new();
+        let mut offset = 0usize;
+        while offset < batch.num_rows() {
+            let len = (batch.num_rows() - offset).min(self.policy.max_batch_rows);
+            let slice = batch.slice(offset, len);
+            let w_slice = weights.slice(offset, len);
+            let mask = self.eval_mask(&slice)?;
+            let filtered_rows = filter_record_batch(&slice, &mask)
+                .map_err(|e| StatelessExprError::EvaluationFailed(e.to_string()))?;
+            let filtered_weights_arr = arrow::compute::filter(&w_slice, &mask)
+                .map_err(|e| StatelessExprError::EvaluationFailed(e.to_string()))?;
+            let filtered_weights = filtered_weights_arr
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .ok_or_else(|| {
+                    StatelessExprError::EvaluationFailed(
+                        "filtered weights must remain Int64".into(),
+                    )
+                })?
+                .clone();
+            total_bytes = total_bytes
+                .saturating_add(filtered_rows.get_array_memory_size())
+                .saturating_add(filtered_weights.get_array_memory_size());
+            if total_bytes > self.policy.max_output_bytes {
+                return Err(StatelessExprError::OutputBytesExceeded {
+                    actual: total_bytes,
+                    limit: self.policy.max_output_bytes,
+                });
+            }
+            row_slices.push(filtered_rows);
+            weight_slices.push(filtered_weights);
+            offset += len;
+        }
+
+        let out_rows = if row_slices.len() == 1 {
+            row_slices.pop().expect("single row slice")
+        } else {
+            concat_batches(&self.input_schema, &row_slices)
+                .map_err(|e| StatelessExprError::EvaluationFailed(e.to_string()))?
+        };
+        let out_weights = if weight_slices.len() == 1 {
+            weight_slices.pop().expect("single weight slice")
+        } else {
+            let refs: Vec<&dyn Array> = weight_slices.iter().map(|w| w as &dyn Array).collect();
+            let combined = arrow::compute::concat(&refs)
+                .map_err(|e| StatelessExprError::EvaluationFailed(e.to_string()))?;
+            combined
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .expect("Int64 concat")
+                .clone()
+        };
+        Ok((out_rows, out_weights))
+    }
+
+    /// Filters a [`super::native_dag_engine::ChangeBatch`] so stateful join,
+    /// aggregate, and window operators can delegate stateless predicates to
+    /// DataFusion while preserving signed delta/retraction weights.
+    pub(crate) fn filter_change_batch(
+        &self,
+        input: &super::native_dag_engine::ChangeBatch,
+    ) -> Result<super::native_dag_engine::ChangeBatch, StatelessExprError> {
+        let (rows, weights) = self.filter_weighted(&input.rows, &input.weights)?;
+        super::native_dag_engine::ChangeBatch::new(rows, weights)
+            .map_err(StatelessExprError::EvaluationFailed)
+    }
+}
+
+fn validate_policy(policy: StatelessExprPolicy) -> Result<(), StatelessExprError> {
+    if policy.max_batch_rows == 0 {
+        return Err(StatelessExprError::InvalidPolicy(
+            "max_batch_rows must be >= 1".into(),
+        ));
+    }
+    if policy.max_output_bytes == 0 {
+        return Err(StatelessExprError::InvalidPolicy(
+            "max_output_bytes must be >= 1".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn build_stateless_session(input_schema: SchemaRef) -> Result<SessionContext, StatelessExprError> {
+    let config = SessionConfig::new()
+        .with_target_partitions(1)
+        .with_batch_size(4_096);
+    let ctx = SessionContext::new_with_config(config);
+    let table = Arc::new(EmptyTable::new(input_schema));
+    ctx.register_table("__velorix_input", table)
+        .map_err(|e| StatelessExprError::PlanningFailed(e.strip_backtrace()))?;
+    Ok(ctx)
+}
+
+fn ensure_schema_matches(
+    expected: &SchemaRef,
+    actual: &SchemaRef,
+) -> Result<(), StatelessExprError> {
+    let matches = expected.fields().len() == actual.fields().len()
+        && expected
+            .fields()
+            .iter()
+            .zip(actual.fields().iter())
+            .all(|(e, a)| {
+                e.name() == a.name()
+                    && e.data_type() == a.data_type()
+                    && e.is_nullable() == a.is_nullable()
+            });
+    if !matches {
+        return Err(StatelessExprError::SchemaMismatch {
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn compute_identity_hash(
+    input_schema: &SchemaRef,
+    output_schema: &SchemaRef,
+    canonical_sql: &str,
+    kind: &str,
+) -> String {
+    let payload = serde_json::json!({
+        "backend": DATAFUSION_SCALAR_BACKEND_ID,
+        "kind": kind,
+        "input_schema": input_schema.to_string(),
+        "output_schema": output_schema.to_string(),
+        "canonical_sql": canonical_sql,
+    });
+    let bytes = serde_json::to_vec(&payload).expect("canonical identity JSON");
+    format!("sha256:{}", stable_bytes_hash(&bytes))
+}
+
+/// Walks a DataFusion logical expression tree and rejects anything that is not
+/// pure, deterministic, and row-local.
+fn validate_stateless_expr(expr: &Expr) -> Result<(), StatelessExprError> {
+    let mut rejection: Option<String> = None;
+    let _ = expr.apply(|node| {
+        match node {
+            Expr::ScalarFunction(func) => {
+                let volatility = func.func.signature().volatility;
+                if volatility != Volatility::Immutable {
+                    rejection = Some(format!(
+                        "non-immutable scalar function `{}` (volatility={volatility:?}) is forbidden",
+                        func.name()
+                    ));
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+            }
+            Expr::AggregateFunction(agg) => {
+                rejection = Some(format!(
+                    "aggregate function `{}` is outside stateless scalar boundary",
+                    agg.func.name()
+                ));
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Expr::WindowFunction(win) => {
+                rejection = Some(format!(
+                    "window function `{}` is outside stateless scalar boundary",
+                    win.fun
+                ));
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) => {
+                rejection = Some("subqueries are outside stateless scalar boundary".into());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Expr::Placeholder(_) => {
+                rejection = Some("bind placeholders are outside stateless scalar boundary".into());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    if let Some(reason) = rejection {
+        Err(StatelessExprError::AdmissionRejected(reason))
+    } else {
+        Ok(())
+    }
+}
+
+/// Checkpoint codec identity for [`DataFusionStatelessRuntime`].
+pub const DATAFUSION_SCALAR_CHECKPOINT_CODEC_V1: &str = "velorix-datafusion-scalar-state-v1";
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct DataFusionScalarCheckpointPayload {
+    schema_version: u32,
+    backend_id: String,
+    projection_sql: String,
+    filter_sql: Option<String>,
+    projection_identity_hash: String,
+    filter_identity_hash: Option<String>,
+    input_schema: velorix_core::view_contract::RelationSchema,
+    output_schema: velorix_core::view_contract::RelationSchema,
+    input_arrow_schema_ipc: Vec<u8>,
+    output_arrow_schema_ipc: Vec<u8>,
+    output_batches_ipc: Vec<u8>,
+    applied_keys: Vec<(String, u64)>,
+}
+
+/// Standing materialized view runtime powered by DataFusion stateless
+/// `PhysicalExpr` projection and filtering.
+///
+/// Owns epoch monotonicity, idempotency keys, contiguous input frontiers,
+/// materialized Arrow output retention, and version-pinned checkpoint/restore.
+/// Queries read only committed materialized output (`output_batches`), never
+/// recomputing from source batches.
+pub struct DataFusionStatelessRuntime {
+    identity: velorix_core::standing_program::StandingProgramIdentity,
+    input_schema: velorix_core::view_contract::RelationSchema,
+    output_schema: velorix_core::view_contract::RelationSchema,
+    input_arrow_schema: SchemaRef,
+    projection_sql: String,
+    filter_sql: Option<String>,
+    projection: CompiledStatelessProjection,
+    filter: Option<CompiledStatelessFilter>,
+    logical_epoch: velorix_core::engine::LogicalEpoch,
+    input_frontiers: Vec<velorix_core::standing_program::RelationFrontier>,
+    output_batches: Vec<RecordBatch>,
+    applied_keys: std::collections::BTreeMap<String, velorix_core::engine::LogicalEpoch>,
+}
+
+fn format_decimal128(value: i128, scale: i8) -> String {
+    if scale <= 0 {
+        let factor = 10i128.saturating_pow((-scale) as u32);
+        return value.saturating_mul(factor).to_string();
+    }
+    let scale_u = scale as usize;
+    let negative = value < 0;
+    let digits = value.unsigned_abs().to_string();
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    if digits.len() <= scale_u {
+        out.push_str("0.");
+        for _ in 0..(scale_u - digits.len()) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        let split = digits.len() - scale_u;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    }
+    out
+}
+
+fn arrow_scalar_value_to_json(
+    col: &dyn arrow::array::Array,
+    row: usize,
+) -> Result<serde_json::Value, velorix_core::standing_program::StandingProgramRuntimeError> {
+    use arrow::array::*;
+    use arrow::datatypes::{DataType, TimeUnit};
+    use velorix_core::standing_program::StandingProgramRuntimeError;
+    if col.is_null(row) {
+        return Ok(serde_json::Value::Null);
+    }
+    Ok(match col.data_type() {
+        DataType::Boolean => serde_json::Value::Bool(
+            col.as_any()
+                .downcast_ref::<BooleanArray>()
+                .unwrap()
+                .value(row),
+        ),
+        DataType::Int8 => {
+            serde_json::json!(col.as_any().downcast_ref::<Int8Array>().unwrap().value(row))
+        }
+        DataType::Int16 => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<Int16Array>()
+            .unwrap()
+            .value(row)),
+        DataType::Int32 => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .value(row)),
+        DataType::Int64 => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(row)),
+        DataType::UInt8 => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .unwrap()
+            .value(row)),
+        DataType::UInt16 => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<UInt16Array>()
+            .unwrap()
+            .value(row)),
+        DataType::UInt32 => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap()
+            .value(row)),
+        DataType::UInt64 => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .value(row)),
+        DataType::Float32 => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap()
+            .value(row)),
+        DataType::Float64 => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .value(row)),
+        DataType::Utf8 => serde_json::Value::String(
+            col.as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(row)
+                .to_string(),
+        ),
+        DataType::LargeUtf8 => serde_json::Value::String(
+            col.as_any()
+                .downcast_ref::<LargeStringArray>()
+                .unwrap()
+                .value(row)
+                .to_string(),
+        ),
+        DataType::Utf8View => serde_json::Value::String(
+            col.as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap()
+                .value(row)
+                .to_string(),
+        ),
+        DataType::Date32 => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .unwrap()
+            .value(row)),
+        DataType::Date64 => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<Date64Array>()
+            .unwrap()
+            .value(row)),
+        DataType::Time32(TimeUnit::Second) => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<Time32SecondArray>()
+            .unwrap()
+            .value(row)),
+        DataType::Time32(TimeUnit::Millisecond) => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<Time32MillisecondArray>()
+            .unwrap()
+            .value(row)),
+        DataType::Time64(TimeUnit::Microsecond) => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<Time64MicrosecondArray>()
+            .unwrap()
+            .value(row)),
+        DataType::Time64(TimeUnit::Nanosecond) => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<Time64NanosecondArray>()
+            .unwrap()
+            .value(row)),
+        DataType::Timestamp(TimeUnit::Second, _) => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<TimestampSecondArray>()
+            .unwrap()
+            .value(row)),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .unwrap()
+            .value(row)),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap()
+            .value(row)),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .unwrap()
+            .value(row)),
+        DataType::Binary => serde_json::Value::String(hex::encode(
+            col.as_any()
+                .downcast_ref::<BinaryArray>()
+                .unwrap()
+                .value(row),
+        )),
+        DataType::LargeBinary => serde_json::Value::String(hex::encode(
+            col.as_any()
+                .downcast_ref::<LargeBinaryArray>()
+                .unwrap()
+                .value(row),
+        )),
+        DataType::BinaryView => serde_json::Value::String(hex::encode(
+            col.as_any()
+                .downcast_ref::<BinaryViewArray>()
+                .unwrap()
+                .value(row),
+        )),
+        DataType::FixedSizeBinary(_) => serde_json::Value::String(hex::encode(
+            col.as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .unwrap()
+                .value(row),
+        )),
+        DataType::List(_) => {
+            let list = col.as_any().downcast_ref::<ListArray>().unwrap();
+            let values = list.value(row);
+            let mut items = Vec::with_capacity(values.len());
+            for i in 0..values.len() {
+                items.push(arrow_scalar_value_to_json(values.as_ref(), i)?);
+            }
+            serde_json::Value::Array(items)
+        }
+        DataType::LargeList(_) => {
+            let list = col.as_any().downcast_ref::<LargeListArray>().unwrap();
+            let values = list.value(row);
+            let mut items = Vec::with_capacity(values.len());
+            for i in 0..values.len() {
+                items.push(arrow_scalar_value_to_json(values.as_ref(), i)?);
+            }
+            serde_json::Value::Array(items)
+        }
+        DataType::Struct(_) => {
+            let s = col.as_any().downcast_ref::<StructArray>().unwrap();
+            let mut map = serde_json::Map::new();
+            for (field, child) in s.fields().iter().zip(s.columns().iter()) {
+                map.insert(
+                    field.name().clone(),
+                    arrow_scalar_value_to_json(child.as_ref(), row)?,
+                );
+            }
+            serde_json::Value::Object(map)
+        }
+        DataType::Decimal128(_, scale) => {
+            let v = col
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(row);
+            serde_json::Value::String(format_decimal128(v, *scale))
+        }
+        DataType::Dictionary(key_type, _) => {
+            let key_index = match key_type.as_ref() {
+                DataType::Int8 => col
+                    .as_any()
+                    .downcast_ref::<DictionaryArray<arrow::datatypes::Int8Type>>()
+                    .unwrap()
+                    .key(row),
+                DataType::Int16 => col
+                    .as_any()
+                    .downcast_ref::<DictionaryArray<arrow::datatypes::Int16Type>>()
+                    .unwrap()
+                    .key(row),
+                DataType::Int32 => col
+                    .as_any()
+                    .downcast_ref::<DictionaryArray<arrow::datatypes::Int32Type>>()
+                    .unwrap()
+                    .key(row),
+                DataType::Int64 => col
+                    .as_any()
+                    .downcast_ref::<DictionaryArray<arrow::datatypes::Int64Type>>()
+                    .unwrap()
+                    .key(row),
+                other => {
+                    return Err(StandingProgramRuntimeError::ExternalRuntime {
+                        reason: format!(
+                            "unsupported Dictionary key type for DeltaBatch: {other:?}"
+                        ),
+                    });
+                }
+            };
+            let Some(dict_idx) = key_index else {
+                return Ok(serde_json::Value::Null);
+            };
+            let values = match key_type.as_ref() {
+                DataType::Int8 => col
+                    .as_any()
+                    .downcast_ref::<DictionaryArray<arrow::datatypes::Int8Type>>()
+                    .unwrap()
+                    .values(),
+                DataType::Int16 => col
+                    .as_any()
+                    .downcast_ref::<DictionaryArray<arrow::datatypes::Int16Type>>()
+                    .unwrap()
+                    .values(),
+                DataType::Int32 => col
+                    .as_any()
+                    .downcast_ref::<DictionaryArray<arrow::datatypes::Int32Type>>()
+                    .unwrap()
+                    .values(),
+                DataType::Int64 => col
+                    .as_any()
+                    .downcast_ref::<DictionaryArray<arrow::datatypes::Int64Type>>()
+                    .unwrap()
+                    .values(),
+                _ => unreachable!(),
+            };
+            arrow_scalar_value_to_json(values.as_ref(), dict_idx)?
+        }
+        other => {
+            return Err(StandingProgramRuntimeError::ExternalRuntime {
+                reason: format!(
+                    "unsupported DataFusionScalar output type for DeltaBatch: {other:?}"
+                ),
+            });
+        }
+    })
+}
+
+impl DataFusionStatelessRuntime {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_async(
+        identity: velorix_core::standing_program::StandingProgramIdentity,
+        input_schema: velorix_core::view_contract::RelationSchema,
+        output_schema: velorix_core::view_contract::RelationSchema,
+        input_arrow_schema: SchemaRef,
+        projection_sql: String,
+        filter_sql: Option<String>,
+        policy: StatelessExprPolicy,
+    ) -> Result<Self, velorix_core::standing_program::StandingProgramRuntimeError> {
+        use velorix_core::standing_program::StandingProgramRuntimeError;
+        identity.validate()?;
+        if identity.checkpoint_codec_identity != DATAFUSION_SCALAR_CHECKPOINT_CODEC_V1 {
+            return Err(StandingProgramRuntimeError::CheckpointCodecMismatch {
+                expected: DATAFUSION_SCALAR_CHECKPOINT_CODEC_V1.to_string(),
+                actual: identity.checkpoint_codec_identity,
+            });
+        }
+        let filter = match &filter_sql {
+            Some(sql) => Some(
+                CompiledStatelessFilter::compile_async(
+                    Arc::clone(&input_arrow_schema),
+                    sql,
+                    policy,
+                )
+                .await
+                .map_err(|e| StandingProgramRuntimeError::ExternalRuntime {
+                    reason: e.to_string(),
+                })?,
+            ),
+            None => None,
+        };
+        let projection = CompiledStatelessProjection::compile_async(
+            Arc::clone(&input_arrow_schema),
+            &projection_sql,
+            policy,
+        )
+        .await
+        .map_err(|e| StandingProgramRuntimeError::ExternalRuntime {
+            reason: e.to_string(),
+        })?;
+        Ok(Self {
+            identity,
+            input_schema,
+            output_schema,
+            input_arrow_schema,
+            projection_sql,
+            filter_sql,
+            projection,
+            filter,
+            logical_epoch: 0,
+            input_frontiers: Vec::new(),
+            output_batches: Vec::new(),
+            applied_keys: std::collections::BTreeMap::new(),
+        })
+    }
+
+    pub fn new_from_plan(
+        identity: velorix_core::standing_program::StandingProgramIdentity,
+        input: (
+            velorix_core::view_contract::RelationSchema,
+            Option<&velorix_core::relation::VelorixRelationCatalogV1>,
+        ),
+        output_schema: velorix_core::view_contract::RelationSchema,
+        backend_id: &str,
+        projection_sql: String,
+        filter_sql: Option<String>,
+        limits: super::RuntimeResourceLimits,
+    ) -> Result<Self, velorix_core::standing_program::StandingProgramRuntimeError> {
+        use velorix_core::standing_program::StandingProgramRuntimeError;
+        if backend_id != DATAFUSION_SCALAR_BACKEND_ID {
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "datafusion_scalar_backend_id",
+            });
+        }
+        let (input_schema, catalog) = input;
+        let input_arrow_schema = scalar_input_schema(&input_schema, catalog)?;
+        let policy = StatelessExprPolicy {
+            max_batch_rows: limits.max_expansion_rows.clamp(1, 4_096),
+            max_output_bytes: limits.max_expansion_bytes.max(1),
+        };
+        Self::compile_sync(Self::new_async(
+            identity,
+            input_schema,
+            output_schema,
+            input_arrow_schema,
+            projection_sql,
+            filter_sql,
+            policy,
+        ))
+    }
+
+    pub fn projection_identity_hash(&self) -> &str {
+        self.projection.identity_hash()
+    }
+
+    pub fn filter_identity_hash(&self) -> Option<&str> {
+        self.filter.as_ref().map(|f| f.identity_hash())
+    }
+
+    pub fn output_arrow_schema(&self) -> &SchemaRef {
+        self.projection.output_schema()
+    }
+
+    fn encode_schema_ipc(
+        schema: &SchemaRef,
+    ) -> Result<Vec<u8>, velorix_core::standing_program::StandingProgramRuntimeError> {
+        let empty = RecordBatch::new_empty(Arc::clone(schema));
+        Self::encode_batches_ipc(schema, &[empty])
+    }
+
+    fn encode_batches_ipc(
+        schema: &SchemaRef,
+        batches: &[RecordBatch],
+    ) -> Result<Vec<u8>, velorix_core::standing_program::StandingProgramRuntimeError> {
+        let mut buf = Vec::new();
+        {
+            let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut buf, schema.as_ref())
+                .map_err(|e| {
+                velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+                    reason: format!("arrow IPC encode init failed: {e}"),
+                }
+            })?;
+            for batch in batches {
+                writer.write(batch).map_err(|e| {
+                    velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+                        reason: format!("arrow IPC encode write failed: {e}"),
+                    }
+                })?;
+            }
+            writer.finish().map_err(|e| {
+                velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+                    reason: format!("arrow IPC encode finish failed: {e}"),
+                }
+            })?;
+        }
+        Ok(buf)
+    }
+
+    fn decode_batches_ipc(
+        bytes: &[u8],
+    ) -> Result<
+        (SchemaRef, Vec<RecordBatch>),
+        velorix_core::standing_program::StandingProgramRuntimeError,
+    > {
+        let reader = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
+            .map_err(|e| {
+            velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+                reason: format!("arrow IPC decode init failed: {e}"),
+            }
+        })?;
+        let schema = reader.schema();
+        let mut batches = Vec::new();
+        for batch in reader {
+            let batch = batch.map_err(|e| {
+                velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+                    reason: format!("arrow IPC decode batch failed: {e}"),
+                }
+            })?;
+            if batch.num_rows() > 0 {
+                batches.push(batch);
+            }
+        }
+        Ok((schema, batches))
+    }
+
+    pub(super) fn compile_sync<T, F>(
+        future: F,
+    ) -> Result<T, velorix_core::standing_program::StandingProgramRuntimeError>
+    where
+        F: std::future::Future<
+                Output = Result<T, velorix_core::standing_program::StandingProgramRuntimeError>,
+            > + Send,
+        T: Send,
+    {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            match handle.runtime_flavor() {
+                tokio::runtime::RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(|| handle.block_on(future))
+                }
+                _ => std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|e| {
+                                velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+                                    reason: e.to_string(),
+                                }
+                            })?;
+                        rt.block_on(future)
+                    })
+                    .join()
+                    .map_err(|_| {
+                        velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+                            reason: "datafusion compile thread panicked".into(),
+                        }
+                    })?
+                }),
+            }
+        } else {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| {
+                    velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+                        reason: e.to_string(),
+                    }
+                })?;
+            rt.block_on(future)
+        }
+    }
+}
+
+fn scalar_input_schema(
+    input: &velorix_core::view_contract::RelationSchema,
+    catalog: Option<&velorix_core::relation::VelorixRelationCatalogV1>,
+) -> Result<SchemaRef, velorix_core::standing_program::StandingProgramRuntimeError> {
+    let fields = input
+        .columns
+        .iter()
+        .map(|col| {
+            let mut dt = sql_data_type_to_arrow(&col.data_type)?;
+            if dt == arrow::datatypes::DataType::Utf8 {
+                use velorix_core::relation::ArrowPhysicalTypeV1 as Physical;
+                if let Some(field) = catalog.and_then(|c| {
+                    c.relation_schema
+                        .columns
+                        .iter()
+                        .find(|f| f.name == col.name)
+                }) {
+                    dt = match field.physical_arrow_type {
+                        Physical::LargeUtf8 => arrow::datatypes::DataType::LargeUtf8,
+                        Physical::Utf8View => arrow::datatypes::DataType::Utf8View,
+                        _ => dt,
+                    };
+                }
+            }
+            Ok(arrow::datatypes::Field::new(&col.name, dt, col.nullable))
+        })
+        .collect::<Result<Vec<_>, velorix_core::standing_program::StandingProgramRuntimeError>>()?;
+    Ok(Arc::new(arrow::datatypes::Schema::new(fields)))
+}
+
+fn sql_data_type_to_arrow(
+    ty: &velorix_core::view_contract::SqlDataType,
+) -> Result<arrow::datatypes::DataType, velorix_core::standing_program::StandingProgramRuntimeError>
+{
+    use arrow::datatypes::{DataType, TimeUnit};
+    use velorix_core::view_contract::SqlDataType;
+    Ok(match ty {
+        SqlDataType::Bool => DataType::Boolean,
+        SqlDataType::Int8 => DataType::Int8,
+        SqlDataType::Int16 => DataType::Int16,
+        SqlDataType::Int32 => DataType::Int32,
+        SqlDataType::Int64 => DataType::Int64,
+        SqlDataType::UInt8 => DataType::UInt8,
+        SqlDataType::UInt16 => DataType::UInt16,
+        SqlDataType::UInt32 => DataType::UInt32,
+        SqlDataType::UInt64 => DataType::UInt64,
+        SqlDataType::Float32 => DataType::Float32,
+        SqlDataType::Float64 => DataType::Float64,
+        SqlDataType::Utf8 => DataType::Utf8,
+        SqlDataType::Decimal { precision, scale } => DataType::Decimal128(*precision, *scale as i8),
+        SqlDataType::Varbinary => DataType::Binary,
+        SqlDataType::Binary { length } => DataType::FixedSizeBinary(*length as i32),
+        SqlDataType::Time => DataType::Time64(TimeUnit::Nanosecond),
+        SqlDataType::Date => DataType::Date32,
+        SqlDataType::Timestamp { timezone: None } => {
+            DataType::Timestamp(TimeUnit::Nanosecond, None)
+        }
+        SqlDataType::Timestamp { timezone: Some(tz) } => {
+            DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from(tz.as_str())))
+        }
+        other => {
+            return Err(
+                velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+                    reason: format!(
+                        "unsupported input column type for DataFusionScalar: {other:?}"
+                    ),
+                },
+            );
+        }
+    })
+}
+
+impl velorix_core::standing_program::StandingProgramRuntime for DataFusionStatelessRuntime {
+    fn program_identity(&self) -> &velorix_core::standing_program::StandingProgramIdentity {
+        &self.identity
+    }
+
+    fn input_schemas(&self) -> Vec<velorix_core::view_contract::RelationSchema> {
+        vec![self.input_schema.clone()]
+    }
+
+    fn output_schemas(&self) -> Vec<velorix_core::view_contract::RelationSchema> {
+        vec![self.output_schema.clone()]
+    }
+
+    fn logical_epoch(&self) -> velorix_core::engine::LogicalEpoch {
+        self.logical_epoch
+    }
+
+    fn apply_changes(
+        &mut self,
+        logical_epoch: velorix_core::engine::LogicalEpoch,
+        idempotency_key: velorix_core::standing_program::EpochIdempotencyKey,
+        input_changes: Vec<velorix_core::standing_program::RelationInputBatch>,
+    ) -> Result<
+        velorix_core::standing_program::EpochCommit,
+        velorix_core::standing_program::StandingProgramRuntimeError,
+    > {
+        use velorix_core::standing_program::{
+            EpochCommit, RelationFrontier, StandingProgramRuntimeError, ViewOutputBatch,
+        };
+        let key_str = idempotency_key.as_str().to_string();
+        if let Some(&first_epoch) = self.applied_keys.get(&key_str) {
+            if first_epoch == logical_epoch {
+                return Ok(EpochCommit {
+                    logical_epoch: self.logical_epoch,
+                    idempotency_key,
+                    input_frontiers: self.input_frontiers.clone(),
+                    input_event_time_frontiers: Vec::new(),
+                    output_deltas: Vec::new(),
+                    output_batches: vec![ViewOutputBatch {
+                        view_id: self.output_schema.relation_id.clone(),
+                        schema_fingerprint: self.output_schema.schema_fingerprint.clone(),
+                        batches: self.output_batches.clone(),
+                    }],
+                });
+            }
+            return Err(StandingProgramRuntimeError::IdempotencyKeyConflict {
+                idempotency_key: key_str,
+                first_epoch,
+                attempted_epoch: logical_epoch,
+            });
+        }
+        if logical_epoch <= self.logical_epoch {
+            return Err(StandingProgramRuntimeError::NonMonotonicLogicalEpoch {
+                current: self.logical_epoch,
+                attempted: logical_epoch,
+            });
+        }
+
+        let mut next_frontiers = self.input_frontiers.clone();
+        let mut staged_batches = Vec::new();
+        for input in input_changes {
+            if input.relation_id != self.input_schema.relation_id
+                || input.relation_version != self.input_schema.relation_version
+            {
+                return Err(StandingProgramRuntimeError::ExternalRuntime {
+                    reason: format!(
+                        "unexpected input relation {}:{}",
+                        input.relation_id, input.relation_version
+                    ),
+                });
+            }
+            if let Some(pos) = next_frontiers.iter().position(|f| {
+                f.relation_id == input.relation_id
+                    && f.relation_version == input.relation_version
+                    && f.stream_id == input.stream_id
+                    && f.partition_id == input.partition_id
+            }) {
+                let committed = next_frontiers[pos].committed_offset_exclusive;
+                if input.start_offset_inclusive != committed {
+                    return Err(StandingProgramRuntimeError::ExternalRuntime {
+                        reason: format!(
+                            "non-contiguous offset: expected {committed}, got {}",
+                            input.start_offset_inclusive
+                        ),
+                    });
+                }
+                next_frontiers[pos].committed_offset_exclusive = input.end_offset_exclusive;
+            } else {
+                next_frontiers.push(RelationFrontier {
+                    relation_id: input.relation_id.clone(),
+                    relation_version: input.relation_version.clone(),
+                    stream_id: input.stream_id.clone(),
+                    partition_id: input.partition_id,
+                    committed_offset_exclusive: input.end_offset_exclusive,
+                });
+            }
+            for batch in input.batches {
+                // `velorix-api` attaches `__velorix_internal_weight: Int64` on
+                // ingested source batches; strip only that exact internal
+                // weight column while preserving strict schema checks for all
+                // data columns.
+                let expected_cols = self.input_arrow_schema.fields().len();
+                let batch = if batch.num_columns() == expected_cols + 1
+                    && matches!(
+                        batch.schema().field(expected_cols).name().as_str(),
+                        "__velorix_internal_weight" | "_weight"
+                    )
+                    && batch.schema().field(expected_cols).data_type()
+                        == &arrow::datatypes::DataType::Int64
+                {
+                    let indices: Vec<usize> = (0..expected_cols).collect();
+                    batch.project(&indices).map_err(|e| {
+                        StandingProgramRuntimeError::ExternalRuntime {
+                            reason: e.to_string(),
+                        }
+                    })?
+                } else {
+                    batch
+                };
+                let filtered = match &self.filter {
+                    Some(filter) => filter.filter_batch(&batch).map_err(|e| {
+                        StandingProgramRuntimeError::ExternalRuntime {
+                            reason: e.to_string(),
+                        }
+                    })?,
+                    None => batch,
+                };
+                if filtered.num_rows() == 0 {
+                    continue;
+                }
+                let projected = self.projection.evaluate_batch(&filtered).map_err(|e| {
+                    StandingProgramRuntimeError::ExternalRuntime {
+                        reason: e.to_string(),
+                    }
+                })?;
+                if projected.num_rows() > 0 {
+                    staged_batches.push(projected);
+                }
+            }
+        }
+
+        // Atomic commit: only mutate runtime state after all batches succeed.
+        self.output_batches.extend(staged_batches);
+        self.input_frontiers = next_frontiers;
+        self.logical_epoch = logical_epoch;
+        self.applied_keys.insert(key_str, logical_epoch);
+        let delta = self.materialized_delta()?;
+
+        Ok(EpochCommit {
+            logical_epoch: self.logical_epoch,
+            idempotency_key,
+            input_frontiers: self.input_frontiers.clone(),
+            input_event_time_frontiers: Vec::new(),
+            output_deltas: vec![velorix_core::standing_program::ViewOutputDelta {
+                view_id: self.output_schema.relation_id.clone(),
+                schema_fingerprint: self.output_schema.schema_fingerprint.clone(),
+                delta,
+            }],
+            output_batches: vec![ViewOutputBatch {
+                view_id: self.output_schema.relation_id.clone(),
+                schema_fingerprint: self.output_schema.schema_fingerprint.clone(),
+                batches: self.output_batches.clone(),
+            }],
+        })
+    }
+
+    fn materialized_view_page(
+        &self,
+        view: velorix_core::standing_program::ScopedViewId,
+        page: velorix_core::standing_program::SnapshotPageRequest,
+    ) -> Result<
+        velorix_core::standing_program::MaterializedViewPage,
+        velorix_core::standing_program::StandingProgramRuntimeError,
+    > {
+        use velorix_core::standing_program::{MaterializedViewPage, StandingProgramRuntimeError};
+        if view.tenant_id != self.identity.tenant_id
+            || view.program_id != self.identity.program_id
+            || view.view_id != self.output_schema.relation_id
+        {
+            return Err(StandingProgramRuntimeError::UnknownView {
+                view_id: view.view_id,
+            });
+        }
+        let _ = page;
+        Ok(MaterializedViewPage {
+            view,
+            logical_epoch: self.logical_epoch,
+            schema_fingerprint: self.output_schema.schema_fingerprint.clone(),
+            batches: self.output_batches.clone(),
+            next_page_token: None,
+        })
+    }
+
+    fn checkpoint(
+        &self,
+    ) -> Result<
+        velorix_core::standing_program::RuntimeCheckpoint,
+        velorix_core::standing_program::StandingProgramRuntimeError,
+    > {
+        use velorix_core::arrow_state::ArrowState;
+        use velorix_core::standing_program::{
+            DurableStateRoot, RuntimeCheckpoint, RuntimeCheckpointStatePayload, ViewFrontier,
+        };
+        let input_arrow_schema_ipc = Self::encode_schema_ipc(&self.input_arrow_schema)?;
+        let output_arrow_schema_ipc = Self::encode_schema_ipc(self.projection.output_schema())?;
+        let output_batches_ipc =
+            Self::encode_batches_ipc(self.projection.output_schema(), &self.output_batches)?;
+        let payload_struct = DataFusionScalarCheckpointPayload {
+            schema_version: 1,
+            backend_id: DATAFUSION_SCALAR_BACKEND_ID.to_string(),
+            projection_sql: self.projection_sql.clone(),
+            filter_sql: self.filter_sql.clone(),
+            projection_identity_hash: self.projection.identity_hash().to_string(),
+            filter_identity_hash: self.filter.as_ref().map(|f| f.identity_hash().to_string()),
+            input_schema: self.input_schema.clone(),
+            output_schema: self.output_schema.clone(),
+            input_arrow_schema_ipc,
+            output_arrow_schema_ipc,
+            output_batches_ipc,
+            applied_keys: self
+                .applied_keys
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+        };
+        let arrow_state = ArrowState::from_serializable(&payload_struct).map_err(|e| {
+            velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+                reason: format!("checkpoint encode failed: {e}"),
+            }
+        })?;
+        let content_hash = stable_bytes_hash(arrow_state.as_bytes());
+        Ok(RuntimeCheckpoint {
+            identity: self.identity.clone(),
+            logical_epoch: self.logical_epoch,
+            input_frontiers: self.input_frontiers.clone(),
+            input_event_time_frontiers: Vec::new(),
+            output_frontiers: vec![ViewFrontier {
+                view_id: self.output_schema.relation_id.clone(),
+                committed_epoch: self.logical_epoch,
+            }],
+            checkpoint_codec_identity: DATAFUSION_SCALAR_CHECKPOINT_CODEC_V1.to_string(),
+            state_root: DurableStateRoot {
+                object_key: format!(
+                    "checkpoints/{}/{}/epoch-{}.arrow",
+                    self.identity.program_id, self.output_schema.relation_id, self.logical_epoch
+                ),
+                content_hash,
+            },
+            state_payload: Some(RuntimeCheckpointStatePayload {
+                codec_identity: DATAFUSION_SCALAR_CHECKPOINT_CODEC_V1.to_string(),
+                payload: arrow_state,
+            }),
+            output_manifest_refs: Vec::new(),
+            owner_epoch: None,
+            input_coverage: None,
+            causal_cut: None,
+        })
+    }
+
+    fn restore(
+        checkpoint: velorix_core::standing_program::RuntimeCheckpoint,
+    ) -> Result<Self, velorix_core::standing_program::StandingProgramRuntimeError>
+    where
+        Self: Sized,
+    {
+        use velorix_core::standing_program::StandingProgramRuntimeError;
+        checkpoint.identity.validate()?;
+        if checkpoint.checkpoint_codec_identity != DATAFUSION_SCALAR_CHECKPOINT_CODEC_V1 {
+            return Err(StandingProgramRuntimeError::CheckpointCodecMismatch {
+                expected: DATAFUSION_SCALAR_CHECKPOINT_CODEC_V1.to_string(),
+                actual: checkpoint.checkpoint_codec_identity,
+            });
+        }
+        let state_payload = checkpoint.state_payload.ok_or(
+            StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "datafusion_scalar_state_payload",
+            },
+        )?;
+        if state_payload.codec_identity != DATAFUSION_SCALAR_CHECKPOINT_CODEC_V1 {
+            return Err(StandingProgramRuntimeError::CheckpointCodecMismatch {
+                expected: DATAFUSION_SCALAR_CHECKPOINT_CODEC_V1.to_string(),
+                actual: state_payload.codec_identity,
+            });
+        }
+        let expected_hash = stable_bytes_hash(state_payload.payload.as_bytes());
+        if checkpoint.state_root.content_hash != expected_hash {
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "datafusion_scalar_state_hash",
+            });
+        }
+        let decoded: DataFusionScalarCheckpointPayload =
+            state_payload.payload.decode().map_err(|e| {
+                StandingProgramRuntimeError::ExternalRuntime {
+                    reason: format!("checkpoint decode failed: {e}"),
+                }
+            })?;
+        if decoded.schema_version != 1 || decoded.backend_id != DATAFUSION_SCALAR_BACKEND_ID {
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "datafusion_scalar_backend_id",
+            });
+        }
+        let (input_arrow_schema, _) = Self::decode_batches_ipc(&decoded.input_arrow_schema_ipc)?;
+        let (saved_out_schema, output_batches) =
+            Self::decode_batches_ipc(&decoded.output_batches_ipc)?;
+        let (expected_out_schema, _) = Self::decode_batches_ipc(&decoded.output_arrow_schema_ipc)?;
+        if saved_out_schema != expected_out_schema {
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "datafusion_scalar_output_schema",
+            });
+        }
+
+        let identity = checkpoint.identity;
+        let input_schema = decoded.input_schema;
+        let output_schema = decoded.output_schema;
+        let projection_sql = decoded.projection_sql;
+        let filter_sql = decoded.filter_sql;
+        let mut runtime = Self::compile_sync(Self::new_async(
+            identity,
+            input_schema,
+            output_schema,
+            input_arrow_schema,
+            projection_sql,
+            filter_sql,
+            StatelessExprPolicy::default(),
+        ))?;
+
+        if runtime.projection.identity_hash() != decoded.projection_identity_hash
+            || runtime
+                .filter
+                .as_ref()
+                .map(|f| f.identity_hash().to_string())
+                != decoded.filter_identity_hash
+            || runtime.projection.output_schema() != &saved_out_schema
+        {
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "datafusion_scalar_expression_identity",
+            });
+        }
+
+        runtime.logical_epoch = checkpoint.logical_epoch;
+        runtime.input_frontiers = checkpoint.input_frontiers;
+        runtime.output_batches = output_batches;
+        runtime.applied_keys = decoded.applied_keys.into_iter().collect();
+        Ok(runtime)
+    }
+}
+
+/// Output of [`try_plan_datafusion_scalar_view`]: immutable metadata that
+/// `velorix-core` can store inside `VelorixLogicalViewExecutionV1::DataFusionScalar`
+/// without taking a `datafusion` dependency.
+#[derive(Clone, Debug)]
+pub struct DataFusionScalarPlannedView {
+    pub backend_id: String,
+    pub projection_sql: String,
+    pub filter_sql: Option<String>,
+    pub output_schema: velorix_core::view_contract::RelationSchema,
+}
+
+fn arrow_data_type_to_sql(
+    dt: &arrow::datatypes::DataType,
+) -> Option<velorix_core::view_contract::SqlDataType> {
+    use arrow::datatypes::DataType;
+    use velorix_core::view_contract::SqlDataType;
+    Some(match dt {
+        DataType::Boolean => SqlDataType::Bool,
+        DataType::Int8 => SqlDataType::Int8,
+        DataType::Int16 => SqlDataType::Int16,
+        DataType::Int32 => SqlDataType::Int32,
+        DataType::Int64 => SqlDataType::Int64,
+        DataType::UInt8 => SqlDataType::UInt8,
+        DataType::UInt16 => SqlDataType::UInt16,
+        DataType::UInt32 => SqlDataType::UInt32,
+        DataType::UInt64 => SqlDataType::UInt64,
+        DataType::Float32 => SqlDataType::Float32,
+        DataType::Float64 => SqlDataType::Float64,
+        // Physical string encodings (`LargeUtf8`, `Utf8View`) preserve their
+        // exact Arrow types inside `DataFusionStatelessRuntime` checkpoints
+        // and render as UTF-8 strings at the REST JSON boundary.
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => SqlDataType::Utf8,
+        DataType::Dictionary(_, value_type)
+            if matches!(
+                value_type.as_ref(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) =>
+        {
+            SqlDataType::Utf8
+        }
+        DataType::Decimal128(precision, scale) if *scale >= 0 => SqlDataType::Decimal {
+            precision: *precision,
+            scale: *scale as u8,
+        },
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => SqlDataType::Varbinary,
+        DataType::FixedSizeBinary(len) if *len >= 0 => SqlDataType::Binary {
+            length: *len as u32,
+        },
+        DataType::Date32 | DataType::Date64 => SqlDataType::Date,
+        DataType::Time32(_) | DataType::Time64(_) => SqlDataType::Time,
+        DataType::Timestamp(_, tz) => SqlDataType::Timestamp {
+            timezone: tz.as_ref().map(|s| s.to_string()),
+        },
+        _ => return None,
+    })
+}
+
+/// Attempts to plan a single-relation `SELECT <projection> FROM <rel> [WHERE <pred>]`
+/// through DataFusion's strict stateless admission boundary.
+///
+/// Returns `Ok(None)` when the SQL shape is outside single-relation stateless
+/// `SELECT ... FROM <rel> [WHERE ...]` or when an output Arrow type is not yet
+/// representable in `SqlDataType`. Returns `Err(...)` when a matching stateless
+/// query violates admission rules (e.g. volatile/stateful/subquery expression).
+pub async fn try_plan_datafusion_scalar_view(
+    sql: &str,
+    catalog: &velorix_core::relation::VelorixRelationCatalogV1,
+    view_id: &str,
+    limits: super::RuntimeResourceLimits,
+) -> Result<
+    Option<DataFusionScalarPlannedView>,
+    velorix_core::standing_program::StandingProgramRuntimeError,
+> {
+    use datafusion::sql::sqlparser::ast::{GroupByExpr, SetExpr, Statement, TableFactor};
+    use datafusion::sql::sqlparser::dialect::GenericDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
+    use velorix_core::standing_program::StandingProgramRuntimeError;
+    use velorix_core::view_contract::{ColumnSchema, RelationSchema};
+
+    let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, sql) else {
+        return Ok(None);
+    };
+    if stmts.len() != 1 {
+        return Ok(None);
+    }
+    let Statement::Query(query) = &stmts[0] else {
+        return Ok(None);
+    };
+    if query.with.is_some()
+        || query.order_by.is_some()
+        || query.limit_clause.is_some()
+        || query.fetch.is_some()
+    {
+        return Ok(None);
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Ok(None);
+    };
+    if select.distinct.is_some()
+        || select.having.is_some()
+        || select.qualify.is_some()
+        || select.from.len() != 1
+        || !select.from[0].joins.is_empty()
+    {
+        return Ok(None);
+    }
+    match &select.group_by {
+        GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty() => {}
+        _ => return Ok(None),
+    }
+    let TableFactor::Table {
+        name,
+        alias,
+        args: None,
+        ..
+    } = &select.from[0].relation
+    else {
+        return Ok(None);
+    };
+    let table_name = name.to_string();
+    if !table_name.eq_ignore_ascii_case(&catalog.relation_schema.relation_name)
+        && !table_name.eq_ignore_ascii_case(&catalog.relation_schema.relation_id)
+    {
+        return Ok(None);
+    }
+
+    // Bind the visible qualifier before compiling against the private input
+    // table. Never rewrite strings, function names or unknown qualifiers.
+    use datafusion::sql::sqlparser::ast::{
+        visit_expressions_mut, Expr, Ident, SelectItem, SelectItemQualifiedWildcardKind,
+    };
+    use std::ops::ControlFlow;
+    let visible = match alias {
+        Some(a) if a.columns.is_empty() && a.at.is_none() => a.name.clone(),
+        Some(_) => return Ok(None),
+        None => {
+            let [part] = name.0.as_slice() else {
+                return Ok(None);
+            };
+            let Some(id) = part.as_ident() else {
+                return Ok(None);
+            };
+            id.clone()
+        }
+    };
+    let normalized = |id: &Ident| {
+        if id.quote_style.is_some() {
+            id.value.clone()
+        } else {
+            id.value.to_ascii_lowercase()
+        }
+    };
+    let visible = normalized(&visible);
+    let bind = |expr: &mut Expr| {
+        if let Expr::CompoundIdentifier(ids) = expr {
+            let [qualifier, column] = ids.as_slice() else {
+                return ControlFlow::Break(());
+            };
+            if normalized(qualifier) != visible {
+                return ControlFlow::Break(());
+            }
+            *expr = Expr::Identifier(column.clone());
+        }
+        ControlFlow::Continue(())
+    };
+    let mut projection = select.projection.clone();
+    // Qualified stars are select items, not CompoundIdentifier expressions.
+    // The compiled input schema already omits the private weight column.
+    for item in &mut projection {
+        if let SelectItem::QualifiedWildcard(kind, options) = item {
+            let SelectItemQualifiedWildcardKind::ObjectName(name) = kind else {
+                return Ok(None);
+            };
+            let [part] = name.0.as_slice() else {
+                return Ok(None);
+            };
+            if !part.as_ident().is_some_and(|id| normalized(id) == visible) {
+                return Ok(None);
+            }
+            *item = SelectItem::Wildcard(options.clone());
+        }
+    }
+    let mut selection = select.selection.clone();
+    if visit_expressions_mut(&mut projection, bind).is_break()
+        || visit_expressions_mut(&mut selection, bind).is_break()
+    {
+        return Ok(None);
+    }
+    let projection_sql = projection
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let filter_sql = selection.as_ref().map(ToString::to_string);
+
+    let input_relation = velorix_core::view_contract::catalog_input_relation_schema(catalog)
+        .map_err(|e| StandingProgramRuntimeError::ExternalRuntime {
+            reason: e.to_string(),
+        })?;
+    let input_arrow_schema = scalar_input_schema(&input_relation, Some(catalog))?;
+    let policy = StatelessExprPolicy {
+        max_batch_rows: limits.max_expansion_rows.clamp(1, 4_096),
+        max_output_bytes: limits.max_expansion_bytes.max(1),
+    };
+
+    if let Some(ref fsql) = filter_sql {
+        CompiledStatelessFilter::compile_async(Arc::clone(&input_arrow_schema), fsql, policy)
+            .await
+            .map_err(|e| StandingProgramRuntimeError::ExternalRuntime {
+                reason: e.to_string(),
+            })?;
+    }
+    let compiled_proj =
+        CompiledStatelessProjection::compile_async(input_arrow_schema, &projection_sql, policy)
+            .await
+            .map_err(|e| StandingProgramRuntimeError::ExternalRuntime {
+                reason: e.to_string(),
+            })?;
+
+    let mut columns = Vec::with_capacity(compiled_proj.output_schema().fields().len());
+    for field in compiled_proj.output_schema().fields() {
+        let Some(data_type) = arrow_data_type_to_sql(field.data_type()) else {
+            return Ok(None);
+        };
+        columns.push(ColumnSchema {
+            name: field.name().clone(),
+            data_type,
+            nullable: field.is_nullable(),
+        });
+    }
+    let schema_fingerprint = stable_bytes_hash(&serde_json::to_vec(&columns).map_err(|e| {
+        StandingProgramRuntimeError::ExternalRuntime {
+            reason: e.to_string(),
+        }
+    })?);
+    let output_schema = RelationSchema {
+        relation_id: view_id.to_string(),
+        relation_name: view_id.to_string(),
+        relation_version: "v1".to_string(),
+        schema_fingerprint,
+        columns,
+        primary_key: Vec::new(),
+    };
+
+    Ok(Some(DataFusionScalarPlannedView {
+        backend_id: DATAFUSION_SCALAR_BACKEND_ID.to_string(),
+        projection_sql,
+        filter_sql,
+        output_schema,
+    }))
+}
+
+impl DataFusionStatelessRuntime {
+    /// Converts committed materialized Arrow `RecordBatch` output into a
+    /// [`velorix_core::delta::DeltaBatch`] (weight `+1` per row) for REST JSON
+    /// serving and checkpoint publication.
+    pub fn materialized_delta(
+        &self,
+    ) -> Result<
+        velorix_core::delta::DeltaBatch,
+        velorix_core::standing_program::StandingProgramRuntimeError,
+    > {
+        use velorix_core::delta::{DeltaBatch, DeltaKey, DeltaRecord, DeltaValue};
+
+        let mut records = Vec::new();
+        for batch in &self.output_batches {
+            let schema = batch.schema();
+            for row in 0..batch.num_rows() {
+                let mut fields = serde_json::Map::new();
+                for (col_idx, field) in schema.fields().iter().enumerate() {
+                    let value = arrow_scalar_value_to_json(batch.column(col_idx).as_ref(), row)?;
+                    fields.insert(field.name().clone(), value);
+                }
+                records.push(DeltaRecord {
+                    key: DeltaKey::from_json(serde_json::Value::Null),
+                    value: DeltaValue::from_json(serde_json::Value::Object(fields)),
+                    weight: 1,
+                });
+            }
+        }
+        Ok(DeltaBatch::from_records(records))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{Array, Int64Array, ListArray, StringArray, StringViewArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    fn sample_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, true),
+        ]))
+    }
+
+    fn sample_batch() -> RecordBatch {
+        RecordBatch::try_new(
+            sample_schema(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec![Some("alpha"), None, Some("gamma")])),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn evaluates_arrow_types_concat_null_and_arrays_via_datafusion() {
+        let proj = CompiledStatelessProjection::compile_async(
+            sample_schema(),
+            "id, \
+             arrow_cast(s, 'LargeUtf8') AS s_large, \
+             arrow_cast(s, 'Utf8View') AS s_view, \
+             s || ':' || arrow_cast(id, 'Utf8') AS op_concat, \
+             concat(s, ':', arrow_cast(id, 'Utf8')) AS fn_concat, \
+             make_array(id, id + 10) AS arr",
+            StatelessExprPolicy::default(),
+        )
+        .await
+        .expect("projection should compile");
+
+        let out = proj.evaluate_batch(&sample_batch()).unwrap();
+        assert_eq!(out.num_rows(), 3);
+        assert_eq!(out.schema().field(1).data_type(), &DataType::LargeUtf8);
+        assert_eq!(out.schema().field(2).data_type(), &DataType::Utf8View);
+
+        let s_view = out
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        assert_eq!(s_view.value(0), "alpha");
+        assert!(s_view.is_null(1));
+        assert_eq!(s_view.value(2), "gamma");
+
+        let op_concat = out
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(op_concat.value(0), "alpha:1");
+        assert!(op_concat.is_null(1), "|| must propagate NULL");
+        assert_eq!(op_concat.value(2), "gamma:3");
+
+        let fn_concat = out
+            .column(4)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(fn_concat.value(0), "alpha:1");
+        assert_eq!(fn_concat.value(1), ":2", "CONCAT must ignore NULL");
+        assert_eq!(fn_concat.value(2), "gamma:3");
+
+        let arr = out.column(5).as_any().downcast_ref::<ListArray>().unwrap();
+        assert_eq!(arr.value_length(0), 2);
+    }
+
+    #[tokio::test]
+    async fn slices_batches_and_enforces_output_memory_cap() {
+        let policy = StatelessExprPolicy {
+            max_batch_rows: 1,
+            max_output_bytes: 64 * 1024,
+        };
+        let proj = CompiledStatelessProjection::compile_async(
+            sample_schema(),
+            "id * 2 AS doubled, upper(s) AS up",
+            policy,
+        )
+        .await
+        .unwrap();
+        let out = proj.evaluate_batch(&sample_batch()).unwrap();
+        let doubled = out.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(doubled.values(), &[2, 4, 6]);
+
+        let tight = CompiledStatelessProjection::compile_async(
+            sample_schema(),
+            "repeat(coalesce(s, 'x'), 100) AS big",
+            StatelessExprPolicy {
+                max_batch_rows: 4,
+                max_output_bytes: 64,
+            },
+        )
+        .await
+        .unwrap();
+        let err = tight.evaluate_batch(&sample_batch()).unwrap_err();
+        assert!(
+            matches!(err, StatelessExprError::OutputBytesExceeded { .. }),
+            "expected OutputBytesExceeded, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn filters_with_sql_null_semantics() {
+        let filter = CompiledStatelessFilter::compile_async(
+            sample_schema(),
+            "id >= 1 AND s <> 'alpha'",
+            StatelessExprPolicy::default(),
+        )
+        .await
+        .unwrap();
+        let out = filter.filter_batch(&sample_batch()).unwrap();
+        assert_eq!(out.num_rows(), 1);
+        let ids = out.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(ids.values(), &[3]);
+    }
+
+    #[tokio::test]
+    async fn admission_fails_closed_on_volatile_stateful_and_subqueries() {
+        for bad_sql in [
+            "random() AS r",
+            "now() AS t",
+            "count(id) AS c",
+            "row_number() OVER (ORDER BY id) AS rn",
+            "(SELECT 1) AS sub",
+        ] {
+            let err = CompiledStatelessProjection::compile_async(
+                sample_schema(),
+                bad_sql,
+                StatelessExprPolicy::default(),
+            )
+            .await
+            .expect_err(&format!("must reject: {bad_sql}"));
+            assert!(
+                matches!(err, StatelessExprError::AdmissionRejected(_)),
+                "{bad_sql}: got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn date_trunc_overflow_returns_clean_error_not_panic() {
+        let proj = CompiledStatelessProjection::compile_async(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            "date_trunc('year', arrow_cast(TIMESTAMP '1677-09-22 00:00:00', 'Timestamp(Nanosecond, None)')) AS bad",
+            StatelessExprPolicy::default(),
+        )
+        .await
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::clone(proj.input_schema()),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+        let err = proj.evaluate_batch(&batch).unwrap_err();
+        assert!(
+            matches!(err, StatelessExprError::EvaluationFailed(_)),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn identity_hash_is_deterministic_and_schema_sensitive() {
+        let p1 = CompiledStatelessProjection::compile_async(
+            sample_schema(),
+            "id + 1 AS next_id",
+            StatelessExprPolicy::default(),
+        )
+        .await
+        .unwrap();
+        let p2 = CompiledStatelessProjection::compile_async(
+            sample_schema(),
+            "id + 1 AS next_id",
+            StatelessExprPolicy::default(),
+        )
+        .await
+        .unwrap();
+        let p3 = CompiledStatelessProjection::compile_async(
+            sample_schema(),
+            "id + 2 AS next_id",
+            StatelessExprPolicy::default(),
+        )
+        .await
+        .unwrap();
+        assert!(p1.identity_hash().starts_with("sha256:"));
+        assert_eq!(p1.identity_hash(), p2.identity_hash());
+        assert_ne!(p1.identity_hash(), p3.identity_hash());
+    }
+
+    #[tokio::test]
+    async fn standing_runtime_applies_filters_projects_checkpoints_restores_and_rejects_tamper() {
+        use velorix_core::standing_program::{
+            BuiltinRuntimeIdentity, EpochIdempotencyKey, NativeCodePolicy, RelationInputBatch,
+            RelationInputEncodingV1, ScopedViewId, SnapshotPageRequest, StandingProgramIdentity,
+            StandingProgramRuntime, StandingProgramRuntimeError,
+        };
+        use velorix_core::view_contract::{ColumnSchema, RelationSchema, SqlDataType};
+
+        let digest = |s: &[u8]| stable_bytes_hash(s);
+        let input_schema = RelationSchema {
+            relation_id: "ticks".into(),
+            relation_name: "ticks".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: digest(b"input"),
+            columns: vec![
+                ColumnSchema {
+                    name: "id".into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "s".into(),
+                    data_type: SqlDataType::Utf8,
+                    nullable: true,
+                },
+            ],
+            primary_key: vec!["id".into()],
+        };
+        let output_schema = RelationSchema {
+            relation_id: "ticks_df_view".into(),
+            relation_name: "ticks_df_view".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: digest(b"output"),
+            columns: vec![
+                ColumnSchema {
+                    name: "id".into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "s_large".into(),
+                    data_type: SqlDataType::Utf8,
+                    nullable: true,
+                },
+            ],
+            primary_key: vec!["id".into()],
+        };
+        let identity = StandingProgramIdentity {
+            tenant_id: "t1".into(),
+            program_id: "p1".into(),
+            view_ids: vec!["ticks_df_view".into()],
+            sql_hash: digest(b"sql"),
+            input_catalog_hash: digest(b"cat"),
+            output_schema_hash: digest(b"out"),
+            planner_identity: DATAFUSION_SCALAR_BACKEND_ID.into(),
+            builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+                name: "datafusion-stateless-physical-expr".into(),
+                version: "55.1.0".into(),
+            }],
+            runtime_capabilities: Vec::new(),
+            runtime_compatibility: "velorix-datafusion-scalar-v1".into(),
+            checkpoint_codec_identity: DATAFUSION_SCALAR_CHECKPOINT_CODEC_V1.into(),
+            native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+        };
+
+        let mut rt = DataFusionStatelessRuntime::new_async(
+            identity.clone(),
+            input_schema.clone(),
+            output_schema,
+            sample_schema(),
+            "id, arrow_cast(s, 'LargeUtf8') AS s_large, arrow_cast(s, 'Utf8View') AS s_view, s || ':' || arrow_cast(id, 'Utf8') AS op_concat, concat(s, ':', arrow_cast(id, 'Utf8')) AS fn_concat, make_array(id, id + 10) AS arr".into(),
+            Some("id >= 2".into()),
+            StatelessExprPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+        let batch1 = RecordBatch::try_new(
+            sample_schema(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![Some("drop"), None])),
+            ],
+        )
+        .unwrap();
+        let batch2 = RecordBatch::try_new(
+            sample_schema(),
+            vec![
+                Arc::new(Int64Array::from(vec![3])),
+                Arc::new(StringArray::from(vec![Some("keep")])),
+            ],
+        )
+        .unwrap();
+
+        let commit1 = rt
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("e1").unwrap(),
+                vec![RelationInputBatch {
+                    encoding: RelationInputEncodingV1::SourceRelationV1,
+                    relation_id: "ticks".into(),
+                    relation_version: "v1".into(),
+                    stream_id: "s0".into(),
+                    partition_id: 0,
+                    schema_fingerprint: input_schema.schema_fingerprint.clone(),
+                    start_offset_inclusive: 0,
+                    end_offset_exclusive: 2,
+                    event_time_watermark: None,
+                    batches: vec![batch1],
+                }],
+            )
+            .unwrap();
+        assert_eq!(commit1.logical_epoch, 1);
+
+        let _ = rt
+            .apply_changes(
+                2,
+                EpochIdempotencyKey::new("e2").unwrap(),
+                vec![RelationInputBatch {
+                    encoding: RelationInputEncodingV1::SourceRelationV1,
+                    relation_id: "ticks".into(),
+                    relation_version: "v1".into(),
+                    stream_id: "s0".into(),
+                    partition_id: 0,
+                    schema_fingerprint: input_schema.schema_fingerprint.clone(),
+                    start_offset_inclusive: 2,
+                    end_offset_exclusive: 3,
+                    event_time_watermark: None,
+                    batches: vec![batch2],
+                }],
+            )
+            .unwrap();
+
+        // Idempotent replay succeeds without duplicating rows.
+        let replay = rt
+            .apply_changes(2, EpochIdempotencyKey::new("e2").unwrap(), Vec::new())
+            .unwrap();
+        assert_eq!(replay.logical_epoch, 2);
+        let total_rows: usize = replay.output_batches[0]
+            .batches
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!(total_rows, 2);
+
+        // Non-monotonic epoch & idempotency conflict fail closed.
+        assert!(matches!(
+            rt.apply_changes(2, EpochIdempotencyKey::new("e3").unwrap(), Vec::new()),
+            Err(StandingProgramRuntimeError::NonMonotonicLogicalEpoch { .. })
+        ));
+        assert!(matches!(
+            rt.apply_changes(3, EpochIdempotencyKey::new("e2").unwrap(), Vec::new()),
+            Err(StandingProgramRuntimeError::IdempotencyKeyConflict { .. })
+        ));
+
+        let checkpoint = rt.checkpoint().unwrap();
+        let restored = DataFusionStatelessRuntime::restore(checkpoint.clone()).unwrap();
+        let page = restored
+            .materialized_view_page(
+                ScopedViewId {
+                    tenant_id: "t1".into(),
+                    program_id: "p1".into(),
+                    view_id: "ticks_df_view".into(),
+                },
+                SnapshotPageRequest {
+                    committed_epoch: Some(2),
+                    page_token: None,
+                    max_rows: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(page.logical_epoch, 2);
+        let total_restored: usize = page.batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_restored, 2);
+        assert_eq!(
+            page.batches[0].schema().field(1).data_type(),
+            &DataType::LargeUtf8
+        );
+        assert_eq!(
+            page.batches[0].schema().field(2).data_type(),
+            &DataType::Utf8View
+        );
+        let op0 = page.batches[0]
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert!(op0.is_null(0), "|| must propagate NULL across restore");
+        let fn0 = page.batches[0]
+            .column(4)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(fn0.value(0), ":2", "CONCAT must ignore NULL across restore");
+
+        // Tampered content hash fails closed on restore.
+        let mut tampered = checkpoint.clone();
+        tampered.state_root.content_hash = "sha256:0000".into();
+        assert!(DataFusionStatelessRuntime::restore(tampered).is_err());
+
+        // Public standing runtime restore factory routes DataFusionScalar codec.
+        let via_factory = crate::materialized_view_runtime::restore_standing_runtime_with_limits(
+            checkpoint,
+            crate::materialized_view_runtime::RuntimeResourceLimits::default(),
+        )
+        .expect("factory restore should route DataFusionScalar codec");
+        assert_eq!(via_factory.logical_epoch(), 2);
+        let factory_page = via_factory
+            .materialized_view_page(
+                ScopedViewId {
+                    tenant_id: "t1".into(),
+                    program_id: "p1".into(),
+                    view_id: "ticks_df_view".into(),
+                },
+                SnapshotPageRequest {
+                    committed_epoch: Some(2),
+                    page_token: None,
+                    max_rows: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            factory_page
+                .batches
+                .iter()
+                .map(|b| b.num_rows())
+                .sum::<usize>(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn dictionary_struct_and_decimal128_serialize_to_delta_json() {
+        use velorix_core::standing_program::{
+            BuiltinRuntimeIdentity, EpochIdempotencyKey, NativeCodePolicy, RelationInputBatch,
+            RelationInputEncodingV1, StandingProgramIdentity, StandingProgramRuntime,
+        };
+        use velorix_core::view_contract::{ColumnSchema, RelationSchema, SqlDataType};
+
+        let digest = |s: &[u8]| stable_bytes_hash(s);
+        let input_schema = RelationSchema {
+            relation_id: "ticks".into(),
+            relation_name: "ticks".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: digest(b"input"),
+            columns: vec![
+                ColumnSchema {
+                    name: "id".into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "s".into(),
+                    data_type: SqlDataType::Utf8,
+                    nullable: true,
+                },
+            ],
+            primary_key: vec!["id".into()],
+        };
+        let output_schema = RelationSchema {
+            relation_id: "ticks_rich".into(),
+            relation_name: "ticks_rich".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: digest(b"output-rich"),
+            columns: vec![
+                ColumnSchema {
+                    name: "d".into(),
+                    data_type: SqlDataType::Utf8,
+                    nullable: true,
+                },
+                ColumnSchema {
+                    name: "st".into(),
+                    data_type: SqlDataType::Utf8,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "dec".into(),
+                    data_type: SqlDataType::Utf8,
+                    nullable: true,
+                },
+            ],
+            primary_key: Vec::new(),
+        };
+        let identity = StandingProgramIdentity {
+            tenant_id: "t1".into(),
+            program_id: "p-rich".into(),
+            view_ids: vec!["ticks_rich".into()],
+            sql_hash: digest(b"sql-rich"),
+            input_catalog_hash: digest(b"cat-rich"),
+            output_schema_hash: digest(b"out-rich"),
+            planner_identity: DATAFUSION_SCALAR_BACKEND_ID.into(),
+            builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+                name: "datafusion-stateless-physical-expr".into(),
+                version: "55.1.0".into(),
+            }],
+            runtime_capabilities: Vec::new(),
+            runtime_compatibility: "velorix-datafusion-scalar-v1".into(),
+            checkpoint_codec_identity: DATAFUSION_SCALAR_CHECKPOINT_CODEC_V1.into(),
+            native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+        };
+        let mut rt = DataFusionStatelessRuntime::new_async(
+            identity,
+            input_schema.clone(),
+            output_schema,
+            sample_schema(),
+            "arrow_cast(s, 'Dictionary(Int32, Utf8)') AS d, \
+             named_struct('k', id, 'v', s) AS st, \
+             arrow_cast(id * 125, 'Decimal128(10, 2)') AS dec"
+                .into(),
+            None,
+            StatelessExprPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+        let commit = rt
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("rich-1").unwrap(),
+                vec![RelationInputBatch {
+                    encoding: RelationInputEncodingV1::SourceRelationV1,
+                    relation_id: "ticks".into(),
+                    relation_version: "v1".into(),
+                    stream_id: "s0".into(),
+                    partition_id: 0,
+                    schema_fingerprint: input_schema.schema_fingerprint.clone(),
+                    start_offset_inclusive: 0,
+                    end_offset_exclusive: 3,
+                    event_time_watermark: None,
+                    batches: vec![sample_batch()],
+                }],
+            )
+            .unwrap();
+        let records = commit.output_deltas[0].delta.records();
+        assert_eq!(records.len(), 3);
+        let r0 = records[0].value.as_json();
+        assert_eq!(r0["d"], serde_json::json!("alpha"));
+        assert_eq!(r0["st"], serde_json::json!({"k": 1, "v": "alpha"}));
+        assert_eq!(r0["dec"], serde_json::json!("125.00"));
+        let r1 = records[1].value.as_json();
+        assert!(r1["d"].is_null());
+        assert_eq!(r1["st"], serde_json::json!({"k": 2, "v": null}));
+        assert_eq!(r1["dec"], serde_json::json!("250.00"));
+    }
+
+    #[tokio::test]
+    async fn binary_decimal_and_temporal_units_roundtrip_via_datafusion_scalar() {
+        use velorix_core::view_contract::SqlDataType;
+        assert_eq!(
+            arrow_data_type_to_sql(&DataType::Decimal128(10, 2)),
+            Some(SqlDataType::Decimal {
+                precision: 10,
+                scale: 2
+            })
+        );
+        assert_eq!(
+            arrow_data_type_to_sql(&DataType::BinaryView),
+            Some(SqlDataType::Varbinary)
+        );
+        assert_eq!(
+            arrow_data_type_to_sql(&DataType::FixedSizeBinary(4)),
+            Some(SqlDataType::Binary { length: 4 })
+        );
+        assert_eq!(
+            arrow_data_type_to_sql(&DataType::Time32(arrow::datatypes::TimeUnit::Second)),
+            Some(SqlDataType::Time)
+        );
+        assert_eq!(
+            arrow_data_type_to_sql(&DataType::Date64),
+            Some(SqlDataType::Date)
+        );
+        assert_eq!(
+            arrow_data_type_to_sql(&DataType::Timestamp(
+                arrow::datatypes::TimeUnit::Millisecond,
+                Some("UTC".into())
+            )),
+            Some(SqlDataType::Timestamp {
+                timezone: Some("UTC".into())
+            })
+        );
+
+        let proj = CompiledStatelessProjection::compile_async(
+            sample_schema(),
+            "arrow_cast(coalesce(s, 'z'), 'Binary') AS bin, \
+             arrow_cast(coalesce(s, 'z'), 'LargeBinary') AS lbin, \
+             arrow_cast('2020-09-08', 'Date64') AS d64, \
+             arrow_cast('2020-09-08T12:00:00', 'Timestamp(ms)') AS ts_ms",
+            StatelessExprPolicy::default(),
+        )
+        .await
+        .unwrap();
+        let out = proj.evaluate_batch(&sample_batch()).unwrap();
+        let bin_hex = arrow_scalar_value_to_json(out.column(0).as_ref(), 0).unwrap();
+        assert_eq!(bin_hex, serde_json::json!(hex::encode(b"alpha")));
+        let lbin_hex = arrow_scalar_value_to_json(out.column(1).as_ref(), 1).unwrap();
+        assert_eq!(lbin_hex, serde_json::json!(hex::encode(b"z")));
+        assert!(arrow_scalar_value_to_json(out.column(2).as_ref(), 0)
+            .unwrap()
+            .is_i64());
+        assert!(arrow_scalar_value_to_json(out.column(3).as_ref(), 0)
+            .unwrap()
+            .is_i64());
+    }
+
+    #[tokio::test]
+    async fn change_batch_filter_and_project_preserve_signed_weights_for_windows_and_aggs() {
+        use super::super::native_dag_engine::ChangeBatch;
+        use arrow::array::Int64Array;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts_ns", DataType::Int64, false),
+            Field::new("tag", DataType::Utf8, true),
+        ]));
+        let rows = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    1_599_566_405_000_000_000i64,
+                    1_599_566_415_000_000_000i64,
+                    1_599_566_405_000_000_000i64,
+                    1_599_566_490_000_000_000i64,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("hot"),
+                    None,
+                    Some("hot"),
+                    Some("cold"),
+                ])),
+            ],
+        )
+        .unwrap();
+        let weights = Int64Array::from(vec![1, 5, -1, 3]);
+        let input = ChangeBatch::new(rows, weights).unwrap();
+
+        let policy = StatelessExprPolicy {
+            max_batch_rows: 2,
+            max_output_bytes: 64 * 1024,
+        };
+        // Pre-window/pre-join filter drops NULL tag (weight 5) and keeps signed pairs.
+        let filter =
+            CompiledStatelessFilter::compile_async(Arc::clone(&schema), "tag <> 'drop'", policy)
+                .await
+                .unwrap();
+        let filtered = filter.filter_change_batch(&input).unwrap();
+        assert_eq!(filtered.rows.num_rows(), 3);
+        assert_eq!(filtered.weights.values(), &[1, -1, 3]);
+
+        // Pre-window bucket assignment + Utf8View projection keeps weights 1:1.
+        let proj = CompiledStatelessProjection::compile_async(
+            Arc::clone(&schema),
+            "date_bin(interval '60 seconds', to_timestamp_nanos(ts_ns)) AS bucket, \
+             arrow_cast(tag, 'Utf8View') AS tag_view",
+            policy,
+        )
+        .await
+        .unwrap();
+        let projected = proj.evaluate_change_batch(&filtered).unwrap();
+        assert_eq!(projected.rows.num_rows(), 3);
+        assert_eq!(projected.weights.values(), &[1, -1, 3]);
+        assert_eq!(
+            projected.rows.schema().field(1).data_type(),
+            &DataType::Utf8View
+        );
+        // The matching insert (+1) and retraction (-1) for bucket 0 cancel cleanly.
+        let tag_view = projected
+            .rows
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        let hot_net: i64 = (0..projected.rows.num_rows())
+            .filter(|&i| tag_view.value(i) == "hot")
+            .map(|i| projected.weights.value(i))
+            .sum();
+        assert_eq!(hot_net, 0);
+
+        // Weight length mismatch fails closed.
+        let bad_weights = Int64Array::from(vec![1]);
+        assert!(proj
+            .evaluate_weighted(&filtered.rows, &bad_weights)
+            .is_err());
+        assert!(filter.filter_weighted(&input.rows, &bad_weights).is_err());
+    }
+}
