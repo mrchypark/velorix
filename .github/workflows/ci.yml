@@ -17,10 +17,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.98.1
-        uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: rustfmt
+      - name: Install Rust 1.100.1
+        uses: ./.github/actions/install-build-rust
 
       - name: Check formatting
         run: cargo fmt --check
@@ -99,10 +97,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.98.1
-        uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy
+      - name: Install Rust 1.100.1
+        uses: ./.github/actions/install-build-rust
 
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2
@@ -117,8 +113,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.98.1
-        uses: dtolnay/rust-toolchain@1.98.1
+      - name: Install Rust 1.100.1
+        uses: ./.github/actions/install-build-rust
 
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2
@@ -135,10 +131,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.98.1
-        uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy
+      - name: Install Rust 1.100.1
+        uses: ./.github/actions/install-build-rust
 
       - name: Install Go 1.27.5
         uses: actions/setup-go@v6
@@ -196,8 +190,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.98.1
-        uses: dtolnay/rust-toolchain@1.98.1
+      - name: Install Rust 1.100.1
+        uses: ./.github/actions/install-build-rust
 
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
@@ -237,8 +231,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.98.1
-        uses: dtolnay/rust-toolchain@1.98.1
+      - name: Install Rust 1.100.1
+        uses: ./.github/actions/install-build-rust
 
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2

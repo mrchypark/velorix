@@ -930,12 +930,7 @@ async fn assert_public_scoped_demand_lifecycle(case: DemandLifecycleCase) {
             json!({"user_id":"carol","score":7}),
         ],
     };
-    if matches!(
-        case,
-        DemandLifecycleCase::CteDerived | DemandLifecycleCase::CteComputed
-    ) {
-        expected.sort_by_key(Value::to_string);
-    }
+    expected.sort_by_key(Value::to_string);
     assert_eq!(demand(&router, view, Some(scope), 64).await, expected);
     let saved = checkpoint(&state, view).await.unwrap().checkpoint_key;
     counts.clear();
