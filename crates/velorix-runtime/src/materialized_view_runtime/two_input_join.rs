@@ -4022,7 +4022,9 @@ fn typed_join_scalar(
             ArrowPhysicalTypeV1::Float32 => Type::Float32,
             ArrowPhysicalTypeV1::Int64 => Type::Int64,
             ArrowPhysicalTypeV1::Float64 => Type::Float64,
-            ArrowPhysicalTypeV1::Utf8 => Type::Utf8,
+            ArrowPhysicalTypeV1::Utf8
+            | ArrowPhysicalTypeV1::Utf8View
+            | ArrowPhysicalTypeV1::LargeUtf8 => Type::Utf8,
             ArrowPhysicalTypeV1::Date32 => Type::Date32,
             ArrowPhysicalTypeV1::TimestampNanosecond { .. } => Type::TimestampNanosecond,
             _ => Type::Int64,
@@ -4079,10 +4081,18 @@ fn typed_join_scalar(
     .unwrap_or(Scalar::Null(ty))
 }
 
-// NULL-containing tuples inhabit disjoint side namespaces. They retain their
-// multiplicity for outer output and retraction but never join across sides.
-fn typed_join_equality_key(values: Vec<Value>, side: SupportedAggregateInputRelationSide) -> Value {
-    if values.iter().any(Value::is_null) {
+// A NULL in any ordinary equality component prevents matching across sides.
+// Null-safe components retain NULL as a shared, typed tuple position.
+fn typed_join_equality_key(
+    values: Vec<Value>,
+    side: SupportedAggregateInputRelationSide,
+    nulls_equal: &[bool],
+) -> Value {
+    if values
+        .iter()
+        .zip(nulls_equal)
+        .any(|(value, safe)| value.is_null() && !safe)
+    {
         serde_json::json!({"null_side": if side == SupportedAggregateInputRelationSide::Left { "left" } else { "right" }, "tuple": values})
     } else {
         Value::Array(values)
@@ -4181,6 +4191,7 @@ impl TypedJoinProjectRuntime {
                 SupportedJoinKind::Inner | SupportedJoinKind::Left | SupportedJoinKind::Full
             )
             || plan.key_pairs.is_empty()
+            || plan.nulls_equal.len() != plan.key_pairs.len()
             || plan.projection.is_empty()
         {
             return Err(invalid_runtime_state());
@@ -4246,6 +4257,8 @@ impl TypedJoinProjectRuntime {
                     column.physical_arrow_type,
                     ArrowPhysicalTypeV1::Boolean
                         | ArrowPhysicalTypeV1::Utf8
+                        | ArrowPhysicalTypeV1::Utf8View
+                        | ArrowPhysicalTypeV1::LargeUtf8
                         | ArrowPhysicalTypeV1::JsonUtf8
                         | ArrowPhysicalTypeV1::Int8
                         | ArrowPhysicalTypeV1::Int16
@@ -4453,7 +4466,7 @@ impl TypedJoinProjectRuntime {
                     })
                     .collect::<Result<Vec<_>, StandingProgramRuntimeError>>()?;
                 Ok(DeltaRecord::new(
-                    DeltaKey::from_json(typed_join_equality_key(key, side)),
+                    DeltaKey::from_json(typed_join_equality_key(key, side, &self.plan.nulls_equal)),
                     row.value.clone(),
                     row.weight,
                 ))
@@ -5171,7 +5184,7 @@ impl TypedJoinProjectRuntime {
                     }
                 })
                 .collect::<Result<Vec<_>, StandingProgramRuntimeError>>()?;
-            if row.key.as_json() != &typed_join_equality_key(key, side) {
+            if row.key.as_json() != &typed_join_equality_key(key, side, &self.plan.nulls_equal) {
                 return Err(invalid_checkpoint());
             }
             let renamed = catalog
@@ -5232,6 +5245,12 @@ pub(super) fn typed_join_arrow_value(
     }
     Ok(match column.physical_arrow_type {
         ArrowPhysicalTypeV1::Boolean => serde_json::json!(primitive!(BooleanArray)),
+        ArrowPhysicalTypeV1::Utf8View => {
+            serde_json::json!(primitive!(arrow::array::StringViewArray))
+        }
+        ArrowPhysicalTypeV1::LargeUtf8 => {
+            serde_json::json!(primitive!(arrow::array::LargeStringArray))
+        }
         ArrowPhysicalTypeV1::Utf8 | ArrowPhysicalTypeV1::JsonUtf8 => {
             serde_json::json!(primitive!(StringArray))
         }

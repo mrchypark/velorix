@@ -3,7 +3,6 @@
 use tempfile::tempdir;
 use tokio::time::{sleep, Duration};
 use velorix_meta::rhiza_kv::RhizaKvStore;
-use velorix_meta::rhiza_kv_snapshot::RhizaKvSnapshot;
 use velorix_meta::rhiza_meta::RhizaKvMetaStore;
 use velorix_meta::{
     AcquirePartitionAuthorityOutcome, AcquirePartitionAuthorityRequest,
@@ -649,7 +648,6 @@ async fn stale_partition_token_is_rejected_without_publishing_checkpoint() {
     let kv = RhizaKvStore::open(directory.path().display().to_string(), "meta-c")
         .await
         .unwrap();
-    let snapshot = RhizaKvSnapshot::new(kv.clone());
     let store = RhizaKvMetaStore::new(kv);
     let key = PartitionAuthorityKey {
         namespace: "ns".into(),
@@ -685,7 +683,7 @@ async fn stale_partition_token_is_rejected_without_publishing_checkpoint() {
         other => panic!("unexpected outcome: {other:?}"),
     };
     assert_eq!(replacement.owner_epoch, token.owner_epoch + 1);
-    let before_failed_publish = snapshot.load().await.unwrap();
+    let before_failed_publish = store.clock().await.unwrap();
     let candidate = PartitionCheckpointPointer {
         key: key.clone(),
         checkpoint_key: "checkpoint-1".into(),
@@ -707,7 +705,7 @@ async fn stale_partition_token_is_rejected_without_publishing_checkpoint() {
         .await
         .unwrap()
         .is_none());
-    assert_eq!(snapshot.load().await.unwrap(), before_failed_publish);
+    assert_eq!(store.clock().await.unwrap(), before_failed_publish);
     assert_eq!(
         store
             .publish_partition_checkpoint_pointer(PublishPartitionCheckpointPointerRequest {

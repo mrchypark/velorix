@@ -1567,3 +1567,80 @@ fn float32_zero_join_keys_match_and_preserve_projected_bits_after_restore() {
     assert_eq!(result.output_deltas[0].delta.records()[0].weight, -1);
     restore_standing_runtime(restored.checkpoint().unwrap()).unwrap();
 }
+
+#[test]
+fn mixed_null_safe_join_replaces_unmatched_rows_across_restore() {
+    let (_, catalogs) = runtime_with_nullable_keys("LEFT", true);
+    let mut output = output_schema();
+    for column in output.columns.iter_mut().take(2) {
+        column.nullable = true;
+    }
+    let query = sql("LEFT").replace("s.item = e.key_r", "(e.key_r IS NOT DISTINCT FROM s.item)");
+    let (mut runtime, catalogs) = runtime_for_sql(query, output, catalogs);
+    runtime
+        .apply_changes(
+            1,
+            key(1),
+            vec![
+                nullable_key_input(
+                    &catalogs[0],
+                    false,
+                    0,
+                    &[(None, Some(10), Some(2.0), 2), (None, None, Some(3.0), 1)],
+                ),
+                nullable_key_input(&catalogs[1], true, 0, &[(None, None, Some(4.0), 1)]),
+            ],
+        )
+        .unwrap();
+    let before = page(runtime.as_ref(), None, None).0;
+    assert_eq!(before.len(), 3);
+    assert!(before.iter().all(|r| r[4].is_null()));
+    for (epoch, weight) in [(2, 3), (3, -3)] {
+        let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+        let delta = vec![nullable_key_input(
+            &catalogs[1],
+            true,
+            epoch - 1,
+            &[(None, Some(10), Some(5.0), weight)],
+        )];
+        restored
+            .apply_changes(epoch, key(epoch), delta.clone())
+            .unwrap();
+        runtime.apply_changes(epoch, key(epoch), delta).unwrap();
+        let rows = page(restored.as_ref(), None, None).0;
+        assert_eq!(rows, page(runtime.as_ref(), None, None).0);
+        if weight > 0 {
+            assert_eq!(rows.len(), 7);
+            assert_eq!(rows.iter().filter(|r| r[4] == json!(5.0)).count(), 6);
+        } else {
+            assert_eq!(rows, before);
+        }
+    }
+}
+
+#[test]
+fn null_safe_key_flags_are_bound_to_canonical_pairs_and_qualified_names() {
+    let catalogs = vec![catalog("samples", false), catalog("measurement", true)];
+    let select = |projection: &str, on: &str| {
+        validate_supported_typed_join_project_sql(
+            &format!("SELECT {projection} FROM samples s JOIN measurement e ON {on}"),
+            &catalogs,
+        )
+    };
+    let predicate = "(e.key_r IS NOT DISTINCT FROM s.item) AND s.bucket = e.bucket_r";
+    let plan = select("s.metric, e.metric", predicate).unwrap();
+    assert_eq!(plan.projection[0].output_name, "s_metric");
+    assert_eq!(plan.projection[1].output_name, "e_metric");
+    assert_eq!(plan.key_pairs[0].left_column_id, "bucket");
+    assert_eq!(plan.nulls_equal, [false, true]);
+    let swapped = select(
+        "s.metric, e.metric",
+        "e.bucket_r = s.bucket AND (s.item IS NOT DISTINCT FROM e.key_r)",
+    )
+    .unwrap();
+    assert_eq!(plan, swapped);
+    assert!(select("s.metric AS m, e.metric AS m", predicate).is_err());
+    assert!(select("s.metric, s.metric", predicate).is_err());
+    assert!(select("s.metric", "s.item IS DISTINCT FROM e.key_r").is_err());
+    assert!(select("s.metric", "s.item IS NOT DISTINCT FROM s.item").is_err());
+}

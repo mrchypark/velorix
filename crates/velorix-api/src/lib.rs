@@ -8487,6 +8487,12 @@ fn relation_json_column_to_arrow_array(
         ArrowPhysicalTypeV1::Utf8 => Ok(Arc::new(StringArray::from(
             collect_relation_column_values(column, rows, json_string_value)?,
         ))),
+        ArrowPhysicalTypeV1::Utf8View => Ok(Arc::new(arrow::array::StringViewArray::from(
+            collect_relation_column_values(column, rows, json_string_value)?,
+        ))),
+        ArrowPhysicalTypeV1::LargeUtf8 => Ok(Arc::new(arrow::array::LargeStringArray::from(
+            collect_relation_column_values(column, rows, json_string_value)?,
+        ))),
         ArrowPhysicalTypeV1::Binary => {
             let values = collect_relation_column_values(column, rows, json_binary_value)?;
             Ok(Arc::new(BinaryArray::from_iter(

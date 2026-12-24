@@ -25,6 +25,7 @@ trap 'exit 1' HUP INT TERM
 
 seen_paths=$stage/manifest-paths
 : > "$seen_paths"
+entry=0
 while IFS="$(printf '\t')" read -r path size expected || [ -n "$path" ]; do
     case "$path" in ''|'#'*) continue ;; esac
     grep -Fxq "$path" "$seen_paths" && { echo "duplicate fixture manifest path: $path" >&2; exit 1; }
@@ -38,7 +39,10 @@ while IFS="$(printf '\t')" read -r path size expected || [ -n "$path" ]; do
             url=https://raw.githubusercontent.com/apache/datafusion/7d3835c71f30cbd3c3ae4041732267f1f453097a/$path ;;
         *) echo "unexpected fixture manifest path: $path" >&2; exit 1 ;;
     esac
-    staged=$stage/$(basename "$path")
+    # Different upstream repositories can have the same basename. Stage
+    # each checked entry independently, without using input paths as keys.
+    entry=$((entry + 1))
+    staged=$stage/file-$entry
     curl --fail --location --silent --show-error --connect-timeout 15 --max-time 120 --max-filesize "$size" "$url" -o "$staged"
     actual_size=$(wc -c < "$staged" | tr -d ' ')
     [ "$actual_size" = "$size" ] || { echo "fixture size mismatch: $path" >&2; exit 1; }
@@ -78,11 +82,13 @@ while IFS="$(printf '\t')" read -r path size expected || [ -n "$path" ]; do
     fi
 done < "$manifest"
 
+entry=0
 while IFS="$(printf '\t')" read -r path size expected || [ -n "$path" ]; do
     case "$path" in ''|'#'*) continue ;; esac
+    entry=$((entry + 1))
     dest=$root/$path
     if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-        mv "$stage/$(basename "$path")" "$dest"
+        mv "$stage/file-$entry" "$dest"
     fi
 done < "$manifest"
 

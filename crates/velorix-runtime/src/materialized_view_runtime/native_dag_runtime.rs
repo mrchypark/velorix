@@ -925,26 +925,20 @@ fn array_value(array: &dyn Array, row: usize) -> Result<Value, StandingProgramRu
         DataType::UInt64 => integer!(UInt64Array),
         DataType::Date32 => integer!(Date32Array),
         DataType::Timestamp(TimeUnit::Nanosecond, None) => integer!(TimestampNanosecondArray),
-        DataType::Float32 => Value::Number(
-            JsonNumber::from_f64(f64::from(
-                array
-                    .as_any()
-                    .downcast_ref::<Float32Array>()
-                    .ok_or_else(invalid)?
-                    .value(row),
-            ))
-            .ok_or_else(invalid)?,
-        ),
-        DataType::Float64 => Value::Number(
-            JsonNumber::from_f64(
-                array
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .ok_or_else(invalid)?
-                    .value(row),
-            )
-            .ok_or_else(invalid)?,
-        ),
+        DataType::Float32 => typed_scalar_value_to_json(RuntimeScalarValue::Float32(
+            array
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or_else(invalid)?
+                .value(row),
+        ))?,
+        DataType::Float64 => typed_scalar_value_to_json(RuntimeScalarValue::Float64(
+            array
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(invalid)?
+                .value(row),
+        ))?,
         DataType::Utf8 => Value::String(
             array
                 .as_any()

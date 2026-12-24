@@ -3,6 +3,8 @@ use velorix_core::delta::{encode_kv_ordered, encode_sql_kv_ordered, TypedBinaryK
 
 type Bag = BTreeMap<TypedBinaryKey, DeltaRecord>;
 type GroupBag = BTreeMap<TypedBinaryKey, DeltaRecord>;
+// Arrow order bytes followed by canonical bag identity for stable ties.
+type RankIndex = BTreeMap<(Vec<u8>, TypedBinaryKey), DeltaRecord>;
 
 pub(super) const RUNTIME_KIND: &str = "generic_set_ops_v1";
 
@@ -73,6 +75,12 @@ pub(super) struct SetOpsRuntime {
     // Their keys remain hidden from the public (keyless) output schema.
     group_counts: Vec<GroupBag>,
     distinct_counts: Bag,
+    // Derived from retained inputs, never published or checkpointed separately.
+    rank_candidates: std::sync::Arc<RankIndex>,
+    rank_bytes: usize,
+    // One-shot handoff of the exact Arrow payload validated before commit.
+    // Clones of this generation can race to consume it; a miss re-encodes.
+    validated_checkpoint: Option<std::sync::Arc<std::sync::Mutex<Option<RuntimeCheckpoint>>>>,
     output: Bag,
 }
 
@@ -306,6 +314,9 @@ impl SetOpsRuntime {
             sources,
             group_counts,
             distinct_counts: Bag::new(),
+            rank_candidates: Default::default(),
+            rank_bytes: 0,
+            validated_checkpoint: None,
             output,
         })
     }
@@ -379,10 +390,40 @@ impl SetOpsRuntime {
                     .iter()
                     .filter(|column| column.column_id != catalog.relation_schema.weight_column_id)
                     .map(|column| {
-                        Ok((
-                            column.column_id.clone(),
-                            two_input_join::typed_join_arrow_value(batch, column, index)?,
-                        ))
+                        let value = match column.physical_arrow_type {
+                            ArrowPhysicalTypeV1::Float32 => {
+                                let array = batch
+                                    .column_by_name(&column.name)
+                                    .and_then(|array| {
+                                        array.as_any().downcast_ref::<arrow::array::Float32Array>()
+                                    })
+                                    .ok_or_else(invalid_runtime_state)?;
+                                if array.is_null(index) {
+                                    Value::Null
+                                } else {
+                                    typed_scalar_value_to_json(RuntimeScalarValue::Float32(
+                                        array.value(index),
+                                    ))?
+                                }
+                            }
+                            ArrowPhysicalTypeV1::Float64 => {
+                                let array = batch
+                                    .column_by_name(&column.name)
+                                    .and_then(|array| {
+                                        array.as_any().downcast_ref::<arrow::array::Float64Array>()
+                                    })
+                                    .ok_or_else(invalid_runtime_state)?;
+                                if array.is_null(index) {
+                                    Value::Null
+                                } else {
+                                    typed_scalar_value_to_json(RuntimeScalarValue::Float64(
+                                        array.value(index),
+                                    ))?
+                                }
+                            }
+                            _ => two_input_join::typed_join_arrow_value(batch, column, index)?,
+                        };
+                        Ok((column.column_id.clone(), value))
                     })
                     .collect::<Result<Map<_, _>, StandingProgramRuntimeError>>()?;
                 rows.push(DeltaRecord::new(
@@ -676,13 +717,134 @@ impl SetOpsRuntime {
         Ok(rows)
     }
 
+    fn output_order(&self) -> &[velorix_core::view_plan::OutputSortKey] {
+        match &self.logical_plan.execution {
+            VelorixLogicalViewExecutionV1::TypedMap { plan } => &plan.output_order,
+            _ => &[],
+        }
+    }
+
+    fn rank_slice(&self) -> Option<(usize, usize)> {
+        match &self.logical_plan.execution {
+            VelorixLogicalViewExecutionV1::TypedMap { plan } => plan.output_slice,
+            _ => None,
+        }
+    }
+
+    // Only encode changed values. Keep zero weights as tombstones until the
+    // candidate checkpoint has passed every validation step.
+    fn rank_updates(
+        &self,
+        delta: &DeltaBatch,
+    ) -> Result<(RankIndex, usize), StandingProgramRuntimeError> {
+        let rows = delta.net_rows().map_err(|_| invalid_runtime_state())?;
+        if rows.is_empty() {
+            return Ok((RankIndex::new(), self.rank_bytes));
+        }
+        let units = DeltaBatch::from_records(rows.iter().map(|row| DeltaRecord {
+            weight: 1,
+            ..row.clone()
+        }));
+        let (batch, _) = output::materialized_bag_delta_page_batch(
+            &self.output_schema,
+            &units,
+            self.epochs.logical_epoch,
+            SnapshotPageRequest::default(),
+        )?;
+        let mut fields = Vec::new();
+        let mut columns = Vec::new();
+        for key in self.output_order() {
+            let column = batch
+                .column_by_name(&key.column)
+                .ok_or_else(invalid_runtime_state)?;
+            fields.push(SortField::new_with_options(
+                column.data_type().clone(),
+                arrow::compute::SortOptions {
+                    descending: key.descending,
+                    nulls_first: key.nulls_first,
+                },
+            ));
+            columns.push(column.clone());
+        }
+        let converter = RowConverter::new(fields).map_err(|_| invalid_runtime_state())?;
+        let encoded = converter
+            .convert_columns(&columns)
+            .map_err(|_| invalid_runtime_state())?;
+        let mut updates = RankIndex::new();
+        let mut bytes = self.rank_bytes;
+        for (i, mut row) in rows.into_iter().enumerate() {
+            let identity = encode_kv_ordered(row.key.as_json(), row.value.as_json());
+            let key = (encoded.row(i).as_ref().to_vec(), identity);
+            let previous = self.rank_candidates.get(&key).map_or(0, |old| old.weight);
+            row.weight = previous
+                .checked_add(row.weight)
+                .filter(|n| *n >= 0)
+                .ok_or_else(invalid_runtime_state)?;
+            if previous == 0 || row.weight == 0 {
+                let size = resource_limits::row_width(&row)?;
+                bytes = if previous == 0 {
+                    bytes.checked_add(size)
+                } else {
+                    bytes.checked_sub(size)
+                }
+                .ok_or_else(invalid_runtime_state)?;
+            }
+            updates.insert(key, row);
+        }
+        if bytes > self.limits.max_snapshot_bytes {
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "runtime_snapshot_bytes",
+            });
+        }
+        Ok((updates, bytes))
+    }
+
+    // Merge the committed prefix with staged replacements. Never enumerate
+    // the remaining tail once the requested rank interval is covered.
+    fn ranked_output(
+        &self,
+        updates: &RankIndex,
+        (start, end): (usize, usize),
+    ) -> Result<Bag, StandingProgramRuntimeError> {
+        let mut old = self.rank_candidates.iter().peekable();
+        let mut changes = updates.iter().peekable();
+        let mut result = Bag::new();
+        let mut pos = 0usize;
+        while pos < end {
+            let next = match (old.peek(), changes.peek()) {
+                (Some((a, _)), Some((b, _))) if a == b => {
+                    old.next();
+                    changes.next()
+                }
+                (Some((a, _)), Some((b, _))) if a < b => old.next(),
+                (_, Some(_)) => changes.next(),
+                _ => old.next(),
+            };
+            let Some(((_, key), row)) = next else { break };
+            let copies = usize::try_from(row.weight).map_err(|_| invalid_runtime_state())?;
+            let next = pos.saturating_add(copies).min(end);
+            let take = next.saturating_sub(pos.max(start));
+            if take > 0 {
+                result.insert(
+                    key.clone(),
+                    DeltaRecord {
+                        weight: take as i64,
+                        ..row.clone()
+                    },
+                );
+            }
+            pos = next;
+        }
+        Ok(result)
+    }
+
     fn batch(&self, output: &DeltaBatch) -> Result<RecordBatch, StandingProgramRuntimeError> {
         self.limits.validate_page(
             output,
             self.epochs.logical_epoch,
             &SnapshotPageRequest::default(),
         )?;
-        output::materialized_bag_delta_page_batch(
+        output::ordered_bag_page(
             &self.output_schema,
             output,
             self.epochs.logical_epoch,
@@ -691,6 +853,7 @@ impl SetOpsRuntime {
                 page_token: None,
                 committed_epoch: None,
             },
+            self.output_order(),
         )
         .map(|(batch, _)| batch)
     }
@@ -826,6 +989,21 @@ impl SetOpsRuntime {
         } else {
             output_delta
         };
+        let mut candidate = self.clone();
+        let mut staged_rank = None;
+        let output_delta = if let Some(bounds) = self.rank_slice() {
+            let (updates, bytes) = self.rank_updates(&output_delta)?;
+            candidate.rank_bytes = bytes;
+            let ranked = self.ranked_output(&updates, bounds)?;
+            staged_rank = Some(updates);
+            let diff = self
+                .materialized_delta()
+                .diff(&DeltaBatch::from_records(ranked.into_values()))
+                .map_err(|_| invalid_runtime_state())?;
+            DeltaBatch::from_records(diff.net_rows().map_err(|_| invalid_runtime_state())?)
+        } else {
+            output_delta
+        };
         let output_updates = prepare_bag(&self.output, &output_delta)?;
         let units =
             DeltaBatch::from_records(output_delta.records().iter().map(|row| DeltaRecord {
@@ -859,7 +1037,6 @@ impl SetOpsRuntime {
         } else {
             Vec::new()
         };
-        let mut candidate = self.clone();
         if matches!(
             &candidate.logical_plan.execution,
             VelorixLogicalViewExecutionV1::Constant { .. }
@@ -877,8 +1054,23 @@ impl SetOpsRuntime {
         }
         commit_bag(&mut candidate.output, output_updates);
         candidate.epochs = next;
-        candidate.checkpoint()?;
+        // Detach from the prior generation without consuming a sibling's
+        // payload. A rejected candidate leaves the committed handoff intact.
+        candidate.validated_checkpoint = None;
+        let checked = candidate.checkpoint()?;
+        candidate.validated_checkpoint =
+            Some(std::sync::Arc::new(std::sync::Mutex::new(Some(checked))));
         *self = candidate;
+        if let Some(updates) = staged_rank.filter(|u| !u.is_empty()) {
+            let index = std::sync::Arc::make_mut(&mut self.rank_candidates);
+            for (key, row) in updates {
+                if row.weight == 0 {
+                    index.remove(&key);
+                } else {
+                    index.insert(key, row);
+                }
+            }
+        }
         Ok(EpochCommit {
             logical_epoch: epoch,
             idempotency_key: key,
@@ -894,6 +1086,24 @@ impl SetOpsRuntime {
     }
 }
 
+fn projection_error(
+    error: expression_eval::ExpressionEvaluationError,
+) -> StandingProgramRuntimeError {
+    // Keep user values and internal bindings out of public error strings.
+    match error {
+        expression_eval::ExpressionEvaluationError::IntegerAbsOverflow { data_type } => {
+            StandingProgramRuntimeError::IntegerAbsOverflow { data_type }
+        }
+        expression_eval::ExpressionEvaluationError::IntegerRoundOverflow { data_type } => {
+            StandingProgramRuntimeError::IntegerRoundOverflow { data_type }
+        }
+        expression_eval::ExpressionEvaluationError::Utf8OffsetOverflow { function, target } => {
+            StandingProgramRuntimeError::ScalarUtf8OffsetOverflow { function, target }
+        }
+        _ => invalid_runtime_state(),
+    }
+}
+
 fn typed_projection(
     projection: &[TypedExprProgramV1],
     columns: &[velorix_core::view_contract::ColumnSchema],
@@ -904,7 +1114,7 @@ fn typed_projection(
         return Err(invalid_runtime_state());
     }
     if let Some(predicate) = predicate {
-        match evaluate_typed_expr(predicate, get).map_err(|_| invalid_runtime_state())? {
+        match evaluate_typed_expr(predicate, get).map_err(projection_error)? {
             RuntimeScalarValue::Boolean(true) => {}
             RuntimeScalarValue::Boolean(false)
             | RuntimeScalarValue::Null(RuntimeScalarTypeV1::Boolean) => return Ok(None),
@@ -915,7 +1125,7 @@ fn typed_projection(
         .iter()
         .zip(columns)
         .map(|(expr, column)| {
-            let value = evaluate_typed_expr(expr, get).map_err(|_| invalid_runtime_state())?;
+            let value = evaluate_typed_expr(expr, get).map_err(projection_error)?;
             Ok((column.name.clone(), scalar_json(value)?))
         })
         .collect::<Result<Map<_, _>, StandingProgramRuntimeError>>()
@@ -986,13 +1196,24 @@ impl StandingProgramRuntime for SetOpsRuntime {
                 view_id: view.view_id,
             });
         }
-        self.limits
-            .validate_page(&self.materialized_delta(), self.epochs.logical_epoch, &page)?;
-        let (batch, next_page_token) = output::materialized_bag_delta_page_batch(
+        let output = self.materialized_delta();
+        let order = self.output_order();
+        let full = SnapshotPageRequest {
+            page_token: None,
+            max_rows: None,
+            committed_epoch: None,
+        };
+        self.limits.validate_page(
+            &output,
+            self.epochs.logical_epoch,
+            if order.is_empty() { &page } else { &full },
+        )?;
+        let (batch, next_page_token) = output::ordered_bag_page(
             &self.output_schema,
-            &self.materialized_delta(),
+            &output,
             self.epochs.logical_epoch,
             page,
+            order,
         )?;
         Ok(MaterializedViewPage {
             view,
@@ -1003,6 +1224,19 @@ impl StandingProgramRuntime for SetOpsRuntime {
         })
     }
     fn checkpoint(&self) -> Result<RuntimeCheckpoint, StandingProgramRuntimeError> {
+        if let Some(handoff) = &self.validated_checkpoint {
+            let mut slot = handoff.lock().map_err(|_| invalid_runtime_state())?;
+            if let Some(checkpoint) = slot.as_ref() {
+                self.limits.validate_checkpoint(
+                    &checkpoint
+                        .state_payload
+                        .as_ref()
+                        .ok_or_else(invalid_runtime_state)?
+                        .payload,
+                )?;
+                return slot.take().ok_or_else(invalid_runtime_state);
+            }
+        }
         let payload = self.limits.checkpoint_arrow(&CheckpointRef {
             schema_version: 1,
             runtime_kind: RUNTIME_KIND,
@@ -1219,6 +1453,7 @@ impl SetOpsRuntime {
                             .checked_add(row.weight)
                             .ok_or_else(invalid_checkpoint)?;
                         if !distinct
+                            && runtime.rank_slice().is_none()
                             && weight
                                 > runtime
                                     .output
@@ -1249,6 +1484,13 @@ impl SetOpsRuntime {
                     (key, DeltaRecord { weight: 1, ..row })
                 })
                 .collect();
+        }
+        if let Some(bounds) = runtime.rank_slice() {
+            let (updates, bytes) =
+                runtime.rank_updates(&DeltaBatch::from_records(expected.into_values()))?;
+            runtime.rank_bytes = bytes;
+            runtime.rank_candidates = std::sync::Arc::new(updates);
+            expected = runtime.ranked_output(&RankIndex::new(), bounds)?;
         }
         if expected != runtime.output {
             return Err(invalid_checkpoint());
@@ -2361,6 +2603,284 @@ mod tests {
             SetOpsRuntime::restore_with_limits(runtime.checkpoint().unwrap(), limits).unwrap();
         assert_eq!(restored.materialized_delta().records().len(), 32);
         assert_eq!(restored.materialized_delta(), runtime.materialized_delta());
+    }
+
+    #[test]
+    #[ignore = "isolated local rank profile; run with --ignored --exact --nocapture"]
+    fn profile_ranked_map_updates() {
+        use std::time::Instant;
+        for n in [1_000i64, 10_000] {
+            let source = catalog("measurements", ["id", "amount"]);
+            let mut runtime = runtime_with_columns(
+                "SELECT id, amount FROM measurements ORDER BY amount DESC, id ASC LIMIT 20 OFFSET 10",
+                vec![source.clone()],
+                ["id","amount"].into_iter().map(|name|velorix_core::view_contract::ColumnSchema {
+                    name:name.into(),data_type:SqlDataType::Int64,nullable:false,
+                }).collect(),
+            );
+            let seed = (0..n)
+                .map(|id| (id, (id * 137) % 997, 1))
+                .collect::<Vec<_>>();
+            let batch = input(&source, 0, &seed);
+            let start = Instant::now();
+            runtime
+                .apply_changes_delta_only(
+                    1,
+                    EpochIdempotencyKey::new("initial").unwrap(),
+                    vec![batch],
+                )
+                .unwrap();
+            let initial = start.elapsed();
+            let mut reference = runtime
+                .rank_candidates
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(reference.len(), n as usize);
+            println!("rank_seed {n} {}", initial.as_nanos());
+            for i in 0..101i64 {
+                let id = n + i;
+                let amount = if i % 2 == 0 { id + 1000 } else { -id };
+                let change = DeltaRecord::new(
+                    DeltaKey::from_json(serde_json::json!({"id":id,"amount":amount})),
+                    DeltaValue::from_json(Value::Null),
+                    1,
+                );
+                reference.push(change.clone());
+                let delta = DeltaBatch::from_records([change]);
+                let full = DeltaBatch::from_records(reference.iter().cloned());
+                let indexed = || {
+                    let start = Instant::now();
+                    let (updates, _) = runtime.rank_updates(&delta).unwrap();
+                    let ranked = runtime.ranked_output(&updates, (10, 30)).unwrap();
+                    let result = runtime
+                        .batch(&DeltaBatch::from_records(ranked.into_values()))
+                        .unwrap();
+                    (result, start.elapsed())
+                };
+                let recompute = || {
+                    let start = Instant::now();
+                    let (result, _) = output::ordered_bag_page(
+                        &runtime.output_schema,
+                        &full,
+                        runtime.epochs.logical_epoch,
+                        SnapshotPageRequest {
+                            max_rows: Some(20),
+                            page_token: Some(
+                                serde_json::to_string(&(runtime.epochs.logical_epoch, 10usize))
+                                    .unwrap(),
+                            ),
+                            committed_epoch: None,
+                        },
+                        runtime.output_order(),
+                    )
+                    .unwrap();
+                    (result, start.elapsed())
+                };
+                let ((actual, index_time), (expected, full_time)) = if i % 4 < 2 {
+                    (indexed(), recompute())
+                } else {
+                    let baseline = recompute();
+                    (indexed(), baseline)
+                };
+                assert_eq!(actual, expected);
+                let batch = input(&source, id as u64, &[(id, amount, 1)]);
+                let key = EpochIdempotencyKey::new(format!("update-{i}")).unwrap();
+                let start = Instant::now();
+                runtime
+                    .apply_changes_delta_only(i as u64 + 2, key, vec![batch])
+                    .unwrap();
+                let epoch_time = start.elapsed();
+                assert_eq!(
+                    runtime.batch(&runtime.materialized_delta()).unwrap(),
+                    expected
+                );
+                let start = Instant::now();
+                let checkpoint = runtime.checkpoint().unwrap();
+                let checkpoint_time = start.elapsed();
+                std::hint::black_box(checkpoint);
+                println!(
+                    "rank_sample {n} {i} {} {} {} {}",
+                    index_time.as_nanos(),
+                    full_time.as_nanos(),
+                    epoch_time.as_nanos(),
+                    checkpoint_time.as_nanos()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validated_checkpoint_handoff_is_generation_local_and_limit_checked() {
+        let source = catalog("measurements", ["id", "amount"]);
+        let mut runtime = runtime_with_columns(
+            "SELECT amount AS value FROM measurements WHERE amount > 0",
+            vec![source.clone()],
+            vec![velorix_core::view_contract::ColumnSchema {
+                name: "value".into(),
+                data_type: SqlDataType::Int64,
+                nullable: false,
+            }],
+        );
+        runtime
+            .apply_changes_delta_only(
+                1,
+                EpochIdempotencyKey::new("one").unwrap(),
+                vec![input(&source, 0, &[(1, 10, 1)])],
+            )
+            .unwrap();
+        let mut sibling = runtime.clone();
+        let limit = runtime.limits.max_checkpoint_bytes;
+        runtime.limits.max_checkpoint_bytes = 1;
+        assert!(runtime.checkpoint().is_err());
+        assert!(runtime
+            .apply_changes_delta_only(
+                2,
+                EpochIdempotencyKey::new("two").unwrap(),
+                vec![input(&source, 1, &[(2, 20, 1)])]
+            )
+            .is_err());
+        runtime.limits.max_checkpoint_bytes = limit;
+        sibling
+            .apply_changes_delta_only(
+                2,
+                EpochIdempotencyKey::new("two").unwrap(),
+                vec![input(&source, 1, &[(2, 20, 1)])],
+            )
+            .unwrap();
+        for (generation, expected) in [(runtime, 1), (sibling, 2)] {
+            let handoff = generation.validated_checkpoint.as_ref().unwrap();
+            assert!(handoff.lock().unwrap().is_some());
+            let first = generation.checkpoint().unwrap();
+            assert_eq!(first.logical_epoch, expected);
+            assert!(handoff.lock().unwrap().is_none());
+            assert_eq!(first, generation.checkpoint().unwrap());
+            let restored = SetOpsRuntime::restore(first).unwrap();
+            assert_eq!(
+                restored.materialized_delta(),
+                generation.materialized_delta()
+            );
+        }
+    }
+
+    #[test]
+    fn ranked_index_matches_full_sort_across_retractions_and_failed_commit() {
+        let source = catalog("measurements", ["id", "amount"]);
+        let mut runtime = runtime_with_columns(
+            "SELECT id, amount FROM measurements ORDER BY amount DESC, id ASC LIMIT 7 OFFSET 3",
+            vec![source.clone()],
+            ["id", "amount"]
+                .into_iter()
+                .map(|name| velorix_core::view_contract::ColumnSchema {
+                    name: name.into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                })
+                .collect(),
+        );
+        let mut all = Vec::new();
+        let mut offset = 0;
+        for epoch in 1..=24 {
+            let id = epoch as i64;
+            let amount = id % 5 - 2;
+            let mut changes = vec![(id, amount, 2)];
+            all.extend([(amount, id); 2]);
+            if id > 5 {
+                let old = id - 5;
+                changes.push((old, amount, -2));
+                all.retain(|&(_, key)| key != old);
+            }
+            let key = EpochIdempotencyKey::new(format!("rank-{epoch}")).unwrap();
+            if epoch == 10 {
+                let before = runtime.clone();
+                let limits = runtime.limits;
+                runtime.limits.max_checkpoint_bytes = 1;
+                assert!(runtime
+                    .apply_changes_delta_only(
+                        epoch,
+                        key.clone(),
+                        vec![input(&source, offset, &changes)]
+                    )
+                    .is_err());
+                runtime.limits = limits;
+                assert!(Arc::ptr_eq(
+                    &runtime.rank_candidates,
+                    &before.rank_candidates
+                ));
+                assert_eq!(runtime.rank_bytes, before.rank_bytes);
+                assert_eq!(runtime.materialized_delta(), before.materialized_delta());
+            }
+            runtime
+                .apply_changes_delta_only(epoch, key, vec![input(&source, offset, &changes)])
+                .unwrap();
+            offset += changes.len() as u64;
+            all.sort_by_key(|&(score, k)| (std::cmp::Reverse(score), k));
+            let expected = all.iter().skip(3).take(7).copied().collect::<Vec<_>>();
+            if epoch % 4 == 0 {
+                let rebuilt = SetOpsRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
+                assert_eq!(rebuilt.rank_candidates, runtime.rank_candidates);
+                assert_eq!(rebuilt.rank_bytes, runtime.rank_bytes);
+                runtime = rebuilt;
+            }
+            let batch = runtime.batch(&runtime.materialized_delta()).unwrap();
+            let column = |i| {
+                batch
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+            };
+            let actual = (0..batch.num_rows())
+                .map(|i| (column(1).value(i), column(0).value(i)))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "epoch {epoch}");
+        }
+    }
+
+    #[test]
+    fn ranked_map_slices_weights_and_replaces_rows_after_restore() {
+        let source = catalog("measurements", ["id", "amount"]);
+        let mut runtime=runtime_with_columns(
+            "SELECT amount AS value FROM measurements WHERE amount > 0 ORDER BY value DESC LIMIT 2 OFFSET 1",
+            vec![source.clone()],
+            vec![velorix_core::view_contract::ColumnSchema{name:"value".into(),data_type:SqlDataType::Int64,nullable:false}],
+        );
+        let values = |batch: &DeltaBatch| {
+            let mut rows: Vec<_> = batch
+                .records()
+                .iter()
+                .map(|r| (r.key.as_json()["value"].as_i64().unwrap(), r.weight))
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        runtime
+            .apply_changes_delta_only(
+                1,
+                EpochIdempotencyKey::new("initial").unwrap(),
+                vec![input(&source, 0, &[(1, 10, 1), (2, 20, 2), (3, 30, 1)])],
+            )
+            .unwrap();
+        assert_eq!(values(&runtime.materialized_delta()), [(20, 2)]);
+        let mut runtime = SetOpsRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
+        let change = runtime
+            .apply_changes_delta_only(
+                2,
+                EpochIdempotencyKey::new("late").unwrap(),
+                vec![input(&source, 3, &[(4, 40, 1)])],
+            )
+            .unwrap();
+        assert_eq!(values(&change.output_deltas[0].delta), [(20, -1), (30, 1)]);
+        let mut runtime = SetOpsRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
+        assert_eq!(values(&runtime.materialized_delta()), [(20, 1), (30, 1)]);
+        runtime
+            .apply_changes_delta_only(
+                3,
+                EpochIdempotencyKey::new("retract").unwrap(),
+                vec![input(&source, 4, &[(2, 20, -2)])],
+            )
+            .unwrap();
+        assert_eq!(values(&runtime.materialized_delta()), [(10, 1), (30, 1)]);
     }
 
     #[test]

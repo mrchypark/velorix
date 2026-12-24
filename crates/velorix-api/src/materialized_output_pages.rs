@@ -1,8 +1,8 @@
 //! Materialized output pages. These are output-read proofs, not restore proofs.
 use super::*;
-use arrow::compute::{SortColumn, SortOptions};
 use velorix_core::delta::encode_kv_ordered;
 use velorix_core::query::{PageComparison, PagePredicate, PageScalar};
+use velorix_core::view_plan::OutputSortKey;
 
 /// The general materialized output page codec.
 pub(super) const CODEC: &str = "velorix-materialized-arrow-pages-v3";
@@ -1900,6 +1900,7 @@ fn materialized_bag_family(active: &ActiveMaterializedView) -> Option<&'static s
         | VelorixLogicalViewExecutionV1::Series { .. }
         | VelorixLogicalViewExecutionV1::UnionAll { .. } => Some("generic_set_ops_v1"),
         VelorixLogicalViewExecutionV1::TypedJoinProject { .. } => Some("typed_join_project_v1"),
+        VelorixLogicalViewExecutionV1::DataFusionScalar { .. } => Some("datafusion_scalar_v1"),
         VelorixLogicalViewExecutionV1::NativeDag { .. } => Some("native_dag_v1"),
         _ => Some(GENERIC_FAMILY),
     }
@@ -1922,17 +1923,13 @@ struct PageToken {
     offset: usize,
 }
 
-struct TopKReadOrder {
-    order_column_id: String,
-    descending: bool,
-    tie_breaker_column_ids: Vec<String>,
-}
+struct ReadOrder(Vec<OutputSortKey>);
 
-fn top_k_read_order(
+fn output_read_order(
     active: &ActiveMaterializedView,
     output_id: &str,
     schema: &RelationSchema,
-) -> Result<Option<TopKReadOrder>, ApiError> {
+) -> Result<Option<ReadOrder>, ApiError> {
     let Some(plan) = active
         .runtime
         .as_ref()
@@ -1940,6 +1937,11 @@ fn top_k_read_order(
     else {
         return Ok(None);
     };
+    if let velorix_core::view_plan::VelorixLogicalViewExecutionV1::TypedMap { plan } =
+        &plan.execution
+    {
+        return Ok((!plan.output_order.is_empty()).then(|| ReadOrder(plan.output_order.clone())));
+    }
     let mut top_k = plan.nodes.iter().filter_map(|node| match node {
         velorix_core::view_plan::VelorixLogicalViewPlanNodeV1::TopK {
             order_by,
@@ -1948,69 +1950,29 @@ fn top_k_read_order(
         } if order_by.relation_id == output_id => Some((order_by.column_id.clone(), *descending)),
         _ => None,
     });
-    let Some((order_column_id, descending)) = top_k.next() else {
+    let Some((column, descending)) = top_k.next() else {
         return Ok(None);
     };
     if top_k.next().is_some() {
         return Err(invalid());
     }
-    Ok(Some(TopKReadOrder {
-        order_column_id,
+    let mut keys = vec![OutputSortKey {
+        column: column.clone(),
         descending,
-        tie_breaker_column_ids: schema.primary_key.clone(),
-    }))
-}
-
-fn top_k_sort_column_index(
-    schema: &arrow::datatypes::Schema,
-    name: &str,
-) -> Result<usize, ApiError> {
-    let mut matches = schema
-        .fields()
-        .iter()
-        .enumerate()
-        .filter(|(_, field)| field.name() == name)
-        .map(|(index, _)| index);
-    let index = matches.next().ok_or_else(invalid)?;
-    if matches.next().is_some() {
-        return Err(invalid());
-    }
-    Ok(index)
-}
-
-fn sort_top_k_batches(
-    batches: &[RecordBatch],
-    read_order: &TopKReadOrder,
-) -> Result<RecordBatch, ApiError> {
-    let schema = batches.first().ok_or_else(invalid)?.schema();
-    let batch = arrow::compute::concat_batches(&schema, batches).map_err(ApiError::bad_request)?;
-    let mut sort_columns = Vec::with_capacity(1 + read_order.tie_breaker_column_ids.len());
-    for (column_id, descending) in
-        std::iter::once((read_order.order_column_id.as_str(), read_order.descending)).chain(
-            read_order
-                .tie_breaker_column_ids
-                .iter()
-                .filter(|column_id| column_id.as_str() != read_order.order_column_id)
-                .map(|column_id| (column_id.as_str(), false)),
-        )
-    {
-        let index = top_k_sort_column_index(batch.schema().as_ref(), column_id)?;
-        sort_columns.push(SortColumn {
-            values: batch.column(index).clone(),
-            options: Some(SortOptions {
-                descending,
-                nulls_first: descending,
+        nulls_first: descending,
+    }];
+    keys.extend(
+        schema
+            .primary_key
+            .iter()
+            .filter(|id| **id != column)
+            .map(|id| OutputSortKey {
+                column: id.clone(),
+                descending: false,
+                nulls_first: false,
             }),
-        });
-    }
-    let indices =
-        arrow::compute::lexsort_to_indices(&sort_columns, None).map_err(ApiError::bad_request)?;
-    let columns = batch
-        .columns()
-        .iter()
-        .map(|column| arrow::compute::take(column, &indices, None).map_err(ApiError::bad_request))
-        .collect::<Result<Vec<_>, _>>()?;
-    RecordBatch::try_new(batch.schema(), columns).map_err(ApiError::bad_request)
+    );
+    Ok(Some(ReadOrder(keys)))
 }
 
 pub(super) async fn query_with_policy(
@@ -2030,7 +1992,7 @@ pub(super) async fn query_with_policy(
         .iter()
         .find(|schema| schema.relation_id == output_id)
         .ok_or_else(invalid)?;
-    let read_order = top_k_read_order(active, output_id, schema)?;
+    let read_order = output_read_order(active, output_id, schema)?;
     let query = query_bound_selected_policy_with_order(
         state,
         &active.spec.view_id,
@@ -2069,7 +2031,7 @@ pub(super) async fn query_filtered(
         .iter()
         .find(|s| s.relation_id == output_id)
         .ok_or_else(invalid)?;
-    let read_order = top_k_read_order(active, output_id, schema)?;
+    let read_order = output_read_order(active, output_id, schema)?;
     let query = query_bound_selected_policy_with_order(
         state,
         &active.spec.view_id,
@@ -2160,7 +2122,7 @@ pub(super) async fn query_filtered_record(
         .find(|schema| schema.relation_id == output_id)
         .ok_or_else(invalid)?;
     let pointer = standing_runtime_checkpoint_pointer_from_record(record);
-    let read_order = top_k_read_order(active, output_id, schema)?;
+    let read_order = output_read_order(active, output_id, schema)?;
     let query = query_bound_selected_policy_at_pointer(
         state,
         &active.spec.view_id,
@@ -2218,7 +2180,7 @@ async fn query_bound_selected_policy_with_order(
     schema: &RelationSchema,
     request: SnapshotPageRequest,
     filter: Option<(&PagePredicate, QueryPolicy)>,
-    read_order: Option<&TopKReadOrder>,
+    read_order: Option<&ReadOrder>,
     policy: QueryPolicy,
 ) -> Result<Option<MaterializedViewPage>, ApiError> {
     query_bound_selected_policy_at_pointer(
@@ -2241,7 +2203,7 @@ async fn query_bound_selected_policy_at_pointer(
     policy: QueryPolicy,
     captured_pointer: Option<StandingRuntimeCheckpointPointer>,
     selected_row_offset: Option<usize>,
-    read_order: Option<&TopKReadOrder>,
+    read_order: Option<&ReadOrder>,
 ) -> Result<Option<MaterializedViewPage>, ApiError> {
     let pinned = captured_pointer.is_some();
     let mut discovery_requests = 0;
@@ -2708,7 +2670,17 @@ async fn query_bound_selected_policy_at_pointer(
             .push(canonical_batch(schema, &DeltaBatch::default()).map_err(ApiError::bad_request)?);
     }
     if let Some(read_order) = read_order {
-        let sorted = sort_top_k_batches(&batches, read_order)?;
+        let range = if filter.is_none() || selected_row_offset.is_some() {
+            let take = request
+                .max_rows
+                .unwrap_or(selected_count)
+                .min(selected_count - output_offset);
+            output_offset..output_offset + take
+        } else {
+            0..selected_count
+        };
+        let sorted = velorix_core::view_plan::ordered_output_page(&batches, &read_order.0, range)
+            .map_err(ApiError::bad_request)?;
         retained_bytes = retained_bytes
             .checked_add(sorted.get_array_memory_size() as u64)
             .ok_or_else(invalid)?;
@@ -2717,18 +2689,10 @@ async fn query_bound_selected_policy_at_pointer(
             .is_some_and(|max| retained_bytes > max)
         {
             return Err(ApiError::bad_request(
-                "native top-k ordering exceeds query memory budget",
+                "native output ordering exceeds query memory budget",
             ));
         }
-        if filter.is_none() || selected_row_offset.is_some() {
-            let take = request
-                .max_rows
-                .unwrap_or(selected_count)
-                .min(selected_count - output_offset);
-            batches = vec![sorted.slice(output_offset, take)];
-        } else {
-            batches = vec![sorted];
-        }
+        batches = vec![sorted];
     }
     // The descriptor and selected pages describe one exact head, never a mixture.
     if !pinned {

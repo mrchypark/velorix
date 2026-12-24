@@ -872,6 +872,15 @@ pub enum StandingProgramRuntimeError {
     UnknownView { view_id: String },
     #[error("external standing runtime error: {reason}")]
     ExternalRuntime { reason: String },
+    #[error("Overflow while rounding {data_type}")]
+    IntegerRoundOverflow { data_type: String },
+    #[error("integer overflow in ABS for {data_type}")]
+    IntegerAbsOverflow { data_type: String },
+    #[error("{function} requested length {target} too large for Arrow Utf8")]
+    ScalarUtf8OffsetOverflow {
+        function: &'static str,
+        target: usize,
+    },
 }
 
 fn require_non_empty(field: &'static str, value: &str) -> Result<(), StandingProgramRuntimeError> {

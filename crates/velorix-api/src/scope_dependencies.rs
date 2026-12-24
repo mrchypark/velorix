@@ -1498,6 +1498,8 @@ mod tests {
     fn typed_map_preserves_signed_duplicate_and_zero_record_ordinals() {
         let schema = relation_schema(vec![column("k", SqlDataType::Int64, false)], vec![]);
         let plan = SupportedTypedMapPlanV1 {
+            output_slice: None,
+            output_order: Vec::new(),
             schema_version: 1,
             input_schema: schema.clone(),
             projection: vec![TypedExprProgramV1 {

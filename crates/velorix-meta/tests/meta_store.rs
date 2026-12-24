@@ -1,7 +1,5 @@
 use std::{sync::Arc, time::Duration};
 
-use object_store::local::LocalFileSystem;
-use tempfile::TempDir;
 use velorix_core::relation::SchemaFingerprintV1;
 use velorix_core::standing_program::{
     BuiltinRuntimeIdentity, NativeCodePolicy, RuntimeCheckpointInputCoverageV1,
@@ -21,18 +19,16 @@ use velorix_meta::{
     FixViewBootstrapActivationCutRequest, ImportActiveViewRegistryOutcomeV1,
     ImportActiveViewRegistryRequestV1, InMemoryMetaStore, IngestRangeReservation,
     IngestSourceCutV1, IngestSourceRelationIdentityV1, MetaStore, MetaStoreCapabilities,
-    MetaStoreError, OssMetaStore, PartitionAuthorityKey, PartitionAuthorityToken,
-    PartitionCheckpointPointer, PromoteViewBootstrapOutcome, PromoteViewBootstrapRequest,
-    PublishIngestReservationOutcome, PublishIngestReservationRequest,
-    PublishPartitionCheckpointPointerOutcome, PublishPartitionCheckpointPointerRequest,
-    PublishRelationIngestReservationRequest, PublishStandingRuntimeCheckpointOutcome,
-    PublishStandingRuntimeCheckpointRequest, RelationPartitionAuthorityKey,
-    RelationPartitionAuthorityToken, ReserveAuthoritativeIngestRangeRequest,
-    ReserveIngestRangeOutcome, ReserveRelationAuthoritativeIngestRangeRequest,
-    StandingRuntimeCheckpointPointer, StandingRuntimeOwnerToken, StoreRelationCatalogOutcome,
-    ViewBootstrapLifecycleV1, MAX_META_GRPC_MESSAGE_BYTES,
-    STANDING_RUNTIME_BACKEND_TIME_SOURCE_PROCESS_CLOCK,
-    STANDING_RUNTIME_BACKEND_TIME_SOURCE_UNAVAILABLE,
+    MetaStoreError, PartitionAuthorityKey, PartitionAuthorityToken, PartitionCheckpointPointer,
+    PromoteViewBootstrapOutcome, PromoteViewBootstrapRequest, PublishIngestReservationOutcome,
+    PublishIngestReservationRequest, PublishPartitionCheckpointPointerOutcome,
+    PublishPartitionCheckpointPointerRequest, PublishRelationIngestReservationRequest,
+    PublishStandingRuntimeCheckpointOutcome, PublishStandingRuntimeCheckpointRequest,
+    RelationPartitionAuthorityKey, RelationPartitionAuthorityToken,
+    ReserveAuthoritativeIngestRangeRequest, ReserveIngestRangeOutcome,
+    ReserveRelationAuthoritativeIngestRangeRequest, StandingRuntimeCheckpointPointer,
+    StandingRuntimeOwnerToken, StoreRelationCatalogOutcome, ViewBootstrapLifecycleV1,
+    MAX_META_GRPC_MESSAGE_BYTES, STANDING_RUNTIME_BACKEND_TIME_SOURCE_PROCESS_CLOCK,
 };
 use velorix_storage::materialized_view_registry::{
     ActiveMaterializedViewRecord, MaterializedViewApiMetadata, MaterializedViewExecutionMode,
@@ -515,33 +511,6 @@ async fn meta_store_capabilities_mark_in_memory_and_oss_as_not_production_multi_
     let legacy: MetaStoreCapabilities = serde_json::from_value(legacy_json).unwrap();
     assert!(!legacy.partition_authority.partition_scoped_authority);
     assert!(!legacy.partition_authority.production_safe);
-
-    let temp = TempDir::new().unwrap();
-    let object_store = Arc::new(LocalFileSystem::new_with_prefix(temp.path()).unwrap());
-    let oss = OssMetaStore::new(object_store)
-        .read_meta_store_capabilities()
-        .await
-        .unwrap()
-        .standing_runtime_fencing;
-    assert_eq!(oss.backend_name, "oss");
-    assert!(!oss.linearizable_owner_lease);
-    assert!(!oss.owner_validated_checkpoint_publish);
-    assert!(!oss.latest_read_linearizable);
-    assert_eq!(
-        oss.backend_time_source_kind,
-        STANDING_RUNTIME_BACKEND_TIME_SOURCE_UNAVAILABLE
-    );
-    assert_eq!(
-        oss.backend_time_blocked_reason,
-        "oss_backend_has_no_standing_runtime_lease_authority"
-    );
-    assert_eq!(oss.lease_authority_kind, "none");
-    assert_eq!(oss.lease_expiry_semantics, "unavailable");
-    assert!(!oss.multi_writer_fencing_safe);
-    assert!(!oss.bounded_wall_clock_failover);
-    assert_eq!(oss.failover_time_bound_ms, 0);
-    assert!(!oss.production_bounded_failover_safe);
-    assert!(!oss.production_multi_writer_safe);
 }
 
 #[tokio::test]
@@ -967,36 +936,6 @@ async fn relation_source_cuts_capture_all_authoritative_partitions_or_fail_on_pe
     assert!(matches!(
         error,
         velorix_meta::MetaStoreError::IncompleteRelationSourceCut { .. }
-    ));
-}
-
-#[tokio::test]
-async fn partition_authority_is_explicitly_unsupported_by_unwired_backends() {
-    let temp = TempDir::new().unwrap();
-    let store = OssMetaStore::new(Arc::new(
-        LocalFileSystem::new_with_prefix(temp.path()).unwrap(),
-    ));
-    let capability = store.read_partition_authority_capability().await;
-    let acquire = store
-        .acquire_partition_authority(AcquirePartitionAuthorityRequest {
-            key: partition_key(),
-            owner_id: "writer-a".to_string(),
-            current_token: None,
-            ttl_ms: 100,
-        })
-        .await;
-
-    assert!(matches!(
-        capability,
-        Err(velorix_meta::MetaStoreError::UnsupportedCapability(
-            "partition_authority"
-        ))
-    ));
-    assert!(matches!(
-        acquire,
-        Err(velorix_meta::MetaStoreError::UnsupportedCapability(
-            "partition_authority"
-        ))
     ));
 }
 
@@ -1465,52 +1404,6 @@ async fn view_bootstrap_activation_cut_and_promotion_fail_closed_across_tail_rac
             .unwrap(),
         PromoteViewBootstrapOutcome::Duplicate(_)
     ));
-}
-
-#[tokio::test]
-async fn oss_meta_store_persists_relation_catalogs_and_ingest_admission_in_object_store() {
-    let temp = TempDir::new().unwrap();
-    let object_store = Arc::new(LocalFileSystem::new_with_prefix(temp.path()).unwrap());
-    let store = OssMetaStore::new(object_store);
-    let catalog = common::orders_relation_catalog("v1");
-    let first = reservation(
-        "orders",
-        0,
-        0,
-        100,
-        "sha256:1111111111111111111111111111111111111111111111111111111111111111",
-    );
-    let duplicate = first.clone();
-    let overlapping = reservation(
-        "orders",
-        0,
-        50,
-        150,
-        "sha256:2222222222222222222222222222222222222222222222222222222222222222",
-    );
-    let adjacent = reservation(
-        "orders",
-        0,
-        100,
-        150,
-        "sha256:3333333333333333333333333333333333333333333333333333333333333333",
-    );
-
-    let created = store.store_relation_catalog(catalog.clone()).await.unwrap();
-    let duplicate_catalog = store.store_relation_catalog(catalog.clone()).await.unwrap();
-    let read = store.read_relation_catalog("orders", "v1").await.unwrap();
-    let first_outcome = store.reserve_ingest_range(first).await.unwrap();
-    let duplicate_outcome = store.reserve_ingest_range(duplicate).await.unwrap();
-    let overlapping_outcome = store.reserve_ingest_range(overlapping).await.unwrap();
-    let adjacent_outcome = store.reserve_ingest_range(adjacent).await.unwrap();
-
-    assert_eq!(created, StoreRelationCatalogOutcome::Created);
-    assert_eq!(duplicate_catalog, StoreRelationCatalogOutcome::Duplicate);
-    assert_eq!(read, catalog);
-    assert_eq!(first_outcome, ReserveIngestRangeOutcome::Reserved);
-    assert_eq!(duplicate_outcome, ReserveIngestRangeOutcome::Duplicate);
-    assert_eq!(overlapping_outcome, ReserveIngestRangeOutcome::Conflict);
-    assert_eq!(adjacent_outcome, ReserveIngestRangeOutcome::Reserved);
 }
 
 #[tokio::test]

@@ -141,10 +141,10 @@ jobs:
       - name: Install Rust 1.100.1
         uses: ./.github/actions/install-build-rust
 
-      - name: Install Go 1.27.4
+      - name: Install Go 1.27.5
         uses: actions/setup-go@v6
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           # Go builds Rhiza's bundled native sources, fixtures, and validators.
           cache: false
 

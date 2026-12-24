@@ -19795,7 +19795,7 @@ fn typed_expressions_output_schema() -> RelationSchema {
             },
             ColumnSchema {
                 name: "event_year".to_string(),
-                data_type: SqlDataType::Int64,
+                data_type: SqlDataType::Int32,
                 nullable: true,
             },
             ColumnSchema {
@@ -24606,17 +24606,17 @@ fn typed_family_matrix_output_schema() -> RelationSchema {
             },
             ColumnSchema {
                 name: "event_month".to_string(),
-                data_type: SqlDataType::Int64,
+                data_type: SqlDataType::Int32,
                 nullable: true,
             },
             ColumnSchema {
                 name: "event_hour".to_string(),
-                data_type: SqlDataType::Int64,
+                data_type: SqlDataType::Int32,
                 nullable: true,
             },
             ColumnSchema {
                 name: "event_second".to_string(),
-                data_type: SqlDataType::Int64,
+                data_type: SqlDataType::Int32,
                 nullable: true,
             },
             ColumnSchema {

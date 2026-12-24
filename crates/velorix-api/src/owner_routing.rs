@@ -719,7 +719,7 @@ pub(super) async fn materialize_demand_step(
                                 return Ok(pending_outcome());
                             }
                             OwnerRpcRetry::Wait(wait_ms) if wait_ms > 0 => {
-                                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                                wait_for_owner_retry_or_root_change(state, wait_ms).await;
                             }
                             OwnerRpcRetry::Wait(_) => {}
                         }
@@ -1232,12 +1232,35 @@ async fn route_explicit_operation(
                         ));
                     }
                     OwnerRpcRetry::Wait(wait_ms) if wait_ms > 0 => {
-                        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                        wait_for_owner_retry_or_root_change(state, wait_ms).await;
                     }
                     OwnerRpcRetry::Wait(_) => {}
                 }
                 hops = 0;
             }
+        }
+    }
+}
+
+/// Waits up to `wait_ms` before retrying an owner RPC, waking up immediately
+/// when the metadata store pushes a root-change event (e.g. Rhiza 0.54.0 QUIC
+/// ephemeral wakeup via `WatchRootChanges`) so ownership takeovers and
+/// checkpoint publications are observed without blind polling delay.
+async fn wait_for_owner_retry_or_root_change(state: &ApiState, wait_ms: u64) {
+    let delay = std::time::Duration::from_millis(wait_ms);
+    let Some(meta) = state.meta_store.as_ref() else {
+        tokio::time::sleep(delay).await;
+        return;
+    };
+    match meta.subscribe_root_changes().await {
+        Ok(mut rx) => {
+            tokio::select! {
+                _ = rx.recv() => {}
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+        Err(_) => {
+            tokio::time::sleep(delay).await;
         }
     }
 }

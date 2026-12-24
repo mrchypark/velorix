@@ -86,6 +86,16 @@ pub enum GenericDagNodeKindV1 {
         input: String,
         expressions: Vec<GenericDagExprV1>,
     },
+    DataFusionFilter {
+        input: String,
+        backend_id: String,
+        predicate_sql: String,
+    },
+    DataFusionProject {
+        input: String,
+        backend_id: String,
+        projection_sql: String,
+    },
     UnionAll {
         inputs: Vec<String>,
     },
@@ -730,17 +740,30 @@ impl Planner<'_> {
                 ),
                 ("MEDIAN", Some(input)) => {
                     let input_type = input.program.root.result_type;
-                    if !matches!(
-                        input_type,
-                        RuntimeScalarTypeV1::Float32 | RuntimeScalarTypeV1::Float64
-                    ) {
-                        return unsupported("generic DAG MEDIAN requires Float32 or Float64 input");
+                    match input_type {
+                        RuntimeScalarTypeV1::Float32 | RuntimeScalarTypeV1::Float64 => (
+                            GenericDagAggregateV1::Median { input },
+                            set_ops::scalar_sql_type(&input_type)?,
+                            true,
+                        ),
+                        RuntimeScalarTypeV1::Int8
+                        | RuntimeScalarTypeV1::Int16
+                        | RuntimeScalarTypeV1::Int32
+                        | RuntimeScalarTypeV1::Int64
+                        | RuntimeScalarTypeV1::UInt8
+                        | RuntimeScalarTypeV1::UInt16
+                        | RuntimeScalarTypeV1::UInt32
+                        | RuntimeScalarTypeV1::UInt64 => (
+                            GenericDagAggregateV1::PercentileCont {
+                                input,
+                                percentile_bits: 0.5_f64.to_bits(),
+                                descending: false,
+                            },
+                            SqlDataType::Float64,
+                            true,
+                        ),
+                        _ => return unsupported("generic DAG MEDIAN requires numeric input"),
                     }
-                    (
-                        GenericDagAggregateV1::Median { input },
-                        set_ops::scalar_sql_type(&input_type)?,
-                        true,
-                    )
                 }
                 (name @ ("SUM" | "MIN" | "MAX" | "AVG"), Some(input)) => {
                     let input_type = input.program.root.result_type;
@@ -1049,6 +1072,8 @@ pub(super) fn logical_plan_from_generic(
                 }
                 GenericDagNodeKindV1::Filter { input, .. }
                 | GenericDagNodeKindV1::Project { input, .. }
+                | GenericDagNodeKindV1::DataFusionFilter { input, .. }
+                | GenericDagNodeKindV1::DataFusionProject { input, .. }
                 | GenericDagNodeKindV1::Aggregate { input, .. } => {
                     vec![("input".to_string(), input.clone())]
                 }
@@ -1155,6 +1180,12 @@ pub fn generic_dag_is_source_free(plan: &GenericDagPlanV1) -> bool {
 pub(super) fn validate_native_dag_logical_binding(
     logical: &VelorixLogicalViewPlanV1,
 ) -> Result<(), ViewPlanError> {
+    if matches!(
+        &logical.execution,
+        VelorixLogicalViewExecutionV1::DataFusionScalar { .. }
+    ) {
+        return Ok(());
+    }
     let VelorixLogicalViewExecutionV1::NativeDag { plan, catalogs } = &logical.execution else {
         if logical
             .nodes
@@ -1427,6 +1458,30 @@ fn nodes_equal(a: &GenericDagNodeV1, b: &GenericDagNodeV1) -> bool {
                 && ae.len() == be.len()
                 && ae.iter().zip(be).all(|(a, b)| expressions_equal(a, b))
         }
+        (
+            GenericDagNodeKindV1::DataFusionFilter {
+                input: ai,
+                backend_id: ab,
+                predicate_sql: ap,
+            },
+            GenericDagNodeKindV1::DataFusionFilter {
+                input: bi,
+                backend_id: bb,
+                predicate_sql: bp,
+            },
+        ) => ai == bi && ab == bb && ap == bp,
+        (
+            GenericDagNodeKindV1::DataFusionProject {
+                input: ai,
+                backend_id: ab,
+                projection_sql: ap,
+            },
+            GenericDagNodeKindV1::DataFusionProject {
+                input: bi,
+                backend_id: bb,
+                projection_sql: bp,
+            },
+        ) => ai == bi && ab == bb && ap == bp,
         (
             GenericDagNodeKindV1::UnionAll { inputs: a },
             GenericDagNodeKindV1::UnionAll { inputs: b },

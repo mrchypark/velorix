@@ -2,9 +2,226 @@
 
 use super::*;
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputSortKey {
+    pub column: String,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+/// Rank only through the requested page, gathering payload columns only
+/// for the selected rows. Input batches are in canonical materialized order.
+pub fn ordered_output_page(
+    batches: &[arrow::record_batch::RecordBatch],
+    keys: &[OutputSortKey],
+    range: std::ops::Range<usize>,
+) -> arrow::error::Result<arrow::record_batch::RecordBatch> {
+    use arrow::compute::{
+        concat, interleave_record_batch, lexsort_to_indices, take, SortColumn, SortOptions,
+    };
+    use arrow::error::ArrowError;
+    let invalid = || ArrowError::InvalidArgumentError("invalid ordered output page".into());
+    let first = batches.first().ok_or_else(invalid)?;
+    let schema = first.schema();
+    let mut ends = Vec::with_capacity(batches.len());
+    let mut total = 0usize;
+    for batch in batches {
+        if batch.schema() != schema {
+            return Err(invalid());
+        }
+        total = total.checked_add(batch.num_rows()).ok_or_else(invalid)?;
+        ends.push(total);
+    }
+    if keys.is_empty() || range.start > range.end || range.end > total {
+        return Err(invalid());
+    }
+    let len = u32::try_from(total).map_err(|_| invalid())?;
+    let mut columns = Vec::with_capacity(keys.len() + 1);
+    for key in keys {
+        let index = schema.index_of(&key.column)?;
+        let values = if batches.len() == 1 {
+            first.column(index).clone()
+        } else {
+            concat(
+                &batches
+                    .iter()
+                    .map(|batch| batch.column(index).as_ref())
+                    .collect::<Vec<_>>(),
+            )?
+        };
+        columns.push(SortColumn {
+            values,
+            options: Some(SortOptions {
+                descending: key.descending,
+                nulls_first: key.nulls_first,
+            }),
+        });
+    }
+    if range.is_empty() {
+        return Ok(arrow::record_batch::RecordBatch::new_empty(schema));
+    }
+    // Canonical input positions break ties consistently across page requests.
+    columns.push(SortColumn {
+        values: std::sync::Arc::new(arrow::array::UInt32Array::from_iter_values(0..len)),
+        options: None,
+    });
+    let indices = lexsort_to_indices(&columns, Some(range.end))?.slice(range.start, range.len());
+    drop(columns);
+    if batches.len() > 1 {
+        let positions = indices
+            .values()
+            .iter()
+            .map(|&idx| {
+                let row = idx as usize;
+                let part = ends.partition_point(|end| *end <= row);
+                (part, row - if part == 0 { 0 } else { ends[part - 1] })
+            })
+            .collect::<Vec<_>>();
+        return interleave_record_batch(&batches.iter().collect::<Vec<_>>(), &positions);
+    }
+    let arrays = first
+        .columns()
+        .iter()
+        .map(|a| take(a, &indices, None))
+        .collect::<Result<Vec<_>, _>>()?;
+    arrow::record_batch::RecordBatch::try_new(schema, arrays)
+}
+
+// A key constrained by an exact equality cannot break a tie. Prove this
+// against the bound predicate, not just the spelling of the WHERE clause.
+fn fixed_input_key(query: &Query, plan: &SupportedTypedMapPlanV1, id: &Ident) -> bool {
+    let Some(select) = query.body.as_select() else {
+        return false;
+    };
+    if query.with.is_some()
+        || !matches!(select.from.as_slice(), [source] if matches!(source.relation, TableFactor::Table { .. }) && source.joins.is_empty())
+    {
+        return false;
+    }
+    let mut matches = plan
+        .input_schema
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            if id.quote_style.is_some() {
+                c.name == id.value
+            } else {
+                c.name.eq_ignore_ascii_case(&id.value)
+            }
+        });
+    let Some((index, column)) = matches.next() else {
+        return false;
+    };
+    if matches.next().is_some() {
+        return false;
+    }
+    let key = plan.input_column_ids.get(index).unwrap_or(&column.name);
+    fn exact(node: &TypedExprNodeV1, key: &str) -> bool {
+        let TypedExprKindV1::Call { function, args } = &node.kind else {
+            return false;
+        };
+        let [a, b] = args.as_slice() else {
+            return false;
+        };
+        if *function == BuiltinScalarFunctionV1::AndBoolean {
+            return exact(a, key) || exact(b, key);
+        }
+        if *function != BuiltinScalarFunctionV1::EqualScalar
+            || a.result_type != b.result_type
+            || !matches!(
+                a.result_type,
+                RuntimeScalarTypeV1::Int32
+                    | RuntimeScalarTypeV1::Int64
+                    | RuntimeScalarTypeV1::Utf8
+                    | RuntimeScalarTypeV1::Boolean
+            )
+        {
+            return false;
+        }
+        let is_key = |arg: &TypedExprNodeV1| {
+            let arg = match &arg.kind {
+                TypedExprKindV1::Call {
+                    function: BuiltinScalarFunctionV1::Int32ToInt64,
+                    args,
+                } if args.len() == 1 => &args[0],
+                _ => arg,
+            };
+            matches!(&arg.kind,TypedExprKindV1::Column {column_id} if column_id==key)
+        };
+        (is_key(a) && matches!(b.kind, TypedExprKindV1::Literal { .. }))
+            || (is_key(b) && matches!(a.kind, TypedExprKindV1::Literal { .. }))
+    }
+    plan.predicate.as_ref().is_some_and(|p| exact(&p.root, key))
+}
+
+fn output_order(
+    query: &Query,
+    plan: &SupportedTypedMapPlanV1,
+) -> Result<Vec<OutputSortKey>, ViewPlanError> {
+    let columns = &plan.output_columns;
+    let Some(order) = &query.order_by else {
+        return Ok(Vec::new());
+    };
+    let OrderByKind::Expressions(items) = &order.kind else {
+        return unsupported("ORDER BY requires explicit output keys");
+    };
+    if order.interpolate.is_some() || items.is_empty() || items.len() > 64 {
+        return unsupported("invalid or excessive ORDER BY keys");
+    }
+    let mut keys = Vec::new();
+    for item in items {
+        if item.with_fill.is_some() {
+            return unsupported("ORDER BY WITH FILL is unsupported");
+        }
+        let descending = supported_order_ascending(item)? == Some(false);
+        let column = match &item.expr {
+            Expr::Identifier(id) => {
+                let mut matches = columns.iter().filter(|c| {
+                    if id.quote_style.is_some() {
+                        c.name == id.value
+                    } else {
+                        c.name.eq_ignore_ascii_case(&id.value)
+                    }
+                });
+                let candidate = matches.next();
+                if matches.next().is_some() {
+                    return unsupported("ambiguous ORDER BY column");
+                }
+                if candidate.is_none() && fixed_input_key(query, plan, id) {
+                    continue;
+                }
+                candidate
+            }
+            Expr::Value(v) => match &v.value {
+                sqlparser::ast::Value::Number(n, false) => n
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| i.checked_sub(1))
+                    .and_then(|i| columns.get(i)),
+                _ => None,
+            },
+            _ => None,
+        }
+        .ok_or_else(|| map_error("ORDER BY requires a projected name or positive ordinal"))?;
+        keys.push(OutputSortKey {
+            column: column.name.clone(),
+            descending,
+            nulls_first: item.options.nulls_first.unwrap_or(descending),
+        });
+    }
+    Ok(keys)
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SupportedTypedMapPlanV1 {
+    /// Half-open rank interval, after filtering and projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_slice: Option<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_order: Vec<OutputSortKey>,
     pub schema_version: u32,
     pub input_schema: RelationSchema,
     pub projection: Vec<TypedExprProgramV1>,
@@ -28,6 +245,17 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
+fn output_slice(query: &Query) -> Result<Option<(usize, usize)>, ViewPlanError> {
+    let Some(bounds) = validate_top_k_limit(query, true)? else {
+        return Ok(None);
+    };
+    let end = bounds
+        .offset
+        .checked_add(bounds.limit)
+        .ok_or_else(|| map_error("LIMIT plus OFFSET overflows"))?;
+    Ok(Some((bounds.offset, end)))
+}
+
 pub fn validate_supported_typed_map_sql(
     sql: &str,
     catalog: &VelorixRelationCatalogV1,
@@ -39,10 +267,7 @@ pub fn validate_supported_typed_map_sql(
     {
         return validate_typed_map_nested_source(&query, catalog);
     }
-    validate_query_level_clauses(&query, false)?;
-    if query.order_by.is_some() {
-        return unsupported("typed map does not support output ordering");
-    }
+    validate_query_level_clauses_with_options(&query, false, true)?;
     let SetExpr::Select(select) = query.body.as_ref() else {
         return unsupported("typed map requires a single SELECT");
     };
@@ -89,6 +314,8 @@ pub fn validate_supported_typed_map_sql(
     };
     let global_group = is_global_group_by(&select.group_by)?;
     let mut plan = SupportedTypedMapPlanV1 {
+        output_slice: output_slice(&query)?,
+        output_order: Vec::new(),
         schema_version: 1,
         input_schema,
         projection: Vec::new(),
@@ -149,6 +376,7 @@ pub fn validate_supported_typed_map_sql(
             }
         }
     }
+    plan.output_order = output_order(&query, &plan)?;
     validate_group_projection_columns(&plan)?;
     validate_supported_typed_map_plan(&plan)?;
     Ok(plan)
@@ -361,6 +589,19 @@ pub fn validate_supported_typed_map_plan(
     plan: &SupportedTypedMapPlanV1,
 ) -> Result<(), ViewPlanError> {
     if plan.schema_version != 1
+        || plan.output_slice.is_some_and(|(start, end)| {
+            start >= end
+                || plan.output_order.is_empty()
+                || plan.global_group
+                || !plan.group_key_column_ids.is_empty()
+        })
+        || plan.output_order.len() > 64
+        || plan.output_order.iter().any(|key| {
+            !plan
+                .output_columns
+                .iter()
+                .any(|column| column.name == key.column)
+        })
         || plan.projection.is_empty()
         || plan.projection.len() != plan.output_columns.len()
         || (!plan.input_column_ids.is_empty()
@@ -570,6 +811,12 @@ pub fn validate_typed_map_binding(logical: &VelorixLogicalViewPlanV1) -> Result<
             _ => None,
         })
         .ok_or_else(|| map_error("typed map execution requires its logical node"))?;
+    let query = parse_single_query(&logical.view_sql)?;
+    if plan.output_order != output_order(&query, plan)?
+        || plan.output_slice != output_slice(&query)?
+    {
+        return invalid_logical_plan("typed map ordering differs from SQL");
+    }
     let expected = logical_plan(&logical.view_sql, *plan.clone(), output_schema)?;
     if logical.nodes != expected.nodes
         || logical.input_relations != expected.input_relations
@@ -637,6 +884,8 @@ fn validate_typed_map_nested_source(
         Vec::new()
     };
     let mut plan = SupportedTypedMapPlanV1 {
+        output_slice: output_slice(query)?,
+        output_order: Vec::new(),
         schema_version: 1,
         input_schema,
         projection: Vec::new(),
@@ -655,6 +904,7 @@ fn validate_typed_map_nested_source(
             &catalog.relation_schema.relation_id,
         )?;
     }
+    plan.output_order = output_order(query, &plan)?;
     validate_supported_typed_map_plan(&plan)?;
     Ok(plan)
 }
@@ -672,8 +922,8 @@ fn lower_map_query(
     if depth > 64 {
         return unsupported("typed map source nesting is too deep");
     }
-    validate_query_level_clauses(query, outer)?;
-    if (!outer && query.with.is_some()) || query.order_by.is_some() {
+    validate_query_level_clauses_with_options(query, outer, outer)?;
+    if !outer && (query.with.is_some() || query.order_by.is_some()) {
         return unsupported("typed map nested source does not support WITH or ORDER BY");
     }
     let SetExpr::Select(select) = query.body.as_ref() else {
@@ -1815,6 +2065,181 @@ mod tests {
     }
 
     #[test]
+    fn ordered_pages_match_stable_oracle_across_empty_and_split_batches() {
+        use arrow::{
+            array::{Int64Array, StringArray},
+            record_batch::RecordBatch,
+        };
+        let values = (0..2049i64)
+            .map(|i| (i % 13 != 0).then_some(i * 37 % 23))
+            .collect::<Vec<_>>();
+        let labels = (0..values.len())
+            .map(|i| format!("item-{i}"))
+            .collect::<Vec<_>>();
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "metric",
+                std::sync::Arc::new(Int64Array::from(values.clone())) as arrow::array::ArrayRef,
+            ),
+            (
+                "label",
+                std::sync::Arc::new(StringArray::from_iter_values(&labels))
+                    as arrow::array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let split = [
+            batch.slice(0, 0),
+            batch.slice(0, 33),
+            batch.slice(33, 0),
+            batch.slice(33, 2016),
+            batch.slice(2049, 0),
+        ];
+        for descending in [true, false] {
+            for nulls_first in [true, false] {
+                let keys = [OutputSortKey {
+                    column: "metric".into(),
+                    descending,
+                    nulls_first,
+                }];
+                let mut oracle = (0..values.len()).collect::<Vec<_>>();
+                oracle.sort_by_key(|&i| {
+                    let value = values[i].unwrap_or(0);
+                    (
+                        values[i].is_some() == nulls_first,
+                        if descending { -value } else { value },
+                    )
+                });
+                for range in [
+                    0..1,
+                    1..8,
+                    30..55,
+                    512..713,
+                    2046..2049,
+                    2049..2049,
+                    0..2049,
+                ] {
+                    for input in [split.as_slice(), std::slice::from_ref(&batch)] {
+                        let page = ordered_output_page(input, &keys, range.clone()).unwrap();
+                        let payload = page
+                            .column(1)
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .unwrap();
+                        assert_eq!(page.num_rows(), range.len());
+                        for (row, &original) in oracle[range.clone()].iter().enumerate() {
+                            assert_eq!(payload.value(row), labels[original]);
+                        }
+                    }
+                }
+                assert!(ordered_output_page(&split, &keys, 2048..2050).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_map_bounds_are_checked_and_bound_to_outer_sql() {
+        let sql = "SELECT metric FROM events ORDER BY 1 LIMIT 3 OFFSET 2";
+        let plan = validate_supported_typed_map_sql(sql, &catalog()).unwrap();
+        assert_eq!(plan.output_slice, Some((2, 5)));
+        let output = RelationSchema {
+            relation_id: "result".into(),
+            relation_name: "result".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: stable_bytes_hash(b"bounded-map"),
+            columns: plan.output_columns.clone(),
+            primary_key: vec![],
+        };
+        let mut logical = logical_plan(sql, plan, &output).unwrap();
+        validate_typed_map_binding(&logical).unwrap();
+        logical.view_sql = sql.replace("OFFSET 2", "OFFSET 3");
+        assert!(validate_typed_map_binding(&logical).is_err());
+        let fetch = validate_supported_typed_map_sql(
+            "SELECT metric FROM events ORDER BY metric FETCH FIRST 3 ROWS ONLY",
+            &catalog(),
+        )
+        .unwrap();
+        assert_eq!(fetch.output_slice, Some((0, 3)));
+        for invalid in [
+            "SELECT metric FROM events ORDER BY metric LIMIT 18446744073709551615 OFFSET 1",
+            "SELECT metric FROM events ORDER BY metric LIMIT -1",
+            "SELECT metric FROM events ORDER BY metric FETCH FIRST 2 ROWS WITH TIES",
+            "SELECT metric FROM (SELECT metric FROM events ORDER BY metric LIMIT 1) AS t",
+        ] {
+            assert!(
+                validate_supported_typed_map_sql(invalid, &catalog()).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_order_key_requires_a_bound_single_value() {
+        let plan = |sql: &str| validate_supported_typed_map_sql(sql, &catalog());
+        assert!(
+            plan("SELECT id FROM events WHERE epoch_ns = 2 ORDER BY epoch_ns")
+                .unwrap()
+                .output_order
+                .is_empty()
+        );
+        let mixed =
+            plan("SELECT id FROM events WHERE 2 = epoch_ns AND id > 0 ORDER BY epoch_ns, id DESC")
+                .unwrap();
+        assert_eq!(mixed.output_order.len(), 1);
+        assert!(mixed.output_order[0].descending);
+        let shadow =
+            plan("SELECT id AS epoch_ns FROM events WHERE epoch_ns = 2 ORDER BY epoch_ns").unwrap();
+        assert_eq!(shadow.output_order.len(), 1);
+        for predicate in [
+            "epoch_ns > 2",
+            "epoch_ns = 2 OR id = 3",
+            "epoch_ns = id",
+            "id = 2",
+        ] {
+            assert!(plan(&format!(
+                "SELECT id FROM events WHERE {predicate} ORDER BY epoch_ns"
+            ))
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn output_order_is_attested_and_independent_of_projection_order() {
+        let sql = "SELECT id, metric AS score FROM events ORDER BY score DESC NULLS LAST, 1";
+        let plan = validate_supported_typed_map_sql(sql, &catalog()).unwrap();
+        assert_eq!(
+            plan.output_order,
+            vec![
+                OutputSortKey {
+                    column: "score".into(),
+                    descending: true,
+                    nulls_first: false
+                },
+                OutputSortKey {
+                    column: "id".into(),
+                    descending: false,
+                    nulls_first: false
+                },
+            ]
+        );
+        let output = RelationSchema {
+            relation_id: "result".into(),
+            relation_name: "result".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: stable_bytes_hash(b"ordered-map"),
+            columns: plan.output_columns.clone(),
+            primary_key: vec![],
+        };
+        let mut logical = logical_plan(sql, plan, &output).unwrap();
+        validate_typed_map_binding(&logical).unwrap();
+        let VelorixLogicalViewExecutionV1::TypedMap { plan } = &mut logical.execution else {
+            unreachable!()
+        };
+        plan.output_order[0].nulls_first = true;
+        assert!(validate_typed_map_binding(&logical).is_err());
+    }
+
+    #[test]
     fn scalar_only_admission_rejects_unimplemented_shapes() {
         for sql in [
             "SELECT SUM(metric) AS total FROM events",
@@ -1822,7 +2247,9 @@ mod tests {
             "SELECT round(DISTINCT metric) AS total FROM events",
             "SELECT metric FROM events WHERE metric",
             "SELECT DISTINCT metric FROM events",
-            "SELECT metric FROM events ORDER BY metric",
+            "SELECT metric FROM events ORDER BY missing",
+            "SELECT metric FROM events ORDER BY 0",
+            "SELECT metric FROM events ORDER BY 2",
             "SELECT metric FROM events LIMIT 1",
             "SELECT metric FROM events OFFSET 1",
             "SELECT metric FROM events FETCH FIRST 1 ROW ONLY",

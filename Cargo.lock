@@ -4184,11 +4184,11 @@ dependencies = [
 
 [[package]]
 name = "rhizadb"
-version = "0.27.6"
+version = "0.54.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82ac4e07b24bf640407b85286f11cf9a6a7f10ce0840266d56858f0ad27c1fc4"
+checksum = "fe0e694292a1a0e0f90475e7d9e03c67835a2aa7c28070cb1703e5c0c73609a4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "serde",
  "serde_json",
 ]
@@ -5286,6 +5286,7 @@ name = "velorix-core"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "bigdecimal",
  "proptest",
  "recursive",
  "serde",
@@ -5349,7 +5350,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
- "object_store 0.14.2",
  "prost",
  "protoc-bin-vendored",
  "rcgen",

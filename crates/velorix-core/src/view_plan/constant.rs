@@ -1,22 +1,424 @@
 //! Source-free constant SQL validation; this does not admit or execute a view.
 
+pub fn lower_constant_sql_with_decimal_mode(
+    sql: &str,
+    output_schema: &RelationSchema,
+    parse_float_as_decimal: bool,
+) -> Result<VelorixLogicalViewPlanV1, ViewPlanError> {
+    lower_constant_sql_with_options(sql, output_schema, parse_float_as_decimal, None)
+}
+
+pub fn lower_constant_sql_with_options(
+    sql: &str,
+    output_schema: &RelationSchema,
+    parse_float_as_decimal: bool,
+    type_zone: Option<&str>,
+) -> Result<VelorixLogicalViewPlanV1, ViewPlanError> {
+    let plan = validate_constant_sql_with_options(sql, parse_float_as_decimal, type_zone)?;
+    set_ops::validate_stage_output(output_schema, &plan.output_columns)?;
+    finalize_logical_plan(set_ops::stage_logical_plan(
+        sql,
+        output_schema,
+        VelorixLogicalViewExecutionV1::Constant {
+            plan: Box::new(plan),
+        },
+    )?)
+}
+
+fn decimal_projection(
+    expr: &Expr,
+    budget: &mut ScalarExpressionBudget,
+) -> Result<TypedExprProgramV1, ViewPlanError> {
+    let (literal, negative) = match expr {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => (expr.as_ref(), true),
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr,
+        } => (expr.as_ref(), false),
+        other => (other, false),
+    };
+    let Expr::Value(ValueWithSpan {
+        value: SqlValue::Number(text, _),
+        ..
+    }) = literal
+    else {
+        if matches!(expr, Expr::Value(_)) || floating_math(expr, false) {
+            return compile_constant_scalar(expr, budget);
+        }
+        return unsupported("decimal literal mode requires literal projections");
+    };
+    let digits = text.replace('_', "");
+    let signed = if negative {
+        format!("-{digits}")
+    } else {
+        digits
+    };
+    if signed.parse::<i64>().is_ok() {
+        return compile_constant_scalar(expr, budget);
+    }
+    if signed.parse::<u64>().is_ok() {
+        return unsupported("unsigned integer literal exceeds the signed literal range");
+    }
+    budget.charge(expr)?;
+    let decimal =
+        signed
+            .parse::<bigdecimal::BigDecimal>()
+            .map_err(|_| ViewPlanError::UnsupportedShape {
+                reason: "invalid decimal literal".into(),
+            })?;
+    let digits = decimal.digits();
+    let (unscaled, scale) = decimal.into_bigint_and_exponent();
+    if !(0..=38).contains(&scale) || digits > 38 {
+        return unsupported("decimal literal exceeds nonnegative-scale Decimal128");
+    }
+    let precision = digits.max(scale as u64) as u8;
+    let scale = scale as i8;
+    let unscaled = i128::try_from(unscaled).map_err(|_| ViewPlanError::UnsupportedShape {
+        reason: "decimal literal overflow".into(),
+    })?;
+    let root = TypedExprNodeV1 {
+        result_type: RuntimeScalarTypeV1::Decimal128 { precision, scale },
+        nullable: false,
+        kind: TypedExprKindV1::Literal {
+            value: ScalarLiteralV1::Decimal128 {
+                unscaled: unscaled.into(),
+                precision,
+                scale,
+            },
+        },
+    };
+    budget.charge_typed(&root)?;
+    let program = TypedExprProgramV1 {
+        encoding_version: TYPED_EXPR_PROGRAM_SCHEMA_VERSION_V1,
+        root,
+    };
+    validate_constant_program(&program)?;
+    Ok(program)
+}
+
 use super::*;
+
+// Fixed intervals are lowered to integer offsets, so preserve their SQL
+// provenance before inferring a type from the internal representation.
+fn interval_expression(expr: &Expr) -> Result<bool, ViewPlanError> {
+    use sqlparser::ast::BinaryOperator::{Minus, Plus};
+    match expr {
+        Expr::Interval(_) => Ok(true),
+        Expr::Nested(inner) => interval_expression(inner),
+        Expr::BinaryOp {
+            left,
+            op: Plus | Minus,
+            right,
+        } => {
+            let l = interval_expression(left)?;
+            let r = interval_expression(right)?;
+            if l != r {
+                return unsupported("ambiguous mixed interval type");
+            }
+            Ok(l)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn timestamp_type(expr: &Expr, zone: Option<&str>) -> arrow::datatypes::DataType {
+    use arrow::datatypes::{DataType, TimeUnit::*};
+    let mut expr = expr;
+    loop {
+        match expr {
+            Expr::Nested(inner) => expr = inner,
+            Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("date_trunc") => {
+                let FunctionArguments::List(list) = &f.args else {
+                    break;
+                };
+                let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(value))) = list.args.last()
+                else {
+                    break;
+                };
+                expr = value;
+            }
+            Expr::Function(f) => {
+                let unit = match f.name.to_string().to_ascii_lowercase().as_str() {
+                    "to_timestamp_seconds" => Second,
+                    "to_timestamp_millis" => Millisecond,
+                    "to_timestamp_micros" => Microsecond,
+                    "to_timestamp_nanos" | "to_timestamp" => Nanosecond,
+                    _ => break,
+                };
+                return DataType::Timestamp(unit, zone.map(Into::into));
+            }
+            _ => break,
+        }
+    }
+    DataType::Timestamp(Nanosecond, None)
+}
+
+pub(super) fn arrow_type_literal(
+    expr: &Expr,
+    input: Option<TypedExprNodeV1>,
+    zone: Option<&str>,
+) -> Result<TypedExprNodeV1, ViewPlanError> {
+    use arrow::datatypes::{DataType as A, TimeUnit};
+    use RuntimeScalarTypeV1 as T;
+    let physical = if let Some(node) = input {
+        // A folded expression disappears from the final program. Validate it
+        // first so an invalid nested call cannot evade admission.
+        typed_expr::validate_typed_expr_node(&node).map_err(|e| {
+            ViewPlanError::UnsupportedShape {
+                reason: format!("invalid arrow_typeof argument: {e}"),
+            }
+        })?;
+        match node.result_type {
+            T::Boolean => A::Boolean,
+            T::Int8 => A::Int8,
+            T::Int16 => A::Int16,
+            T::Int32 => A::Int32,
+            T::Int64 if interval_expression(expr)? => {
+                A::Interval(arrow::datatypes::IntervalUnit::MonthDayNano)
+            }
+            T::Int64 if matches!(&node.kind, TypedExprKindV1::Call{function:BuiltinScalarFunctionV1::SubtractInt64,args} if args.iter().all(|arg|arg.result_type==T::TimestampNanosecond)) => {
+                A::Duration(TimeUnit::Nanosecond)
+            }
+            T::Int64 => A::Int64,
+            T::UInt8 => A::UInt8,
+            T::UInt16 => A::UInt16,
+            T::UInt32 => A::UInt32,
+            T::UInt64 => A::UInt64,
+            T::Float32 => A::Float32,
+            T::Float64 => A::Float64,
+            T::Decimal128 { precision, scale } => A::Decimal128(precision, scale),
+            T::Utf8 => A::Utf8,
+            T::Date32 => A::Date32,
+            T::TimestampNanosecond => timestamp_type(expr, zone),
+        }
+    } else {
+        A::Null
+    };
+    Ok(TypedExprNodeV1 {
+        result_type: T::Utf8,
+        nullable: false,
+        kind: TypedExprKindV1::Literal {
+            value: ScalarLiteralV1::Utf8 {
+                value: physical.to_string(),
+            },
+        },
+    })
+}
+
+/// Fold exact decimal constants without an intermediate floating point value.
+pub(super) fn round_decimal_literal(
+    args: &[TypedExprNodeV1],
+) -> Result<TypedExprNodeV1, ViewPlanError> {
+    use ScalarLiteralV1 as L;
+    let (input, digits) = match args {
+        [arg] => (arg, Some(0)),
+        [arg, scale] => (
+            arg,
+            match &scale.kind {
+                TypedExprKindV1::Literal { value: L::Int64(n) } => Some(
+                    i32::try_from(*n).map_err(|_| ViewPlanError::UnsupportedShape {
+                        reason: "decimal ROUND scale must fit Int32".into(),
+                    })?,
+                ),
+                TypedExprKindV1::Literal {
+                    value: L::Null { .. },
+                } => None,
+                _ => return unsupported("decimal ROUND requires a literal scale"),
+            },
+        ),
+        _ => return unsupported("decimal ROUND requires one or two arguments"),
+    };
+    let RuntimeScalarTypeV1::Decimal128 { precision, scale } = input.result_type else {
+        return unsupported("decimal ROUND requires Decimal128");
+    };
+    if !(1..=38).contains(&precision) || !(0..=precision as i8).contains(&scale) {
+        return unsupported("unsupported decimal ROUND precision or scale");
+    }
+    let places = digits.unwrap_or(i32::from(scale));
+    let out_scale = places.clamp(0, i32::from(scale)) as i8;
+    let carry = digits.is_none()
+        || (scale == 0 && places < 0 && places.unsigned_abs() <= u32::from(precision));
+    let out_precision = (precision + u8::from(carry)).min(38);
+    let data_type = RuntimeScalarTypeV1::Decimal128 {
+        precision: out_precision,
+        scale: out_scale,
+    };
+    let value = match &input.kind {
+        TypedExprKindV1::Literal {
+            value: L::Null { .. },
+        } => L::Null { data_type },
+        TypedExprKindV1::Literal {
+            value: L::Decimal128 { .. },
+        } if digits.is_none() => L::Null { data_type },
+        TypedExprKindV1::Literal {
+            value: L::Decimal128 { unscaled, .. },
+        } => {
+            let removed = i64::from(scale) - i64::from(places);
+            let n = unscaled.value();
+            let rounded = if removed <= 0 {
+                n
+            } else if removed > i64::from(precision) {
+                0
+            } else {
+                // Compare the remainder instead of adding half the divisor to
+                // the input: a valid 38-digit operand can be near i128::MAX.
+                let divisor = 10_i128.pow(removed as u32);
+                let bump = if (n % divisor).abs() >= divisor / 2 {
+                    n.signum()
+                } else {
+                    0
+                };
+                let whole = n / divisor + bump;
+                whole
+                    .checked_mul(10_i128.pow(places.min(0).unsigned_abs()))
+                    .ok_or_else(|| ViewPlanError::UnsupportedShape {
+                        reason: "decimal ROUND overflow".into(),
+                    })?
+            };
+            if rounded.unsigned_abs() >= 10_u128.pow(u32::from(out_precision)) {
+                return unsupported("decimal ROUND exceeds output precision");
+            }
+            L::Decimal128 {
+                unscaled: rounded.into(),
+                precision: out_precision,
+                scale: out_scale,
+            }
+        }
+        _ => return unsupported("decimal ROUND currently requires a constant operand"),
+    };
+    Ok(TypedExprNodeV1 {
+        result_type: data_type,
+        nullable: matches!(value, L::Null { .. }),
+        kind: TypedExprKindV1::Literal { value },
+    })
+}
+
+pub(super) fn decimal_literal_cast(
+    info: &sqlparser::ast::ExactNumberInfo,
+    input: TypedExprNodeV1,
+) -> Result<TypedExprNodeV1, ViewPlanError> {
+    use arrow::array::{Array, ArrayRef, Decimal128Array, Float64Array, Int64Array, StringArray};
+    use arrow::compute::{cast_with_options, CastOptions};
+    use sqlparser::ast::ExactNumberInfo;
+    use ScalarLiteralV1 as L;
+    let (precision, scale) = match *info {
+        ExactNumberInfo::None => (38, 10),
+        ExactNumberInfo::Precision(p) => (p, 0),
+        ExactNumberInfo::PrecisionAndScale(p, s) => (p, s),
+    };
+    if !(1..=38).contains(&precision) || !(0..=precision as i64).contains(&scale) {
+        return unsupported("decimal cast requires 1..=38 precision and 0..=precision scale");
+    }
+    let (precision, scale) = (precision as u8, scale as i8);
+    let data_type = RuntimeScalarTypeV1::Decimal128 { precision, scale };
+    let TypedExprKindV1::Literal { value } = input.kind else {
+        return unsupported("constant decimal cast requires a literal");
+    };
+    let value = if matches!(value, L::Null { .. }) {
+        L::Null { data_type }
+    } else {
+        let invalid = |_| ViewPlanError::UnsupportedShape {
+            reason: "invalid or out-of-range Decimal128 cast".into(),
+        };
+        let array: ArrayRef = match value {
+            L::Int64(n) => std::sync::Arc::new(Int64Array::from(vec![n])),
+            L::Float64 { canonical_bits } => {
+                std::sync::Arc::new(Float64Array::from(vec![f64::from_bits(canonical_bits)]))
+            }
+            L::Utf8 { value } => std::sync::Arc::new(StringArray::from(vec![value])),
+            L::Decimal128 {
+                unscaled,
+                precision,
+                scale,
+            } => std::sync::Arc::new(
+                Decimal128Array::from(vec![unscaled.value()])
+                    .with_precision_and_scale(precision, scale)
+                    .map_err(invalid)?,
+            ),
+            _ => return unsupported("unsupported decimal literal input type"),
+        };
+        let converted = cast_with_options(
+            &array,
+            &arrow::datatypes::DataType::Decimal128(precision, scale),
+            &CastOptions {
+                safe: false,
+                ..Default::default()
+            },
+        )
+        .map_err(invalid)?;
+        let Some(values) = converted.as_any().downcast_ref::<Decimal128Array>() else {
+            return unsupported("decimal cast did not produce Decimal128");
+        };
+        if values.is_null(0) {
+            return unsupported("decimal cast lost a non-null value");
+        }
+        L::Decimal128 {
+            unscaled: values.value(0).into(),
+            precision,
+            scale,
+        }
+    };
+    Ok(TypedExprNodeV1 {
+        result_type: data_type,
+        nullable: matches!(value, L::Null { .. }),
+        kind: TypedExprKindV1::Literal { value },
+    })
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SupportedConstantPlanV1 {
     pub schema_version: u32,
+    pub parse_float_as_decimal: bool,
+    /// Session timezone for timestamp type introspection, not wall-clock conversion.
+    pub type_zone: Option<String>,
     pub rows: Vec<Vec<TypedExprProgramV1>>,
     pub output_columns: Vec<ColumnSchema>,
     pub predicate: Option<TypedExprProgramV1>,
 }
 
-/// Compile a source-free SELECT or VALUES without evaluating its expressions.
+/// Compile a source-free SELECT or VALUES, folding supported typed literals.
 pub fn validate_supported_constant_sql(
     sql: &str,
 ) -> Result<SupportedConstantPlanV1, ViewPlanError> {
+    validate_constant_sql_with_decimal_mode(sql, false)
+}
+
+/// Bind the literal parsing policy into the attested constant plan.
+pub fn validate_constant_sql_with_decimal_mode(
+    sql: &str,
+    parse_float_as_decimal: bool,
+) -> Result<SupportedConstantPlanV1, ViewPlanError> {
+    validate_constant_sql_with_options(sql, parse_float_as_decimal, None)
+}
+
+pub fn validate_constant_sql_with_options(
+    sql: &str,
+    parse_float_as_decimal: bool,
+    type_zone: Option<&str>,
+) -> Result<SupportedConstantPlanV1, ViewPlanError> {
+    if let Some(zone) = type_zone {
+        if zone.len() > 128 || zone.parse::<arrow::array::timezone::Tz>().is_err() {
+            return unsupported("invalid session timezone");
+        }
+        if parse_float_as_decimal {
+            return unsupported("combined decimal and timezone mode is not supported");
+        }
+    }
     let query = parse_single_query(sql)?;
     validate_query_level_clauses(&query, false)?;
+    if type_zone.is_some() && !matches!(query.body.as_ref(),SetExpr::Select(s) if s.from.is_empty())
+    {
+        return unsupported("session type timezone requires a source-free SELECT");
+    }
+    if parse_float_as_decimal
+        && !matches!(query.body.as_ref(), SetExpr::Select(s) if s.from.is_empty() && s.selection.is_none())
+    {
+        return unsupported("decimal literal mode requires a source-free projection without WHERE");
+    }
     if query.order_by.is_some() {
         return unsupported("constant SQL does not support ORDER BY");
     }
@@ -96,7 +498,11 @@ pub fn validate_supported_constant_sql(
                 if is_untyped_null(expr) {
                     return unsupported("constant SELECT NULL requires an explicit supported type");
                 }
-                let program = compile_constant_scalar(expr, &mut budget)?;
+                let program = if parse_float_as_decimal {
+                    decimal_projection(expr, &mut budget)?
+                } else {
+                    compile_constant_with_type_zone(expr, &mut budget, type_zone)?
+                };
                 columns.push(ColumnSchema {
                     name,
                     data_type: set_ops::scalar_sql_type(&program.root.result_type)?,
@@ -108,7 +514,7 @@ pub fn validate_supported_constant_sql(
             let predicate = select
                 .selection
                 .as_ref()
-                .map(|expr| compile_constant_scalar(expr, &mut budget))
+                .map(|expr| compile_constant_with_type_zone(expr, &mut budget, type_zone))
                 .transpose()?;
             if predicate
                 .as_ref()
@@ -118,6 +524,8 @@ pub fn validate_supported_constant_sql(
             }
             Ok(SupportedConstantPlanV1 {
                 schema_version: 1,
+                parse_float_as_decimal,
+                type_zone: type_zone.map(str::to_owned),
                 rows: vec![row],
                 output_columns: columns,
                 predicate,
@@ -218,7 +626,12 @@ pub fn validate_supported_constant_binding(
     plan: &SupportedConstantPlanV1,
 ) -> Result<(), ViewPlanError> {
     validate_supported_constant_plan(plan)?;
-    if &validate_supported_constant_sql(sql)? != plan {
+    if &validate_constant_sql_with_options(
+        sql,
+        plan.parse_float_as_decimal,
+        plan.type_zone.as_deref(),
+    )? != plan
+    {
         return unsupported("constant plan differs from the SQL and output metadata");
     }
     Ok(())
@@ -334,6 +747,8 @@ pub(super) fn compile_values_rows(
     }
     Ok(SupportedConstantPlanV1 {
         schema_version: 1,
+        parse_float_as_decimal: false,
+        type_zone: None,
         rows,
         output_columns: columns,
         predicate: None,
@@ -342,6 +757,69 @@ pub(super) fn compile_values_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round_decimal_preserves_exact_ties_and_validates_carry() {
+        for (expr, want, p, s) in [
+            ("'99'::decimal(2,0), -1", 100_i128, 3, 0),
+            ("-2.5::decimal(2,1), 0", -3, 2, 0),
+            ("'-123.45'::decimal(5,2), 1", -1235, 5, 1),
+            (
+                "'9007199254740993.005'::decimal(20,3), 2",
+                900719925474099301,
+                20,
+                2,
+            ),
+            ("'0.0001'::decimal(4,4), 20", 1, 4, 4),
+            ("'123.45'::decimal(5,2), -2147483648", 0, 5, 0),
+            (
+                "'9999999999999999999999999999999999999.9'::decimal(38,1)",
+                10_i128.pow(37),
+                38,
+                0,
+            ),
+        ] {
+            let plan = validate_supported_constant_sql(&format!("select round({expr})")).unwrap();
+            let TypedExprKindV1::Literal {
+                value:
+                    ScalarLiteralV1::Decimal128 {
+                        unscaled,
+                        precision,
+                        scale,
+                    },
+            } = &plan.rows[0][0].root.kind
+            else {
+                panic!("{expr}")
+            };
+            assert_eq!(
+                (unscaled.value(), *precision, *scale),
+                (want, p, s),
+                "{expr}"
+            );
+        }
+        for expr in [
+            "'99999999999999999999999999999999999999'::decimal(38,0), -1",
+            "'1'::decimal(2,0), 2147483648",
+            "'1'::decimal(2,0), 2, 3",
+        ] {
+            assert!(
+                validate_supported_constant_sql(&format!("select round({expr})")).is_err(),
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn round_scale_is_checked_before_widening() {
+        for scale in ["2::int", "-1::integer", "NULL", "CAST(NULL AS INT)"] {
+            validate_supported_constant_sql(&format!("SELECT round(2.345, {scale})")).unwrap();
+        }
+        for scale in ["309::int", "-309::int", "4294967296::int", "1.2::int"] {
+            assert!(
+                validate_supported_constant_sql(&format!("SELECT round(2.345, {scale})")).is_err()
+            );
+        }
+    }
 
     #[test]
     fn constant_binding_checks_deep_sql_and_rejects_overbudget_before_comparison() {
@@ -622,7 +1100,43 @@ mod tests {
             assert_eq!(plan.output_columns[0].data_type, expected, "{sql}");
             assert!(plan.output_columns[0].nullable, "{sql}");
         }
-        assert!(validate_supported_constant_sql("SELECT CAST(NULL AS INTEGER)").is_err());
+        let plan = validate_supported_constant_sql("SELECT CAST(NULL AS INTEGER)").unwrap();
+        assert_eq!(plan.output_columns[0].data_type, SqlDataType::Int32);
+        assert!(plan.output_columns[0].nullable);
+    }
+
+    #[test]
+    fn timestamp_type_metadata_is_bound_to_the_session() {
+        let sql = "SELECT arrow_typeof(date_trunc('minute', to_timestamp_seconds(61))) AS t";
+        let mut plan =
+            validate_constant_sql_with_options(sql, false, Some("America/New_York")).unwrap();
+        let TypedExprKindV1::Literal {
+            value: ScalarLiteralV1::Utf8 { value },
+        } = &plan.rows[0][0].root.kind
+        else {
+            panic!("expected a type literal")
+        };
+        assert_eq!(value, "Timestamp(s, \"America/New_York\")");
+        validate_supported_constant_binding(sql, &plan).unwrap();
+        plan.type_zone = None;
+        assert!(validate_supported_constant_binding(sql, &plan).is_err());
+        assert!(validate_constant_sql_with_options(sql, false, Some("bad/zone")).is_err());
+    }
+
+    #[test]
+    fn scalar_type_inspection_cannot_hide_invalid_casts() {
+        for sql in [
+            "SELECT arrow_typeof()",
+            "SELECT arrow_typeof(1, 2)",
+            "SELECT arrow_typeof(CAST(NULL AS DECIMAL(0,0)))",
+            "SELECT arrow_typeof(CAST(NULL AS DECIMAL(39,1)))",
+            "SELECT arrow_typeof(CAST(1 AS DECIMAL(2,3)))",
+            "SELECT arrow_typeof(CAST('100' AS DECIMAL(2,0)))",
+            "SELECT arrow_typeof(CAST('bad' AS DECIMAL(6,1)))",
+            "SELECT arrow_typeof(CAST(2147483648 AS INTEGER))",
+        ] {
+            assert!(validate_supported_constant_sql(sql).is_err(), "{sql}");
+        }
     }
 
     #[test]
@@ -832,5 +1346,173 @@ mod tests {
                 "unexpectedly accepted: {sql}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod decimal_policy_tests {
+    use super::*;
+
+    #[test]
+    fn exact_decimal_binding_includes_policy_sign_and_precision() {
+        let sql = "SELECT -10000000000000000000.01 AS price, .0 AS zero, 1e-38 AS small";
+        let mut plan = validate_constant_sql_with_decimal_mode(sql, true).unwrap();
+        let state = crate::arrow_state::to_state(&plan).unwrap();
+        assert_eq!(state.decode::<SupportedConstantPlanV1>().unwrap(), plan);
+        assert!(CanonicalI128V1::try_from("01".to_owned()).is_err());
+        validate_supported_constant_binding(sql, &plan).unwrap();
+        assert_eq!(
+            plan.output_columns[0].data_type,
+            SqlDataType::Decimal {
+                precision: 22,
+                scale: 2
+            }
+        );
+        assert_eq!(
+            plan.output_columns[1].data_type,
+            SqlDataType::Decimal {
+                precision: 1,
+                scale: 1
+            }
+        );
+        assert_eq!(
+            plan.output_columns[2].data_type,
+            SqlDataType::Decimal {
+                precision: 38,
+                scale: 38
+            }
+        );
+        plan.parse_float_as_decimal = false;
+        assert!(validate_supported_constant_binding(sql, &plan).is_err());
+        for invalid in [
+            "SELECT 1e-39",
+            "SELECT 1.0 + 2.0",
+            "SELECT 1.0 FROM t",
+            "SELECT 1.0 WHERE TRUE",
+        ] {
+            assert!(
+                validate_constant_sql_with_decimal_mode(invalid, true).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+}
+
+// Only direct inputs to floating-point math can bypass decimal storage.
+// Comparisons, arithmetic, predicates and DISTINCT must retain decimal semantics.
+fn float_input(expr: &Expr) -> bool {
+    let expr = match expr {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus | UnaryOperator::Plus,
+            expr,
+        } => expr.as_ref(),
+        other => other,
+    };
+    let Expr::Value(value) = expr else {
+        return false;
+    };
+    match &value.value {
+        SqlValue::Null => true,
+        SqlValue::Number(raw, _) => {
+            let text = raw.replace('_', "");
+            let Ok(number) = text.parse::<bigdecimal::BigDecimal>() else {
+                return false;
+            };
+            let (_, scale) = number.as_bigint_and_exponent();
+            number.digits() <= 38
+                && (-38..=38).contains(&scale)
+                && text.parse::<f64>().is_ok_and(f64::is_finite)
+        }
+        _ => false,
+    }
+}
+
+fn floating_math(expr: &Expr, columns: bool) -> bool {
+    use BuiltinScalarFunctionV1::*;
+    let Expr::Function(call) = expr else {
+        return false;
+    };
+    let FunctionArguments::List(list) = &call.args else {
+        return false;
+    };
+    matches!(
+        typed_function_for_name(&call.name.to_string()),
+        Some(
+            LogFloat64
+                | PowerFloat64
+                | LnFloat64
+                | Log2Float64
+                | Log10Float64
+                | ExpFloat64
+                | SqrtFloat64
+                | CbrtFloat64
+        )
+    ) && call.over.is_none()
+        && call.filter.is_none()
+        && call.within_group.is_empty()
+        && list.duplicate_treatment.is_none()
+        && list.clauses.is_empty()
+        && list.args.iter().all(|arg| {
+            matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+            if float_input(e) || (columns && matches!(e, Expr::Identifier(_))))
+        })
+}
+
+/// The normal DAG may consume VALUES directly when every use is a float coercion.
+/// This check does not replace ordinary DAG admission or type checking.
+pub fn decimal_values_feed_only_float_math(sql: &str) -> bool {
+    let Ok(query) = parse_single_query(sql) else {
+        return false;
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    let [source] = select.from.as_slice() else {
+        return false;
+    };
+    let TableFactor::Derived {
+        subquery,
+        lateral: false,
+        sample: None,
+        ..
+    } = &source.relation
+    else {
+        return false;
+    };
+    let SetExpr::Values(values) = subquery.body.as_ref() else {
+        return false;
+    };
+    validate_query_level_clauses(&query, false).is_ok()
+        && query.order_by.is_none()
+        && validate_query_level_clauses(subquery, false).is_ok()
+        && subquery.order_by.is_none()
+        && validate_plain_select_clauses(select).is_ok()
+        && select.selection.is_none()
+        && select.distinct.is_none()
+        && source.joins.is_empty()
+        && matches!(&select.group_by, GroupByExpr::Expressions(e,m) if e.is_empty() && m.is_empty())
+        && values.rows.iter().all(|row| row.iter().all(float_input))
+        && select.projection.iter().all(|item| match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                floating_math(expr, true)
+            }
+            _ => false,
+        })
+}
+
+#[test]
+fn decimal_math_does_not_widen_unrelated_values() {
+    assert!(
+        validate_constant_sql_with_decimal_mode("SELECT power(2, -0.5), log(1e4)", true).is_ok()
+    );
+    assert!(decimal_values_feed_only_float_math(
+        "SELECT log(x) FROM (VALUES (1e3),(1e4)) t(x)"
+    ));
+    for sql in [
+        "SELECT x, log(x) FROM (VALUES (1.0)) t(x)",
+        "SELECT log(x) FROM (VALUES (1.0)) t(x) WHERE x > 0.1",
+        "SELECT log(x) FROM (VALUES (1.0 + 2.0)) t(x)",
+    ] {
+        assert!(!decimal_values_feed_only_float_math(sql));
     }
 }

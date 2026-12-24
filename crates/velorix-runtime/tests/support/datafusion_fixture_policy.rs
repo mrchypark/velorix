@@ -18,6 +18,73 @@ pub(super) struct FileBindings {
 }
 
 impl FileBindings {
+    pub fn files(&self, locations: &[String]) -> Result<Vec<String>, String> {
+        let mut result = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for location in locations {
+            let normalized = fixture_path(location, &self.workspace)?;
+            let files = if self.directory_count(&normalized).is_some() {
+                self.partition_members(location)?
+                    .into_iter()
+                    .map(|name| format!("{}/{name}", location.trim_end_matches('/')))
+                    .collect()
+            } else {
+                vec![location.clone()]
+            };
+            for file in files {
+                if !seen.insert(fixture_path(&file, &self.workspace)?) {
+                    return Err("duplicate fixture location".into());
+                }
+                result.push(file);
+            }
+        }
+        Ok(result)
+    }
+
+    // Never infer a complete directory from an arbitrary subset of pinned files.
+    fn directory_count(&self, root: &Path) -> Option<usize> {
+        self.manifest
+            .lines()
+            .filter_map(|line| line.strip_prefix("# directory\t")?.split_once('\t'))
+            .find(|(name, _)| Path::new(name) == root)?
+            .1
+            .parse()
+            .ok()
+    }
+
+    /// Enumerate manifest entries only. Each file still goes through read()
+    /// for no-follow, size and digest checks before its rows can be used.
+    pub fn partition_members(&self, location: &str) -> Result<Vec<String>, String> {
+        let root = fixture_path(location, &self.workspace)?;
+        if root.as_os_str().is_empty() {
+            return Err("empty partition root".into());
+        }
+        let mut members = Vec::new();
+        for line in self.manifest.lines().filter(|line| !line.starts_with('#')) {
+            let (file, _) = line.split_once('\t').ok_or("invalid fixture manifest")?;
+            if let Ok(relative) = Path::new(file).strip_prefix(&root) {
+                if relative
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_)))
+                    || relative.as_os_str().is_empty()
+                {
+                    return Err("invalid partition member".into());
+                }
+                members.push(
+                    relative
+                        .to_str()
+                        .ok_or("invalid partition path")?
+                        .to_owned(),
+                );
+            }
+        }
+        if members.is_empty() || self.directory_count(&root) != Some(members.len()) {
+            return Err("missing or incomplete manifest directory".into());
+        }
+        members.sort();
+        Ok(members)
+    }
+
     pub fn from_environment() -> Option<Self> {
         std::env::var_os("VELORIX_SLT_FIXTURE_ROOT").map(|root| Self {
             root: root.into(),
@@ -103,7 +170,7 @@ fn read_beneath(_: &Path, _: &Path, _: u64) -> Result<Vec<u8>, String> {
     Err("safe fixture file access is unavailable on this platform".into())
 }
 
-fn binding(location: &str, workspace: &Path, manifest: &str) -> Result<FileBinding, String> {
+fn fixture_path(location: &str, workspace: &Path) -> Result<PathBuf, String> {
     if location.is_empty() || location.contains(':') || location.contains('\\') {
         return Err("fixture location is empty or contains a URI/invalid separator".into());
     }
@@ -119,6 +186,11 @@ fn binding(location: &str, workspace: &Path, manifest: &str) -> Result<FileBindi
             _ => return Err("fixture location escapes its owned root or is absolute".into()),
         }
     }
+    Ok(path)
+}
+
+fn binding(location: &str, workspace: &Path, manifest: &str) -> Result<FileBinding, String> {
+    let path = fixture_path(location, workspace)?;
     let path_text = path.to_str().ok_or("fixture path is not UTF-8")?;
     let mut matched = None;
     for line in manifest.lines() {
@@ -146,7 +218,7 @@ fn binding(location: &str, workspace: &Path, manifest: &str) -> Result<FileBindi
             });
         }
     }
-    matched.ok_or_else(|| "fixture location is not listed in the manifest".into())
+    matched.ok_or_else(|| format!("fixture location is not listed in the manifest: {path_text:?}"))
 }
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {

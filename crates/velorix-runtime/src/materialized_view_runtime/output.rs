@@ -671,6 +671,7 @@ fn output_float32_value(value: &Value) -> Option<f32> {
     match value.as_str() {
         Some(FLOAT32_POSITIVE_INFINITY_SENTINEL) => return Some(f32::INFINITY),
         Some(FLOAT32_NEGATIVE_INFINITY_SENTINEL) => return Some(f32::NEG_INFINITY),
+        Some(s) => return super::decode_nan32(s),
         _ => {}
     }
     let converted = value.as_f64()? as f32;
@@ -681,6 +682,7 @@ fn output_float64_value(value: &Value) -> Option<f64> {
     match value.as_str() {
         Some(FLOAT64_POSITIVE_INFINITY_SENTINEL) => Some(f64::INFINITY),
         Some(FLOAT64_NEGATIVE_INFINITY_SENTINEL) => Some(f64::NEG_INFINITY),
+        Some(s) => super::decode_nan64(s),
         _ => value.as_f64(),
     }
 }
@@ -759,6 +761,16 @@ pub(super) fn materialized_bag_delta_page_batch(
     epoch: u64,
     page: SnapshotPageRequest,
 ) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
+    ordered_bag_page(schema, state, epoch, page, &[])
+}
+
+pub(super) fn ordered_bag_page(
+    schema: &RelationSchema,
+    state: &DeltaBatch,
+    epoch: u64,
+    page: SnapshotPageRequest,
+    keys: &[velorix_core::view_plan::OutputSortKey],
+) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
     if page
         .committed_epoch
         .is_some_and(|requested| requested != epoch)
@@ -796,7 +808,13 @@ pub(super) fn materialized_bag_delta_page_batch(
     let end = offset
         .saturating_add(page.max_rows.unwrap_or(total))
         .min(total);
-    let batch = materialized_bag_canonical_rows_batch(schema, &rows, offset, end - offset)?;
+    let batch = if keys.is_empty() {
+        materialized_bag_canonical_rows_batch(schema, &rows, offset, end - offset)?
+    } else {
+        let full = materialized_bag_canonical_rows_batch(schema, &rows, 0, total)?;
+        velorix_core::view_plan::ordered_output_page(&[full], keys, offset..end)
+            .map_err(|_| invalid_runtime_state())?
+    };
     let token = if end < total {
         Some(serde_json::to_string(&(epoch, end)).map_err(|_| invalid_runtime_state())?)
     } else {

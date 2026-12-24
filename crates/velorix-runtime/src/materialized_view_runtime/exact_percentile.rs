@@ -135,6 +135,18 @@ fn ieee_bits(
     Ok(sign_bit | (((top + bias) as u64) << fraction) | (m & ((1u64 << fraction) - 1)))
 }
 
+pub(super) fn discrete_rank(count: i128, p: f64) -> Option<i128> {
+    if count <= 0 || !(0.0..=1.0).contains(&p) {
+        return None;
+    }
+    let (numerator, exponent) = dyadic_float(p.to_bits(), 52, 11, 1023);
+    let shift = usize::try_from(-exponent).ok()?;
+    // ceil(count * p), without rounding a large count to f64 first.
+    let scaled = numerator * count;
+    let rank = (scaled + (BigInt::one() << shift) - BigInt::one()) >> shift;
+    Some(rank.to_i128()?.max(1))
+}
+
 pub(super) fn percentile(
     values: &mut [(u64, i128)],
     count: i128,

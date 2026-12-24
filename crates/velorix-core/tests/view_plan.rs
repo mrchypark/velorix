@@ -470,6 +470,52 @@ fn keyless_aggregate_uses_nullable_compound_groups_and_mixed_values() {
 }
 
 #[test]
+fn typed_join_stars_bind_only_visible_columns_and_merge_using_keys() {
+    use velorix_core::view_plan::validate_supported_typed_join_project_sql;
+    let inputs = [scores_catalog(), accounts_catalog()];
+    let plan = |projection: &str| {
+        validate_supported_typed_join_project_sql(
+            &format!("SELECT {projection} FROM scores s JOIN accounts a ON s.user_id=a.account_id"),
+            &inputs,
+        )
+    };
+    let all = plan("*").unwrap();
+    assert_eq!(
+        all.projection
+            .iter()
+            .map(|p| p.output_name.as_str())
+            .collect::<Vec<_>>(),
+        ["user_id", "score", "account_id", "limit", "tier"]
+    );
+    for invalid in [
+        "unknown.*",
+        "scores.*",
+        "s.*,s.score",
+        "* EXCLUDE (score)",
+        "a.*,s.score AS tier",
+    ] {
+        assert!(plan(invalid).is_err(), "{invalid}");
+    }
+    let using = validate_supported_typed_join_project_sql(
+        "SELECT * FROM scores s FULL JOIN accounts a USING (user_id)",
+        &[scores_catalog(), accounts_catalog_with_user_id_key()],
+    )
+    .unwrap();
+    assert_eq!(
+        using
+            .projection
+            .iter()
+            .filter(|p| p.output_name == "user_id")
+            .count(),
+        1
+    );
+    assert_eq!(
+        using.projection[0].coalesce_right_column_id.as_deref(),
+        Some("user_id")
+    );
+}
+
+#[test]
 fn typed_join_projection_requires_bag_schema_and_outer_nullability() {
     use velorix_core::view_plan::lower_supported_typed_join_project_sql_to_logical_plan;
 
@@ -2586,7 +2632,7 @@ fn subquery_admission_uses_existing_relational_nodes_or_fails_closed() {
 }
 
 #[test]
-fn nullable_in_and_not_in_forms_fail_closed() {
+fn nullable_membership_uses_keyless_typed_maps_and_rejects_nullable_anti_join() {
     let catalog = scores_catalog();
     let output_schema = scores_projection_output_schema();
     for sql in [
@@ -2600,7 +2646,19 @@ fn nullable_in_and_not_in_forms_fail_closed() {
         )
         .unwrap_err();
         assert!(matches!(error, ViewPlanError::UnsupportedShape { .. }));
-        assert!(error.to_string().contains("null-aware predicate semantics"));
+        assert!(
+            error.to_string().contains("empty primary key"),
+            "{sql}: {error}"
+        );
+        let mut keyless = output_schema.clone();
+        keyless.primary_key.clear();
+        let plan =
+            lower_supported_sql_to_logical_plan(sql, std::slice::from_ref(&catalog), &keyless)
+                .unwrap();
+        assert!(matches!(
+            plan.execution,
+            VelorixLogicalViewExecutionV1::TypedMap { .. }
+        ));
     }
 
     let mut nullable_scores = scores_catalog();
@@ -2622,7 +2680,22 @@ fn nullable_in_and_not_in_forms_fail_closed() {
         )
         .unwrap_err();
         assert!(matches!(error, ViewPlanError::UnsupportedShape { .. }));
-        assert!(error.to_string().contains("null-aware predicate semantics"));
+        assert!(
+            error.to_string().contains("empty primary key"),
+            "{sql}: {error}"
+        );
+        let mut keyless = nullable_output.clone();
+        keyless.primary_key.clear();
+        let plan = lower_supported_sql_to_logical_plan(
+            sql,
+            std::slice::from_ref(&nullable_scores),
+            &keyless,
+        )
+        .unwrap();
+        assert!(matches!(
+            plan.execution,
+            VelorixLogicalViewExecutionV1::TypedMap { .. }
+        ));
     }
 
     let mut nullable_accounts = accounts_catalog();
@@ -8713,6 +8786,49 @@ fn tumbling_event_time_aggregate_sql_accepts_arroyo_style_tumble_group_by() {
 }
 
 #[test]
+fn event_time_window_group_by_accepts_explicit_event_time_column_and_rejects_mismatch() {
+    let catalog = purchases_event_time_catalog();
+    let output_schema = purchases_window_output_schema();
+    for (sql, expected_kind) in [
+        (
+            "select user_id, window_start, window_end, sum(amount) as total_amount, count(*) as event_count from purchases group by user_id, tumble(event_time, interval '60 seconds')",
+            SupportedEventTimeWindowKind::Tumbling,
+        ),
+        (
+            "select user_id, window_start, window_end, sum(amount) as total_amount, count(*) as event_count from purchases group by user_id, tumble(descriptor(event_time), interval '60 seconds')",
+            SupportedEventTimeWindowKind::Tumbling,
+        ),
+        (
+            "select user_id, window_start, window_end, sum(amount) as total_amount, count(*) as event_count from purchases group by user_id, hop(event_time, interval '30 seconds', interval '60 seconds')",
+            SupportedEventTimeWindowKind::Hopping,
+        ),
+        (
+            "select user_id, window_start, window_end, sum(amount) as total_amount, count(*) as event_count from purchases group by user_id, session(event_time, interval '30 seconds')",
+            SupportedEventTimeWindowKind::Session,
+        ),
+    ] {
+        let plan =
+            lower_supported_sql_to_logical_plan(sql, std::slice::from_ref(&catalog), &output_schema)
+                .unwrap_or_else(|err| panic!("expected {sql} to lower: {err}"));
+        let VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { plan: supported } =
+            &plan.execution
+        else {
+            panic!("expected event-time aggregate execution for {sql}");
+        };
+        assert_eq!(supported.window_kind, expected_kind, "{sql}");
+        assert_eq!(supported.event_time_column_id, "event_time", "{sql}");
+        validate_logical_view_plan(&plan).unwrap();
+    }
+    let mismatched = "select user_id, window_start, window_end, sum(amount) as total_amount, count(*) as event_count from purchases group by user_id, tumble(amount, interval '60 seconds')";
+    assert!(lower_supported_sql_to_logical_plan(
+        mismatched,
+        std::slice::from_ref(&catalog),
+        &output_schema,
+    )
+    .is_err());
+}
+
+#[test]
 fn tumbling_event_time_aggregate_sql_accepts_sum_arithmetic_expression() {
     let catalog = purchases_event_time_catalog();
     let output_schema = purchases_window_output_schema();
@@ -13532,8 +13648,7 @@ fn multi_argument_scalar_signatures_fail_closed_during_public_admission() {
         }
     }
 
-    // A nullable control argument would otherwise reach a runtime branch with
-    // non-strict NULL behavior. Admission must not persist that ambiguity.
+    // Explicit NULL controls propagate NULL, unlike an omitted length.
     let mut nullable_score_catalog = scores_catalog();
     nullable_score_catalog.relation_schema.columns[1].nullable = true;
     let fingerprint =
@@ -13548,8 +13663,8 @@ fn multi_argument_scalar_signatures_fail_closed_during_public_admission() {
             "select user_id, substring(user_id, score) as value from scores",
             &nullable_score_catalog,
         )
-        .is_err(),
-        "nullable SUBSTRING start was admitted"
+        .is_ok(),
+        "nullable SUBSTRING start should be admitted"
     );
 }
 
@@ -13727,7 +13842,7 @@ fn persisted_two_argument_temporal_calls_require_matching_normalized_units() {
         encoding_version: 1,
         root: TypedExprNodeV1 {
             result_type: match function {
-                BuiltinScalarFunctionV1::ExtractYear => RuntimeScalarTypeV1::Int64,
+                BuiltinScalarFunctionV1::ExtractYear => RuntimeScalarTypeV1::Int32,
                 BuiltinScalarFunctionV1::DateTruncHour => RuntimeScalarTypeV1::TimestampNanosecond,
                 _ => unreachable!(),
             },
@@ -15089,5 +15204,125 @@ fn generic_dag_percentile_null_order_and_nested_literal_binding() {
         let GenericDagAggregateV1::PercentileCont { percentile_bits, descending, .. } = aggregate else { panic!("expected percentile") };
         assert_eq!(*percentile_bits, 0.5_f64.to_bits());
         assert_eq!(*descending, expected_desc);
+    }
+}
+
+#[test]
+fn arrow_cast_admits_exact_supported_types_and_fails_closed_otherwise() {
+    use velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns;
+    for (sql, expected) in [
+        ("SELECT arrow_cast(1, 'Int64')", SqlDataType::Int64),
+        ("SELECT arrow_cast(1, 'Int8')", SqlDataType::Int8),
+        ("SELECT arrow_cast(1, 'Int16')", SqlDataType::Int16),
+        ("SELECT arrow_cast(1, 'Int32')", SqlDataType::Int32),
+        ("SELECT arrow_cast(1, 'UInt8')", SqlDataType::UInt8),
+        ("SELECT arrow_cast(1, 'UInt16')", SqlDataType::UInt16),
+        ("SELECT arrow_cast(1, 'UInt32')", SqlDataType::UInt32),
+        ("SELECT arrow_cast(1, 'UInt64')", SqlDataType::UInt64),
+        ("SELECT arrow_cast(1, 'Float32')", SqlDataType::Float32),
+        ("SELECT arrow_cast(1.5, 'Float64')", SqlDataType::Float64),
+        ("SELECT arrow_cast('ok', 'Utf8')", SqlDataType::Utf8),
+        (
+            "SELECT arrow_cast('2020-01-01', 'Date32')",
+            SqlDataType::Date,
+        ),
+        ("SELECT CAST('2020-01-01' AS DATE)", SqlDataType::Date),
+        (
+            "SELECT arrow_cast('2020-09-08T12:00:00', 'Timestamp(ns)')",
+            SqlDataType::Timestamp { timezone: None },
+        ),
+        (
+            "SELECT arrow_cast('2020-09-08T12:00:00', 'Timestamp(Nanosecond, None)')",
+            SqlDataType::Timestamp { timezone: None },
+        ),
+    ] {
+        let columns = infer_generic_dag_output_columns(sql, &[])
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(columns.len(), 1, "{sql}");
+        assert_eq!(columns[0].data_type, expected, "{sql}");
+    }
+    for rejected in [
+        "SELECT arrow_cast('ok', 'Utf8View')",
+        "SELECT arrow_cast(1.5, 'Float16')",
+        "SELECT arrow_cast(2147483648, 'Int32')",
+        "SELECT arrow_cast(-1, 'UInt64')",
+        "SELECT arrow_cast(128, 'Int8')",
+        "SELECT arrow_cast(1.25, 'Int16')",
+        "SELECT arrow_cast(1e100, 'Float32')",
+        "SELECT arrow_cast(1, 'Timestamp(ns)')",
+        "SELECT arrow_cast(1, 2)",
+        "SELECT arrow_cast(1)",
+    ] {
+        assert!(
+            infer_generic_dag_output_columns(rejected, &[]).is_err(),
+            "{rejected}"
+        );
+    }
+}
+
+#[test]
+fn extract_accepts_quoted_supported_field_names_and_rejects_unknown() {
+    use velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns;
+    for sql in [
+        "SELECT EXTRACT('year' FROM TO_TIMESTAMP_SECONDS(0))",
+        "SELECT EXTRACT('quarter' FROM TO_TIMESTAMP_SECONDS(0))",
+        "SELECT EXTRACT('epoch' FROM TO_TIMESTAMP_SECONDS(0))",
+        "SELECT EXTRACT('nanosecond' FROM TO_TIMESTAMP_SECONDS(0))",
+    ] {
+        let columns = infer_generic_dag_output_columns(sql, &[])
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(columns.len(), 1, "{sql}");
+    }
+    assert!(infer_generic_dag_output_columns(
+        "SELECT EXTRACT('century' FROM TO_TIMESTAMP_SECONDS(0))",
+        &[]
+    )
+    .is_err());
+}
+
+#[test]
+fn typed_string_literals_admit_date_and_timestamp_and_reject_others() {
+    use velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns;
+    for (sql, expected) in [
+        (
+            "SELECT TIMESTAMP '2022-08-03 14:38:50Z'",
+            SqlDataType::Timestamp { timezone: None },
+        ),
+        (
+            "SELECT DATE_TRUNC('hour', TIMESTAMP '2000-01-01T01:01:01')",
+            SqlDataType::Timestamp { timezone: None },
+        ),
+        (
+            "SELECT DATE_PART('hour', TIMESTAMP '2000-01-01T01:01:01')",
+            SqlDataType::Int32,
+        ),
+        (
+            "SELECT CAST('2020-09-08T12:00:00Z' AS TIMESTAMP)",
+            SqlDataType::Timestamp { timezone: None },
+        ),
+        (
+            "SELECT DATE_TRUNC('hour', '2020-09-08T12:34:56'::timestamp)",
+            SqlDataType::Timestamp { timezone: None },
+        ),
+        (
+            "SELECT DATE_BIN('15 minutes', '2022-08-03 14:38:50Z', '1970-01-01T00:00:00Z')",
+            SqlDataType::Timestamp { timezone: None },
+        ),
+        ("SELECT DATE '2024-01-27'", SqlDataType::Date),
+    ] {
+        let columns = infer_generic_dag_output_columns(sql, &[])
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(columns.len(), 1, "{sql}");
+        assert_eq!(columns[0].data_type, expected, "{sql}");
+    }
+    for rejected in [
+        "SELECT TIME '12:00:00'",
+        "SELECT TIMESTAMPTZ '2000-01-01T01:01:01Z'",
+        "SELECT DATE '1994-01-15' + INTERVAL '1' DAY",
+    ] {
+        assert!(
+            infer_generic_dag_output_columns(rejected, &[]).is_err(),
+            "{rejected}"
+        );
     }
 }

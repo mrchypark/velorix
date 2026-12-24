@@ -155,7 +155,10 @@ impl FilterProjectRuntime {
         let mut combined = DeltaBatch::default();
         let mut frontiers = self.input_frontiers.clone();
         let mut event_frontiers = self.input_event_time_frontiers.clone();
-        let value_column_ids = filter_project_input_column_ids(&self.plan);
+        let mut value_column_ids = filter_project_input_column_ids(&self.plan);
+        if value_column_ids.is_empty() {
+            value_column_ids.push(self.plan.key_column_id.clone());
+        }
         for input in input_changes {
             validate_input_matches_schema(&input, &self.input_schema, "filter_project_input")?;
             let delta = if let Some(empty) = published_input_empty_delta(&input, &self.catalog)? {

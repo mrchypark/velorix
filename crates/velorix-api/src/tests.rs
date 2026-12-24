@@ -19688,11 +19688,17 @@ async fn rest_percentile_admission_rejects_global_invalid_and_non_int64_inputs()
         )
         .await;
         assert_eq!(response.0, StatusCode::BAD_REQUEST, "{response:?}");
+        let expected_error = if view_id == "global_median" {
+            // Integer MEDIAN is now planned by generic DAG, which requires demand mode.
+            "native DAG declaration requires metadata-only demand materialization"
+        } else {
+            "unsupported view SQL for materialized runtime"
+        };
         assert!(
             response.1["error"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("unsupported view SQL for materialized runtime"),
+                .contains(expected_error),
             "{response:?}"
         );
         let persisted = call_json(
@@ -28391,6 +28397,181 @@ async fn assert_only_spec_written_on_declaration(
         bytes.as_ref(),
         serde_json::to_vec(&active.spec).unwrap().as_slice()
     );
+}
+
+#[tokio::test]
+async fn public_source_free_arrow_numeric_widths_survive_reader_restart() {
+    use arrow::datatypes::DataType as T;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_public_api_state_with_store(store.clone(), "numeric-public", false).await;
+    let meta = Arc::clone(state.meta_store.as_ref().unwrap());
+    let view = "numeric_literals";
+    let path = format!("/v1/views/{view}/query");
+    let sql = "SELECT arrow_cast(-128, 'Int8') AS a, arrow_cast(32767, 'Int16') AS b,
+        arrow_cast(-2147483648, 'Int32') AS c, arrow_cast(255, 'UInt8') AS d,
+        arrow_cast(65535, 'UInt16') AS e, arrow_cast(4294967295, 'UInt32') AS f,
+        arrow_cast('18446744073709551615', 'UInt64') AS g, arrow_cast(2.5, 'Float32') AS h,
+        arrow_cast(NULL, 'Int8') AS i,
+        CAST('10000000000000000000.01' AS DECIMAL(22,2)) AS amount,
+        arrow_typeof(CAST(NULL AS DECIMAL(22,2))) AS physical,
+        log(2.0, 8.0::float) AS exponent, chr(CAST(0 AS INT)) AS nul_char,
+        ROUND('9007199254740993.005'::DECIMAL(20,3), 2) AS rounded,
+        ROUND('99'::DECIMAL(2,0), -1) AS carried,
+        ROUND(-2.5::DECIMAL(2,1)) AS negative_tie,
+        CAST(-128 AS TINYINT) AS low_signed, 65535::SMALLINT UNSIGNED AS high_unsigned,
+        '18446744073709551615'::BIGINT UNSIGNED AS wide_unsigned,
+        NULL::TINYINT UNSIGNED AS absent, levenshtein('한🙂','한글') AS distance";
+    let mut router = app(state);
+    let (status, body) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({"view_id":view,"sql":sql,"response_formats":["json","arrow"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mut pointer = None;
+    for restart in [false, true] {
+        if restart {
+            drop(router);
+            router = app(restart_test_api_state_with_store(
+                meta.clone(),
+                "numeric-reader".into(),
+                store.clone(),
+                "numeric-public",
+                false,
+            )
+            .await);
+        }
+        let (status, body) = call_json(&router, Method::POST, &path, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["rows"],
+            json!([{"a":-128,"b":32767,"c":i32::MIN,"d":255,"e":65535,"f":u32::MAX,
+                "g":u64::MAX,"h":2.5,"i":null,"amount":"10000000000000000000.01",
+                "physical":"Decimal128(22, 2)","exponent":3.0,"nul_char":"\0",
+                "rounded":"9007199254740993.01","carried":"100","negative_tie":"-3",
+                "low_signed":i8::MIN,"high_unsigned":u16::MAX,"wide_unsigned":u64::MAX,
+                "absent":null,"distance":1}])
+        );
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(&path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/vnd.apache.arrow.stream")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut reader =
+            arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None).unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        assert!(reader.next().is_none());
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(
+            batch
+                .columns()
+                .iter()
+                .map(|a| a.data_type().clone())
+                .collect::<Vec<_>>(),
+            [
+                T::Int8,
+                T::Int16,
+                T::Int32,
+                T::UInt8,
+                T::UInt16,
+                T::UInt32,
+                T::UInt64,
+                T::Float32,
+                T::Int8,
+                T::Decimal128(22, 2),
+                T::Utf8,
+                T::Float32,
+                T::Utf8,
+                T::Decimal128(20, 2),
+                T::Decimal128(3, 0),
+                T::Decimal128(2, 0),
+                T::Int8,
+                T::UInt16,
+                T::UInt64,
+                T::UInt8,
+                T::Int32,
+            ]
+        );
+        assert!(batch.column(19).is_null(0));
+        assert_eq!(
+            batch
+                .column(18)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt64Array>()
+                .unwrap()
+                .value(0),
+            u64::MAX
+        );
+        assert!(batch.column(8).is_null(0));
+        use arrow::array::{AsArray, Decimal128Array, StringArray};
+        for (ordinal, expected) in [(13, 900719925474099301_i128), (14, 100), (15, -3)] {
+            let column = batch
+                .column(ordinal)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap();
+            assert!(!batch.column(ordinal).is_null(0));
+            assert_eq!(column.value(0), expected);
+        }
+        assert_eq!(
+            batch
+                .column(9)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(0),
+            1_000_000_000_000_000_000_001_i128
+        );
+        assert_eq!(
+            batch
+                .column(10)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "Decimal128(22, 2)"
+        );
+        assert_eq!(
+            batch
+                .column(11)
+                .as_primitive::<arrow::datatypes::Float32Type>()
+                .value(0),
+            3.0
+        );
+        assert_eq!(
+            batch
+                .column(12)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "\0"
+        );
+        let current = meta
+            .read_standing_runtime_checkpoint("default", view, view)
+            .await
+            .unwrap()
+            .unwrap();
+        if restart {
+            assert_eq!(pointer, Some(current));
+        } else {
+            pointer = Some(current);
+        }
+    }
 }
 
 #[tokio::test]

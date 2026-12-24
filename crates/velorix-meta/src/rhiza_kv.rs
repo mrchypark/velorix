@@ -1,11 +1,14 @@
 //! Embedded Rhiza KV transport. This is deliberately not an ObjectStore or
 //! full MetaStore: it exposes only linearizable single-key operations.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+pub use rhizadb::WriteDurability;
 use serde_json::{json, Value};
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
+use tokio::sync::mpsc;
 
 /// The consensus layer rejects any replicated mutation whose
 /// encoded command exceeds this bound, defined as
@@ -34,6 +37,51 @@ pub enum RhizaKvError {
         value_bytes: usize,
         expected_bytes: usize,
     },
+}
+
+/// Asynchronous receiver backed by a Rhiza replicated notification
+/// subscription (`db.notify_subscribe`). Dropping this stream stops the
+/// background reader task and cleanly unsubscribes from the Rhiza node.
+pub struct RhizaNotificationStream {
+    rx: mpsc::Receiver<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl RhizaNotificationStream {
+    /// Receives the next replicated notification payload, or `None` when the
+    /// subscription has closed.
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for RhizaNotificationStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Asynchronous receiver backed by a Rhiza zero-consensus local apply
+/// materializer tip subscription (`db.watch_tip` or `db.watch_tables`).
+/// Emits monotonically increasing applied slots on local commit without any
+/// consensus or object-store write overhead.
+pub struct RhizaTipStream {
+    rx: mpsc::Receiver<u64>,
+    stop: Arc<AtomicBool>,
+}
+
+impl RhizaTipStream {
+    /// Receives the next coalesced applied slot number, or `None` when the
+    /// subscription has closed.
+    pub async fn recv(&mut self) -> Option<u64> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for RhizaTipStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone)]
@@ -136,17 +184,36 @@ impl RhizaKvStore {
         self.recovery_address.as_deref()
     }
 
+    async fn run_blocking<T, F>(&self, f: F) -> Result<T, RhizaKvError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rhizadb::Db) -> Result<T, rhizadb::Error> + Send + 'static,
+    {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || f(&db).map_err(operation))
+            .await
+            .map_err(|e| RhizaKvError::Operation {
+                code: "join_error".into(),
+                message: e.to_string(),
+            })?
+    }
+
     /// Native local readiness. This is not quorum: the Operator distinguishes
     /// them, and a learner cloning this binary must be able to answer
     /// `/recovery/status` and local readiness before it has a quorum.
     pub async fn ready(&self) -> Result<bool, RhizaKvError> {
-        let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || db.ready().map_err(operation))
-            .await
-            .map_err(|e| RhizaKvError::Operation {
-                code: "join_error".into(),
-                message: format!("Rhiza ready task failed: {e}"),
-            })?
+        self.run_blocking(|db| db.ready()).await
+    }
+
+    /// Zero-consensus local KV read (`db.kv_get`). Safe for immutable
+    /// content-addressed values verified by digest; callers requiring
+    /// linearizable reads (such as `ROOT_KEY`) must use [`Self::get`].
+    pub async fn get_local(
+        &self,
+        key: impl Into<String> + Send + 'static,
+    ) -> Result<Option<Vec<u8>>, RhizaKvError> {
+        let key = key.into();
+        self.run_blocking(move |db| db.kv_get(&key)).await
     }
 
     pub async fn get(
@@ -203,15 +270,30 @@ impl RhizaKvStore {
         key: impl Into<String> + Send + 'static,
         value: Vec<u8>,
     ) -> Result<bool, RhizaKvError> {
+        self.put_if_absent_with_durability(request_id, key, value, None)
+            .await
+    }
+
+    /// Inserts `key` only when absent, optionally overriding per-request
+    /// object-store durability (`WriteDurability::Async` or `BeforeAck`).
+    pub async fn put_if_absent_with_durability(
+        &self,
+        request_id: impl Into<String> + Send + 'static,
+        key: impl Into<String> + Send + 'static,
+        value: Vec<u8>,
+        durability: Option<WriteDurability>,
+    ) -> Result<bool, RhizaKvError> {
         let key = key.into();
         check_mutation_size(&key, value.len(), 0)?;
-        self.mutate(
+        self.mutate_with_durability(
             "kv_cas",
             request_id,
             json!({"key": key, "value": STANDARD.encode(value), "expected": "", "expected_exists": false}),
+            durability,
         )
         .await
     }
+
     pub async fn compare_and_set(
         &self,
         request_id: impl Into<String> + Send + 'static,
@@ -219,29 +301,61 @@ impl RhizaKvStore {
         expected: Option<Vec<u8>>,
         value: Vec<u8>,
     ) -> Result<bool, RhizaKvError> {
+        self.compare_and_set_with_durability(request_id, key, expected, value, None)
+            .await
+    }
+
+    /// Atomically updates `key` when its current value matches `expected`,
+    /// optionally overriding per-request object-store durability.
+    pub async fn compare_and_set_with_durability(
+        &self,
+        request_id: impl Into<String> + Send + 'static,
+        key: impl Into<String> + Send + 'static,
+        expected: Option<Vec<u8>>,
+        value: Vec<u8>,
+        durability: Option<WriteDurability>,
+    ) -> Result<bool, RhizaKvError> {
         let key = key.into();
         if let Some(expected_bytes) = expected.as_ref() {
             check_mutation_size(&key, value.len(), expected_bytes.len())?;
         }
         let expected = expected.map(|v| STANDARD.encode(v));
         if expected.is_none() {
-            return self.put_if_absent(request_id, key, value).await;
+            return self
+                .put_if_absent_with_durability(request_id, key, value, durability)
+                .await;
         }
         let expected_exists = expected.is_some();
-        self.mutate("kv_cas", request_id, json!({"key": key, "value": STANDARD.encode(value), "expected": expected, "expected_exists": expected_exists})).await
+        self.mutate_with_durability(
+            "kv_cas",
+            request_id,
+            json!({"key": key, "value": STANDARD.encode(value), "expected": expected, "expected_exists": expected_exists}),
+            durability,
+        )
+        .await
     }
-    async fn mutate(
+
+    async fn mutate_with_durability(
         &self,
         operation: &'static str,
         request_id: impl Into<String> + Send + 'static,
         mut request: Value,
+        durability: Option<WriteDurability>,
     ) -> Result<bool, RhizaKvError> {
         let db = Arc::clone(&self.db);
         let request_id = request_id.into();
         let join_request_id = request_id.clone();
         request["request_id"] = Value::String(request_id.clone());
         tokio::task::spawn_blocking(move || {
-            let receipt = match db.call::<rhizadb::MutationReceipt>(operation, request.clone()) {
+            let call_result = match durability {
+                Some(dur) => db.call_with_durability::<rhizadb::MutationReceipt>(
+                    operation,
+                    request.clone(),
+                    dur,
+                ),
+                None => db.call::<rhizadb::MutationReceipt>(operation, request.clone()),
+            };
+            let receipt = match call_result {
                 Ok(r) => r,
                 Err(e)
                     if matches!(
@@ -287,6 +401,307 @@ impl RhizaKvStore {
             detail: e.to_string(),
         })?
     }
+    /// Returns Rhiza's live object-store telemetry (`PUT`/`GET`/`HEAD`/`LIST`
+    /// counters and availability) for S3 budget and operational diagnostics.
+    pub async fn object_store_stats(&self) -> Result<Value, RhizaKvError> {
+        self.run_blocking(|db| db.object_store_stats()).await
+    }
+
+    /// Returns the embedded Rhiza node's current cluster membership status.
+    pub async fn membership_status(&self) -> Result<rhizadb::MembershipStatus, RhizaKvError> {
+        self.run_blocking(|db| db.membership_status()).await
+    }
+
+    /// Executes a single SQL statement against Rhiza's linearizable SQL engine
+    /// with optional per-request [`WriteDurability`].
+    pub async fn sql_execute(
+        &self,
+        request_id: impl Into<String> + Send + 'static,
+        sql: impl Into<String> + Send + 'static,
+        args: Value,
+        durability: Option<WriteDurability>,
+    ) -> Result<rhizadb::MutationReceipt, RhizaKvError> {
+        let request_id = request_id.into();
+        let sql = sql.into();
+        let join_request_id = request_id.clone();
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || {
+            let receipt = match durability {
+                Some(dur) => db.execute_with_durability(&request_id, &sql, args, dur),
+                None => db.execute(&request_id, &sql, args),
+            }
+            .map_err(operation)?;
+            validate_receipt(&request_id, &receipt)?;
+            Ok(receipt)
+        })
+        .await
+        .map_err(|e| RhizaKvError::Indeterminate {
+            request_id: join_request_id,
+            detail: e.to_string(),
+        })?
+    }
+
+    /// Executes a linearizable or zero-consensus local SQL query against Rhiza.
+    pub async fn sql_query(
+        &self,
+        sql: impl Into<String> + Send + 'static,
+        args: Value,
+        linearizable: bool,
+    ) -> Result<rhizadb::QueryResult, RhizaKvError> {
+        #[cfg(test)]
+        if linearizable {
+            self.get_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        let sql = sql.into();
+        let consistency = if linearizable {
+            "linearizable"
+        } else {
+            "local"
+        };
+        self.run_blocking(move |db| {
+            db.call(
+                "query",
+                json!({"sql": sql, "args": args, "consistency": consistency}),
+            )
+        })
+        .await
+    }
+
+    /// Executes an atomic multi-statement SQL transaction against Rhiza with
+    /// linearizable `commit_unknown` reconciliation.
+    ///
+    /// Returns `Ok(true)` when the transaction committed, or `Ok(false)` when
+    /// a statement precondition (`expected_rows_affected` / `precondition_failed`)
+    /// failed and Rhiza rolled back the entire batch.
+    pub async fn sql_execute_batch(
+        &self,
+        request_id: impl Into<String> + Send + 'static,
+        statements: Vec<rhizadb::ManagedSqlStatement>,
+        durability: Option<WriteDurability>,
+    ) -> Result<bool, RhizaKvError> {
+        let db = Arc::clone(&self.db);
+        let request_id = request_id.into();
+        let join_request_id = request_id.clone();
+        let request = json!({
+            "request_id": request_id,
+            "statements": statements,
+        });
+        tokio::task::spawn_blocking(move || {
+            let call_result = match durability {
+                Some(dur) => {
+                    db.call_with_durability::<rhizadb::MutationReceipt>("execute", request, dur)
+                }
+                None => db.call::<rhizadb::MutationReceipt>("execute", request),
+            };
+            let receipt = match call_result {
+                Ok(r) => r,
+                Err(e)
+                    if matches!(
+                        e.code.as_str(),
+                        "commit_unknown" | "timeout" | "deadline_exceeded" | "invalid_response"
+                    ) =>
+                {
+                    let status = db.request_status("sql", &request_id).map_err(|x| {
+                        RhizaKvError::Indeterminate {
+                            request_id: request_id.clone(),
+                            detail: x.to_string(),
+                        }
+                    })?;
+                    match (status.state.as_str(), status.receipt) {
+                        ("committed", Some(r)) if r.status.as_deref() == Some("committed") => r,
+                        ("rejected", Some(r)) if r.status.as_deref() == Some("rejected") => r,
+                        _ => {
+                            return Err(RhizaKvError::Indeterminate {
+                                request_id: request_id.clone(),
+                                detail: format!("request status is {}", status.state),
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    return Err(RhizaKvError::Operation {
+                        code: e.code,
+                        message: e.message,
+                    });
+                }
+            };
+            match receipt.status.as_deref() {
+                Some("committed") => Ok(true),
+                Some("rejected")
+                    if receipt.error_code.as_deref() == Some("precondition_failed") =>
+                {
+                    Ok(false)
+                }
+                Some("rejected") => Err(RhizaKvError::Operation {
+                    code: receipt.error_code.unwrap_or_else(|| "rejected".into()),
+                    message: "SQL transaction was rejected".into(),
+                }),
+                _ => Err(RhizaKvError::Indeterminate {
+                    request_id,
+                    detail: "SQL transaction response has no valid commit status".into(),
+                }),
+            }
+        })
+        .await
+        .map_err(|e| RhizaKvError::Indeterminate {
+            request_id: join_request_id,
+            detail: e.to_string(),
+        })?
+    }
+
+    /// Executes a Cypher mutation against Rhiza's native graph engine.
+    pub async fn graph_execute(
+        &self,
+        request_id: impl Into<String> + Send + 'static,
+        cypher: impl Into<String> + Send + 'static,
+        args: Value,
+        durability: Option<WriteDurability>,
+    ) -> Result<rhizadb::MutationReceipt, RhizaKvError> {
+        let request_id = request_id.into();
+        let cypher = cypher.into();
+        let join_request_id = request_id.clone();
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || {
+            let receipt = match durability {
+                Some(dur) => db.graph_execute_with_durability(&request_id, &cypher, args, dur),
+                None => db.graph_execute(&request_id, &cypher, args),
+            }
+            .map_err(operation)?;
+            validate_receipt(&request_id, &receipt)?;
+            Ok(receipt)
+        })
+        .await
+        .map_err(|e| RhizaKvError::Indeterminate {
+            request_id: join_request_id,
+            detail: e.to_string(),
+        })?
+    }
+
+    /// Evaluates directed reachability in Rhiza's native graph engine (e.g.
+    /// view-on-view dependency closure and cycle checks).
+    pub async fn graph_reachable_directed(
+        &self,
+        request: rhizadb::GraphReachableRequest,
+        direction: rhizadb::GraphReachableDirection,
+    ) -> Result<Value, RhizaKvError> {
+        self.run_blocking(move |db| db.graph_reachable_directed(request, direction))
+            .await
+    }
+
+    async fn spawn_subscription<T, F>(
+        &self,
+        channel_capacity: usize,
+        run_loop: F,
+    ) -> Result<(mpsc::Receiver<T>, Arc<AtomicBool>), RhizaKvError>
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                Arc<rhizadb::Db>,
+                mpsc::Sender<T>,
+                Arc<AtomicBool>,
+                tokio::sync::oneshot::Sender<Result<(), RhizaKvError>>,
+            ) + Send
+            + 'static,
+    {
+        let db = Arc::clone(&self.db);
+        let (tx, rx) = mpsc::channel(channel_capacity.max(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let (init_tx, init_rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || run_loop(db, tx, stop_flag, init_tx));
+        init_rx.await.map_err(|e| RhizaKvError::Operation {
+            code: "join_error".into(),
+            message: e.to_string(),
+        })??;
+        Ok((rx, stop))
+    }
+
+    /// Subscribes to zero-consensus local apply tip advances (`db.watch_tip`).
+    /// Wakes up with the monotonic applied slot whenever this node commits a
+    /// mutation locally.
+    pub async fn watch_tip(&self, channel_capacity: usize) -> Result<RhizaTipStream, RhizaKvError> {
+        self.watch_tip_inner(None, channel_capacity).await
+    }
+
+    /// Subscribes to zero-consensus local apply tip advances filtered to
+    /// mutations touching any of `tables` (`db.watch_tables`).
+    pub async fn watch_tables(
+        &self,
+        tables: Vec<String>,
+        channel_capacity: usize,
+    ) -> Result<RhizaTipStream, RhizaKvError> {
+        self.watch_tip_inner(Some(tables), channel_capacity).await
+    }
+
+    async fn watch_tip_inner(
+        &self,
+        tables: Option<Vec<String>>,
+        channel_capacity: usize,
+    ) -> Result<RhizaTipStream, RhizaKvError> {
+        let (rx, stop) = self
+            .spawn_subscription(channel_capacity, move |db, tx, stop_flag, init_tx| {
+                let sub_res = match &tables {
+                    Some(t) => {
+                        let refs: Vec<&str> = t.iter().map(String::as_str).collect();
+                        db.watch_tables(&refs)
+                    }
+                    None => db.watch_tip(),
+                };
+                drive_subscription(
+                    sub_res,
+                    tx,
+                    stop_flag,
+                    init_tx,
+                    |sub| sub.recv_timeout(100),
+                    |sub| sub.unsubscribe(),
+                );
+            })
+            .await?;
+        Ok(RhizaTipStream { rx, stop })
+    }
+
+    /// Publishes a zero-consensus, best-effort QUIC ephemeral message on
+    /// `topic` (`db.ephemeral_publish`).
+    pub async fn ephemeral_publish(
+        &self,
+        topic: impl Into<String> + Send + 'static,
+        payload: Vec<u8>,
+    ) -> Result<(), RhizaKvError> {
+        let topic = topic.into();
+        self.run_blocking(move |db| db.ephemeral_publish(&topic, &payload))
+            .await
+    }
+
+    /// Subscribes to zero-consensus QUIC ephemeral messages on `topic`
+    /// (`db.ephemeral_subscribe`). Dropping the returned stream unsubscribes
+    /// cleanly.
+    pub async fn subscribe_ephemeral(
+        &self,
+        topic: impl Into<String> + Send + 'static,
+        channel_capacity: usize,
+    ) -> Result<RhizaNotificationStream, RhizaKvError> {
+        let topic = topic.into();
+        let (rx, stop) = self
+            .spawn_subscription(channel_capacity, move |db, tx, stop_flag, init_tx| {
+                drive_subscription(
+                    db.ephemeral_subscribe(&topic),
+                    tx,
+                    stop_flag,
+                    init_tx,
+                    |sub| sub.recv_timeout(100),
+                    |sub| sub.unsubscribe(),
+                );
+            })
+            .await?;
+        Ok(RhizaNotificationStream { rx, stop })
+    }
+
+    /// Returns the cumulative count of dropped QUIC ephemeral messages on this
+    /// node (`db.ephemeral_drops`).
+    pub async fn ephemeral_drops(&self) -> Result<u64, RhizaKvError> {
+        self.run_blocking(|db| db.ephemeral_drops()).await
+    }
+
     pub async fn close(self) -> Result<(), RhizaKvError> {
         let db = Arc::try_unwrap(self.db)
             .map_err(|a| RhizaKvError::OutstandingReferences(Arc::strong_count(&a)))?;
@@ -303,6 +718,38 @@ impl RhizaKvStore {
             message: e.to_string(),
         })?
     }
+}
+
+fn drive_subscription<S, T>(
+    open: Result<S, rhizadb::Error>,
+    tx: mpsc::Sender<T>,
+    stop_flag: Arc<AtomicBool>,
+    init_tx: tokio::sync::oneshot::Sender<Result<(), RhizaKvError>>,
+    mut recv: impl FnMut(&mut S) -> Result<T, rhizadb::Error>,
+    mut unsubscribe: impl FnMut(&mut S) -> Result<(), rhizadb::Error>,
+) {
+    let mut sub = match open {
+        Ok(sub) => {
+            let _ = init_tx.send(Ok(()));
+            sub
+        }
+        Err(err) => {
+            let _ = init_tx.send(Err(operation(err)));
+            return;
+        }
+    };
+    while !stop_flag.load(Ordering::SeqCst) {
+        match recv(&mut sub) {
+            Ok(item) => {
+                if tx.blocking_send(item).is_err() {
+                    break;
+                }
+            }
+            Err(err) if matches!(err.code.as_str(), "timeout" | "deadline_exceeded") => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = unsubscribe(&mut sub);
 }
 
 fn operation(e: rhizadb::Error) -> RhizaKvError {
@@ -461,5 +908,114 @@ mod tests {
             }
             other => panic!("expected RequestTooLarge, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn rhiza_053_readiness_stats_membership_and_notifications_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RhizaKvStore::open_config(
+            rhizadb::Config::new(dir.path())
+                .node_id("velorix-rhiza-053-test")
+                .local(),
+        )
+        .await
+        .unwrap();
+
+        assert!(store.ready().await.unwrap());
+        let stats = store.object_store_stats().await.unwrap();
+        assert!(
+            stats.is_object(),
+            "expected object_store_stats JSON object: {stats}"
+        );
+        // Local single-node mode has no cluster membership state and reports
+        // `not_ready` for `membership_status`.
+        assert!(matches!(
+            store.membership_status().await,
+            Err(RhizaKvError::Operation { ref code, .. }) if code == "not_ready"
+        ));
+        // Zero-consensus WatchTip + WatchTables + SQL + Graph + QUIC ephemeral
+        // pub/sub + per-request WriteDurability (v0.54.0).
+        let mut tip_stream = store.watch_tip(8).await.unwrap();
+        let inserted = store
+            .put_if_absent_with_durability(
+                "req-async-dur-1",
+                "velorix/test/async-key",
+                b"v1".to_vec(),
+                Some(WriteDurability::Async),
+            )
+            .await
+            .unwrap();
+        assert!(inserted);
+        let tip = tokio::time::timeout(std::time::Duration::from_secs(5), tip_stream.recv())
+            .await
+            .expect("watch_tip timed out")
+            .expect("watch_tip stream closed");
+        assert!(tip >= 1, "expected monotonic tip >= 1, got {tip}");
+
+        store
+            .sql_execute(
+                "req-sql-ddl-1",
+                "CREATE TABLE IF NOT EXISTS velorix_meta_clock (id INTEGER PRIMARY KEY, logical_tick INTEGER NOT NULL)",
+                json!([]),
+                Some(WriteDurability::Async),
+            )
+            .await
+            .unwrap();
+        let mut table_stream = store
+            .watch_tables(vec!["velorix_meta_clock".into()], 8)
+            .await
+            .unwrap();
+        store
+            .sql_execute(
+                "req-sql-ins-1",
+                "INSERT INTO velorix_meta_clock (id, logical_tick) VALUES (?, ?)",
+                json!([1, 42]),
+                Some(WriteDurability::Async),
+            )
+            .await
+            .unwrap();
+        let table_tip =
+            tokio::time::timeout(std::time::Duration::from_secs(5), table_stream.recv())
+                .await
+                .expect("watch_tables timed out")
+                .expect("watch_tables stream closed");
+        assert!(table_tip >= tip);
+        let rows = store
+            .sql_query(
+                "SELECT logical_tick FROM velorix_meta_clock WHERE id = ?",
+                json!([1]),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.rows.len(), 1);
+        assert_eq!(rows.rows[0][0], json!(42));
+
+        assert_eq!(store.ephemeral_drops().await.unwrap(), 0);
+        let mut eph_stream = store
+            .subscribe_ephemeral("velorix.test.ephemeral", 8)
+            .await
+            .unwrap();
+        store
+            .ephemeral_publish("velorix.test.ephemeral", b"ephemeral-054".to_vec())
+            .await
+            .unwrap();
+        let eph_msg = tokio::time::timeout(std::time::Duration::from_secs(5), eph_stream.recv())
+            .await
+            .expect("ephemeral_subscribe timed out")
+            .expect("ephemeral_subscribe stream closed");
+        assert_eq!(eph_msg, b"ephemeral-054");
+
+        drop(tip_stream);
+        drop(table_stream);
+        drop(eph_stream);
+        // Allow the blocking subscriber loops to observe drop and release their Arc<Db>.
+        for _ in 0..40 {
+            if Arc::strong_count(&store.db) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        store.close().await.unwrap();
     }
 }

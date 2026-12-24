@@ -118,6 +118,36 @@ fn stage_real_roots(
                 .ok_or("source weight must be Int64")?
                 .clone();
             let rows = batch.project(&visible).map_err(|error| error.to_string())?;
+            // Validate the catalog layout first; DAG nodes store logical strings as Utf8.
+            let rows = if rows
+                .columns()
+                .iter()
+                .any(|a| a.data_type() == &DataType::Utf8View)
+            {
+                let fields = rows
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| {
+                        if f.data_type() == &DataType::Utf8View {
+                            f.as_ref().clone().with_data_type(DataType::Utf8)
+                        } else {
+                            f.as_ref().clone()
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let arrays = rows
+                    .columns()
+                    .iter()
+                    .zip(&fields)
+                    .map(|(a, f)| arrow::compute::cast(a, f.data_type()))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new(fields)), arrays)
+                    .map_err(|e| e.to_string())?
+            } else {
+                rows
+            };
             staged
                 .inputs
                 .entry(source.clone())
@@ -167,7 +197,7 @@ fn scalar_type(data_type: &DataType) -> Result<RuntimeScalarTypeV1, String> {
         DataType::UInt64 => RuntimeScalarTypeV1::UInt64,
         DataType::Float32 => RuntimeScalarTypeV1::Float32,
         DataType::Float64 => RuntimeScalarTypeV1::Float64,
-        DataType::Utf8 => RuntimeScalarTypeV1::Utf8,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => RuntimeScalarTypeV1::Utf8,
         DataType::Date32 => RuntimeScalarTypeV1::Date32,
         DataType::Timestamp(TimeUnit::Nanosecond, None) => RuntimeScalarTypeV1::TimestampNanosecond,
         DataType::Decimal128(precision, scale) => RuntimeScalarTypeV1::Decimal128 {
@@ -252,11 +282,24 @@ fn column_string_size(array: &dyn Array, row: usize) -> Option<usize> {
     if array.is_null(row) {
         return Some(0);
     }
-    if array.data_type() == &DataType::Utf8 {
-        let strings = array.as_any().downcast_ref::<arrow::array::StringArray>()?;
-        usize::try_from(strings.value_length(row)).ok()
-    } else {
-        Some(0)
+    match array.data_type() {
+        DataType::Utf8 => {
+            let strings = array.as_any().downcast_ref::<arrow::array::StringArray>()?;
+            usize::try_from(strings.value_length(row)).ok()
+        }
+        DataType::LargeUtf8 => {
+            let strings = array
+                .as_any()
+                .downcast_ref::<arrow::array::LargeStringArray>()?;
+            usize::try_from(strings.value_length(row)).ok()
+        }
+        DataType::Utf8View => {
+            let strings = array
+                .as_any()
+                .downcast_ref::<arrow::array::StringViewArray>()?;
+            Some(strings.value(row).len())
+        }
+        _ => Some(0),
     }
 }
 
@@ -394,14 +437,27 @@ fn arrow_scalar(array: &dyn Array, row: usize) -> Result<RuntimeScalarValue, Str
         RuntimeScalarTypeV1::UInt64 => primitive!(UInt64Array, UInt64),
         RuntimeScalarTypeV1::Float32 => primitive!(Float32Array, Float32),
         RuntimeScalarTypeV1::Float64 => primitive!(Float64Array, Float64),
-        RuntimeScalarTypeV1::Utf8 => RuntimeScalarValue::Utf8(
-            array
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or("invalid Arrow array")?
-                .value(row)
-                .to_owned(),
-        ),
+        RuntimeScalarTypeV1::Utf8 => {
+            let s = match array.data_type() {
+                DataType::Utf8 => array
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or("invalid Arrow array")?
+                    .value(row),
+                DataType::LargeUtf8 => array
+                    .as_any()
+                    .downcast_ref::<LargeStringArray>()
+                    .ok_or("invalid Arrow array")?
+                    .value(row),
+                DataType::Utf8View => array
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .ok_or("invalid Arrow array")?
+                    .value(row),
+                _ => return Err("invalid Arrow string array".into()),
+            };
+            RuntimeScalarValue::Utf8(s.to_owned())
+        }
         RuntimeScalarTypeV1::Date32 => primitive!(Date32Array, Date32),
         RuntimeScalarTypeV1::TimestampNanosecond => {
             primitive!(TimestampNanosecondArray, TimestampNanosecond)
@@ -533,7 +589,11 @@ fn scalar_array(
                     _ => Err("typed projection scalar mismatch".to_owned()),
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            Arc::new(StringArray::from(items)) as ArrayRef
+            match field.data_type() {
+                DataType::LargeUtf8 => Arc::new(LargeStringArray::from(items)) as ArrayRef,
+                DataType::Utf8View => Arc::new(StringViewArray::from(items)) as ArrayRef,
+                _ => Arc::new(StringArray::from(items)) as ArrayRef,
+            }
         }
         RuntimeScalarTypeV1::Decimal128 { precision, scale } => {
             let items = values
@@ -580,6 +640,14 @@ pub(crate) enum NodeOp {
         programs: Vec<TypedExprProgramV1>,
         bindings: Vec<(String, usize)>,
     },
+    DataFusionFilter {
+        input: String,
+        filter: Arc<super::datafusion_scalar_expr::CompiledStatelessFilter>,
+    },
+    DataFusionProject {
+        input: String,
+        projection: Arc<super::datafusion_scalar_expr::CompiledStatelessProjection>,
+    },
     UnionAll {
         left: String,
         right: String,
@@ -605,6 +673,8 @@ impl NodeOp {
             Self::Project { input, .. }
             | Self::TypedFilter { input, .. }
             | Self::TypedProject { input, .. }
+            | Self::DataFusionFilter { input, .. }
+            | Self::DataFusionProject { input, .. }
             | Self::GroupAggregate { input, .. }
             | Self::GlobalCount { input, .. } => vec![input],
             Self::UnionAll { left, right } => vec![left, right],
@@ -683,7 +753,7 @@ impl ArrowSchedule {
                 }
                 Ok(result.into_iter().collect())
             };
-        let mut nodes = Vec::with_capacity(plan.nodes.len());
+        let mut nodes: Vec<Node> = Vec::with_capacity(plan.nodes.len());
         for node in &plan.nodes {
             let fields = node
                 .fields
@@ -764,7 +834,12 @@ impl ArrowSchedule {
                         .iter()
                         .zip(schema.fields())
                         .any(|(a, b)| {
-                            a.data_type() != b.data_type() || a.is_nullable() != b.is_nullable()
+                            (a.data_type() != b.data_type()
+                                && !matches!(
+                                    (a.data_type(), b.data_type()),
+                                    (DataType::Utf8View, DataType::Utf8)
+                                ))
+                                || a.is_nullable() != b.is_nullable()
                         })
                     {
                         return Err("scan physical Arrow layout mismatch".into());
@@ -788,6 +863,84 @@ impl ArrowSchedule {
                         .collect(),
                     bindings: bindings(input, &expressions.iter().collect::<Vec<_>>())?,
                 },
+                GenericDagNodeKindV1::DataFusionFilter {
+                    input,
+                    backend_id,
+                    predicate_sql,
+                } => {
+                    use super::datafusion_scalar_expr::{
+                        CompiledStatelessFilter, DataFusionStatelessRuntime, StatelessExprPolicy,
+                        DATAFUSION_SCALAR_BACKEND_ID,
+                    };
+                    if backend_id != DATAFUSION_SCALAR_BACKEND_ID {
+                        return Err(format!(
+                            "DataFusion filter backend mismatch: expected {DATAFUSION_SCALAR_BACKEND_ID}, got {backend_id}"
+                        ));
+                    }
+                    let input_schema = Arc::clone(
+                        &nodes
+                            .iter()
+                            .find(|n| n.id == *input)
+                            .ok_or("missing DataFusion filter input")?
+                            .schema,
+                    );
+                    let policy = StatelessExprPolicy::default();
+                    let filter = DataFusionStatelessRuntime::compile_sync(async {
+                        CompiledStatelessFilter::compile_async(input_schema, predicate_sql, policy)
+                            .await
+                            .map_err(|e| {
+                                velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+                                    reason: e.to_string(),
+                                }
+                            })
+                    })
+                    .map_err(|e| e.to_string())?;
+                    NodeOp::DataFusionFilter {
+                        input: input.clone(),
+                        filter: Arc::new(filter),
+                    }
+                }
+                GenericDagNodeKindV1::DataFusionProject {
+                    input,
+                    backend_id,
+                    projection_sql,
+                } => {
+                    use super::datafusion_scalar_expr::{
+                        CompiledStatelessProjection, DataFusionStatelessRuntime,
+                        StatelessExprPolicy, DATAFUSION_SCALAR_BACKEND_ID,
+                    };
+                    if backend_id != DATAFUSION_SCALAR_BACKEND_ID {
+                        return Err(format!(
+                            "DataFusion projection backend mismatch: expected {DATAFUSION_SCALAR_BACKEND_ID}, got {backend_id}"
+                        ));
+                    }
+                    let input_schema = Arc::clone(
+                        &nodes
+                            .iter()
+                            .find(|n| n.id == *input)
+                            .ok_or("missing DataFusion projection input")?
+                            .schema,
+                    );
+                    let policy = StatelessExprPolicy::default();
+                    let projection = DataFusionStatelessRuntime::compile_sync(async {
+                        CompiledStatelessProjection::compile_async(
+                            input_schema,
+                            projection_sql,
+                            policy,
+                        )
+                        .await
+                        .map_err(|e| {
+                            velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+                                reason: e.to_string(),
+                            }
+                        })
+                    })
+                    .map_err(|e| e.to_string())?;
+                    NodeOp::DataFusionProject {
+                        input: input.clone(),
+                        projection: Arc::new(projection),
+                    }
+                }
                 GenericDagNodeKindV1::UnionAll { inputs } => {
                     let [left, right] = inputs.as_slice() else {
                         return Err("UNION ALL must have two inputs".into());
@@ -1034,6 +1187,17 @@ impl ArrowSchedule {
                         }
                     }
                 }
+                NodeOp::DataFusionFilter { input, .. } => {
+                    let schema = &by_id[input].schema;
+                    if schema.as_ref() != node.schema.as_ref() {
+                        return Err("DataFusion filter schema mismatch".into());
+                    }
+                }
+                NodeOp::DataFusionProject { projection, .. } => {
+                    if projection.output_schema().as_ref() != node.schema.as_ref() {
+                        return Err("DataFusion projection output schema mismatch".into());
+                    }
+                }
                 NodeOp::UnionAll { left, right } => {
                     let left_schema = &by_id[left].schema;
                     let right_schema = &by_id[right].schema;
@@ -1225,7 +1389,9 @@ impl ArrowSchedule {
                     .collect::<Result<Vec<_>, String>>()?,
                 NodeOp::Project { input, .. }
                 | NodeOp::TypedFilter { input, .. }
-                | NodeOp::TypedProject { input, .. } => staged[input]
+                | NodeOp::TypedProject { input, .. }
+                | NodeOp::DataFusionFilter { input, .. }
+                | NodeOp::DataFusionProject { input, .. } => staged[input]
                     .iter()
                     .map(|batch| {
                         transform_batch(
@@ -3122,7 +3288,9 @@ impl ArrowDag {
                     .ok_or_else(|| engine_error("work overflow"))?,
                 NodeOp::Project { input, .. }
                 | NodeOp::TypedFilter { input, .. }
-                | NodeOp::TypedProject { input, .. } => work[input],
+                | NodeOp::TypedProject { input, .. }
+                | NodeOp::DataFusionFilter { input, .. }
+                | NodeOp::DataFusionProject { input, .. } => work[input],
                 NodeOp::UnionAll { left, right } => work[left]
                     .checked_add(work[right])
                     .ok_or_else(|| engine_error("work overflow"))?,
@@ -3733,6 +3901,157 @@ mod restore_consistency_tests {
         )
         .unwrap();
         (engine, catalog)
+    }
+
+    #[test]
+    fn arrow_dag_compiles_and_executes_datafusion_filter_and_project_with_retraction() {
+        use super::super::datafusion_scalar_expr::{
+            CompiledStatelessFilter, CompiledStatelessProjection, DataFusionStatelessRuntime,
+            StatelessExprPolicy,
+        };
+        let (mut engine, catalog) = fixture();
+        let source = engine.schedule.sources.keys().next().unwrap().clone();
+        let input_schema = engine.schedule.sources[&source].clone();
+        let policy = StatelessExprPolicy::default();
+
+        let filter = DataFusionStatelessRuntime::compile_sync(async {
+            CompiledStatelessFilter::compile_async(Arc::clone(&input_schema), "v >= 10", policy)
+                .await
+                .map_err(|e| {
+                    velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+                        reason: e.to_string(),
+                    }
+                })
+        })
+        .unwrap();
+        let projection = DataFusionStatelessRuntime::compile_sync(async {
+            CompiledStatelessProjection::compile_async(
+                Arc::clone(&input_schema),
+                "v * 2 AS doubled, arrow_cast(v, 'Utf8View') AS v_text",
+                policy,
+            )
+            .await
+            .map_err(|e| {
+                velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+                    reason: e.to_string(),
+                }
+            })
+        })
+        .unwrap();
+        let out_schema = Arc::clone(projection.output_schema());
+        assert_eq!(out_schema.field(1).data_type(), &DataType::Utf8View);
+
+        engine.schedule = ArrowSchedule::new(
+            vec![
+                Node {
+                    id: "scan".into(),
+                    schema: input_schema.clone(),
+                    op: NodeOp::Scan(source),
+                },
+                Node {
+                    id: "df_filter".into(),
+                    schema: input_schema,
+                    op: NodeOp::DataFusionFilter {
+                        input: "scan".into(),
+                        filter: Arc::new(filter),
+                    },
+                },
+                Node {
+                    id: "df_project".into(),
+                    schema: out_schema,
+                    op: NodeOp::DataFusionProject {
+                        input: "df_filter".into(),
+                        projection: Arc::new(projection),
+                    },
+                },
+            ],
+            "df_project".into(),
+            3,
+        )
+        .unwrap();
+
+        let empty = engine.initial_state().unwrap();
+        let make_batch = |vs: Vec<i64>, ws: Vec<i64>| {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&engine.schedule.nodes["scan"].schema),
+                vec![Arc::new(Int64Array::from(vs))],
+            )
+            .unwrap();
+            let weights = Int64Array::from(ws);
+            let mut full_fields = engine.schedule.nodes["scan"]
+                .schema
+                .fields()
+                .iter()
+                .map(|f| f.as_ref().clone())
+                .collect::<Vec<_>>();
+            full_fields.push(Field::new("weight", DataType::Int64, false));
+            let full_schema = Arc::new(Schema::new(full_fields));
+            let full_batch = RecordBatch::try_new(
+                full_schema,
+                vec![batch.column(0).clone(), Arc::new(weights)],
+            )
+            .unwrap();
+            RelationInputBatch {
+                encoding: RelationInputEncodingV1::SourceRelationV1,
+                relation_id: catalog.relation_schema.relation_id.clone(),
+                relation_version: catalog.relation_schema.relation_version.clone(),
+                stream_id: "s0".into(),
+                partition_id: 0,
+                schema_fingerprint: catalog.schema_fingerprint.to_string(),
+                start_offset_inclusive: 0,
+                end_offset_exclusive: 1,
+                event_time_watermark: None,
+                batches: vec![full_batch],
+            }
+        };
+
+        // Epoch 1: insert v=5 (filtered), v=10 (+1), v=20 (+2)
+        let key1 = EpochIdempotencyKey::new("df-e1").unwrap();
+        let PreparedEpoch::Candidate(cand1) = engine
+            .prepare_epoch(
+                &empty,
+                1,
+                &key1,
+                &[make_batch(vec![5, 10, 20], vec![1, 1, 2])],
+            )
+            .unwrap()
+        else {
+            panic!("expected candidate");
+        };
+        let (state1, _) = cand1.into_parts();
+        let out1 = engine.output_bag(&state1).unwrap();
+        let rows1: usize = out1.iter().map(|b| b.rows.num_rows()).sum();
+        assert_eq!(rows1, 2);
+
+        // Epoch 2: retract v=10 (-1) -> only v=20 (doubled=40, weight=2) remains.
+        let mut retract_input = make_batch(vec![10], vec![-1]);
+        retract_input.start_offset_inclusive = 1;
+        retract_input.end_offset_exclusive = 2;
+        let key2 = EpochIdempotencyKey::new("df-e2").unwrap();
+        let PreparedEpoch::Candidate(cand2) = engine
+            .prepare_epoch(&state1, 2, &key2, &[retract_input])
+            .unwrap()
+        else {
+            panic!("expected candidate");
+        };
+        let (state2, _) = cand2.into_parts();
+        let out2 = engine.output_bag(&state2).unwrap();
+        assert_eq!(out2.len(), 1);
+        let d = out2[0]
+            .rows
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let vt = out2[0]
+            .rows
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::StringViewArray>()
+            .unwrap();
+        assert_eq!(d.values(), &[40]);
+        assert_eq!(vt.value(0), "20");
+        assert_eq!(out2[0].weights.values(), &[2]);
     }
 
     #[test]
@@ -4756,11 +5075,16 @@ mod generic_aggregate_red_tests {
                 std::slice::from_ref(&catalog)
             )
             .is_err());
-            assert!(infer_generic_dag_output_columns(
+            let int_columns = infer_generic_dag_output_columns(
                 "SELECT MEDIAN(g) FROM r",
-                std::slice::from_ref(&catalog)
+                std::slice::from_ref(&catalog),
             )
-            .is_err());
+            .unwrap();
+            assert_eq!(
+                int_columns[0].data_type,
+                velorix_core::view_contract::SqlDataType::Float64
+            );
+            assert!(int_columns[0].nullable);
             let engine = engine(sql, &catalog);
             let batch = |start: u64, rows: &[(Option<f64>, i64)]| {
                 let values: ArrayRef = if is32 {
@@ -4873,7 +5197,16 @@ mod generic_aggregate_red_tests {
             assert_eq!(limited_state.input_frontiers(), old_frontiers.as_slice());
             assert_eq!(limited.encode_state(&limited_state).unwrap(), before);
             let before = engine.encode_state(&state).unwrap();
-            for bad in [f64::NAN, f64::INFINITY] {
+            // NaN participates in the same total order as Arrow. A weighted
+            // majority survives restore and retracts back to the finite median.
+            let nan_state = advance(&engine, &state, 3, batch(4, &[(Some(f64::NAN), 3)]));
+            let nan_state = engine
+                .restore_state(&engine.encode_state(&nan_state).unwrap())
+                .unwrap();
+            assert_output(&engine, &nan_state, vec![(vec![output(f64::NAN)], 1)]);
+            let finite = advance(&engine, &nan_state, 4, batch(5, &[(Some(f64::NAN), -3)]));
+            assert_output(&engine, &finite, vec![(vec![output(2.5)], 1)]);
+            for bad in [f64::NEG_INFINITY, f64::INFINITY] {
                 let key = EpochIdempotencyKey::new("bad").unwrap();
                 assert!(engine
                     .prepare_epoch(&state, 3, &key, &[batch(4, &[(Some(bad), 1)])])
@@ -4894,6 +5227,37 @@ mod generic_aggregate_red_tests {
                 .is_err());
             assert_eq!(engine.encode_state(&state).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn integer_median_exact_midpoint_restore_and_retraction() {
+        let catalog = catalog(false);
+        let engine = engine("SELECT MEDIAN(v) AS m FROM measurements", &catalog);
+        let state = advance(
+            &engine,
+            &engine.initial_state().unwrap(),
+            1,
+            input_i64(
+                &catalog,
+                0,
+                &[(Some(1), Some(i64::MIN), 1), (Some(2), Some(i64::MAX), 1)],
+            ),
+        );
+        assert_output(&engine, &state, vec![(vec![f(-0.5)], 1)]);
+        let restored = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        let next = advance(
+            &engine,
+            &restored,
+            2,
+            input_i64(
+                &catalog,
+                2,
+                &[(Some(1), Some(i64::MIN), -1), (Some(3), Some(3), 2)],
+            ),
+        );
+        assert_output(&engine, &next, vec![(vec![f(3.0)], 1)]);
     }
 
     #[test]
@@ -6063,7 +6427,7 @@ fn float_median(
             } else {
                 (f32::from_bits(left as u32) + f32::from_bits(right as u32)) / 2.0
             };
-            if !value.is_finite() {
+            if value.is_infinite() {
                 return Err("non-finite MEDIAN result".into());
             }
             Ok(RuntimeScalarValue::Float32(value))
@@ -6074,7 +6438,7 @@ fn float_median(
             } else {
                 (f64::from_bits(left) + f64::from_bits(right)) / 2.0
             };
-            if !value.is_finite() {
+            if value.is_infinite() {
                 return Err("non-finite MEDIAN result".into());
             }
             Ok(RuntimeScalarValue::Float64(value))
@@ -6173,10 +6537,10 @@ fn integer_group_row(
                         super::exact_percentile::value_bits(value)?
                     } else {
                         match value {
-                            RuntimeScalarValue::Float32(v) if v.is_finite() => {
+                            RuntimeScalarValue::Float32(v) if !v.is_infinite() => {
                                 u64::from(v.to_bits())
                             }
-                            RuntimeScalarValue::Float64(v) if v.is_finite() => v.to_bits(),
+                            RuntimeScalarValue::Float64(v) if !v.is_infinite() => v.to_bits(),
                             RuntimeScalarValue::Float32(_) | RuntimeScalarValue::Float64(_) => {
                                 return Err("non-finite MEDIAN input".into())
                             }
@@ -6479,6 +6843,22 @@ fn transform_batch(
             let (rows, bytes) = batch_work(batch, None, Some(&keep))?;
             reserve_work(rows, bytes, &mut rows_used, &mut remaining, limits)?;
             filter_changes(batch, &BooleanArray::from(keep))
+        }
+        NodeOp::DataFusionFilter { filter, .. } => {
+            let out = filter
+                .filter_change_batch(batch)
+                .map_err(|e| e.to_string())?;
+            let (rows, bytes) = batch_work(&out, None, None)?;
+            reserve_work(rows, bytes, &mut rows_used, &mut remaining, limits)?;
+            Ok(out)
+        }
+        NodeOp::DataFusionProject { projection, .. } => {
+            let out = projection
+                .evaluate_change_batch(batch)
+                .map_err(|e| e.to_string())?;
+            let (rows, bytes) = batch_work(&out, None, None)?;
+            reserve_work(rows, bytes, &mut rows_used, &mut remaining, limits)?;
+            Ok(out)
         }
         NodeOp::TypedProject {
             programs, bindings, ..

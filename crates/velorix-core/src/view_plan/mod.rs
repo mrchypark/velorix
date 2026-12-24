@@ -90,6 +90,7 @@ pub const EXECUTION_IMPLEMENTATION_CONTRACT_VERSION_V2: u32 = 2;
 pub const CHECKPOINT_MANIFEST_VERSION_V1: u32 = 1;
 pub const OUTPUT_PUBLICATION_PROTOCOL_VERSION_V1: &str = "velorix-durable-output-publication-v1";
 pub const NATIVE_DAG_STATE_CODEC_V1: &str = "velorix-native-typed-dag-arrow-v1";
+pub const DATAFUSION_SCALAR_STATE_CODEC_V1: &str = "velorix-datafusion-scalar-state-v1";
 pub const NATIVE_DAG_INPUT_FANOUT_PROTOCOL_V1: &str = "velorix-native-dag-atomic-root-fanout-v1";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -515,9 +516,98 @@ pub enum LogicalPlanStateKindV1 {
     RowNumber,
 }
 
+pub fn build_datafusion_scalar_logical_plan(
+    view_sql: &str,
+    input_relation: &RelationSchema,
+    output_schema: &RelationSchema,
+    backend_id: String,
+    projection_sql: String,
+    filter_sql: Option<String>,
+) -> Result<VelorixLogicalViewPlanV1, ViewPlanError> {
+    let input_ref = LogicalPlanRelationRef {
+        relation_id: input_relation.relation_id.clone(),
+        relation_name: input_relation.relation_name.clone(),
+        relation_version: input_relation.relation_version.clone(),
+        schema_fingerprint: input_relation.schema_fingerprint.clone(),
+    };
+    let output_ref = LogicalPlanRelationRef {
+        relation_id: output_schema.relation_id.clone(),
+        relation_name: output_schema.relation_name.clone(),
+        relation_version: output_schema.relation_version.clone(),
+        schema_fingerprint: output_schema.schema_fingerprint.clone(),
+    };
+    let scan_node = VelorixLogicalViewPlanNodeV1::GenericOperator {
+        node: Box::new(generic_dag::GenericDagNodeV1 {
+            node_id: "scan_0".to_string(),
+            fields: input_relation
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(ordinal, col)| generic_dag::GenericDagFieldV1 {
+                    id: generic_dag::GenericDagFieldIdV1 {
+                        node_id: "scan_0".to_string(),
+                        ordinal: ordinal as u32,
+                    },
+                    name: col.name.clone(),
+                    data_type: col.data_type.clone(),
+                    nullable: col.nullable,
+                })
+                .collect(),
+            kind: generic_dag::GenericDagNodeKindV1::Scan {
+                relation: input_ref.clone(),
+                source_column_ids: input_relation
+                    .columns
+                    .iter()
+                    .map(|col| col.name.clone())
+                    .collect(),
+            },
+        }),
+        inputs: Vec::new(),
+    };
+    let output_node = VelorixLogicalViewPlanNodeV1::Output {
+        node_id: "output_0".to_string(),
+        input: "scan_0".to_string(),
+        relation: output_ref.clone(),
+    };
+    let plan = VelorixLogicalViewPlanV1 {
+        plan_version: LOGICAL_VIEW_PLAN_VERSION_V2,
+        plan_hash: None,
+        view_sql: view_sql.to_string(),
+        capability_version: LOGICAL_VIEW_PLAN_CAPABILITY_VERSION_V2.to_string(),
+        key_semantics_version: INCREMENTAL_KEY_SEMANTICS_VERSION_V1.to_string(),
+        bag_semantics_version: INCREMENTAL_BAG_SEMANTICS_VERSION_V1.to_string(),
+        input_relations: vec![input_ref.clone()],
+        output_relation: output_ref,
+        nodes: vec![scan_node, output_node],
+        operator_dag_contract: empty_operator_dag_contract(),
+        state_requirements: Default::default(),
+        output_codec_version: LOGICAL_VIEW_OUTPUT_CODEC_VERSION_V1.to_string(),
+        execution_implementation: None,
+        execution: VelorixLogicalViewExecutionV1::DataFusionScalar {
+            backend_id,
+            input_relation: input_ref,
+            projection_sql,
+            filter_sql,
+            output_schema: output_schema.clone(),
+        },
+    };
+    finalize_logical_plan(plan)
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VelorixLogicalViewExecutionV1 {
+    /// Stateless projection/filter delegated to the pinned DataFusion
+    /// `PhysicalExpr` backend inside `velorix-runtime`. `velorix-core` remains
+    /// `datafusion`-free and stores only immutable binding metadata.
+    DataFusionScalar {
+        backend_id: String,
+        input_relation: LogicalPlanRelationRef,
+        projection_sql: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter_sql: Option<String>,
+        output_schema: RelationSchema,
+    },
     NativeDag {
         plan: Box<generic_dag::GenericDagPlanV1>,
         catalogs: Vec<VelorixRelationCatalogV1>,
@@ -708,6 +798,8 @@ pub struct SupportedTypedJoinProjectPlanV1 {
     pub right_relation_id: String,
     pub join_kind: SupportedJoinKind,
     pub key_pairs: Vec<SupportedJoinKeyPairV1>,
+    /// Per canonical key pair: true for IS NOT DISTINCT FROM, false for =.
+    pub nulls_equal: Vec<bool>,
     pub projection: Vec<SupportedTypedJoinProjectionV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicate: Option<TypedExprProgramV1>,
@@ -1697,18 +1789,11 @@ fn lower_supported_sql_to_specialized_logical_plan(
     output_schema: &RelationSchema,
 ) -> Result<VelorixLogicalViewPlanV1, ViewPlanError> {
     if catalogs.is_empty() {
-        let plan = validate_supported_constant_sql(sql)?;
-        set_ops::validate_stage_output(output_schema, &plan.output_columns)?;
-        return finalize_logical_plan(set_ops::stage_logical_plan(
-            sql,
-            output_schema,
-            VelorixLogicalViewExecutionV1::Constant {
-                plan: Box::new(plan),
-            },
-        )?);
+        return lower_constant_sql_with_decimal_mode(sql, output_schema, false);
     }
-    let has_empty_group_tuple = parse_single_query(sql)
-        .ok()
+    let parsed = parse_single_query(sql).ok();
+    let has_empty_group_tuple = parsed
+        .as_ref()
         .and_then(|query| {
             let SetExpr::Select(select) = query.body.as_ref() else {
                 return None;
@@ -1738,12 +1823,19 @@ fn lower_supported_sql_to_specialized_logical_plan(
             return lower_supported_series_sql_to_logical_plan(sql, catalog, output_schema);
         }
     }
-    if catalogs.len() == 2 && validate_supported_typed_join_project_sql(sql, catalogs).is_ok() {
-        return lower_supported_typed_join_project_sql_to_logical_plan(
-            sql,
-            catalogs,
-            output_schema,
-        );
+    let mut typed_join_rejection = None;
+    if catalogs.len() == 2 {
+        match validate_supported_typed_join_project_sql(sql, catalogs) {
+            Ok(_) => {
+                return lower_supported_typed_join_project_sql_to_logical_plan(
+                    sql,
+                    catalogs,
+                    output_schema,
+                )
+            }
+            Err(ViewPlanError::UnsupportedShape { reason }) => typed_join_rejection = Some(reason),
+            Err(_) => {}
+        }
     }
     if let [catalog] = catalogs {
         if let Ok(plan) = validate_supported_ordered_window_sql(sql, catalog) {
@@ -1773,6 +1865,12 @@ fn lower_supported_sql_to_specialized_logical_plan(
                     }
                 };
             }
+            // One catalog can still describe a self join. Do not report a
+            // missing JOIN as the first failure for a plain single scan.
+            let single_scan = parsed
+                .as_ref()
+                .and_then(|query| query.body.as_select())
+                .is_some_and(|s| matches!(s.from.as_slice(), [from] if from.joins.is_empty()));
             try_candidate!(
                 "join",
                 lower_supported_join_view_sql_to_logical_plan(sql, catalogs, output_schema)
@@ -1813,6 +1911,9 @@ fn lower_supported_sql_to_specialized_logical_plan(
                 Ok(_) => lower_supported_typed_map_sql_to_logical_plan(sql, catalog, output_schema),
                 Err(ViewPlanError::UnsupportedShape { reason }) => {
                     reasons.push(format!("typed_map: {reason}"));
+                    if single_scan {
+                        reasons.rotate_left(1);
+                    }
                     Err(ViewPlanError::UnsupportedShape {
                         reason: reasons.join("; "),
                     })
@@ -1860,7 +1961,10 @@ fn lower_supported_sql_to_specialized_logical_plan(
                                                         sql,
                                                         catalogs,
                                                         output_schema,
-                                                    )
+                                                    ).map_err(|error| match (error,typed_join_rejection) {
+                                                        (ViewPlanError::UnsupportedShape {reason},Some(typed)) => ViewPlanError::UnsupportedShape {reason:format!("typed_join: {typed}; join: {reason}")},
+                                                        (error,_)=>error,
+                                                    })
                                                 }
                                                 Err(error) => Err(error),
                                             }
@@ -3777,6 +3881,7 @@ fn derive_execution_implementation(
     plan: &VelorixLogicalViewPlanV1,
 ) -> Result<LogicalPlanExecutionImplementationV1, ViewPlanError> {
     let implementation_id = match &plan.execution {
+        VelorixLogicalViewExecutionV1::DataFusionScalar { .. } => "velorix-datafusion-scalar-v1",
         VelorixLogicalViewExecutionV1::NativeDag { .. } => "velorix-native-typed-dag-v1",
         VelorixLogicalViewExecutionV1::Constant { .. } => "velorix-constant-v1",
         VelorixLogicalViewExecutionV1::TypedMap { .. } => "velorix-typed-map-v1",
@@ -3859,13 +3964,14 @@ fn derive_execution_implementation(
         contract_version: EXECUTION_IMPLEMENTATION_CONTRACT_VERSION_V2,
         implementation_id: implementation_id.to_string(),
         implementation_version: 1,
-        state_codec_id: if matches!(
-            &plan.execution,
-            VelorixLogicalViewExecutionV1::NativeDag { .. }
-        ) {
-            NATIVE_DAG_STATE_CODEC_V1.to_string()
-        } else {
-            LOGICAL_VIEW_STATE_CODEC_VERSION_V1.to_string()
+        state_codec_id: match &plan.execution {
+            VelorixLogicalViewExecutionV1::DataFusionScalar { .. } => {
+                DATAFUSION_SCALAR_STATE_CODEC_V1.to_string()
+            }
+            VelorixLogicalViewExecutionV1::NativeDag { .. } => {
+                NATIVE_DAG_STATE_CODEC_V1.to_string()
+            }
+            _ => LOGICAL_VIEW_STATE_CODEC_VERSION_V1.to_string(),
         },
         join_key_codec_id: match &plan.execution {
             VelorixLogicalViewExecutionV1::TwoInputJoinSumCount { plan } => {
@@ -4031,6 +4137,8 @@ fn logical_node_kind(node: &VelorixLogicalViewPlanNodeV1) -> &'static str {
             generic_dag::GenericDagNodeKindV1::Values { .. } => "values",
             generic_dag::GenericDagNodeKindV1::Filter { .. } => "filter",
             generic_dag::GenericDagNodeKindV1::Project { .. } => "project",
+            generic_dag::GenericDagNodeKindV1::DataFusionFilter { .. } => "datafusion_filter",
+            generic_dag::GenericDagNodeKindV1::DataFusionProject { .. } => "datafusion_project",
             generic_dag::GenericDagNodeKindV1::UnionAll { .. } => "union_all",
             generic_dag::GenericDagNodeKindV1::Aggregate { .. } => "aggregate",
             generic_dag::GenericDagNodeKindV1::Output { .. } => "output",
@@ -15942,7 +16050,7 @@ fn normalize_projected_event_time_window(
         return unsupported("projected window alias must not reuse a source column or projection alias");
     }
     // Validate modifiers and intervals before expanding the alias.
-    event_time_window_group_by_spec(window)?;
+    event_time_window_group_by_spec(window, catalog)?;
     let GroupByExpr::Expressions(groups, modifiers) = &select.group_by else {
         return unsupported("projected event-time window requires GROUP BY window alias, key");
     };
@@ -16041,7 +16149,7 @@ fn validate_tumbling_group_by(
             ))
                 && expression_is_event_time_window_function(window) =>
         {
-            Ok(Some(event_time_window_group_by_spec(window)?))
+            Ok(Some(event_time_window_group_by_spec(window, catalog)?))
         }
         [group_key, ..]
             if !(expression_is_first_select_projection_ordinal(group_key)
@@ -16085,6 +16193,7 @@ fn expression_is_event_time_window_function(expr: &Expr) -> bool {
 
 fn event_time_window_group_by_spec(
     expr: &Expr,
+    catalog: &VelorixRelationCatalogV1,
 ) -> Result<EventTimeWindowGroupBySpec, ViewPlanError> {
     let Expr::Function(function) = expr else {
         return unsupported("GROUP BY window expression must be a function call");
@@ -16103,10 +16212,35 @@ fn event_time_window_group_by_spec(
     let Some(function_name) = single_object_name_identifier(&function.name) else {
         return unsupported("window function name must be unqualified");
     };
+    let validate_event_time = |arg: &FunctionArg| -> Result<(), ViewPlanError> {
+        let declared = declared_tumbling_event_time_column(catalog)?;
+        let supplied = table_function_event_time_arg(arg)?;
+        let Some(column) = catalog
+            .relation_schema
+            .columns
+            .iter()
+            .find(|column| column_identifier_eq(column, supplied.as_str()))
+        else {
+            return unsupported("event-time window argument must reference a registered column");
+        };
+        if column.column_id != declared.column_id {
+            return unsupported("event-time window column must match relation event-time column");
+        }
+        Ok(())
+    };
     match function_name.to_ascii_lowercase().as_str() {
         "tumble" => {
-            let [interval_arg] = arguments.args.as_slice() else {
-                return unsupported("GROUP BY TUMBLE requires exactly one interval argument");
+            let interval_arg = match arguments.args.as_slice() {
+                [interval_arg] => interval_arg,
+                [event_time_arg, interval_arg] => {
+                    validate_event_time(event_time_arg)?;
+                    interval_arg
+                }
+                _ => {
+                    return unsupported(
+                        "GROUP BY TUMBLE requires (interval) or (event_time, interval) arguments",
+                    );
+                }
             };
             let window_size_ns = positive_window_interval_ns(interval_arg, "TUMBLE")?;
             Ok(EventTimeWindowGroupBySpec {
@@ -16117,8 +16251,17 @@ fn event_time_window_group_by_spec(
             })
         }
         "hop" => {
-            let [slide_arg, size_arg] = arguments.args.as_slice() else {
-                return unsupported("GROUP BY HOP requires slide and size interval arguments");
+            let (slide_arg, size_arg) = match arguments.args.as_slice() {
+                [slide_arg, size_arg] => (slide_arg, size_arg),
+                [event_time_arg, slide_arg, size_arg] => {
+                    validate_event_time(event_time_arg)?;
+                    (slide_arg, size_arg)
+                }
+                _ => {
+                    return unsupported(
+                        "GROUP BY HOP requires (slide, size) or (event_time, slide, size) arguments",
+                    );
+                }
             };
             let hop_slide_ns = positive_window_interval_ns(slide_arg, "HOP slide")?;
             let window_size_ns = positive_window_interval_ns(size_arg, "HOP size")?;
@@ -16135,8 +16278,17 @@ fn event_time_window_group_by_spec(
             })
         }
         "session" => {
-            let [gap_arg] = arguments.args.as_slice() else {
-                return unsupported("GROUP BY SESSION requires exactly one gap interval argument");
+            let gap_arg = match arguments.args.as_slice() {
+                [gap_arg] => gap_arg,
+                [event_time_arg, gap_arg] => {
+                    validate_event_time(event_time_arg)?;
+                    gap_arg
+                }
+                _ => {
+                    return unsupported(
+                        "GROUP BY SESSION requires (gap) or (event_time, gap) arguments",
+                    );
+                }
             };
             let session_gap_ns = positive_window_interval_ns(gap_arg, "SESSION gap")?;
             Ok(EventTimeWindowGroupBySpec {
@@ -17536,6 +17688,7 @@ fn typed_stage_call(
             | BuiltinScalarFunctionV1::GreaterEqualScalar
             | BuiltinScalarFunctionV1::EqualScalar
             | BuiltinScalarFunctionV1::NotEqualScalar
+            | BuiltinScalarFunctionV1::InListScalar
     ) && args
         .iter()
         .any(|node| node.result_type == RuntimeScalarTypeV1::Int32)
@@ -17562,6 +17715,7 @@ fn typed_stage_call(
         | BuiltinScalarFunctionV1::CoalesceBoolean
         | BuiltinScalarFunctionV1::CoalesceDate32 => args.iter().all(|arg| arg.nullable),
         BuiltinScalarFunctionV1::TryCastBoolean
+        | BuiltinScalarFunctionV1::Levenshtein
         | BuiltinScalarFunctionV1::JsonExtractString
         | BuiltinScalarFunctionV1::NullIfUtf8
         | BuiltinScalarFunctionV1::NullIfInt64 => true,
@@ -17586,6 +17740,76 @@ fn widen_int32(node: TypedExprNodeV1) -> Result<TypedExprNodeV1, ViewPlanError> 
         })
     } else {
         Ok(node)
+    }
+}
+
+// The final range check is stricter than INT. Walk both -1::int and
+// CAST(-1 AS INT) without evaluating arbitrary expressions at admission.
+fn round_scale_literal(mut expr: &Expr) -> Result<TypedExprNodeV1, ViewPlanError> {
+    let mut sign = 1_i64;
+    let value = loop {
+        match expr {
+            Expr::Cast {
+                kind: CastKind::Cast | CastKind::DoubleColon,
+                data_type:
+                    sqlparser::ast::DataType::Int(None)
+                    | sqlparser::ast::DataType::Integer(None)
+                    | sqlparser::ast::DataType::BigInt(None),
+                expr: inner,
+                format: None,
+                ..
+            }
+            | Expr::Nested(inner)
+            | Expr::UnaryOp {
+                op: UnaryOperator::Plus,
+                expr: inner,
+            } => expr = inner,
+            Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr: inner,
+            } => {
+                sign = -sign;
+                expr = inner;
+            }
+            Expr::Value(ValueWithSpan {
+                value: SqlValue::Null,
+                ..
+            }) => break None,
+            Expr::Value(ValueWithSpan {
+                value: SqlValue::Number(n, false),
+                ..
+            }) => {
+                let Ok(digits) = n.parse::<u32>() else {
+                    return unsupported(
+                        "ROUND digits must be a literal integer between -308 and 308",
+                    );
+                };
+                break Some(sign * i64::from(digits));
+            }
+            _ => return unsupported("ROUND digits must be a literal integer between -308 and 308"),
+        }
+    };
+    let data_type = RuntimeScalarTypeV1::Int64;
+    Ok(TypedExprNodeV1 {
+        result_type: data_type,
+        nullable: value.is_none(),
+        kind: TypedExprKindV1::Literal {
+            value: value.map_or(ScalarLiteralV1::Null { data_type }, ScalarLiteralV1::Int64),
+        },
+    })
+}
+
+fn bind_fixed_null(function: BuiltinScalarFunctionV1, index: usize, args: &mut [TypedExprNodeV1]) {
+    let [data_type] = typed_expr::allowed_call_argument_types(function, index, args) else {
+        return;
+    };
+    if *data_type == RuntimeScalarTypeV1::Utf8 || function == BuiltinScalarFunctionV1::Substring {
+        args[index].result_type = *data_type;
+        args[index].kind = TypedExprKindV1::Literal {
+            value: ScalarLiteralV1::Null {
+                data_type: *data_type,
+            },
+        };
     }
 }
 
@@ -17622,12 +17846,19 @@ pub fn compile_source_free_scalar(
     expr: &Expr,
     budget: &mut ScalarExpressionBudget,
 ) -> Result<TypedExprProgramV1, ViewPlanError> {
+    compile_constant_with_type_zone(expr, budget, None)
+}
+
+fn compile_constant_with_type_zone(
+    expr: &Expr,
+    budget: &mut ScalarExpressionBudget,
+    zone: Option<&str>,
+) -> Result<TypedExprProgramV1, ViewPlanError> {
     budget.charge(expr)?;
-    let root = typed_expr_node_unchecked(expr, TypedColumnContext::None, None, false)?.ok_or_else(
-        || ViewPlanError::UnsupportedShape {
+    let root = typed_expr_node_unchecked(expr, TypedColumnContext::Constant(zone), None, false)?
+        .ok_or_else(|| ViewPlanError::UnsupportedShape {
             reason: "expression is outside the typed scalar contract".to_string(),
-        },
-    )?;
+        })?;
     budget.charge_typed(&root)?;
     let program = TypedExprProgramV1 {
         encoding_version: TYPED_EXPR_PROGRAM_SCHEMA_VERSION_V1,
@@ -17663,7 +17894,7 @@ fn typed_expr_node_from_expr_in_context(
 
 #[derive(Clone, Copy)]
 enum TypedColumnContext<'a> {
-    None,
+    Constant(Option<&'a str>),
     Catalog(&'a VelorixRelationCatalogV1),
     Resolver(&'a dyn Fn(&Expr) -> Result<TypedExprNodeV1, ViewPlanError>),
 }
@@ -17693,6 +17924,65 @@ fn compile_typed_scalar_with_resolver(
     Ok(program)
 }
 
+// Fold only checked literal conversions. This preserves the Arrow width in
+// the attested plan without adding a lossy generic numeric cast operator.
+fn narrow_arrow_literal(
+    target: RuntimeScalarTypeV1,
+    input: TypedExprNodeV1,
+) -> Result<TypedExprNodeV1, ViewPlanError> {
+    use ScalarLiteralV1 as L;
+    // Matching widths alone don't prove that a cast of a computed expression
+    // preserves its inferred nullability. Keep those on the scalar planner.
+    if input.result_type == target && matches!(input.kind, TypedExprKindV1::Literal { .. }) {
+        return Ok(input);
+    }
+    let TypedExprKindV1::Literal { value } = input.kind else {
+        return unsupported("numeric arrow_cast folding requires a literal");
+    };
+    let invalid = || ViewPlanError::UnsupportedShape {
+        reason: format!("invalid or out-of-range numeric cast literal for {target:?}"),
+    };
+    let value = match value {
+        L::Null { .. } => L::Null { data_type: target },
+        source if target == RuntimeScalarTypeV1::Float32 => {
+            let number = match source {
+                L::Int64(n) => n as f32,
+                L::Float64 { canonical_bits } => f64::from_bits(canonical_bits) as f32,
+                L::Utf8 { value } => value.parse::<f32>().map_err(|_| invalid())?,
+                _ => return Err(invalid()),
+            };
+            if !number.is_finite() {
+                return Err(invalid());
+            }
+            L::Float32 {
+                canonical_bits: number.to_bits(),
+            }
+        }
+        source => {
+            let n = match source {
+                L::Int64(n) => i128::from(n),
+                L::Utf8 { value } => value.parse::<i128>().map_err(|_| invalid())?,
+                _ => return Err(invalid()),
+            };
+            match target {
+                RuntimeScalarTypeV1::Int8 => L::Int8(n.try_into().map_err(|_| invalid())?),
+                RuntimeScalarTypeV1::Int16 => L::Int16(n.try_into().map_err(|_| invalid())?),
+                RuntimeScalarTypeV1::Int32 => L::Int32(n.try_into().map_err(|_| invalid())?),
+                RuntimeScalarTypeV1::UInt8 => L::UInt8(n.try_into().map_err(|_| invalid())?),
+                RuntimeScalarTypeV1::UInt16 => L::UInt16(n.try_into().map_err(|_| invalid())?),
+                RuntimeScalarTypeV1::UInt32 => L::UInt32(n.try_into().map_err(|_| invalid())?),
+                RuntimeScalarTypeV1::UInt64 => L::UInt64(n.try_into().map_err(|_| invalid())?),
+                _ => return Err(invalid()),
+            }
+        }
+    };
+    Ok(TypedExprNodeV1 {
+        result_type: target,
+        nullable: matches!(value, L::Null { .. }),
+        kind: TypedExprKindV1::Literal { value },
+    })
+}
+
 #[recursive::recursive]
 fn typed_expr_node_unchecked(
     expr: &Expr,
@@ -17704,6 +17994,59 @@ fn typed_expr_node_unchecked(
         Expr::Cast {
             format: Some(_), ..
         } => unsupported("typed projection CAST FORMAT is not supported"),
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr: inner,
+            data_type:
+                target @ (DataType::Int(None)
+                | DataType::Integer(None)
+                | DataType::Int4(None)
+                | DataType::TinyInt(None)
+                | DataType::SmallInt(None)
+                | DataType::Int2(None)
+                | DataType::TinyIntUnsigned(None)
+                | DataType::SmallIntUnsigned(None)
+                | DataType::Int2Unsigned(None)
+                | DataType::IntegerUnsigned(None)
+                | DataType::IntUnsigned(None)
+                | DataType::Int4Unsigned(None)
+                | DataType::BigIntUnsigned(None)
+                | DataType::Int8Unsigned(None)
+                | DataType::Real
+                | DataType::Float(sqlparser::ast::ExactNumberInfo::None)
+                | DataType::Decimal(_)
+                | DataType::Numeric(_)),
+            ..
+        } if matches!(catalog, TypedColumnContext::Constant(_)) => {
+            let Some(input) =
+                typed_expr_node_unchecked(inner, catalog, relation_alias, reinterpret_event_time)?
+            else {
+                return Ok(None);
+            };
+            let width = match target {
+                DataType::Decimal(info) | DataType::Numeric(info) => {
+                    return constant::decimal_literal_cast(info, input).map(Some);
+                }
+                DataType::TinyInt(_) => RuntimeScalarTypeV1::Int8,
+                DataType::SmallInt(_) | DataType::Int2(_) => RuntimeScalarTypeV1::Int16,
+                DataType::Int(_) | DataType::Integer(_) | DataType::Int4(_) => {
+                    RuntimeScalarTypeV1::Int32
+                }
+                DataType::TinyIntUnsigned(_) => RuntimeScalarTypeV1::UInt8,
+                DataType::SmallIntUnsigned(_) | DataType::Int2Unsigned(_) => {
+                    RuntimeScalarTypeV1::UInt16
+                }
+                DataType::IntUnsigned(_)
+                | DataType::IntegerUnsigned(_)
+                | DataType::Int4Unsigned(_) => RuntimeScalarTypeV1::UInt32,
+                DataType::BigIntUnsigned(_) | DataType::Int8Unsigned(_) => {
+                    RuntimeScalarTypeV1::UInt64
+                }
+                DataType::Real | DataType::Float(_) => RuntimeScalarTypeV1::Float32,
+                _ => return Ok(None),
+            };
+            narrow_arrow_literal(width, input).map(Some)
+        }
         Expr::Cast {
             kind: CastKind::Cast | CastKind::DoubleColon,
             expr: inner,
@@ -17861,6 +18204,47 @@ fn typed_expr_node_unchecked(
                 BuiltinScalarFunctionV1::NotBoolean,
                 vec![arg],
             )?))
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let mut args = Vec::with_capacity(list.len() + 1);
+            let mut common = None;
+            for item in std::iter::once(expr.as_ref()).chain(list.iter()) {
+                let Some(value) = typed_expr_node_unchecked(
+                    item,
+                    catalog,
+                    relation_alias,
+                    reinterpret_event_time,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if !is_untyped_null(item) {
+                    common.get_or_insert(value.result_type);
+                }
+                args.push(value);
+            }
+            let data_type = common.unwrap_or(RuntimeScalarTypeV1::Boolean);
+            for (node, item) in args
+                .iter_mut()
+                .zip(std::iter::once(expr.as_ref()).chain(list.iter()))
+            {
+                if is_untyped_null(item) {
+                    node.result_type = data_type;
+                    node.kind = TypedExprKindV1::Literal {
+                        value: ScalarLiteralV1::Null { data_type },
+                    };
+                }
+            }
+            let result = typed_stage_call(BuiltinScalarFunctionV1::InListScalar, args)?;
+            Ok(Some(if *negated {
+                typed_stage_call(BuiltinScalarFunctionV1::NotBoolean, vec![result])?
+            } else {
+                result
+            }))
         }
         Expr::Between {
             expr,
@@ -18080,6 +18464,25 @@ fn typed_expr_node_unchecked(
         Expr::Cast {
             kind: CastKind::Cast | CastKind::DoubleColon,
             expr,
+            data_type: sqlparser::ast::DataType::Date,
+            ..
+        } => {
+            let Some(arg) =
+                typed_expr_node_unchecked(expr, catalog, relation_alias, reinterpret_event_time)?
+            else {
+                return Ok(None);
+            };
+            if arg.result_type == RuntimeScalarTypeV1::Date32 {
+                return Ok(Some(arg));
+            }
+            Ok(Some(typed_stage_call(
+                BuiltinScalarFunctionV1::ToDate,
+                vec![arg],
+            )?))
+        }
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr,
             data_type: sqlparser::ast::DataType::Timestamp(None, sqlparser::ast::TimezoneInfo::None),
             ..
         } => {
@@ -18088,10 +18491,12 @@ fn typed_expr_node_unchecked(
             else {
                 return Ok(None);
             };
-            Ok(Some(typed_stage_call(
-                BuiltinScalarFunctionV1::TimestampToMicrosecondPrecision,
-                vec![arg],
-            )?))
+            let function = if arg.result_type == RuntimeScalarTypeV1::Utf8 {
+                BuiltinScalarFunctionV1::TimestampFromEpochSeconds
+            } else {
+                BuiltinScalarFunctionV1::TimestampToMicrosecondPrecision
+            };
+            Ok(Some(typed_stage_call(function, vec![arg])?))
         }
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
             let catalog = match catalog {
@@ -18103,7 +18508,7 @@ fn typed_expr_node_unchecked(
                     }
                     return Ok(Some(resolved));
                 }
-                TypedColumnContext::None => {
+                TypedColumnContext::Constant(_) => {
                     return unsupported(
                         "typed projections must reference registered relation columns",
                     )
@@ -18231,6 +18636,27 @@ fn typed_expr_node_unchecked(
             else {
                 return Ok(None);
             };
+            if matches!(arg.result_type, RuntimeScalarTypeV1::Decimal128 { .. }) {
+                let mut literal = arg;
+                match &mut literal.kind {
+                    TypedExprKindV1::Literal {
+                        value: ScalarLiteralV1::Decimal128 { unscaled, .. },
+                    } => {
+                        *unscaled = unscaled
+                            .value()
+                            .checked_neg()
+                            .ok_or_else(|| ViewPlanError::UnsupportedShape {
+                                reason: "decimal negation overflow".into(),
+                            })?
+                            .into();
+                    }
+                    TypedExprKindV1::Literal {
+                        value: ScalarLiteralV1::Null { .. },
+                    } => {}
+                    _ => return Ok(None),
+                }
+                return Ok(Some(literal));
+            }
             if arg.result_type != RuntimeScalarTypeV1::Float64 {
                 return Ok(None);
             }
@@ -18244,11 +18670,49 @@ fn typed_expr_node_unchecked(
                             result_type: RuntimeScalarTypeV1::Float64,
                             nullable: false,
                             kind: TypedExprKindV1::Literal {
-                                value: ScalarLiteralV1::Float64 { canonical_bits: 0 },
+                                // Use -0.0 so IEEE-754 negation preserves the sign of +0.0.
+                                value: ScalarLiteralV1::Float64 {
+                                    canonical_bits: (-0.0_f64).to_bits(),
+                                },
                             },
                         },
                         arg,
                     ],
+                },
+            }))
+        }
+        Expr::TypedString(typed) => {
+            let SqlValue::SingleQuotedString(raw) = &typed.value.value else {
+                return unsupported("typed string literal must be a single-quoted string");
+            };
+            let is_timestamp = matches!(
+                &typed.data_type,
+                DataType::Timestamp(None, sqlparser::ast::TimezoneInfo::None)
+            );
+            let function = if is_timestamp {
+                BuiltinScalarFunctionV1::TimestampFromEpochSeconds
+            } else if matches!(&typed.data_type, DataType::Date) {
+                BuiltinScalarFunctionV1::ToDate
+            } else {
+                return unsupported(format!(
+                    "typed string literal `{}` is not supported",
+                    typed.data_type
+                ));
+            };
+            let arg = TypedExprNodeV1 {
+                result_type: RuntimeScalarTypeV1::Utf8,
+                nullable: false,
+                kind: TypedExprKindV1::Literal {
+                    value: ScalarLiteralV1::Utf8 { value: raw.clone() },
+                },
+            };
+            let result_type = typed_call_result_type(function, std::slice::from_ref(&arg))?;
+            Ok(Some(TypedExprNodeV1 {
+                result_type,
+                nullable: false,
+                kind: TypedExprKindV1::Call {
+                    function,
+                    args: vec![arg],
                 },
             }))
         }
@@ -18274,6 +18738,121 @@ fn typed_expr_node_unchecked(
                 );
             }
             let name = function_name.to_string();
+            if let (true, TypedColumnContext::Constant(zone)) =
+                (name.eq_ignore_ascii_case("arrow_typeof"), catalog)
+            {
+                let FunctionArguments::List(list) = args else {
+                    return unsupported("arrow_typeof requires one scalar argument");
+                };
+                let [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] = list.args.as_slice()
+                else {
+                    return unsupported("arrow_typeof requires one scalar argument");
+                };
+                let input = if is_untyped_null(arg) {
+                    None
+                } else {
+                    let Some(node) = typed_expr_node_unchecked(
+                        arg,
+                        catalog,
+                        relation_alias,
+                        reinterpret_event_time,
+                    )?
+                    else {
+                        return unsupported("arrow_typeof requires a supported typed expression");
+                    };
+                    Some(node)
+                };
+                return constant::arrow_type_literal(arg, input, zone).map(Some);
+            }
+            if name.eq_ignore_ascii_case("arrow_cast") {
+                let FunctionArguments::List(argument_list) = args else {
+                    return unsupported("arrow_cast requires a normal argument list");
+                };
+                if argument_list.args.len() != 2 {
+                    return unsupported("arrow_cast expects exactly 2 arguments");
+                }
+                let FunctionArg::Unnamed(FunctionArgExpr::Expr(value_expr)) =
+                    &argument_list.args[0]
+                else {
+                    return unsupported("arrow_cast value must be an expression");
+                };
+                let FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(ValueWithSpan {
+                    value: SqlValue::SingleQuotedString(target_type),
+                    ..
+                }))) = &argument_list.args[1]
+                else {
+                    return unsupported("arrow_cast target type must be a string literal");
+                };
+                let numeric = match target_type.as_str() {
+                    "Int8" => Some(RuntimeScalarTypeV1::Int8),
+                    "Int16" => Some(RuntimeScalarTypeV1::Int16),
+                    "Int32" => Some(RuntimeScalarTypeV1::Int32),
+                    "UInt8" => Some(RuntimeScalarTypeV1::UInt8),
+                    "UInt16" => Some(RuntimeScalarTypeV1::UInt16),
+                    "UInt32" => Some(RuntimeScalarTypeV1::UInt32),
+                    "UInt64" => Some(RuntimeScalarTypeV1::UInt64),
+                    "Float32" => Some(RuntimeScalarTypeV1::Float32),
+                    _ => None,
+                };
+                if let Some(target) = numeric {
+                    let Some(input) = typed_expr_node_unchecked(
+                        value_expr,
+                        catalog,
+                        relation_alias,
+                        reinterpret_event_time,
+                    )?
+                    else {
+                        return unsupported("numeric arrow_cast requires a typed input");
+                    };
+                    return narrow_arrow_literal(target, input).map(Some);
+                }
+                let data_type = match target_type.as_str() {
+                    "Utf8" => DataType::Varchar(None),
+                    "Int64" => DataType::BigInt(None),
+                    "Float64" => DataType::DoublePrecision,
+                    "Date32" => DataType::Date,
+                    "Timestamp(ns)" | "Timestamp(Nanosecond, None)" => {
+                        let Some(arg) = typed_expr_node_unchecked(
+                            value_expr,
+                            catalog,
+                            relation_alias,
+                            reinterpret_event_time,
+                        )?
+                        else {
+                            return unsupported(format!(
+                                "arrow_cast target type `{target_type}` requires a supported scalar input"
+                            ));
+                        };
+                        return match arg.result_type {
+                            RuntimeScalarTypeV1::TimestampNanosecond => Ok(Some(arg)),
+                            RuntimeScalarTypeV1::Utf8 => Ok(Some(typed_stage_call(
+                                BuiltinScalarFunctionV1::TimestampFromEpochSeconds,
+                                vec![arg],
+                            )?)),
+                            _ => unsupported(format!(
+                                "arrow_cast target type `{target_type}` only supports Utf8 or TimestampNanosecond input"
+                            )),
+                        };
+                    }
+                    _ => {
+                        return unsupported(format!(
+                            "arrow_cast target type `{target_type}` is not supported"
+                        ));
+                    }
+                };
+                let cast_expr = Expr::Cast {
+                    kind: CastKind::Cast,
+                    expr: Box::new(value_expr.clone()),
+                    data_type,
+                    format: None,
+                };
+                return typed_expr_node_unchecked(
+                    &cast_expr,
+                    catalog,
+                    relation_alias,
+                    reinterpret_event_time,
+                );
+            }
             // Phase 8.4: compiled-in UDF names always route to the typed
             // surface with their pinned identity.
             if let Some(identity) = builtin_udf_identity_for_name(name.as_str()) {
@@ -18343,6 +18922,13 @@ fn typed_expr_node_unchecked(
                 let FunctionArg::Unnamed(FunctionArgExpr::Expr(arg_expr)) = argument else {
                     return unsupported("typed functions only accept expression arguments");
                 };
+                if function == BuiltinScalarFunctionV1::RoundFloat64
+                    && arg_nodes.len() == 1
+                    && !matches!(arg_expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                {
+                    arg_nodes.push(round_scale_literal(arg_expr)?);
+                    continue;
+                }
                 let Some(node) = typed_expr_node_unchecked(
                     arg_expr,
                     catalog,
@@ -18359,6 +18945,12 @@ fn typed_expr_node_unchecked(
             let bare_null_args = argument_list.args.iter().map(|argument| {
                 matches!(argument, FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) if is_untyped_null(expr))
             }).collect::<Vec<_>>();
+            // Only bare NULL inherits a fixed string parameter's type. Preserve explicit casts.
+            for (index, bare) in bare_null_args.iter().enumerate() {
+                if *bare {
+                    bind_fixed_null(function, index, &mut arg_nodes);
+                }
+            }
             if function == BuiltinScalarFunctionV1::NullIfFloat64 {
                 let concrete = arg_nodes
                     .iter()
@@ -18476,6 +19068,71 @@ fn typed_expr_node_unchecked(
                 }
             }
             let mut function = typed_function_with_field(name.as_str(), function, &arg_nodes)?;
+            if function == BuiltinScalarFunctionV1::RoundFloat64
+                && arg_nodes.first().is_some_and(|arg| {
+                    matches!(arg.result_type, RuntimeScalarTypeV1::Decimal128 { .. })
+                })
+            {
+                return constant::round_decimal_literal(&arg_nodes).map(Some);
+            }
+            if matches!(
+                function,
+                BuiltinScalarFunctionV1::AbsFloat64 | BuiltinScalarFunctionV1::RoundFloat64
+            ) && arg_nodes.first().is_some_and(|arg| {
+                typed_expr::allowed_call_argument_types(
+                    BuiltinScalarFunctionV1::AbsInteger,
+                    0,
+                    &arg_nodes,
+                )
+                .contains(&arg.result_type)
+            }) {
+                function = if function == BuiltinScalarFunctionV1::AbsFloat64 {
+                    BuiltinScalarFunctionV1::AbsInteger
+                } else {
+                    BuiltinScalarFunctionV1::RoundInteger
+                };
+            }
+            if function == BuiltinScalarFunctionV1::DateBinNanoseconds {
+                if let Some(first) = arg_nodes.first_mut() {
+                    if let TypedExprKindV1::Literal {
+                        value: ScalarLiteralV1::Utf8 { value },
+                    } = &first.kind
+                    {
+                        let Some(ns) = parse_fixed_interval_str(value) else {
+                            return unsupported(format!(
+                                "DATE_BIN interval string `{value}` must be a fixed duration"
+                            ));
+                        };
+                        *first = TypedExprNodeV1 {
+                            result_type: RuntimeScalarTypeV1::Int64,
+                            nullable: false,
+                            kind: TypedExprKindV1::Literal {
+                                value: ScalarLiteralV1::Int64(ns),
+                            },
+                        };
+                    }
+                }
+                for slot in arg_nodes.iter_mut().skip(1).take(2) {
+                    if slot.result_type == RuntimeScalarTypeV1::Utf8 {
+                        let inner = std::mem::replace(
+                            slot,
+                            TypedExprNodeV1 {
+                                result_type: RuntimeScalarTypeV1::Utf8,
+                                nullable: false,
+                                kind: TypedExprKindV1::Literal {
+                                    value: ScalarLiteralV1::Utf8 {
+                                        value: String::new(),
+                                    },
+                                },
+                            },
+                        );
+                        *slot = typed_stage_call(
+                            BuiltinScalarFunctionV1::TimestampFromEpochSeconds,
+                            vec![inner],
+                        )?;
+                    }
+                }
+            }
             if matches!(
                 function,
                 BuiltinScalarFunctionV1::GreatestFloat64 | BuiltinScalarFunctionV1::LeastFloat64
@@ -18633,15 +19290,82 @@ fn typed_expr_node_unchecked(
             {
                 return Ok(None);
             }
+            if matches!(
+                function,
+                BuiltinScalarFunctionV1::Concat | BuiltinScalarFunctionV1::ConcatWs
+            ) {
+                for (arg, bare_null) in arg_nodes.iter_mut().zip(&bare_null_args) {
+                    if *bare_null {
+                        arg.result_type = RuntimeScalarTypeV1::Utf8;
+                        arg.kind = TypedExprKindV1::Literal {
+                            value: ScalarLiteralV1::Null {
+                                data_type: RuntimeScalarTypeV1::Utf8,
+                            },
+                        };
+                    }
+                }
+            }
             arg_nodes = widen_builtin_arguments(function, arg_nodes)?;
             normalize_typed_temporal_unit_literal(function, &mut arg_nodes);
             let result_type = typed_call_result_type(function, &arg_nodes)?;
+            if matches!(
+                function,
+                BuiltinScalarFunctionV1::StrPos | BuiltinScalarFunctionV1::Levenshtein
+            ) {
+                // STRPOS uses the haystack width. Edit distance uses the common
+                // string type, where a view takes precedence over large offsets.
+                let mut large = false;
+                let mut view = false;
+                for arg in &arg_nodes {
+                    let column = match (catalog, &arg.kind) {
+                        (
+                            TypedColumnContext::Catalog(catalog),
+                            TypedExprKindV1::Column { column_id },
+                        ) => catalog
+                            .relation_schema
+                            .columns
+                            .iter()
+                            .find(|c| &c.column_id == column_id),
+                        _ => None,
+                    };
+                    if let Some(column) = column {
+                        large |= column.physical_arrow_type == ArrowPhysicalTypeV1::LargeUtf8;
+                        view |= column.physical_arrow_type == ArrowPhysicalTypeV1::Utf8View;
+                    }
+                    if function == BuiltinScalarFunctionV1::StrPos {
+                        break;
+                    }
+                }
+                // Bare NULL uses the default Int32 distance signature, unlike
+                // STRPOS whose width depends solely on its first argument.
+                let default_distance = function == BuiltinScalarFunctionV1::Levenshtein
+                    && bare_null_args.contains(&true);
+                if large && !view && !default_distance {
+                    return widen_int32(typed_stage_call(function, arg_nodes)?).map(Some);
+                }
+            }
             Ok(Some(TypedExprNodeV1 {
                 result_type,
                 nullable: match function {
                     BuiltinScalarFunctionV1::JsonExtractString
+                    | BuiltinScalarFunctionV1::Levenshtein
                     | BuiltinScalarFunctionV1::TryCastFloat64
-                    | BuiltinScalarFunctionV1::NullIfFloat64 => true,
+                    | BuiltinScalarFunctionV1::NullIfFloat64
+                    | BuiltinScalarFunctionV1::ExtractYear
+                    | BuiltinScalarFunctionV1::ExtractMonth
+                    | BuiltinScalarFunctionV1::ExtractDay
+                    | BuiltinScalarFunctionV1::ExtractHour
+                    | BuiltinScalarFunctionV1::ExtractMinute
+                    | BuiltinScalarFunctionV1::ExtractSecond
+                    | BuiltinScalarFunctionV1::ExtractQuarter
+                    | BuiltinScalarFunctionV1::ExtractDayOfYear
+                    | BuiltinScalarFunctionV1::ExtractDayOfWeek
+                    | BuiltinScalarFunctionV1::ExtractMillisecond
+                    | BuiltinScalarFunctionV1::ExtractMicrosecond
+                    | BuiltinScalarFunctionV1::ExtractNanosecond
+                    | BuiltinScalarFunctionV1::ExtractIsoDayOfWeek
+                    | BuiltinScalarFunctionV1::ExtractWeek
+                    | BuiltinScalarFunctionV1::ExtractIsoYear => true,
                     BuiltinScalarFunctionV1::CoalesceFloat64 => {
                         arg_nodes.iter().all(|node| node.nullable)
                     }
@@ -18756,7 +19480,7 @@ fn typed_expr_node_unchecked(
                 right_node = widen_int32(right_node)?;
             }
             let comparison = match op {
-                BinaryOperator::StringConcat => Some(BuiltinScalarFunctionV1::Concat),
+                BinaryOperator::StringConcat => Some(BuiltinScalarFunctionV1::StringConcat),
                 BinaryOperator::Lt => Some(BuiltinScalarFunctionV1::LessScalar),
                 BinaryOperator::LtEq => Some(BuiltinScalarFunctionV1::LessEqualScalar),
                 BinaryOperator::Gt => Some(BuiltinScalarFunctionV1::GreaterScalar),
@@ -18873,6 +19597,9 @@ fn typed_expr_node_unchecked(
                 && right_node.result_type == RuntimeScalarTypeV1::Int64
                 && op == &BinaryOperator::Plus
             {
+                if matches!(right.as_ref(), Expr::Interval(_)) {
+                    return unsupported("DATE + INTERVAL arithmetic is not supported yet");
+                }
                 BuiltinScalarFunctionV1::DateAddDays
             } else if (left_node.result_type == RuntimeScalarTypeV1::Float64
                 || left_node.result_type == RuntimeScalarTypeV1::Int64)
@@ -18945,6 +19672,38 @@ fn typed_expr_node_unchecked(
                 DateTimeField::Second | DateTimeField::Seconds => {
                     BuiltinScalarFunctionV1::ExtractSecond
                 }
+                DateTimeField::Quarter => BuiltinScalarFunctionV1::ExtractQuarter,
+                DateTimeField::Doy => BuiltinScalarFunctionV1::ExtractDayOfYear,
+                DateTimeField::Dow => BuiltinScalarFunctionV1::ExtractDayOfWeek,
+                DateTimeField::Millisecond | DateTimeField::Milliseconds => {
+                    BuiltinScalarFunctionV1::ExtractMillisecond
+                }
+                DateTimeField::Microsecond | DateTimeField::Microseconds => {
+                    BuiltinScalarFunctionV1::ExtractMicrosecond
+                }
+                DateTimeField::Nanosecond | DateTimeField::Nanoseconds => {
+                    BuiltinScalarFunctionV1::ExtractNanosecond
+                }
+                DateTimeField::Isodow => BuiltinScalarFunctionV1::ExtractIsoDayOfWeek,
+                DateTimeField::Week(None) | DateTimeField::Weeks => {
+                    BuiltinScalarFunctionV1::ExtractWeek
+                }
+                DateTimeField::Isoyear => BuiltinScalarFunctionV1::ExtractIsoYear,
+                DateTimeField::Epoch => BuiltinScalarFunctionV1::EpochSeconds,
+                DateTimeField::Custom(ident) => {
+                    if ident.quote_style == Some('"') {
+                        return unsupported(format!(
+                            "EXTRACT field `{field}` is not supported by the typed runtime"
+                        ));
+                    }
+                    let raw = ident.value.as_str();
+                    let normalized = raw
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                        .unwrap_or(raw)
+                        .to_ascii_lowercase();
+                    extract_field_by_name(&normalized)?
+                }
                 _ => {
                     return unsupported(format!(
                         "EXTRACT field `{field}` is not supported by the typed runtime"
@@ -18961,7 +19720,7 @@ fn typed_expr_node_unchecked(
             let result_type = typed_call_result_type(function, std::slice::from_ref(&node))?;
             Ok(Some(TypedExprNodeV1 {
                 result_type,
-                nullable: node.nullable,
+                nullable: true,
                 kind: TypedExprKindV1::Call {
                     function,
                     args: vec![node],
@@ -19024,6 +19783,18 @@ fn typed_expr_node_unchecked(
             }
             if arg_nodes.len() < 2 {
                 return unsupported("SUBSTRING requires a start position");
+            }
+            for (index, arg) in [
+                Some(expr.as_ref()),
+                substring_from.as_deref(),
+                substring_for.as_deref(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if arg.is_some_and(is_untyped_null) {
+                    bind_fixed_null(BuiltinScalarFunctionV1::Substring, index, &mut arg_nodes);
+                }
             }
             arg_nodes = widen_builtin_arguments(BuiltinScalarFunctionV1::Substring, arg_nodes)?;
             for arg in arg_nodes.iter().skip(1) {
@@ -19245,7 +20016,9 @@ fn typed_scalar_type_for_column(
         ArrowPhysicalTypeV1::Float32 => Ok(RuntimeScalarTypeV1::Float32),
         ArrowPhysicalTypeV1::Int64 => Ok(RuntimeScalarTypeV1::Int64),
         ArrowPhysicalTypeV1::Float64 => Ok(RuntimeScalarTypeV1::Float64),
-        ArrowPhysicalTypeV1::Utf8 => Ok(RuntimeScalarTypeV1::Utf8),
+        ArrowPhysicalTypeV1::Utf8
+        | ArrowPhysicalTypeV1::Utf8View
+        | ArrowPhysicalTypeV1::LargeUtf8 => Ok(RuntimeScalarTypeV1::Utf8),
         ArrowPhysicalTypeV1::Date32 => Ok(RuntimeScalarTypeV1::Date32),
         ArrowPhysicalTypeV1::TimestampNanosecond { .. } => {
             Ok(RuntimeScalarTypeV1::TimestampNanosecond)
@@ -19260,6 +20033,7 @@ fn is_typed_function_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "concat"
+            | "concat_ws"
             | "substring"
             | "substr"
             | "upper"
@@ -19273,8 +20047,65 @@ fn is_typed_function_name(name: &str) -> bool {
             | "length"
             | "char_length"
             | "character_length"
+            | "bit_length"
+            | "octet_length"
+            | "isnan"
+            | "iszero"
+            | "nanvl"
+            | "sqrt"
+            | "cbrt"
+            | "exp"
+            | "ln"
+            | "log2"
+            | "log10"
+            | "log"
+            | "trunc"
+            | "signum"
+            | "power"
+            | "pow"
+            | "reverse"
+            | "chr"
+            | "strpos"
+            | "levenshtein"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "asinh"
+            | "acosh"
+            | "atanh"
+            | "atan2"
+            | "pi"
+            | "degrees"
+            | "radians"
+            | "gcd"
+            | "lcm"
+            | "repeat"
+            | "lpad"
+            | "rpad"
+            | "split_part"
+            | "left"
+            | "right"
+            | "starts_with"
+            | "ends_with"
+            | "contains"
+            | "ascii"
+            | "replace"
+            | "translate"
+            | "initcap"
+            | "to_hex"
+            | "factorial"
             | "extract"
+            | "date_part"
             | "date_trunc"
+            | "date_bin"
+            | "make_date"
+            | "to_date"
             | "abs"
             | "ceil"
             | "ceiling"
@@ -19291,6 +20122,11 @@ fn is_typed_function_name(name: &str) -> bool {
             | "epoch"
             | "strftime"
             | "to_timestamp"
+            | "to_timestamp_seconds"
+            | "to_timestamp_millis"
+            | "to_timestamp_micros"
+            | "to_timestamp_nanos"
+            | "arrow_cast"
     )
 }
 
@@ -19299,12 +20135,17 @@ fn typed_function_for_name(name: &str) -> Option<BuiltinScalarFunctionV1> {
         "epoch" => Some(BuiltinScalarFunctionV1::EpochSeconds),
         "strftime" => Some(BuiltinScalarFunctionV1::FormatTime),
         "to_timestamp" => Some(BuiltinScalarFunctionV1::TimestampFromEpochSeconds),
+        "to_timestamp_seconds" => Some(BuiltinScalarFunctionV1::ToTimestampSeconds),
+        "to_timestamp_millis" => Some(BuiltinScalarFunctionV1::ToTimestampMillis),
+        "to_timestamp_micros" => Some(BuiltinScalarFunctionV1::ToTimestampMicros),
+        "to_timestamp_nanos" => Some(BuiltinScalarFunctionV1::ToTimestampNanos),
         "time_bucket" => Some(BuiltinScalarFunctionV1::TimeBucketNanoseconds),
         "json_valid" => Some(BuiltinScalarFunctionV1::JsonValid),
         "json_extract_string" => Some(BuiltinScalarFunctionV1::JsonExtractString),
         "coalesce" => Some(BuiltinScalarFunctionV1::CoalesceFloat64),
         "nullif" => Some(BuiltinScalarFunctionV1::NullIfFloat64),
         "concat" => Some(BuiltinScalarFunctionV1::Concat),
+        "concat_ws" => Some(BuiltinScalarFunctionV1::ConcatWs),
         "substring" | "substr" => Some(BuiltinScalarFunctionV1::Substring),
         "upper" | "ucase" => Some(BuiltinScalarFunctionV1::Upper),
         "lower" | "lcase" => Some(BuiltinScalarFunctionV1::Lower),
@@ -19312,8 +20153,63 @@ fn typed_function_for_name(name: &str) -> Option<BuiltinScalarFunctionV1> {
         "ltrim" => Some(BuiltinScalarFunctionV1::LTrim),
         "rtrim" => Some(BuiltinScalarFunctionV1::RTrim),
         "length" | "char_length" | "character_length" => Some(BuiltinScalarFunctionV1::Length),
-        "extract" => Some(BuiltinScalarFunctionV1::ExtractYear),
+        "bit_length" => Some(BuiltinScalarFunctionV1::BitLength),
+        "octet_length" => Some(BuiltinScalarFunctionV1::OctetLength),
+        "isnan" => Some(BuiltinScalarFunctionV1::IsNan),
+        "iszero" => Some(BuiltinScalarFunctionV1::IsZero),
+        "nanvl" => Some(BuiltinScalarFunctionV1::NanVl),
+        "sqrt" => Some(BuiltinScalarFunctionV1::SqrtFloat64),
+        "cbrt" => Some(BuiltinScalarFunctionV1::CbrtFloat64),
+        "exp" => Some(BuiltinScalarFunctionV1::ExpFloat64),
+        "ln" => Some(BuiltinScalarFunctionV1::LnFloat64),
+        "log2" => Some(BuiltinScalarFunctionV1::Log2Float64),
+        "log10" => Some(BuiltinScalarFunctionV1::Log10Float64),
+        "log" => Some(BuiltinScalarFunctionV1::LogFloat64),
+        "trunc" => Some(BuiltinScalarFunctionV1::TruncFloat64),
+        "signum" => Some(BuiltinScalarFunctionV1::SignumFloat64),
+        "power" | "pow" => Some(BuiltinScalarFunctionV1::PowerFloat64),
+        "reverse" => Some(BuiltinScalarFunctionV1::Reverse),
+        "chr" => Some(BuiltinScalarFunctionV1::Chr),
+        "strpos" => Some(BuiltinScalarFunctionV1::StrPos),
+        "levenshtein" => Some(BuiltinScalarFunctionV1::Levenshtein),
+        "sin" => Some(BuiltinScalarFunctionV1::SinFloat64),
+        "cos" => Some(BuiltinScalarFunctionV1::CosFloat64),
+        "tan" => Some(BuiltinScalarFunctionV1::TanFloat64),
+        "asin" => Some(BuiltinScalarFunctionV1::AsinFloat64),
+        "acos" => Some(BuiltinScalarFunctionV1::AcosFloat64),
+        "atan" => Some(BuiltinScalarFunctionV1::AtanFloat64),
+        "sinh" => Some(BuiltinScalarFunctionV1::SinhFloat64),
+        "cosh" => Some(BuiltinScalarFunctionV1::CoshFloat64),
+        "tanh" => Some(BuiltinScalarFunctionV1::TanhFloat64),
+        "asinh" => Some(BuiltinScalarFunctionV1::AsinhFloat64),
+        "acosh" => Some(BuiltinScalarFunctionV1::AcoshFloat64),
+        "atanh" => Some(BuiltinScalarFunctionV1::AtanhFloat64),
+        "atan2" => Some(BuiltinScalarFunctionV1::Atan2Float64),
+        "pi" => Some(BuiltinScalarFunctionV1::PiFloat64),
+        "degrees" => Some(BuiltinScalarFunctionV1::DegreesFloat64),
+        "radians" => Some(BuiltinScalarFunctionV1::RadiansFloat64),
+        "gcd" => Some(BuiltinScalarFunctionV1::GcdInt64),
+        "lcm" => Some(BuiltinScalarFunctionV1::LcmInt64),
+        "repeat" => Some(BuiltinScalarFunctionV1::Repeat),
+        "lpad" => Some(BuiltinScalarFunctionV1::LPad),
+        "rpad" => Some(BuiltinScalarFunctionV1::RPad),
+        "split_part" => Some(BuiltinScalarFunctionV1::SplitPart),
+        "left" => Some(BuiltinScalarFunctionV1::Left),
+        "right" => Some(BuiltinScalarFunctionV1::Right),
+        "starts_with" => Some(BuiltinScalarFunctionV1::StartsWith),
+        "ends_with" => Some(BuiltinScalarFunctionV1::EndsWith),
+        "contains" => Some(BuiltinScalarFunctionV1::Contains),
+        "ascii" => Some(BuiltinScalarFunctionV1::Ascii),
+        "replace" => Some(BuiltinScalarFunctionV1::Replace),
+        "translate" => Some(BuiltinScalarFunctionV1::Translate),
+        "initcap" => Some(BuiltinScalarFunctionV1::InitCap),
+        "to_hex" => Some(BuiltinScalarFunctionV1::ToHex),
+        "factorial" => Some(BuiltinScalarFunctionV1::FactorialInt64),
+        "extract" | "date_part" => Some(BuiltinScalarFunctionV1::ExtractYear),
         "date_trunc" => Some(BuiltinScalarFunctionV1::DateTruncDay),
+        "date_bin" => Some(BuiltinScalarFunctionV1::DateBinNanoseconds),
+        "make_date" => Some(BuiltinScalarFunctionV1::MakeDate),
+        "to_date" => Some(BuiltinScalarFunctionV1::ToDate),
         "abs" => Some(BuiltinScalarFunctionV1::AbsFloat64),
         "ceil" | "ceiling" => Some(BuiltinScalarFunctionV1::CeilFloat64),
         "floor" => Some(BuiltinScalarFunctionV1::FloorFloat64),
@@ -19330,6 +20226,14 @@ fn typed_call_result_type(
     args: &[TypedExprNodeV1],
 ) -> Result<RuntimeScalarTypeV1, ViewPlanError> {
     match function {
+        BuiltinScalarFunctionV1::RoundInteger => match args {
+            [arg] | [arg, _] => Ok(arg.result_type),
+            _ => unsupported("ROUND requires one or two arguments"),
+        },
+        BuiltinScalarFunctionV1::AbsInteger => match args {
+            [arg] => Ok(arg.result_type),
+            _ => unsupported("ABS requires exactly one argument"),
+        },
         BuiltinScalarFunctionV1::CoalesceScalar => args
             .first()
             .map(|arg| arg.result_type)
@@ -19349,9 +20253,11 @@ fn typed_call_result_type(
             Ok(RuntimeScalarTypeV1::Boolean)
         }
         BuiltinScalarFunctionV1::TimestampFromEpochSeconds
-        | BuiltinScalarFunctionV1::TimestampToMicrosecondPrecision => {
-            Ok(RuntimeScalarTypeV1::TimestampNanosecond)
-        }
+        | BuiltinScalarFunctionV1::TimestampToMicrosecondPrecision
+        | BuiltinScalarFunctionV1::ToTimestampSeconds
+        | BuiltinScalarFunctionV1::ToTimestampMillis
+        | BuiltinScalarFunctionV1::ToTimestampMicros
+        | BuiltinScalarFunctionV1::ToTimestampNanos => Ok(RuntimeScalarTypeV1::TimestampNanosecond),
         BuiltinScalarFunctionV1::Int32ToInt64
         | BuiltinScalarFunctionV1::ScaleIntervalNanoseconds
         | BuiltinScalarFunctionV1::NullIfInt64
@@ -19369,6 +20275,7 @@ fn typed_call_result_type(
         | BuiltinScalarFunctionV1::GreaterScalar
         | BuiltinScalarFunctionV1::GreaterEqualScalar
         | BuiltinScalarFunctionV1::EqualScalar
+        | BuiltinScalarFunctionV1::InListScalar
         | BuiltinScalarFunctionV1::NotEqualScalar
         | BuiltinScalarFunctionV1::AndBoolean
         | BuiltinScalarFunctionV1::OrBoolean
@@ -19380,9 +20287,13 @@ fn typed_call_result_type(
         | BuiltinScalarFunctionV1::DivideInt64
         | BuiltinScalarFunctionV1::ModuloInt64
         | BuiltinScalarFunctionV1::GreatestInt64
-        | BuiltinScalarFunctionV1::LeastInt64 => Ok(RuntimeScalarTypeV1::Int64),
+        | BuiltinScalarFunctionV1::LeastInt64
+        | BuiltinScalarFunctionV1::GcdInt64
+        | BuiltinScalarFunctionV1::LcmInt64
+        | BuiltinScalarFunctionV1::FactorialInt64 => Ok(RuntimeScalarTypeV1::Int64),
         BuiltinScalarFunctionV1::FormatTime => Ok(RuntimeScalarTypeV1::Utf8),
-        BuiltinScalarFunctionV1::TimeBucketNanoseconds => {
+        BuiltinScalarFunctionV1::TimeBucketNanoseconds
+        | BuiltinScalarFunctionV1::DateBinNanoseconds => {
             Ok(RuntimeScalarTypeV1::TimestampNanosecond)
         }
         BuiltinScalarFunctionV1::JsonValid => Ok(RuntimeScalarTypeV1::Boolean),
@@ -19391,12 +20302,24 @@ fn typed_call_result_type(
         | BuiltinScalarFunctionV1::CoalesceFloat64
         | BuiltinScalarFunctionV1::NullIfFloat64 => Ok(RuntimeScalarTypeV1::Float64),
         BuiltinScalarFunctionV1::Concat
+        | BuiltinScalarFunctionV1::StringConcat
+        | BuiltinScalarFunctionV1::ConcatWs
         | BuiltinScalarFunctionV1::Substring
         | BuiltinScalarFunctionV1::Upper
         | BuiltinScalarFunctionV1::Lower
         | BuiltinScalarFunctionV1::Trim
         | BuiltinScalarFunctionV1::LTrim
-        | BuiltinScalarFunctionV1::RTrim => {
+        | BuiltinScalarFunctionV1::RTrim
+        | BuiltinScalarFunctionV1::Reverse
+        | BuiltinScalarFunctionV1::Repeat
+        | BuiltinScalarFunctionV1::LPad
+        | BuiltinScalarFunctionV1::RPad
+        | BuiltinScalarFunctionV1::SplitPart
+        | BuiltinScalarFunctionV1::Left
+        | BuiltinScalarFunctionV1::Right
+        | BuiltinScalarFunctionV1::Replace
+        | BuiltinScalarFunctionV1::Translate
+        | BuiltinScalarFunctionV1::InitCap => {
             if !args
                 .first()
                 .is_some_and(|arg| arg.result_type == RuntimeScalarTypeV1::Utf8)
@@ -19405,6 +20328,38 @@ fn typed_call_result_type(
             }
             Ok(RuntimeScalarTypeV1::Utf8)
         }
+        BuiltinScalarFunctionV1::Chr | BuiltinScalarFunctionV1::ToHex => {
+            Ok(RuntimeScalarTypeV1::Utf8)
+        }
+        BuiltinScalarFunctionV1::StartsWith
+        | BuiltinScalarFunctionV1::EndsWith
+        | BuiltinScalarFunctionV1::Contains => {
+            if !args
+                .iter()
+                .all(|arg| arg.result_type == RuntimeScalarTypeV1::Utf8)
+            {
+                return unsupported(format!("{function:?} requires utf8 arguments"));
+            }
+            Ok(RuntimeScalarTypeV1::Boolean)
+        }
+        BuiltinScalarFunctionV1::Ascii => {
+            if !args
+                .first()
+                .is_some_and(|arg| arg.result_type == RuntimeScalarTypeV1::Utf8)
+            {
+                return unsupported("ASCII requires a utf8 argument");
+            }
+            Ok(RuntimeScalarTypeV1::Int32)
+        }
+        BuiltinScalarFunctionV1::StrPos | BuiltinScalarFunctionV1::Levenshtein => {
+            if !args
+                .iter()
+                .all(|arg| arg.result_type == RuntimeScalarTypeV1::Utf8)
+            {
+                return unsupported(format!("{function:?} requires utf8 arguments"));
+            }
+            Ok(RuntimeScalarTypeV1::Int32)
+        }
         BuiltinScalarFunctionV1::AddInt32
         | BuiltinScalarFunctionV1::SubtractInt32
         | BuiltinScalarFunctionV1::MultiplyInt32
@@ -19412,14 +20367,65 @@ fn typed_call_result_type(
         | BuiltinScalarFunctionV1::ModuloInt32
         | BuiltinScalarFunctionV1::GreatestInt32
         | BuiltinScalarFunctionV1::LeastInt32 => Ok(RuntimeScalarTypeV1::Int32),
-        BuiltinScalarFunctionV1::Length => {
+        BuiltinScalarFunctionV1::Length
+        | BuiltinScalarFunctionV1::BitLength
+        | BuiltinScalarFunctionV1::OctetLength => {
             if !args
                 .first()
                 .is_some_and(|arg| arg.result_type == RuntimeScalarTypeV1::Utf8)
             {
-                return unsupported("LENGTH requires a utf8 argument");
+                return unsupported(format!("{function:?} requires a utf8 argument"));
             }
             Ok(RuntimeScalarTypeV1::Int32)
+        }
+        BuiltinScalarFunctionV1::IsNan | BuiltinScalarFunctionV1::IsZero => {
+            if !args.first().is_some_and(|arg| {
+                matches!(
+                    arg.result_type,
+                    RuntimeScalarTypeV1::Int8
+                        | RuntimeScalarTypeV1::Int16
+                        | RuntimeScalarTypeV1::Int32
+                        | RuntimeScalarTypeV1::Int64
+                        | RuntimeScalarTypeV1::UInt8
+                        | RuntimeScalarTypeV1::UInt16
+                        | RuntimeScalarTypeV1::UInt32
+                        | RuntimeScalarTypeV1::UInt64
+                        | RuntimeScalarTypeV1::Float32
+                        | RuntimeScalarTypeV1::Float64
+                )
+            }) {
+                return unsupported(format!("{function:?} requires a numeric argument"));
+            }
+            Ok(RuntimeScalarTypeV1::Boolean)
+        }
+        BuiltinScalarFunctionV1::NanVl
+        | BuiltinScalarFunctionV1::PowerFloat64
+        | BuiltinScalarFunctionV1::PiFloat64 => Ok(RuntimeScalarTypeV1::Float64),
+        BuiltinScalarFunctionV1::SqrtFloat64
+        | BuiltinScalarFunctionV1::CbrtFloat64
+        | BuiltinScalarFunctionV1::ExpFloat64
+        | BuiltinScalarFunctionV1::LnFloat64
+        | BuiltinScalarFunctionV1::Log2Float64
+        | BuiltinScalarFunctionV1::Log10Float64
+        | BuiltinScalarFunctionV1::LogFloat64
+        | BuiltinScalarFunctionV1::TruncFloat64
+        | BuiltinScalarFunctionV1::SignumFloat64
+        | BuiltinScalarFunctionV1::SinFloat64
+        | BuiltinScalarFunctionV1::CosFloat64
+        | BuiltinScalarFunctionV1::TanFloat64
+        | BuiltinScalarFunctionV1::AsinFloat64
+        | BuiltinScalarFunctionV1::AcosFloat64
+        | BuiltinScalarFunctionV1::AtanFloat64
+        | BuiltinScalarFunctionV1::SinhFloat64
+        | BuiltinScalarFunctionV1::CoshFloat64
+        | BuiltinScalarFunctionV1::TanhFloat64
+        | BuiltinScalarFunctionV1::AsinhFloat64
+        | BuiltinScalarFunctionV1::AcoshFloat64
+        | BuiltinScalarFunctionV1::AtanhFloat64
+        | BuiltinScalarFunctionV1::Atan2Float64
+        | BuiltinScalarFunctionV1::DegreesFloat64
+        | BuiltinScalarFunctionV1::RadiansFloat64 => {
+            Ok(typed_expr::builtin_call_result_type(function, args))
         }
         BuiltinScalarFunctionV1::ExtractYear
         | BuiltinScalarFunctionV1::ExtractMonth
@@ -19427,30 +20433,55 @@ fn typed_call_result_type(
         | BuiltinScalarFunctionV1::ExtractHour
         | BuiltinScalarFunctionV1::ExtractMinute
         | BuiltinScalarFunctionV1::ExtractSecond
-        | BuiltinScalarFunctionV1::DateTruncDay
+        | BuiltinScalarFunctionV1::ExtractQuarter
+        | BuiltinScalarFunctionV1::ExtractDayOfYear
+        | BuiltinScalarFunctionV1::ExtractDayOfWeek
+        | BuiltinScalarFunctionV1::ExtractMillisecond
+        | BuiltinScalarFunctionV1::ExtractMicrosecond
+        | BuiltinScalarFunctionV1::ExtractNanosecond
+        | BuiltinScalarFunctionV1::ExtractIsoDayOfWeek
+        | BuiltinScalarFunctionV1::ExtractWeek
+        | BuiltinScalarFunctionV1::ExtractIsoYear => {
+            if !args.iter().any(|arg| {
+                matches!(
+                    arg.result_type,
+                    RuntimeScalarTypeV1::TimestampNanosecond | RuntimeScalarTypeV1::Date32
+                )
+            }) {
+                return unsupported(format!(
+                    "{function:?} requires a timestamp_nanosecond or date32 argument"
+                ));
+            }
+            if function == BuiltinScalarFunctionV1::ExtractNanosecond {
+                Ok(RuntimeScalarTypeV1::Int64)
+            } else {
+                Ok(RuntimeScalarTypeV1::Int32)
+            }
+        }
+        BuiltinScalarFunctionV1::DateTruncDay
         | BuiltinScalarFunctionV1::DateTruncHour
         | BuiltinScalarFunctionV1::DateTruncMinute
-        | BuiltinScalarFunctionV1::DateTruncSecond => {
+        | BuiltinScalarFunctionV1::DateTruncSecond
+        | BuiltinScalarFunctionV1::DateTruncMillisecond
+        | BuiltinScalarFunctionV1::DateTruncMicrosecond
+        | BuiltinScalarFunctionV1::DateTruncWeek
+        | BuiltinScalarFunctionV1::DateTruncMonth
+        | BuiltinScalarFunctionV1::DateTruncQuarter
+        | BuiltinScalarFunctionV1::DateTruncYear => {
             // The timestamp expression is either the only argument
             // (`EXTRACT(field FROM ts)` AST form) or the second argument
             // (`extract('field', ts)` function form with a leading literal).
-            if !args
-                .iter()
-                .any(|arg| arg.result_type == RuntimeScalarTypeV1::TimestampNanosecond)
-            {
+            if !args.iter().any(|arg| {
+                matches!(
+                    arg.result_type,
+                    RuntimeScalarTypeV1::TimestampNanosecond | RuntimeScalarTypeV1::Date32
+                )
+            }) {
                 return unsupported(format!(
-                    "{function:?} requires a timestamp_nanosecond argument"
+                    "{function:?} requires a timestamp_nanosecond or date32 argument"
                 ));
             }
-            match function {
-                BuiltinScalarFunctionV1::ExtractYear
-                | BuiltinScalarFunctionV1::ExtractMonth
-                | BuiltinScalarFunctionV1::ExtractDay
-                | BuiltinScalarFunctionV1::ExtractHour
-                | BuiltinScalarFunctionV1::ExtractMinute
-                | BuiltinScalarFunctionV1::ExtractSecond => Ok(RuntimeScalarTypeV1::Int64),
-                _ => Ok(RuntimeScalarTypeV1::TimestampNanosecond),
-            }
+            Ok(RuntimeScalarTypeV1::TimestampNanosecond)
         }
         BuiltinScalarFunctionV1::TimestampAddNanoseconds
         | BuiltinScalarFunctionV1::TimestampSubtractNanoseconds => {
@@ -19467,6 +20498,9 @@ fn typed_call_result_type(
             }
             Ok(RuntimeScalarTypeV1::TimestampNanosecond)
         }
+        BuiltinScalarFunctionV1::MakeDate | BuiltinScalarFunctionV1::ToDate => {
+            Ok(RuntimeScalarTypeV1::Date32)
+        }
         BuiltinScalarFunctionV1::DateAddDays => {
             if !args
                 .first()
@@ -19481,8 +20515,7 @@ fn typed_call_result_type(
         }
         BuiltinScalarFunctionV1::AbsFloat64
         | BuiltinScalarFunctionV1::CeilFloat64
-        | BuiltinScalarFunctionV1::FloorFloat64
-        | BuiltinScalarFunctionV1::RoundFloat64 => {
+        | BuiltinScalarFunctionV1::FloorFloat64 => {
             if !args
                 .first()
                 .is_some_and(|arg| arg.result_type == RuntimeScalarTypeV1::Float64)
@@ -19491,6 +20524,11 @@ fn typed_call_result_type(
             }
             Ok(RuntimeScalarTypeV1::Float64)
         }
+        BuiltinScalarFunctionV1::RoundFloat64 => match args.first().map(|arg| arg.result_type) {
+            Some(RuntimeScalarTypeV1::Float32) => Ok(RuntimeScalarTypeV1::Float32),
+            Some(RuntimeScalarTypeV1::Float64) => Ok(RuntimeScalarTypeV1::Float64),
+            _ => unsupported("RoundFloat64 requires a float32 or float64 argument"),
+        },
         BuiltinScalarFunctionV1::GreatestFloat64 | BuiltinScalarFunctionV1::LeastFloat64 => {
             if !args.iter().all(|arg| {
                 matches!(
@@ -19591,6 +20629,49 @@ fn typed_interval_nanoseconds(interval: &sqlparser::ast::Interval) -> Option<Opt
     Some(Some(value.checked_mul(multiplier)?))
 }
 
+fn parse_fixed_interval_str(text: &str) -> Option<i64> {
+    let mut parts = text.split_whitespace();
+    let value = parts.next()?.parse::<i64>().ok()?;
+    let unit = parts.next()?.to_ascii_lowercase();
+    if parts.next().is_some() {
+        return None;
+    }
+    let multiplier = match unit.as_str() {
+        "nanosecond" | "nanoseconds" | "ns" => 1i64,
+        "microsecond" | "microseconds" | "us" => 1_000,
+        "millisecond" | "milliseconds" | "ms" => 1_000_000,
+        "second" | "seconds" | "sec" | "secs" | "s" => 1_000_000_000,
+        "minute" | "minutes" | "min" | "mins" | "m" => 60_000_000_000,
+        "hour" | "hours" | "hr" | "hrs" | "h" => 3_600_000_000_000,
+        "day" | "days" | "d" => 86_400_000_000_000,
+        "week" | "weeks" | "w" => 7 * 86_400_000_000_000,
+        _ => return None,
+    };
+    value.checked_mul(multiplier)
+}
+
+fn extract_field_by_name(field: &str) -> Result<BuiltinScalarFunctionV1, ViewPlanError> {
+    match field {
+        "year" => Ok(BuiltinScalarFunctionV1::ExtractYear),
+        "month" => Ok(BuiltinScalarFunctionV1::ExtractMonth),
+        "day" => Ok(BuiltinScalarFunctionV1::ExtractDay),
+        "hour" => Ok(BuiltinScalarFunctionV1::ExtractHour),
+        "minute" => Ok(BuiltinScalarFunctionV1::ExtractMinute),
+        "second" => Ok(BuiltinScalarFunctionV1::ExtractSecond),
+        "quarter" => Ok(BuiltinScalarFunctionV1::ExtractQuarter),
+        "doy" => Ok(BuiltinScalarFunctionV1::ExtractDayOfYear),
+        "dow" => Ok(BuiltinScalarFunctionV1::ExtractDayOfWeek),
+        "millisecond" => Ok(BuiltinScalarFunctionV1::ExtractMillisecond),
+        "microsecond" => Ok(BuiltinScalarFunctionV1::ExtractMicrosecond),
+        "nanosecond" => Ok(BuiltinScalarFunctionV1::ExtractNanosecond),
+        "isodow" => Ok(BuiltinScalarFunctionV1::ExtractIsoDayOfWeek),
+        "week" => Ok(BuiltinScalarFunctionV1::ExtractWeek),
+        "isoyear" => Ok(BuiltinScalarFunctionV1::ExtractIsoYear),
+        "epoch" => Ok(BuiltinScalarFunctionV1::EpochSeconds),
+        _ => unsupported(format!("EXTRACT field `{field}` is not supported")),
+    }
+}
+
 fn typed_function_with_field(
     name: &str,
     function: BuiltinScalarFunctionV1,
@@ -19608,7 +20689,7 @@ fn typed_function_with_field(
             BuiltinScalarFunctionV1::LeastTimestampNanosecond
         });
     }
-    if name == "extract" {
+    if name == "extract" || name == "date_part" {
         let field = match args.first().map(|arg| &arg.kind) {
             Some(TypedExprKindV1::Literal {
                 value: ScalarLiteralV1::Utf8 { value: field },
@@ -19617,15 +20698,7 @@ fn typed_function_with_field(
                 return unsupported("EXTRACT requires a string field literal as its first argument")
             }
         };
-        return match field.as_str() {
-            "year" => Ok(BuiltinScalarFunctionV1::ExtractYear),
-            "month" => Ok(BuiltinScalarFunctionV1::ExtractMonth),
-            "day" => Ok(BuiltinScalarFunctionV1::ExtractDay),
-            "hour" => Ok(BuiltinScalarFunctionV1::ExtractHour),
-            "minute" => Ok(BuiltinScalarFunctionV1::ExtractMinute),
-            "second" => Ok(BuiltinScalarFunctionV1::ExtractSecond),
-            _ => unsupported(format!("EXTRACT field `{field}` is not supported")),
-        };
+        return extract_field_by_name(&field);
     }
     if name == "date_trunc" {
         let unit = match args.first().map(|arg| &arg.kind) {
@@ -19643,6 +20716,12 @@ fn typed_function_with_field(
             "hour" => Ok(BuiltinScalarFunctionV1::DateTruncHour),
             "minute" => Ok(BuiltinScalarFunctionV1::DateTruncMinute),
             "second" => Ok(BuiltinScalarFunctionV1::DateTruncSecond),
+            "millisecond" => Ok(BuiltinScalarFunctionV1::DateTruncMillisecond),
+            "microsecond" => Ok(BuiltinScalarFunctionV1::DateTruncMicrosecond),
+            "week" => Ok(BuiltinScalarFunctionV1::DateTruncWeek),
+            "month" => Ok(BuiltinScalarFunctionV1::DateTruncMonth),
+            "quarter" => Ok(BuiltinScalarFunctionV1::DateTruncQuarter),
+            "year" => Ok(BuiltinScalarFunctionV1::DateTruncYear),
             _ => unsupported(format!("DATE_TRUNC unit `{unit}` is not supported")),
         };
     }
@@ -19661,10 +20740,25 @@ fn normalize_typed_temporal_unit_literal(
             | BuiltinScalarFunctionV1::ExtractHour
             | BuiltinScalarFunctionV1::ExtractMinute
             | BuiltinScalarFunctionV1::ExtractSecond
+            | BuiltinScalarFunctionV1::ExtractQuarter
+            | BuiltinScalarFunctionV1::ExtractDayOfYear
+            | BuiltinScalarFunctionV1::ExtractDayOfWeek
+            | BuiltinScalarFunctionV1::ExtractMillisecond
+            | BuiltinScalarFunctionV1::ExtractMicrosecond
+            | BuiltinScalarFunctionV1::ExtractNanosecond
+            | BuiltinScalarFunctionV1::ExtractIsoDayOfWeek
+            | BuiltinScalarFunctionV1::ExtractWeek
+            | BuiltinScalarFunctionV1::ExtractIsoYear
             | BuiltinScalarFunctionV1::DateTruncDay
             | BuiltinScalarFunctionV1::DateTruncHour
             | BuiltinScalarFunctionV1::DateTruncMinute
             | BuiltinScalarFunctionV1::DateTruncSecond
+            | BuiltinScalarFunctionV1::DateTruncMillisecond
+            | BuiltinScalarFunctionV1::DateTruncMicrosecond
+            | BuiltinScalarFunctionV1::DateTruncWeek
+            | BuiltinScalarFunctionV1::DateTruncMonth
+            | BuiltinScalarFunctionV1::DateTruncQuarter
+            | BuiltinScalarFunctionV1::DateTruncYear
     ) || args.len() != 2
     {
         return;
@@ -20855,6 +21949,17 @@ pub fn validate_supported_typed_join_project_sql(
     }
     let left_table = registered_table_ref(&from.relation, "left")?;
     let right_table = registered_table_ref(&join.relation, "right")?;
+    // Bind expressions and checkpoint state with the preserved side on the left.
+    // The visible star order is still the SQL input order.
+    let reversed = matches!(
+        join.join_operator,
+        JoinOperator::Right(_) | JoinOperator::RightOuter(_)
+    );
+    let (left_table, right_table) = if reversed {
+        (right_table, left_table)
+    } else {
+        (left_table, right_table)
+    };
     let find_catalog = |name: &str| {
         catalogs
             .iter()
@@ -20876,10 +21981,18 @@ pub fn validate_supported_typed_join_project_sql(
             (SupportedJoinKind::Left, constraint)
         }
         JoinOperator::FullOuter(constraint) => (SupportedJoinKind::Full, constraint),
-        _ => return unsupported("typed join projection supports INNER, LEFT or FULL JOIN only"),
+        JoinOperator::Right(constraint) | JoinOperator::RightOuter(constraint) => {
+            (SupportedJoinKind::Left, constraint)
+        }
+        _ => {
+            return unsupported(
+                "typed join projection supports INNER, LEFT, RIGHT or FULL JOIN only",
+            )
+        }
     };
     let (expression_catalog, mut bound_columns) =
         typed_join_expression_catalog(left, right, join_kind)?;
+    let mut null_safe_left = BTreeSet::new();
     let pairs = match constraint {
         JoinConstraint::Using(columns) => columns
             .iter()
@@ -20898,17 +22011,30 @@ pub fn validate_supported_typed_join_project_sql(
         JoinConstraint::On(expr) => join_on_conjuncts(expr)
             .into_iter()
             .map(|expr| {
-                let Some((l, r)) =
-                    join_on_equality_refs(expr, &left_table.alias, &right_table.alias)?
-                else {
+                let refs = match expr {
+                    Expr::IsNotDistinctFrom(a, b) => {
+                        match (maybe_qualified_column_ref(a), maybe_qualified_column_ref(b)) {
+                            (Some(a), Some(b)) => Some(orient_join_refs(
+                                a,
+                                b,
+                                &left_table.alias,
+                                &right_table.alias,
+                            )?),
+                            _ => None,
+                        }
+                    }
+                    _ => join_on_equality_refs(expr, &left_table.alias, &right_table.alias)?,
+                };
+                let Some((l, r)) = refs else {
                     return unsupported(
                         "typed JOIN ON requires only cross-input column equalities",
                     );
                 };
-                Ok((
-                    qualified_ref_catalog_column(&l, left)?,
-                    qualified_ref_catalog_column(&r, right)?,
-                ))
+                let left_key = qualified_ref_catalog_column(&l, left)?;
+                if matches!(expr, Expr::IsNotDistinctFrom(..)) {
+                    null_safe_left.insert(&left_key.column_id);
+                }
+                Ok((left_key, qualified_ref_catalog_column(&r, right)?))
             })
             .collect::<Result<Vec<_>, ViewPlanError>>()?,
         _ => return unsupported("typed join requires ON equalities or USING columns"),
@@ -20918,14 +22044,10 @@ pub fn validate_supported_typed_join_project_sql(
     }
     for (left_key, right_key) in &pairs {
         if left_key.physical_arrow_type != right_key.physical_arrow_type
-            || !matches!(
+            || typed_scalar_type_for_column(left_key).is_err()
+            || matches!(
                 left_key.physical_arrow_type,
-                ArrowPhysicalTypeV1::Int64
-                    | ArrowPhysicalTypeV1::Float32
-                    | ArrowPhysicalTypeV1::Float64
-                    | ArrowPhysicalTypeV1::Utf8
-                    | ArrowPhysicalTypeV1::Boolean
-                    | ArrowPhysicalTypeV1::TimestampNanosecond { timezone: None }
+                ArrowPhysicalTypeV1::TimestampNanosecond { timezone: Some(_) }
             )
             || left_key.column_id == left.relation_schema.weight_column_id
             || right_key.column_id == right.relation_schema.weight_column_id
@@ -20962,7 +22084,7 @@ pub fn validate_supported_typed_join_project_sql(
                 &left_table.alias,
                 &right_table.alias,
                 &bound_columns,
-                constraint,
+                (constraint, join_kind),
             )?;
             let Some(program) = supported_filter_project_typed_projection_with_event_time_context(
                 &expression,
@@ -20983,7 +22105,137 @@ pub fn validate_supported_typed_join_project_sql(
         .transpose()?;
     let mut projection = Vec::new();
     let mut outputs = BTreeSet::new();
+    // A materialized schema cannot have two columns named "id". Disambiguate
+    // only directly selected, qualified names from distinct inputs. Explicit
+    // aliases and wildcard expansion retain their existing collision checks.
+    let mut qualifiers_by_name = BTreeMap::<String, BTreeSet<String>>::new();
     for item in &select.projection {
+        if let SelectItem::UnnamedExpr(expr) = item {
+            if let Some(reference) = maybe_qualified_column_ref(expr) {
+                qualifiers_by_name
+                    .entry(reference.column.to_ascii_lowercase())
+                    .or_default()
+                    .insert(reference.qualifier.to_ascii_lowercase());
+            }
+        }
+    }
+    for item in &select.projection {
+        let wildcard = match item {
+            SelectItem::Wildcard(options) => Some((None, options)),
+            SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                options,
+            ) => Some((Some(name), options)),
+            _ => None,
+        };
+        if let Some((qualifier, options)) = wildcard {
+            if options.opt_ilike.is_some()
+                || options.opt_exclude.is_some()
+                || options.opt_except.is_some()
+                || options.opt_replace.is_some()
+                || options.opt_rename.is_some()
+                || options.opt_alias.is_some()
+            {
+                return unsupported("typed join wildcard modifiers are unsupported");
+            }
+            let merged = qualifier.is_none() && matches!(constraint, JoinConstraint::Using(_));
+            let before = projection.len();
+            let mut sources = [
+                (
+                    SupportedAggregateInputRelationSide::Left,
+                    left,
+                    &left_table.alias,
+                ),
+                (
+                    SupportedAggregateInputRelationSide::Right,
+                    right,
+                    &right_table.alias,
+                ),
+            ];
+            if reversed {
+                sources.reverse();
+            }
+            for (side, source, alias) in sources {
+                if qualifier.is_some_and(|name| {
+                    !filter_project_wildcard_qualifier_matches(name, source, Some(alias))
+                }) {
+                    continue;
+                }
+                let schema = &source.relation_schema;
+                for column in &schema.columns {
+                    if column.column_id == schema.weight_column_id {
+                        continue;
+                    }
+                    let (side, column) = if merged && reversed {
+                        // A merged USING key occupies its original left position,
+                        // but takes the value of the preserved (SQL right) row.
+                        if side == SupportedAggregateInputRelationSide::Left {
+                            if key_pairs
+                                .iter()
+                                .any(|pair| pair.left_column_id == column.column_id)
+                            {
+                                continue;
+                            }
+                            (side, column)
+                        } else if let Some(pair) = key_pairs
+                            .iter()
+                            .find(|pair| pair.right_column_id == column.column_id)
+                        {
+                            (
+                                SupportedAggregateInputRelationSide::Left,
+                                catalog_column_by_id(left, &pair.left_column_id)?,
+                            )
+                        } else {
+                            (side, column)
+                        }
+                    } else {
+                        if merged
+                            && side == SupportedAggregateInputRelationSide::Right
+                            && key_pairs
+                                .iter()
+                                .any(|pair| pair.right_column_id == column.column_id)
+                        {
+                            continue;
+                        }
+                        (side, column)
+                    };
+                    if matches!(
+                        column.physical_arrow_type,
+                        ArrowPhysicalTypeV1::TimestampNanosecond { timezone: Some(_) }
+                    ) {
+                        return unsupported(
+                            "typed join projection requires a non-weight scalar column",
+                        );
+                    }
+                    typed_scalar_type_for_column(column)?;
+                    if !outputs.insert(column.name.to_ascii_lowercase()) {
+                        return unsupported("typed join output names must be unique");
+                    }
+                    let coalesce_right_column_id = if merged
+                        && join_kind == SupportedJoinKind::Full
+                        && side == SupportedAggregateInputRelationSide::Left
+                    {
+                        key_pairs
+                            .iter()
+                            .find(|pair| pair.left_column_id == column.column_id)
+                            .map(|pair| pair.right_column_id.clone())
+                    } else {
+                        None
+                    };
+                    projection.push(SupportedTypedJoinProjectionV1 {
+                        side,
+                        column_id: column.column_id.clone(),
+                        output_name: column.name.clone(),
+                        coalesce_right_column_id,
+                        expression: None,
+                    });
+                }
+            }
+            if before == projection.len() {
+                return unsupported("typed join wildcard requires a registered input qualifier");
+            }
+            continue;
+        }
         let (expr, alias) = match item {
             SelectItem::UnnamedExpr(expr) => (expr, None),
             SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.as_str())),
@@ -21047,7 +22299,7 @@ pub fn validate_supported_typed_join_project_sql(
                 &left_table.alias,
                 &right_table.alias,
                 &bound_columns,
-                constraint,
+                (constraint, join_kind),
             )?;
             let Some(program) = supported_filter_project_typed_projection_with_event_time_context(
                 &expression,
@@ -21067,13 +22319,25 @@ pub fn validate_supported_typed_join_project_sql(
             });
             continue;
         }
+        let mut coalesce_right_column_id = None;
         let (side, column, catalog) =
             if let Some(column) = expression_catalog_column(expr, left, Some(&left_table.alias)) {
-                if matches!(expr, Expr::Identifier(_))
-                    && expression_catalog_column(expr, right, Some(&right_table.alias)).is_some()
-                    && !matches!(constraint, JoinConstraint::Using(_))
-                {
-                    return unsupported("ambiguous typed join column must be qualified");
+                if matches!(expr, Expr::Identifier(_)) {
+                    if let Some(other) =
+                        expression_catalog_column(expr, right, Some(&right_table.alias))
+                    {
+                        if !matches!(constraint, JoinConstraint::Using(_))
+                            || !key_pairs.iter().any(|pair| {
+                                pair.left_column_id == column.column_id
+                                    && pair.right_column_id == other.column_id
+                            })
+                        {
+                            return unsupported("ambiguous typed join column must be qualified");
+                        }
+                        if join_kind == SupportedJoinKind::Full {
+                            coalesce_right_column_id = Some(other.column_id.clone());
+                        }
+                    }
                 }
                 (SupportedAggregateInputRelationSide::Left, column, left)
             } else if let Some(column) =
@@ -21092,7 +22356,16 @@ pub fn validate_supported_typed_join_project_sql(
             return unsupported("typed join projection requires a non-weight scalar column");
         }
         typed_scalar_type_for_column(column)?;
-        let output_name = alias.unwrap_or(&column.name).to_string();
+        let output_name = match (alias, maybe_qualified_column_ref(expr)) {
+            (None, Some(reference))
+                if qualifiers_by_name
+                    .get(&column.name.to_ascii_lowercase())
+                    .is_some_and(|inputs| inputs.len() > 1) =>
+            {
+                format!("{}_{}", reference.qualifier, column.name)
+            }
+            _ => alias.unwrap_or(&column.name).to_string(),
+        };
         if !outputs.insert(output_name.to_ascii_lowercase()) {
             return unsupported("typed join output names must be unique");
         }
@@ -21100,7 +22373,7 @@ pub fn validate_supported_typed_join_project_sql(
             side,
             column_id: column.column_id.clone(),
             output_name,
-            coalesce_right_column_id: None,
+            coalesce_right_column_id,
             expression: None,
         });
     }
@@ -21122,6 +22395,10 @@ pub fn validate_supported_typed_join_project_sql(
         left_relation_id: left.relation_schema.relation_id.clone(),
         right_relation_id: right.relation_schema.relation_id.clone(),
         join_kind,
+        nulls_equal: key_pairs
+            .iter()
+            .map(|p| null_safe_left.contains(&p.left_column_id))
+            .collect(),
         key_pairs,
         projection,
         predicate,
@@ -21197,7 +22474,7 @@ fn bind_typed_join_expression(
     left_alias: &str,
     right_alias: &str,
     bindings: &[SupportedTypedJoinBoundColumnV1],
-    constraint: &JoinConstraint,
+    (constraint, join_kind): (&JoinConstraint, SupportedJoinKind),
 ) -> Result<(), ViewPlanError> {
     use sqlparser::ast::{VisitMut, VisitorMut};
     use std::ops::ControlFlow;
@@ -21208,6 +22485,7 @@ fn bind_typed_join_expression(
         right_alias: &'a str,
         bindings: &'a [SupportedTypedJoinBoundColumnV1],
         using_columns: Vec<String>,
+        full: bool,
         error: Option<String>,
     }
     fn candidate<'a>(
@@ -21236,7 +22514,7 @@ fn bind_typed_join_expression(
     }
     impl VisitorMut for Binder<'_> {
         type Break = ();
-        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
             let (qualifier, name) = match expr {
                 Expr::Identifier(name) => (None, name.value.as_str()),
                 Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
@@ -21269,6 +22547,39 @@ fn bind_typed_join_expression(
                 (None, Some(l), None) => Some(l),
                 (None, None, Some(r)) => Some(r),
                 (None, Some(l), Some(r)) if key_column_pair(&self.using_columns, l.1, r.1) => {
+                    if self.full {
+                        let mut args = Vec::new();
+                        for (side, col) in [l, r] {
+                            let Some(binding) = self
+                                .bindings
+                                .iter()
+                                .find(|b| b.side == side && b.column_id == col.column_id)
+                            else {
+                                self.error = Some("typed join binding is missing".into());
+                                return ControlFlow::Break(());
+                            };
+                            args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(
+                                Expr::Identifier(Ident::new(&binding.internal_id)),
+                            )));
+                        }
+                        *expr = Expr::Function(Function {
+                            name: ObjectName(vec![sqlparser::ast::ObjectNamePart::Identifier(
+                                Ident::new("coalesce"),
+                            )]),
+                            args: FunctionArguments::List(sqlparser::ast::FunctionArgumentList {
+                                args,
+                                duplicate_treatment: None,
+                                clauses: vec![],
+                            }),
+                            filter: None,
+                            null_treatment: None,
+                            over: None,
+                            within_group: vec![],
+                            parameters: FunctionArguments::None,
+                            uses_odbc_syntax: false,
+                        });
+                        return ControlFlow::Continue(());
+                    }
                     Some(l)
                 }
                 (None, Some(_), Some(_)) => {
@@ -21305,6 +22616,7 @@ fn bind_typed_join_expression(
         right_alias,
         bindings,
         using_columns,
+        full: join_kind == SupportedJoinKind::Full,
         error: None,
     };
     let _ = expression.visit(&mut binder);

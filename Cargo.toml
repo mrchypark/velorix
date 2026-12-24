@@ -29,7 +29,7 @@ axum-server = { version = "0.8", features = ["tls-rustls"] }
 base64 = "0.23.1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
-datafusion = { version = "55.1.0", default-features = false, features = ["sql", "parquet", "nested_expressions"] }
+datafusion = { version = "55.1.0", default-features = false, features = ["sql", "parquet", "nested_expressions", "unicode_expressions"] }
 foyer = "0.22"
 futures = "0.3"
 k8s-openapi = "0.28.0"

@@ -24,6 +24,9 @@ async fn demand_rows(router: &Router, view: &str, phase: &str) -> Value {
             response.1["materialization"]["complete"], false,
             "{response:?}"
         );
+        if response.1["materialization"]["status"] == "owner_unavailable_pending" {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         last_pending = Some(response);
     }
     panic!("demand did not complete for {view} at {phase}; last response: {last_pending:?}");
@@ -837,4 +840,1498 @@ async fn public_source_free_percentile_preserves_probability_bits() {
         .unwrap();
     assert!(!arrow::array::Array::is_null(values, 0));
     assert_eq!(values.value(0).to_bits(), 0.3333333333333333_f64.to_bits());
+}
+
+// DataFusion 55.1.0 aggregates_topk.slt:59,67,75,160,168,176,183,190.
+// Query the public route without sorting the response or aliasing expressions.
+#[tokio::test]
+async fn public_grouped_top_k_preserves_sql_order_after_recovery() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let meta = Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    run_grouped_top_k(
+        store,
+        meta,
+        true,
+        &["initial", "corrected", "retried", "restored"],
+    )
+    .await;
+}
+
+fn trace_bag_catalog() -> PublicRelationCatalogV1 {
+    let columns = ["trace_id", "timestamp", "other"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| PublicRelationColumnV1 {
+            column_id: name.into(),
+            name: name.into(),
+            ordinal: i as u32,
+            nullable: true,
+            logical_type: if i == 0 {
+                VelorixLogicalTypeV1::Utf8
+            } else {
+                VelorixLogicalTypeV1::Int64
+            },
+            physical_arrow_type: if i == 0 {
+                ArrowPhysicalTypeV1::Utf8
+            } else {
+                ArrowPhysicalTypeV1::Int64
+            },
+        })
+        .collect();
+    PublicRelationCatalogV1 {
+        relation_schema: PublicRelationSchemaV1 {
+            relation_id: "traces".into(),
+            relation_name: "traces".into(),
+            relation_version: "v1".into(),
+            columns,
+            primary_key_column_ids: vec![],
+            allowed_operations: vec![RelationOperationV1::Insert],
+            event_time_column_id: None,
+        },
+        adapter_id: CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+    }
+}
+
+fn isolated_s3_store(port: &str) -> Arc<dyn ObjectStore> {
+    let s3_port: u16 = port.parse().unwrap();
+    Arc::new(
+        AmazonS3Builder::new()
+            .with_endpoint(format!("http://127.0.0.1:{s3_port}"))
+            .with_allow_http(true)
+            .with_region("us-east-1")
+            .with_bucket_name("velorix-top-k")
+            .with_access_key_id("test")
+            .with_secret_access_key("test")
+            .with_virtual_hosted_style_request(false)
+            .with_conditional_put(S3ConditionalPut::ETagMatch)
+            .build()
+            .unwrap(),
+    )
+}
+
+#[tokio::test]
+#[ignore = "local diagnostic: run alone, not a release performance gate"]
+async fn profile_public_ordered_output_pages() {
+    use arrow::array::{ArrayRef, Int64Array, StringArray};
+    use arrow::record_batch::RecordBatch;
+    use velorix_core::view_plan::{ordered_output_page, OutputSortKey};
+    let n = 32768usize;
+    let keys = [OutputSortKey {
+        column: "sort_key".into(),
+        descending: true,
+        nulls_first: false,
+    }];
+    let all = RecordBatch::try_from_iter([
+        (
+            "sort_key",
+            Arc::new(Int64Array::from_iter_values(
+                (0..n).map(|i| ((i * 19937) % n) as i64),
+            )) as ArrayRef,
+        ),
+        (
+            "payload",
+            Arc::new(StringArray::from_iter_values(
+                (0..n).map(|i| format!("row-{i:060}")),
+            )) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let parts = (0..8)
+        .map(|i| all.slice(i * 4096, 4096))
+        .collect::<Vec<_>>();
+    for offset in [0, 16384, 32704] {
+        for trial in 0..31 {
+            let mut pages = Vec::new();
+            for step in 0..2 {
+                let full = (trial + step) % 2 == 0;
+                let start = std::time::Instant::now();
+                let page = if full {
+                    let combined = arrow::compute::concat_batches(&all.schema(), &parts).unwrap();
+                    ordered_output_page(&[combined], &keys, 0..n)
+                        .unwrap()
+                        .slice(offset, 64)
+                } else {
+                    ordered_output_page(&parts, &keys, offset..offset + 64).unwrap()
+                };
+                let elapsed = start.elapsed().as_micros();
+                println!(
+                    "SORT_PAGE {offset} {trial} {full} {elapsed} {}",
+                    page.get_array_memory_size()
+                );
+                pages.push(page);
+            }
+            assert_eq!(pages[0], pages[1]);
+        }
+    }
+    let counts = ObjectStoreAccessCounts::default();
+    let backing: Arc<dyn ObjectStore> = match std::env::var("VELORIX_ORDER_PROFILE_S3_PORT") {
+        Ok(port) => {
+            println!("API_STORE loopback_s3");
+            isolated_s3_store(&port)
+        }
+        Err(std::env::VarError::NotPresent) => {
+            println!("API_STORE memory");
+            Arc::new(InMemory::new())
+        }
+        Err(error) => panic!("invalid test S3 port: {error}"),
+    };
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(backing, counts.clone()));
+    let meta = Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let mut state = test_authoritative_api_state_with_store(store, "page-profile", meta)
+        .await
+        .with_standing_runtime_owner_ttl_ms(60000);
+    let cache_root = tempfile::tempdir().unwrap();
+    let cache = if std::env::var_os("VELORIX_ORDER_PROFILE_FOYER").is_some() {
+        let cache = Arc::new(
+            materialized_read_cache::MaterializedReadCache::open(
+                materialized_read_cache::MaterializedReadCacheConfig {
+                    directory: cache_root.path().to_owned(),
+                    memory_bytes: 64 * 1024 * 1024,
+                    disk_bytes: 512 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        state = state.with_materialized_read_cache(cache.clone());
+        Some(cache)
+    } else {
+        None
+    };
+    println!("API_FOYER {}", cache.is_some());
+    let router = app(state);
+    let registered = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog":trace_bag_catalog()}),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+    let created=call_json(&router,Method::POST,"/v1/views",json!({"view_id":"ordered_rows","input_relation_id":"traces","input_relation_version":"v1","sql":"SELECT trace_id AS tag, timestamp AS ts FROM traces ORDER BY ts DESC NULLS LAST, 1 ASC NULLS FIRST"})).await;
+    assert_eq!(created.0, StatusCode::CREATED, "{created:?}");
+    let rows = (0..4096)
+        .map(|i| json!({"trace_id":format!("key-{i}"),"timestamp":(i*19937)%4096,"other":0}))
+        .collect::<Vec<_>>();
+    let input = json!({"relation_version":"v1","stream_id":"profile","partition_id":0,"start_offset_inclusive":0,"rows":rows});
+    let response = call_json(&router, Method::POST, "/v1/relations/traces/ingest", input).await;
+    assert_eq!(response.0, StatusCode::CREATED, "{response:?}");
+    for trial in 0..32 {
+        counts.clear();
+        let start = std::time::Instant::now();
+        let mut pending = 0;
+        let body = loop {
+            let (status, body) = call_json(
+                &router,
+                Method::POST,
+                "/v1/views/ordered_rows/query",
+                json!({"max_rows":64}),
+            )
+            .await;
+            if status == StatusCode::OK {
+                break body;
+            }
+            assert!(
+                status == StatusCode::ACCEPTED && pending < 64,
+                "{status} {body}"
+            );
+            pending += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let elapsed = start.elapsed().as_micros();
+        let c = counts.logical_snapshot();
+        if trial == 1 {
+            for path in counts.get_paths() {
+                println!("ORDER_GET {path}");
+            }
+        }
+        println!(
+            "API_PAGE {trial} {elapsed} {pending} {} {} {c:?}",
+            c.get_attempts, c.put_attempts
+        );
+        let page = body["rows"].as_array().unwrap();
+        assert_eq!(page.len(), 64);
+        for (index, row) in page.iter().enumerate() {
+            assert_eq!(row["ts"], 4095 - index);
+        }
+    }
+    drop(router);
+    if let Some(cache) = cache {
+        cache.close().await.unwrap();
+    }
+    cache_root.close().unwrap();
+}
+
+#[tokio::test]
+async fn public_ordered_projection_pages_survive_late_insert_and_recovery() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let meta = Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let mut router =
+        app(
+            test_authoritative_api_state_with_store(store.clone(), "order-a", meta.clone())
+                .await
+                .with_standing_runtime_owner_ttl_ms(5000),
+        );
+    let registered = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog":trace_bag_catalog()}),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+    let created=call_json(&router,Method::POST,"/v1/views",json!({"view_id":"ordered_rows","input_relation_id":"traces","input_relation_version":"v1","sql":"SELECT trace_id AS tag, timestamp AS ts FROM traces ORDER BY ts DESC NULLS LAST, 1 ASC NULLS FIRST"})).await;
+    assert_eq!(created.0, StatusCode::CREATED, "{created:?}");
+    let ingest = |start, rows: Value| json!({"relation_version":"v1","stream_id":"ordered","partition_id":0,"start_offset_inclusive":start,"rows":rows});
+    let first = ingest(
+        0,
+        json!([{"trace_id":"x","timestamp":null,"other":0},{"trace_id":"a","timestamp":3,"other":0},{"trace_id":null,"timestamp":3,"other":0},{"trace_id":"a","timestamp":3,"other":0}]),
+    );
+    let response = call_json(&router, Method::POST, "/v1/relations/traces/ingest", first).await;
+    assert_eq!(response.0, StatusCode::CREATED, "{response:?}");
+    let mut expected =
+        json!([{"tag":null,"ts":3},{"tag":"a","ts":3},{"tag":"a","ts":3},{"tag":"x","ts":null}]);
+    assert_eq!(demand_rows(&router, "ordered_rows", "seed").await, expected);
+    let late = ingest(4, json!([{"trace_id":"z","timestamp":1,"other":0}]));
+    let response = call_json(&router, Method::POST, "/v1/relations/traces/ingest", late).await;
+    assert_eq!(response.0, StatusCode::CREATED, "{response:?}");
+    expected
+        .as_array_mut()
+        .unwrap()
+        .insert(3, json!({"tag":"z","ts":1}));
+    assert_eq!(demand_rows(&router, "ordered_rows", "late").await, expected);
+    drop(router);
+    router = app(test_authoritative_api_state_with_store(store, "order-b", meta).await);
+    assert_eq!(
+        demand_rows(&router, "ordered_rows", "restart").await,
+        expected
+    );
+    let mut request = json!({"max_rows":2});
+    let mut rows = Vec::new();
+    for i in 0..3 {
+        let (status, body) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views/ordered_rows/query",
+            request.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        rows.extend_from_slice(body["rows"].as_array().unwrap());
+        assert_eq!(body["next_page_token"].is_string(), i < 2, "{body}");
+        request["page_token"] = body["next_page_token"].clone();
+    }
+    assert_eq!(Value::Array(rows), expected);
+}
+
+async fn run_grouped_top_k(
+    store: Arc<dyn ObjectStore>,
+    meta: Arc<dyn MetaStore>,
+    initialize: bool,
+    phases: &[&str],
+) {
+    let counts = ObjectStoreAccessCounts::default();
+    let failing = Arc::new(ArmedPrefixFailingObjectStore::new(store));
+    let store: Arc<dyn ObjectStore> =
+        Arc::new(CountingObjectStore::new(failing.clone(), counts.clone()));
+    let profile = std::env::var_os("VELORIX_TOP_K_PROFILE").is_some();
+    let owner = "grouped-top-k-owner";
+    let mut state = test_authoritative_api_state_with_store(store.clone(), owner, meta.clone())
+        .await
+        .with_standing_runtime_owner_ttl_ms(5000);
+    let cache = if let Some(path) = std::env::var_os("VELORIX_TOP_K_CACHE_PATH") {
+        let cache = Arc::new(
+            materialized_read_cache::MaterializedReadCache::open(
+                materialized_read_cache::MaterializedReadCacheConfig {
+                    directory: path.into(),
+                    memory_bytes: 64 * 1024 * 1024,
+                    disk_bytes: 512 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        state = state.with_materialized_read_cache(cache.clone());
+        Some(cache)
+    } else {
+        None
+    };
+    let router = app(state);
+    let catalog = trace_bag_catalog();
+    if initialize {
+        let registered = call_json(
+            &router,
+            Method::POST,
+            "/v1/relations",
+            json!({"catalog":catalog}),
+        )
+        .await;
+        assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+    }
+    let max = json!([["c", 4], ["b", 3], ["a", 1], [null, 0]]);
+    let min = json!([["b", -2], ["a", -1], [null, 0], ["c", 2]]);
+    let composite = json!([["b", 0, -2], ["a", -1, -1], [null, 0, 0], ["a", 1, 1]]);
+    let cases = [
+        ("select trace_id, MAX(timestamp) from traces group by trace_id order by MAX(timestamp) desc limit 4;", &max, 4),
+        ("select trace_id, MIN(timestamp) from traces group by trace_id order by MIN(timestamp) asc limit 4;", &min, 4),
+        ("select trace_id, other, MIN(timestamp) from traces group by trace_id, other order by MIN(timestamp) asc limit 4;", &composite, 4),
+        ("select trace_id, max(timestamp) from traces group by trace_id order by MAX(timestamp) desc limit 4;", &max, 4),
+        ("select trace_id, min(timestamp) from traces group by trace_id order by MIN(timestamp) asc limit 4;", &min, 4),
+        ("select trace_id, max(timestamp) from traces group by trace_id order by MAX(timestamp) desc limit 3;", &max, 3),
+        ("select trace_id, min(timestamp) from traces group by trace_id order by MIN(timestamp) asc limit 3;", &min, 3),
+        ("select trace_id, other, min(timestamp) from traces group by trace_id, other order by MIN(timestamp) asc limit 4;", &composite, 4),
+    ];
+    if initialize {
+        if !profile {
+            let ranked = call_json(&router, Method::POST, "/v1/views", json!({
+                "view_id":"ranked_projection","input_relation_id":"traces","input_relation_version":"v1",
+                "sql":"SELECT trace_id, timestamp AS score FROM traces ORDER BY score DESC NULLS LAST, trace_id LIMIT 3 OFFSET 1"
+            })).await;
+            assert_eq!(ranked.0, StatusCode::CREATED, "{ranked:?}");
+            let created = call_json(&router, Method::POST, "/v1/views", json!({
+                "view_id":"qualified_scalar","input_relation_id":"traces","input_relation_version":"v1",
+                "sql":"SELECT t.*, arrow_cast(t.trace_id, 'Utf8View') AS label, t.timestamp AS observed FROM traces AS t WHERE t.trace_id = 'c'"
+            })).await;
+            assert_eq!(created.0, StatusCode::CREATED, "{created:?}");
+        }
+        for (i, (sql, _, _)) in cases.iter().enumerate() {
+            let response=call_json(&router,Method::POST,"/v1/views",json!({
+            "view_id":format!("grouped_top_{i}"),"input_relation_id":"traces","input_relation_version":"v1","sql":sql
+        })).await;
+            assert_eq!(response.0, StatusCode::CREATED, "{sql}: {response:?}");
+        }
+        let rows = json!([
+            [null, 0, 0],
+            ["a", null, null],
+            ["a", 1, 1],
+            ["a", -1, -1],
+            ["b", -2, 0],
+            ["c", 4, 1],
+            ["c", 4, 2],
+            ["c", 2, 2],
+            ["c", 2, 4],
+            ["b", 3, 3]
+        ]);
+        let rows: Vec<_> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| json!({"trace_id":r[0],"timestamp":r[1],"other":r[2]}))
+            .collect();
+        let input = json!({"relation_version":"v1","stream_id":"traces_stream","partition_id":0,"start_offset_inclusive":0,"rows":rows});
+        let response = call_json(&router, Method::POST, "/v1/relations/traces/ingest", input).await;
+        assert_eq!(response.0, StatusCode::CREATED, "{response:?}");
+    }
+    let mut router = router;
+    let corrected_max = json!([["a", 8], ["c", 4], ["b", 3], [null, 0]]);
+    let corrected_min = json!([["c", -5], ["b", -2], ["a", -1], [null, 0]]);
+    let corrected_composite = json!([["c", 2, -5], ["b", 0, -2], ["a", -1, -1], [null, 0, 0]]);
+    let correction = json!({"relation_version":"v1","stream_id":"traces_stream","partition_id":0,"start_offset_inclusive":10,"rows":[{"trace_id":"c","timestamp":-5,"other":2},{"trace_id":"a","timestamp":8,"other":1}]});
+    for &phase in phases {
+        if matches!(phase, "corrected" | "retried" | "interrupt") {
+            let response = call_json(
+                &router,
+                Method::POST,
+                "/v1/relations/traces/ingest",
+                correction.clone(),
+            )
+            .await;
+            assert_eq!(
+                response.0,
+                if phase != "retried" {
+                    StatusCode::CREATED
+                } else {
+                    StatusCode::OK
+                },
+                "{phase}: {response:?}"
+            );
+        }
+        if phase == "interrupt" {
+            let view = "grouped_top_0";
+            let before = meta
+                .read_standing_runtime_checkpoint("default", view, view)
+                .await
+                .unwrap()
+                .unwrap();
+            failing.arm(format!(
+                "v1/standing-runtime-checkpoints/default/{view}/{view}/"
+            ));
+            let response = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let result = call_json(
+                        &router,
+                        Method::POST,
+                        "/v1/views/grouped_top_0/query",
+                        json!({}),
+                    )
+                    .await;
+                    if result.0 != StatusCode::ACCEPTED {
+                        break result;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            })
+            .await
+            .expect("publication attempt after lease expiry");
+            assert_eq!(
+                response.0,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{response:?}"
+            );
+            assert!(
+                failing.failing_prefix.lock().unwrap().is_none(),
+                "write failure did not fire"
+            );
+            let after = meta
+                .read_standing_runtime_checkpoint("default", view, view)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                before, after,
+                "failed checkpoint replaced the published pointer"
+            );
+            break;
+        }
+        if phase == "restored" {
+            drop(router);
+            router =
+                app(
+                    test_authoritative_api_state_with_store(store.clone(), owner, meta.clone())
+                        .await,
+                );
+        }
+        if !profile {
+            let ranked = demand_rows(&router, "ranked_projection", phase).await;
+            let expected = if phase == "initial" {
+                json!([{"trace_id":"c","score":4},{"trace_id":"b","score":3},{"trace_id":"c","score":2}])
+            } else {
+                json!([{"trace_id":"c","score":4},{"trace_id":"c","score":4},{"trace_id":"b","score":3}])
+            };
+            assert_eq!(ranked, expected, "{phase}");
+            // Unordered bag: equal timestamps from distinct inputs must survive,
+            // but a retried input offset must not contribute twice.
+            let rows = demand_rows(&router, "qualified_scalar", phase).await;
+            let mut observed: Vec<_> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    assert_eq!(row["label"], "c", "{phase}: {row}");
+                    assert_eq!(row["trace_id"], "c");
+                    assert_eq!(row["timestamp"], row["observed"]);
+                    assert_eq!(row.as_object().unwrap().len(), 5, "{phase}: {row}");
+                    (
+                        row["observed"].as_i64().unwrap(),
+                        row["other"].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+            observed.sort_unstable();
+            let expected = if phase == "initial" {
+                vec![(2, 2), (2, 4), (4, 1), (4, 2)]
+            } else {
+                vec![(-5, 2), (2, 2), (2, 4), (4, 1), (4, 2)]
+            };
+            assert_eq!(observed, expected, "{phase}");
+        }
+        for (i, (sql, expected, n)) in cases.iter().enumerate() {
+            let expected = if phase == "initial" {
+                *expected
+            } else if *expected == &max {
+                &corrected_max
+            } else if *expected == &min {
+                &corrected_min
+            } else {
+                &corrected_composite
+            };
+            let view = format!("grouped_top_{i}");
+            let mut first = None;
+            for sample in 0..if profile { 4 } else { 1 } {
+                let before = counts.logical_snapshot();
+                let start = std::time::Instant::now();
+                let rows = demand_rows(&router, &view, phase).await;
+                let elapsed = start.elapsed().as_micros();
+                if profile {
+                    let after = counts.logical_snapshot();
+                    if i == 0 && sample <= 1 {
+                        let paths = counts.get_paths();
+                        for path in paths
+                            .iter()
+                            .rev()
+                            .take((after.get_attempts - before.get_attempts) as usize)
+                            .rev()
+                        {
+                            println!("GETPATH {phase} {sample} {path}");
+                        }
+                    }
+                    println!(
+                        "TOPK {phase} {i} {sample} {elapsed} {} {} {} {} {} {} {} {} {}",
+                        after.get_attempts - before.get_attempts,
+                        after.head_attempts - before.head_attempts,
+                        after.put_attempts - before.put_attempts,
+                        after.list_calls - before.list_calls,
+                        after.list_offset_calls - before.list_offset_calls,
+                        after.list_delimiter_calls - before.list_delimiter_calls,
+                        after.delete_stream_calls - before.delete_stream_calls,
+                        after.copy_attempts - before.copy_attempts,
+                        after.multipart_starts - before.multipart_starts
+                    );
+                }
+                if let Some(original) = &first {
+                    assert_eq!(original, &rows, "{view} {phase} repeat {sample}");
+                } else {
+                    first = Some(rows);
+                }
+            }
+            let actual = first.unwrap();
+            let actual = actual.as_array().unwrap();
+            assert_eq!(actual.len(), *n, "{phase}: {sql}");
+            for (row, want) in actual.iter().zip(expected.as_array().unwrap()) {
+                let mut fields = row.as_object().unwrap().clone();
+                assert_eq!(
+                    fields.remove("trace_id").as_ref(),
+                    Some(&want[0]),
+                    "{phase}: {sql}: {row}"
+                );
+                if want.as_array().unwrap().len() == 3 {
+                    assert_eq!(
+                        fields.remove("other").as_ref(),
+                        Some(&want[1]),
+                        "{phase}: {sql}: {row}"
+                    );
+                }
+                assert_eq!(fields.len(), 1);
+                assert_eq!(
+                    fields.values().next(),
+                    want.as_array().unwrap().last(),
+                    "{phase}: {sql}: {row}"
+                );
+            }
+        }
+    }
+    drop(router);
+    if let Some(cache) = cache {
+        cache.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn public_streaming_group_by_event_time_windows_survive_recovery() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let meta = Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let owner = "streaming-window-owner";
+    let router =
+        app(test_authoritative_api_state_with_store(store.clone(), owner, meta.clone()).await);
+    let catalog = PublicRelationCatalogV1 {
+        relation_schema: PublicRelationSchemaV1 {
+            relation_id: "events".into(),
+            relation_name: "events".into(),
+            relation_version: "v1".into(),
+            columns: vec![
+                PublicRelationColumnV1 {
+                    column_id: "user_id".into(),
+                    name: "user_id".into(),
+                    ordinal: 0,
+                    nullable: false,
+                    logical_type: VelorixLogicalTypeV1::Utf8,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Utf8,
+                },
+                PublicRelationColumnV1 {
+                    column_id: "event_time".into(),
+                    name: "event_time".into(),
+                    ordinal: 1,
+                    nullable: false,
+                    logical_type: VelorixLogicalTypeV1::Int64,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+                },
+                PublicRelationColumnV1 {
+                    column_id: "amount".into(),
+                    name: "amount".into(),
+                    ordinal: 2,
+                    nullable: false,
+                    logical_type: VelorixLogicalTypeV1::Int64,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+                },
+            ],
+            primary_key_column_ids: vec!["user_id".into()],
+            allowed_operations: vec![RelationOperationV1::Insert],
+            event_time_column_id: Some("event_time".into()),
+        },
+        adapter_id: CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+    };
+    let registered = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog": catalog}),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+
+    let views = [
+        (
+            "stream_tumble",
+            "SELECT user_id, window_start, window_end, SUM(amount) AS total_amount, COUNT(*) AS event_count FROM events GROUP BY user_id, TUMBLE(event_time, INTERVAL '60 seconds')",
+            1usize,
+        ),
+        (
+            "stream_tumble_desc",
+            "SELECT user_id, window_start, window_end, SUM(amount) AS total_amount, COUNT(*) AS event_count FROM events GROUP BY user_id, TUMBLE(DESCRIPTOR(event_time), INTERVAL '60 seconds')",
+            1usize,
+        ),
+        (
+            "stream_hop",
+            "SELECT user_id, window_start, window_end, SUM(amount) AS total_amount, COUNT(*) AS event_count FROM events GROUP BY user_id, HOP(event_time, INTERVAL '30 seconds', INTERVAL '60 seconds')",
+            2usize,
+        ),
+        (
+            "stream_session",
+            "SELECT user_id, window_start, window_end, SUM(amount) AS total_amount, COUNT(*) AS event_count FROM events GROUP BY user_id, SESSION(event_time, INTERVAL '30 seconds')",
+            1usize,
+        ),
+    ];
+    for (view_id, sql, _) in views {
+        let created = call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": view_id,
+                "input_relation_id": "events",
+                "input_relation_version": "v1",
+                "sql": sql
+            }),
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::CREATED, "{view_id}: {created:?}");
+    }
+    let rejected = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id": "stream_tumble_bad_col",
+            "input_relation_id": "events",
+            "input_relation_version": "v1",
+            "sql": "SELECT user_id, window_start, window_end, SUM(amount) AS total_amount, COUNT(*) AS event_count FROM events GROUP BY user_id, TUMBLE(amount, INTERVAL '60 seconds')"
+        }),
+    )
+    .await;
+    assert_ne!(rejected.0, StatusCode::CREATED, "{rejected:?}");
+
+    let ingest = json!({
+        "relation_version": "v1",
+        "stream_id": "events_stream",
+        "partition_id": 0,
+        "start_offset_inclusive": 0,
+        "event_time_watermark": {
+            "event_time_column_id": "event_time",
+            "max_observed_event_time_ns": 70_000_000_000i64,
+            "watermark_ns": 70_000_000_000i64
+        },
+        "rows": [
+            {"user_id": "u1", "event_time": 10_000_000_000i64, "amount": 10},
+            {"user_id": "u1", "event_time": 35_000_000_000i64, "amount": 25}
+        ]
+    });
+    let ingested = call_json(&router, Method::POST, "/v1/relations/events/ingest", ingest).await;
+    assert_eq!(ingested.0, StatusCode::CREATED, "{ingested:?}");
+
+    let mut router = router;
+    for phase in ["initial", "restored"] {
+        if phase == "restored" {
+            drop(router);
+            router =
+                app(
+                    test_authoritative_api_state_with_store(store.clone(), owner, meta.clone())
+                        .await,
+                );
+        }
+        for (view_id, _, expected_rows) in views {
+            let rows = demand_rows(&router, view_id, phase).await;
+            let rows = rows.as_array().unwrap();
+            assert_eq!(rows.len(), expected_rows, "{phase}: {view_id}: {rows:?}");
+            if expected_rows == 1 {
+                assert_eq!(rows[0]["user_id"], json!("u1"), "{phase}: {view_id}");
+                assert_eq!(rows[0]["total_amount"], json!(35), "{phase}: {view_id}");
+                assert_eq!(rows[0]["event_count"], json!(2), "{phase}: {view_id}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn public_streaming_temporal_and_scalar_functions_survive_recovery() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let meta = Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let owner = "streaming-scalar-owner";
+    let router =
+        app(test_authoritative_api_state_with_store(store.clone(), owner, meta.clone()).await);
+    let catalog = PublicRelationCatalogV1 {
+        relation_schema: PublicRelationSchemaV1 {
+            relation_id: "ticks".into(),
+            relation_name: "ticks".into(),
+            relation_version: "v1".into(),
+            columns: vec![
+                PublicRelationColumnV1 {
+                    column_id: "tick_id".into(),
+                    name: "tick_id".into(),
+                    ordinal: 0,
+                    nullable: false,
+                    logical_type: VelorixLogicalTypeV1::Utf8,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Utf8,
+                },
+                PublicRelationColumnV1 {
+                    column_id: "ts_ns".into(),
+                    name: "ts_ns".into(),
+                    ordinal: 1,
+                    nullable: false,
+                    logical_type: VelorixLogicalTypeV1::Int64,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+                },
+                PublicRelationColumnV1 {
+                    column_id: "tag".into(),
+                    name: "tag".into(),
+                    ordinal: 2,
+                    nullable: true,
+                    logical_type: VelorixLogicalTypeV1::Utf8,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Utf8,
+                },
+                PublicRelationColumnV1 {
+                    column_id: "val".into(),
+                    name: "val".into(),
+                    ordinal: 3,
+                    nullable: false,
+                    logical_type: VelorixLogicalTypeV1::Float64,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Float64,
+                },
+                PublicRelationColumnV1 {
+                    column_id: "places".into(),
+                    name: "places".into(),
+                    ordinal: 4,
+                    nullable: true,
+                    logical_type: VelorixLogicalTypeV1::Int32,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Int32,
+                },
+                PublicRelationColumnV1 {
+                    column_id: "amount".into(),
+                    name: "amount".into(),
+                    ordinal: 5,
+                    nullable: true,
+                    logical_type: VelorixLogicalTypeV1::Decimal {
+                        precision: 22,
+                        scale: 3,
+                    },
+                    physical_arrow_type: ArrowPhysicalTypeV1::Decimal128 {
+                        precision: 22,
+                        scale: 3,
+                    },
+                },
+            ],
+            primary_key_column_ids: vec!["tick_id".into()],
+            allowed_operations: vec![RelationOperationV1::Insert],
+            event_time_column_id: None,
+        },
+        adapter_id: CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+    };
+    let registered = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog": catalog}),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+
+    let views = [
+        ("tick_decimal", "SELECT tick_id, ROUND(amount,2) AS cents FROM ticks"),
+        ("tick_slice", "SELECT tick_id, SUBSTRING(tick_id FROM places FOR 2) AS piece, SUBSTR(tick_id, 1, ABS(places)) AS prefix_text FROM ticks"),
+        (
+            "tick_distance",
+            "SELECT tick_id, ABS(ts_ns - 1599566440000000000) AS distance, ROUND(ts_ns, -2) AS rounded_ns, ROUND(ts_ns, 0) AS intact_ns, ROUND(ts_ns, places) AS dynamic_ns FROM ticks",
+        ),
+        (
+            "tick_concat_ws",
+            "SELECT tick_id, CONCAT_WS(',', tag, NULL, tick_id) AS label FROM ticks",
+        ),
+        (
+            "tick_ts_nanos",
+            "SELECT tick_id, TO_TIMESTAMP_NANOS(ts_ns) AS ts FROM ticks",
+        ),
+        (
+            "tick_date_part",
+            "SELECT tick_id, DATE_PART('quarter', TO_TIMESTAMP_NANOS(ts_ns)) AS qtr, DATE_PART('dow', TO_TIMESTAMP_NANOS(ts_ns)) AS dow, DATE_PART('doy', TO_TIMESTAMP_NANOS(ts_ns)) AS doy, DATE_PART('millisecond', TO_TIMESTAMP_NANOS(ts_ns)) AS ms, DATE_PART('microsecond', TO_TIMESTAMP_NANOS(ts_ns)) AS us, DATE_PART('nanosecond', TO_TIMESTAMP_NANOS(ts_ns)) AS ns FROM ticks",
+        ),
+        (
+            "tick_date_bin",
+            "SELECT tick_id, DATE_BIN(INTERVAL '60 seconds', TO_TIMESTAMP_NANOS(ts_ns)) AS bucket FROM ticks",
+        ),
+        (
+            "tick_log",
+            "SELECT tick_id, LOG(2.0, val) AS log2_val, LOG(100.0) AS log10_100 FROM ticks",
+        ),
+        (
+            "tick_const_log",
+            "SELECT tick_id, LOG(2.0, 8.0) AS log2_8, LOG(100.0) AS log10_100 FROM ticks",
+        ),
+        (
+            "tick_epoch",
+            "SELECT tick_id, EXTRACT(EPOCH FROM TO_TIMESTAMP_NANOS(ts_ns)) AS epoch_s FROM ticks",
+        ),
+        (
+            "tick_date_trunc_subsec",
+            "SELECT tick_id, DATE_TRUNC('millisecond', TO_TIMESTAMP_NANOS(ts_ns)) AS trunc_ms, DATE_TRUNC('microsecond', TO_TIMESTAMP_NANOS(ts_ns)) AS trunc_us FROM ticks",
+        ),
+        (
+            "tick_arrow_cast",
+            "SELECT tick_id, arrow_cast(ts_ns, 'Utf8') AS ts_text, arrow_cast(val, 'Float64') AS val_f64 FROM ticks",
+        ),
+        (
+            "tick_to_date",
+            "SELECT tick_id, TO_DATE(1) AS d1, TO_DATE('2020-09-08') AS d2 FROM ticks",
+        ),
+        (
+            "tick_typed_string_ts",
+            "SELECT tick_id, TIMESTAMP '2022-08-03 14:38:50Z' AS ts_lit, DATE '2024-01-27' AS dt_lit FROM ticks",
+        ),
+        (
+            "tick_cast_utf8_ts",
+            "SELECT tick_id, CAST('2020-09-08T12:34:56Z' AS TIMESTAMP) AS cast_ts FROM ticks",
+        ),
+        (
+            "tick_date_bin_str",
+            "SELECT tick_id, DATE_BIN('15 minutes', '2022-08-03 14:38:50Z', '1970-01-01T00:00:00Z') AS bin_ts FROM ticks",
+        ),
+        (
+            "tick_string_concat",
+            "SELECT tick_id, tag || ':' || tick_id AS op_cat, CONCAT(tag, ':', tick_id) AS fn_cat FROM ticks",
+        ),
+        (
+            "tick_cast_date",
+            "SELECT tick_id, CAST('2020-09-08' AS DATE) AS d_cast, arrow_cast('2020-09-08', 'Date32') AS d_arrow FROM ticks",
+        ),
+        (
+            "tick_arrow_cast_ts_ns",
+            "SELECT tick_id, arrow_cast('2020-09-08T12:00:00Z', 'Timestamp(ns)') AS ts_ns_lit, arrow_cast('2020-09-08T12:00:00Z', 'Timestamp(Nanosecond, None)') AS ts_ns_long FROM ticks",
+        ),
+    ];
+    for (view_id, sql) in views {
+        let created = call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": view_id,
+                "input_relation_id": "ticks",
+                "input_relation_version": "v1",
+                "sql": sql
+            }),
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::CREATED, "{view_id}: {created:?}");
+    }
+
+    // 2020-09-08T12:00:12.123456780Z (Tuesday = 2, Q3, DOY 252 in leap year 2020)
+    let first_ingest = json!({
+        "relation_version": "v1",
+        "stream_id": "ticks_stream",
+        "partition_id": 0,
+        "start_offset_inclusive": 0,
+        "rows": [
+            {"tick_id": "t1", "ts_ns": 1_599_566_412_123_456_780i64, "tag": "alpha", "val": 8.0,"places":-2,"amount":"9007199254740993.005"}
+        ]
+    });
+    let ingested = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/ticks/ingest",
+        first_ingest,
+    )
+    .await;
+    assert_eq!(ingested.0, StatusCode::CREATED, "{ingested:?}");
+
+    let second_ingest = json!({
+        "relation_version": "v1",
+        "stream_id": "ticks_stream",
+        "partition_id": 0,
+        "start_offset_inclusive": 1,
+        "rows": [
+            {"tick_id": "t2", "ts_ns": 1_599_566_472_000_000_000i64, "tag": null, "val": 16.0,"places":null,"amount":null}
+        ]
+    });
+    let ingested2 = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/ticks/ingest",
+        second_ingest,
+    )
+    .await;
+    assert_eq!(ingested2.0, StatusCode::CREATED, "{ingested2:?}");
+
+    let mut router = router;
+    let mut predecessor = None;
+    let mut slice_predecessor = None;
+    for phase in ["initial", "restored"] {
+        if phase == "restored" {
+            let claim = meta
+                .read_standing_runtime_owner("default", "tick_distance", "tick_distance")
+                .await
+                .unwrap()
+                .unwrap();
+            // Bound test duration through the live owner's normal renewal.
+            // The successor still has to wait for expiry and acquire a new epoch.
+            meta.renew_standing_runtime_owner(
+                standing_runtime_owner_token_from_claim(&claim),
+                5000,
+            )
+            .await
+            .unwrap();
+            for view in ["tick_decimal", "tick_slice"] {
+                let prior = meta
+                    .read_standing_runtime_owner("default", view, view)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                meta.renew_standing_runtime_owner(
+                    standing_runtime_owner_token_from_claim(&prior),
+                    5000,
+                )
+                .await
+                .unwrap();
+                if view == "tick_slice" {
+                    slice_predecessor = Some(prior);
+                }
+            }
+            predecessor = Some(claim);
+            drop(router);
+            router =
+                app(
+                    test_authoritative_api_state_with_store(store.clone(), owner, meta.clone())
+                        .await,
+                );
+        }
+        let slices = demand_rows(&router, "tick_slice", phase).await;
+        let slices = slices.as_array().unwrap();
+        assert_eq!(slices.len(), 2);
+        assert!(
+            slices.contains(&json!({"tick_id":"t1","piece":"","prefix_text":"t1"})),
+            "{phase}: {slices:?}"
+        );
+        assert!(
+            slices.contains(&json!({"tick_id":"t2","piece":null,"prefix_text":null})),
+            "{phase}: {slices:?}"
+        );
+        let decimals = demand_rows(&router, "tick_decimal", phase).await;
+        let decimals = decimals.as_array().unwrap();
+        assert!(
+            decimals.contains(&json!({"tick_id":"t1","cents":"9007199254740993.01"})),
+            "{decimals:?}"
+        );
+        assert!(decimals.contains(&json!({"tick_id":"t2","cents":null})));
+        let rows = demand_rows(&router, "tick_distance", phase).await;
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{phase}: {rows:?}");
+        assert_eq!(
+            rows.iter().find(|r| r["tick_id"] == "t1").unwrap()["dynamic_ns"],
+            json!(1_599_566_412_123_456_800i64)
+        );
+        assert_eq!(
+            rows.iter()
+                .find(|r| r["tick_id"] == "t2")
+                .unwrap()
+                .get("dynamic_ns"),
+            Some(&json!(null))
+        );
+        for (id, original, rounded) in [
+            (
+                "t1",
+                1_599_566_412_123_456_780i64,
+                1_599_566_412_123_456_800i64,
+            ),
+            ("t2", 1_599_566_472_000_000_000, 1_599_566_472_000_000_000),
+        ] {
+            let row = rows.iter().find(|r| r["tick_id"] == id).unwrap();
+            assert_eq!(row["rounded_ns"], json!(rounded));
+            assert_eq!(row["intact_ns"], json!(original));
+        }
+        for (id, distance) in [("t1", 27_876_543_220_i64), ("t2", 32_000_000_000)] {
+            assert_eq!(
+                rows.iter().find(|r| r["tick_id"] == id).unwrap()["distance"],
+                json!(distance),
+                "{phase}"
+            );
+        }
+        let rows = demand_rows(&router, "tick_concat_ws", phase).await;
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{phase}: {rows:?}");
+        assert_eq!(
+            rows.iter().find(|r| r["tick_id"] == json!("t1")).unwrap()["label"],
+            json!("alpha,t1"),
+            "{phase}"
+        );
+        assert_eq!(
+            rows.iter().find(|r| r["tick_id"] == json!("t2")).unwrap()["label"],
+            json!("t2"),
+            "{phase}"
+        );
+
+        let rows = demand_rows(&router, "tick_date_part", phase).await;
+        let rows = rows.as_array().unwrap();
+        let t1 = rows.iter().find(|r| r["tick_id"] == json!("t1")).unwrap();
+        assert_eq!(t1["qtr"], json!(3), "{phase}: {t1:?}");
+        assert_eq!(t1["dow"], json!(2), "{phase}: {t1:?}");
+        assert_eq!(t1["doy"], json!(252), "{phase}: {t1:?}");
+        assert_eq!(t1["ms"], json!(12_123), "{phase}: {t1:?}");
+        assert_eq!(t1["us"], json!(12_123_456), "{phase}: {t1:?}");
+        assert_eq!(t1["ns"], json!(12_123_456_780i64), "{phase}: {t1:?}");
+
+        let rows = demand_rows(&router, "tick_log", phase).await;
+        let rows = rows.as_array().unwrap();
+        let t1 = rows.iter().find(|r| r["tick_id"] == json!("t1")).unwrap();
+        assert_eq!(t1["log2_val"], json!(3.0), "{phase}: {t1:?}");
+        assert_eq!(t1["log10_100"], json!(2.0), "{phase}: {t1:?}");
+
+        let rows = demand_rows(&router, "tick_const_log", phase).await;
+        let rows = rows.as_array().unwrap();
+        let t1 = rows.iter().find(|r| r["tick_id"] == json!("t1")).unwrap();
+        assert_eq!(t1["log2_8"], json!(3.0), "{phase}: {t1:?}");
+        assert_eq!(t1["log10_100"], json!(2.0), "{phase}: {t1:?}");
+
+        let rows = demand_rows(&router, "tick_date_bin", phase).await;
+        assert_eq!(rows.as_array().unwrap().len(), 2, "{phase}: {rows:?}");
+        let rows = demand_rows(&router, "tick_ts_nanos", phase).await;
+        assert_eq!(rows.as_array().unwrap().len(), 2, "{phase}: {rows:?}");
+
+        let rows = demand_rows(&router, "tick_epoch", phase).await;
+        let rows = rows.as_array().unwrap();
+        let t2 = rows.iter().find(|r| r["tick_id"] == json!("t2")).unwrap();
+        assert_eq!(t2["epoch_s"], json!(1_599_566_472.0), "{phase}: {t2:?}");
+
+        let rows = demand_rows(&router, "tick_date_trunc_subsec", phase).await;
+        assert_eq!(rows.as_array().unwrap().len(), 2, "{phase}: {rows:?}");
+
+        let rows = demand_rows(&router, "tick_arrow_cast", phase).await;
+        let rows = rows.as_array().unwrap();
+        let t1 = rows.iter().find(|r| r["tick_id"] == json!("t1")).unwrap();
+        assert_eq!(
+            t1["ts_text"],
+            json!("1599566412123456780"),
+            "{phase}: {t1:?}"
+        );
+        assert_eq!(t1["val_f64"], json!(8.0), "{phase}: {t1:?}");
+
+        let rows = demand_rows(&router, "tick_to_date", phase).await;
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{phase}: {rows:?}");
+
+        let rows = demand_rows(&router, "tick_typed_string_ts", phase).await;
+        assert_eq!(rows.as_array().unwrap().len(), 2, "{phase}: {rows:?}");
+        let rows = demand_rows(&router, "tick_cast_utf8_ts", phase).await;
+        assert_eq!(rows.as_array().unwrap().len(), 2, "{phase}: {rows:?}");
+        let rows = demand_rows(&router, "tick_date_bin_str", phase).await;
+        assert_eq!(rows.as_array().unwrap().len(), 2, "{phase}: {rows:?}");
+
+        let rows = demand_rows(&router, "tick_string_concat", phase).await;
+        let rows = rows.as_array().unwrap();
+        let t1 = rows.iter().find(|r| r["tick_id"] == json!("t1")).unwrap();
+        let t2 = rows.iter().find(|r| r["tick_id"] == json!("t2")).unwrap();
+        assert_eq!(t1["op_cat"], json!("alpha:t1"), "{phase}: {t1:?}");
+        assert_eq!(t1["fn_cat"], json!("alpha:t1"), "{phase}: {t1:?}");
+        assert!(t2["op_cat"].is_null(), "{phase}: {t2:?}");
+        assert_eq!(t2["fn_cat"], json!(":t2"), "{phase}: {t2:?}");
+
+        let rows = demand_rows(&router, "tick_cast_date", phase).await;
+        let rows = rows.as_array().unwrap();
+        let t1 = rows.iter().find(|r| r["tick_id"] == json!("t1")).unwrap();
+        assert_eq!(t1["d_cast"], t1["d_arrow"], "{phase}: {t1:?}");
+        assert_eq!(rows.len(), 2, "{phase}: {rows:?}");
+
+        let rows = demand_rows(&router, "tick_arrow_cast_ts_ns", phase).await;
+        let rows = rows.as_array().unwrap();
+        let t1 = rows.iter().find(|r| r["tick_id"] == json!("t1")).unwrap();
+        assert_eq!(t1["ts_ns_lit"], t1["ts_ns_long"], "{phase}: {t1:?}");
+        assert_eq!(rows.len(), 2, "{phase}: {rows:?}");
+    }
+    let late = call_json(&router,Method::POST,"/v1/relations/ticks/ingest",json!({
+        "relation_version":"v1","stream_id":"ticks_stream","partition_id":0,"start_offset_inclusive":2,
+        "rows":[{"tick_id":"t0","ts_ns":1_599_566_400_000_000_001_i64,"tag":null,"val":2.0,"places":0,"amount":"-0.005"}]
+    })).await;
+    assert_eq!(late.0, StatusCode::CREATED, "{late:?}");
+    let rows = demand_rows(&router, "tick_distance", "late").await;
+    let decimals = demand_rows(&router, "tick_decimal", "late").await;
+    let slices = demand_rows(&router, "tick_slice", "late").await;
+    let successor = meta
+        .read_standing_runtime_owner("default", "tick_slice", "tick_slice")
+        .await
+        .unwrap()
+        .unwrap();
+    let previous = slice_predecessor.unwrap();
+    assert_ne!(successor.owner_id, previous.owner_id);
+    assert_eq!(successor.owner_epoch, previous.owner_epoch + 1);
+    let slices = slices.as_array().unwrap();
+    assert_eq!(slices.len(), 3);
+    assert!(
+        slices.contains(&json!({"tick_id":"t0","piece":"t","prefix_text":""})),
+        "{slices:?}"
+    );
+    assert!(slices.contains(&json!({"tick_id":"t2","piece":null,"prefix_text":null})));
+    let decimals = decimals.as_array().unwrap();
+    assert_eq!(decimals.len(), 3, "{decimals:?}");
+    assert!(
+        decimals.contains(&json!({"tick_id":"t0","cents":"-0.01"})),
+        "{decimals:?}"
+    );
+    let current = meta
+        .read_standing_runtime_owner("default", "tick_distance", "tick_distance")
+        .await
+        .unwrap()
+        .unwrap();
+    let predecessor = predecessor.unwrap();
+    assert_ne!(current.owner_id, predecessor.owner_id);
+    assert_eq!(current.owner_epoch, predecessor.owner_epoch + 1);
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let late_row = rows.iter().find(|r| r["tick_id"] == "t0").unwrap();
+    assert_eq!(late_row["rounded_ns"], json!(1_599_566_400_000_000_000i64));
+    assert_eq!(late_row["dynamic_ns"], late_row["intact_ns"]);
+    assert_eq!(late_row["intact_ns"], json!(1_599_566_400_000_000_001i64));
+    assert_eq!(
+        rows.iter().find(|r| r["tick_id"] == "t0").unwrap()["distance"],
+        json!(39_999_999_999_i64)
+    );
+}
+
+#[tokio::test]
+async fn public_datafusion_scalar_view_survives_recovery() {
+    check_scalar_string_recovery(ArrowPhysicalTypeV1::Utf8, "Utf8").await;
+}
+
+#[tokio::test]
+async fn public_datafusion_scalar_view_utf8_view_survives_recovery() {
+    check_scalar_string_recovery(ArrowPhysicalTypeV1::Utf8View, "Utf8View").await;
+}
+#[tokio::test]
+async fn public_datafusion_scalar_view_large_utf8_survives_recovery() {
+    check_scalar_string_recovery(ArrowPhysicalTypeV1::LargeUtf8, "LargeUtf8").await;
+}
+
+async fn check_scalar_string_recovery(tag_type: ArrowPhysicalTypeV1, expected: &str) {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let meta = Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let owner = "datafusion-scalar-owner";
+    let router =
+        app(test_authoritative_api_state_with_store(store.clone(), owner, meta.clone()).await);
+    let catalog = PublicRelationCatalogV1 {
+        relation_schema: PublicRelationSchemaV1 {
+            relation_id: "ticks".into(),
+            relation_name: "ticks".into(),
+            relation_version: "v1".into(),
+            columns: vec![
+                PublicRelationColumnV1 {
+                    column_id: "tick_id".into(),
+                    name: "tick_id".into(),
+                    ordinal: 0,
+                    nullable: false,
+                    logical_type: VelorixLogicalTypeV1::Utf8,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Utf8,
+                },
+                PublicRelationColumnV1 {
+                    column_id: "ts_ns".into(),
+                    name: "ts_ns".into(),
+                    ordinal: 1,
+                    nullable: false,
+                    logical_type: VelorixLogicalTypeV1::Int64,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+                },
+                PublicRelationColumnV1 {
+                    column_id: "tag".into(),
+                    name: "tag".into(),
+                    ordinal: 2,
+                    nullable: true,
+                    logical_type: VelorixLogicalTypeV1::Utf8,
+                    physical_arrow_type: tag_type,
+                },
+            ],
+            primary_key_column_ids: vec!["tick_id".into()],
+            allowed_operations: vec![RelationOperationV1::Insert],
+            event_time_column_id: None,
+        },
+        adapter_id: CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+    };
+    let registered = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({ "catalog": catalog }),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+
+    // Volatile function must fail closed with 400.
+    let bad = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id": "ticks_df_bad",
+            "input_relation_id": "ticks",
+            "input_relation_version": "v1",
+            "sql": "SELECT random() AS r FROM ticks"
+        }),
+    )
+    .await;
+    assert_eq!(bad.0, StatusCode::BAD_REQUEST, "{bad:?}");
+
+    // LargeUtf8 + Utf8View automatically route through DataFusionScalar.
+    let created = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id": "ticks_df_rest",
+            "input_relation_id": "ticks",
+            "input_relation_version": "v1",
+            "sql": "SELECT tick_id, arrow_typeof(tag) AS tag_type, arrow_cast(tag, 'LargeUtf8') AS tag_large, arrow_cast(tag, 'Utf8View') AS tag_view, tag || ':' || tick_id AS op_cat, concat(tag, ':', tick_id) AS fn_cat, substring(tag FROM 2 FOR 2) AS middle_chars FROM ticks WHERE tick_id <> 'drop'"
+        }),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{created:?}");
+
+    let ingest1 = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/ticks/ingest",
+        json!({
+            "relation_version": "v1",
+            "stream_id": "ticks_stream",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "rows": [
+                {"tick_id": "drop", "ts_ns": 1i64, "tag": "skip"},
+                {"tick_id": "t1", "ts_ns": 2i64, "tag": "가🙂나é"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ingest1.0, StatusCode::CREATED, "{ingest1:?}");
+
+    let ingest2 = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/ticks/ingest",
+        json!({
+            "relation_version": "v1",
+            "stream_id": "ticks_stream",
+            "partition_id": 0,
+            "start_offset_inclusive": 2,
+            "rows": [
+                {"tick_id": "t2", "ts_ns": 3i64, "tag": null}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ingest2.0, StatusCode::CREATED, "{ingest2:?}");
+
+    let mut router = router;
+    let view = "ticks_df_rest";
+    let mut previous = None;
+    for phase in ["initial", "restored"] {
+        if phase == "restored" {
+            let claim = meta
+                .read_standing_runtime_owner("default", view, view)
+                .await
+                .unwrap()
+                .unwrap();
+            let token = standing_runtime_owner_token_from_claim(&claim);
+            meta.renew_standing_runtime_owner(token, 5000)
+                .await
+                .unwrap();
+            previous = Some(claim);
+            drop(router);
+            router =
+                app(
+                    test_authoritative_api_state_with_store(store.clone(), owner, meta.clone())
+                        .await,
+                );
+        }
+        let rows = demand_rows(&router, "ticks_df_rest", phase).await;
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{phase}: {rows:?}");
+        let t1 = rows.iter().find(|r| r["tick_id"] == json!("t1")).unwrap();
+        let t2 = rows.iter().find(|r| r["tick_id"] == json!("t2")).unwrap();
+        assert_eq!(t1["tag_type"], json!(expected), "{phase}: {t1:?}");
+        assert_eq!(t2["tag_type"], json!(expected), "{phase}: {t2:?}");
+        assert_eq!(t1["tag_large"], json!("가🙂나é"), "{phase}: {t1:?}");
+        assert_eq!(t1["tag_view"], json!("가🙂나é"), "{phase}: {t1:?}");
+        assert_eq!(t1["op_cat"], json!("가🙂나é:t1"), "{phase}: {t1:?}");
+        assert_eq!(t1["fn_cat"], json!("가🙂나é:t1"), "{phase}: {t1:?}");
+        assert_eq!(t1["middle_chars"], json!("🙂나"));
+        assert_eq!(t2.get("middle_chars"), Some(&json!(null)));
+        assert!(t2["tag_large"].is_null(), "{phase}: {t2:?}");
+        assert!(t2["tag_view"].is_null(), "{phase}: {t2:?}");
+        assert!(t2["op_cat"].is_null(), "{phase}: {t2:?}");
+        assert_eq!(t2["fn_cat"], json!(":t2"), "{phase}: {t2:?}");
+    }
+
+    let late = json!({
+        "relation_version": "v1", "stream_id": "ticks_stream",
+        "partition_id": 0, "start_offset_inclusive": 3,
+        "rows": [{"tick_id": "late", "ts_ns": 0, "tag": "재시작 후"}]
+    });
+    let response = call_json(&router, Method::POST, "/v1/relations/ticks/ingest", late).await;
+    assert_eq!(response.0, StatusCode::CREATED, "{response:?}");
+    let previous = previous.unwrap();
+    let pending = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/ticks_df_rest/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(pending.0, StatusCode::ACCEPTED, "{pending:?}");
+    assert_eq!(
+        pending.1["materialization"]["status"],
+        "owner_unavailable_pending"
+    );
+    tokio::time::timeout(Duration::from_secs(7), async {
+        while meta
+            .read_standing_runtime_owner("default", view, view)
+            .await
+            .unwrap()
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("prior owner still active");
+    let rows = demand_rows(&router, "ticks_df_rest", "late").await;
+    let current = meta
+        .read_standing_runtime_owner("default", view, view)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(previous.owner_id, current.owner_id);
+    assert_eq!(previous.owner_epoch + 1, current.owner_epoch);
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let late = rows.iter().find(|r| r["tick_id"] == "late").unwrap();
+    assert_eq!(late["tag_type"], json!(expected));
+    assert_eq!(late["op_cat"], json!("재시작 후:late"));
+    assert_eq!(late["middle_chars"], json!("시작"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grouped_top_k_api_process_restart() {
+    const CHILD: &str = "VELORIX_TOP_K_RESTART_PHASE";
+    if let Ok(phase) = std::env::var(CHILD) {
+        let port: u16 = std::env::var("VELORIX_TOP_K_META_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let client = meta::GrpcMetaStore::connect_with_bearer_token(
+            format!("http://127.0.0.1:{port}"),
+            "top-k-test-token",
+        )
+        .await
+        .unwrap();
+        let store: Arc<dyn ObjectStore> = if let Ok(port) = std::env::var("VELORIX_TOP_K_S3_PORT") {
+            isolated_s3_store(&port)
+        } else {
+            Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(
+                    std::env::var_os("VELORIX_TOP_K_OBJECTS").unwrap(),
+                )
+                .unwrap(),
+            )
+        };
+        let phases: &[&str] = match phase.as_str() {
+            "seed" => &["initial"],
+            "resume" => &["initial", "corrected", "retried"],
+            "interrupt" => &["initial", "interrupt"],
+            "recover" => &["recovered", "retried"],
+            "verify" => &["after_restart"],
+            _ => panic!("invalid child phase"),
+        };
+        run_grouped_top_k(store, Arc::new(client), phase == "seed", phases).await;
+        println!("verified phase {phase}");
+        return;
+    }
+
+    let objects = tempfile::tempdir().unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let service = meta::MetaGrpcService::with_bearer_token(
+        DurableCapabilityMetaStore::new(InMemoryMetaStore::default()),
+        "top-k-test-token",
+    )
+    .unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(meta::proto::velorix_meta_server::VelorixMetaServer::new(
+                service,
+            ))
+            .serve_with_incoming_shutdown(
+                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                async {
+                    let _ = stopped.await;
+                },
+            ),
+    );
+    let generations: &[&str] = if std::env::var_os("VELORIX_TOP_K_PROFILE").is_some() {
+        &["seed", "resume", "verify"]
+    } else {
+        &["seed", "interrupt", "recover", "verify"]
+    };
+    for &phase in generations {
+        let exe = std::env::current_exe().unwrap();
+        let profile = std::env::var_os("VELORIX_TOP_K_PROFILE").is_some();
+        let mut command = if profile && cfg!(target_os = "macos") {
+            let mut time = std::process::Command::new("/usr/bin/time");
+            time.arg("-l").arg(exe);
+            time
+        } else {
+            std::process::Command::new(exe)
+        };
+        command.env_remove("VELORIX_TOP_K_CACHE_PATH");
+        if std::env::var_os("VELORIX_TOP_K_DISABLE_CACHE").is_none() {
+            command.env("VELORIX_TOP_K_CACHE_PATH", cache_dir.path());
+        }
+        let output = command
+            .args([
+                "--exact",
+                "tests::native_dag_lifecycle_tests::grouped_top_k_api_process_restart",
+                "--nocapture",
+            ])
+            .env(CHILD, phase)
+            .env("VELORIX_TOP_K_OBJECTS", objects.path())
+            .env("VELORIX_TOP_K_META_PORT", port.to_string())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if profile {
+            for line in stdout
+                .lines()
+                .filter(|line| line.starts_with("TOPK ") || line.starts_with("GETPATH "))
+            {
+                println!("PROFILE {phase} {line}");
+            }
+            eprintln!(
+                "RESOURCE {phase} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert!(
+            output.status.success() && stdout.contains(&format!("verified phase {phase}")),
+            "{phase}: {stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    objects.close().unwrap();
+    cache_dir.close().unwrap();
 }

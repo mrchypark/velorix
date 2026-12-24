@@ -78,20 +78,32 @@ enum SltValue {
     Unsigned(u64),
     Float32(u32),
     Float64(u64),
+    Decimal(i128, i8),
     Text(String),
     Null,
 }
 
 impl SltValue {
     fn render(&self) -> String {
+        self.render_profile(false)
+    }
+
+    fn render_profile(&self, spark: bool) -> String {
         match self {
             Self::Boolean(value) => value.to_string(),
             Self::Integer(value) => value.to_string(),
             Self::Unsigned(value) => value.to_string(),
             Self::Float32(bits) => render_slt_float(f32::from_bits(*bits)),
+            // DataFusion 55.1.0 engines/conversion.rs: spark_f64_to_str.
+            Self::Float64(bits) if spark => render_slt_float_digits(f64::from_bits(*bits), 15),
             Self::Float64(bits) => render_slt_float(f64::from_bits(*bits)),
+            Self::Decimal(unscaled, scale) => {
+                bigdecimal::BigDecimal::new((*unscaled).into(), i64::from(*scale))
+                    .normalized()
+                    .to_plain_string()
+            }
             Self::Text(value) if value.is_empty() => "(empty)".into(),
-            Self::Text(value) => value.clone(),
+            Self::Text(value) => value.trim_end_matches('\n').replace('\0', "\\0"),
             Self::Null => "NULL".into(),
         }
     }
@@ -101,6 +113,10 @@ impl SltValue {
 // sqllogictest/engines/conversion.rs: f32/f64_to_str
 // and big_decimal_to_str; keep BigDecimal pinned to the existing 0.4.10 lock entry.
 fn render_slt_float(value: impl std::fmt::Display) -> String {
+    render_slt_float_digits(value, 12)
+}
+
+fn render_slt_float_digits(value: impl std::fmt::Display, digits: i64) -> String {
     let text = value.to_string();
     match text.as_str() {
         "NaN" => "NaN".into(),
@@ -109,7 +125,7 @@ fn render_slt_float(value: impl std::fmt::Display) -> String {
         _ => text
             .parse::<bigdecimal::BigDecimal>()
             .expect("finite float Display must be a decimal")
-            .round(12)
+            .round(digits)
             .normalized()
             .to_plain_string(),
     }
@@ -255,6 +271,8 @@ async fn ctas_typed_bag_comparison_uses_original_values_setup() {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SltColumnType {
+    Date32,
+    TimestampNanosecond,
     Boolean,
     Integer,
     Int8,
@@ -268,12 +286,18 @@ enum SltColumnType {
     Float64,
     Decimal128 { precision: u8, scale: u8 },
     Text,
+    LargeText,
+    TextView,
 }
 
 impl SltColumnType {
     fn arrow_type(self) -> DataType {
         match self {
             Self::Boolean => DataType::Boolean,
+            Self::Date32 => DataType::Date32,
+            Self::TimestampNanosecond => {
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, None)
+            }
             Self::Integer => DataType::Int64,
             Self::Int8 => DataType::Int8,
             Self::Int16 => DataType::Int16,
@@ -288,6 +312,8 @@ impl SltColumnType {
                 DataType::Decimal128(precision, i8::try_from(scale).expect("decimal scale"))
             }
             Self::Text => DataType::Utf8,
+            Self::LargeText => DataType::LargeUtf8,
+            Self::TextView => DataType::Utf8View,
         }
     }
 }
@@ -628,6 +654,7 @@ async fn run_slt_fixture(source: &str) -> FixtureReport {
                                 FixtureOutcome::Reject
                             } else if detail.starts_with("ORACLE_BLOCKED:")
                                 || detail.starts_with("OUTPUT_BLOCKED:")
+                                || detail.starts_with("RUNTIME_SNAPSHOT: OUTPUT_BLOCKED:")
                             {
                                 FixtureOutcome::AdapterBlocked
                             } else {
@@ -789,6 +816,12 @@ async fn execute_case(case: &AdaptedCase) -> Result<SltRows, DynError> {
     Ok(actual_rows)
 }
 
+fn expected_real_key(raw: &str, expected: &SltValue) -> String {
+    raw.parse::<bigdecimal::BigDecimal>()
+        .map(|value| value.normalized().to_plain_string())
+        .unwrap_or_else(|_| expected.render())
+}
+
 fn slt_expected_rows_match(
     actual: &[Vec<SltValue>],
     expected: &[Vec<SltValue>],
@@ -803,7 +836,21 @@ fn slt_expected_rows_match(
     let mut expected_order = (0..expected.len()).collect::<Vec<_>>();
     if unordered {
         actual_order.sort_by_cached_key(|index| slt_row_order_key(&actual[*index]));
-        expected_order.sort_by_cached_key(|index| slt_row_order_key(&expected[*index]));
+        // Sort the original decimal digits, not a lossy f64 parsed from them.
+        expected_order.sort_by_cached_key(|index| {
+            expected[*index]
+                .iter()
+                .zip(raw[*index].split_whitespace())
+                .zip(types.chars())
+                .map(|((value, cell), kind)| {
+                    if kind == 'R' {
+                        expected_real_key(cell, value)
+                    } else {
+                        value.render()
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
     }
     actual_order
         .into_iter()
@@ -829,14 +876,8 @@ fn slt_expected_rows_match(
                         (
                             'R',
                             SltValue::Float64(_),
-                            SltValue::Float32(_) | SltValue::Float64(_),
-                        ) => {
-                            let expected_text = raw
-                                .parse::<bigdecimal::BigDecimal>()
-                                .map(|value| value.normalized().to_plain_string())
-                                .unwrap_or_else(|_| expected.render());
-                            actual.render() == expected_text
-                        }
+                            SltValue::Float32(_) | SltValue::Float64(_) | SltValue::Decimal(_, _),
+                        ) => actual.render() == expected_real_key(raw, expected),
                         ('R', SltValue::Null, SltValue::Null) => true,
                         ('R', _, _) => false,
                         _ => actual.render() == raw,
@@ -847,6 +888,16 @@ fn slt_expected_rows_match(
 
 fn slt_row_order_key(row: &[SltValue]) -> Vec<String> {
     row.iter().map(SltValue::render).collect()
+}
+
+#[test]
+fn float_normalization_follows_session_not_function_name() {
+    let value = SltValue::Float64(std::f64::consts::FRAC_PI_4.to_bits());
+    assert_eq!(value.render(), "0.785398163397");
+    assert_eq!(value.render_profile(true), "0.785398163397448");
+    let adjacent = SltValue::Float64(4.140000000000001_f64.to_bits());
+    assert_eq!(adjacent.render_profile(true), "4.140000000000001");
+    assert_eq!(adjacent.render(), "4.14");
 }
 
 #[test]
@@ -892,6 +943,8 @@ fn slt_expected_rows_normalize_only_real_values() {
 #[tokio::test]
 async fn source_free_slt_cases_use_native_runtime_and_restore() {
     for fixture in [
+        "query IB rowsort\nSELECT n, n IN (2, NULL) AS matched FROM (VALUES (1), (2), (2), (NULL)) AS v(n);\n----\n1 NULL\n2 true\n2 true\nNULL NULL\n",
+        "query BBBBB\nSELECT 1 IN (NULL,1,1) AS a, 1 NOT IN (NULL,2) AS b, NULL IN (NULL) AS c, 1 NOT IN (2,3) AS d, 1 IN (2,3) AS e;\n----\ntrue NULL NULL true false\n",
         "query I\nSELECT 1;\n----\n1\n",
         "query T\nSELECT lower('ABC');\n----\nabc\n",
         "query I\nSELECT CAST(NULL AS BIGINT);\n----\nNULL\n",
@@ -1214,7 +1267,10 @@ async fn declared_ctas_binds_native_batches_and_checks_original_oracle() {
             .unwrap();
         let table = &case.tables[0];
         assert_eq!(table.columns, ["host", "usage"]);
-        assert_eq!(table.types, [SltColumnType::Text, SltColumnType::Float32]);
+        assert_eq!(
+            table.types,
+            [SltColumnType::TextView, SltColumnType::Float32]
+        );
         assert_eq!(table.nullable, [true, true]);
         assert!(
             table
@@ -1230,7 +1286,10 @@ async fn declared_ctas_binds_native_batches_and_checks_original_oracle() {
         .unwrap();
     let table = &case.tables[0];
     assert_eq!(table.columns, ["label", "amount"]);
-    assert_eq!(table.types, [SltColumnType::Text, SltColumnType::Float32]);
+    assert_eq!(
+        table.types,
+        [SltColumnType::TextView, SltColumnType::Float32]
+    );
     assert_eq!(table.nullable, [false, true]);
     assert_eq!(
         table
@@ -1253,7 +1312,7 @@ async fn declared_ctas_binds_native_batches_and_checks_original_oracle() {
     assert!(case.tables[0].rows.is_empty());
     assert_eq!(
         case.tables[0].types,
-        [SltColumnType::Text, SltColumnType::Float32]
+        [SltColumnType::TextView, SltColumnType::Float32]
     );
 }
 
@@ -1382,11 +1441,24 @@ fn oracle_query_schema(
     frame: &datafusion::dataframe::DataFrame,
 ) -> Result<datafusion::common::DFSchema, String> {
     let (state, plan) = frame.clone().into_parts();
-    state
+    let analyzed = state
         .analyzer()
         .execute_and_check(plan, state.config_options().as_ref(), |_, _| {})
-        .map(|plan| plan.schema().as_ref().clone())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    // Decimal simplification may change precision and scale (e.g. x * 0).
+    // Compare against the plan DataFusion executes, not its pre-folding type.
+    if analyzed
+        .schema()
+        .fields()
+        .iter()
+        .any(|f| matches!(f.data_type(), DataType::Decimal128(_, _)))
+    {
+        return state
+            .optimize(&analyzed)
+            .map(|p| p.schema().as_ref().clone())
+            .map_err(|e| e.to_string());
+    }
+    Ok(analyzed.schema().as_ref().clone())
 }
 
 type SltSourceRuntime = (
@@ -1396,19 +1468,29 @@ type SltSourceRuntime = (
 );
 
 fn source_free_runtime(sql: &str) -> Result<SltSourceRuntime, DynError> {
-    source_free_runtime_tracked(sql, &NativeAttempts::default())
+    source_free_runtime_tracked(sql, &[], &NativeAttempts::default())
 }
 
 fn source_free_runtime_tracked(
     sql: &str,
+    setup: &[String],
     attempts: &NativeAttempts,
 ) -> Result<SltSourceRuntime, DynError> {
     attempts.admission();
-    let output_columns = match validate_supported_constant_sql(sql) {
-        Ok(plan) => plan.output_columns,
-        Err(_) => velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns(sql, &[])
-            .map_err(|error| format!("ADMISSION_REJECT: {error}"))?,
-    };
+    let decimal = decimal_literal_mode(setup)?
+        && !velorix_core::view_plan::decimal_values_feed_only_float_math(sql);
+    let zone = session_type_zone(setup)?;
+    let output_columns =
+        match velorix_core::view_plan::validate_constant_sql_with_options(sql, decimal, zone) {
+            Ok(plan) => plan.output_columns,
+            Err(error) if decimal || zone.is_some() => {
+                return Err(format!("ADMISSION_REJECT: {error}").into())
+            }
+            Err(_) => {
+                velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns(sql, &[])
+                    .map_err(|error| format!("ADMISSION_REJECT: {error}"))?
+            }
+        };
     let view_id = format!("slt_constant_{}", stable_bytes_hash(sql.as_bytes()));
     let schema = RelationSchema {
         relation_id: view_id.clone(),
@@ -1424,18 +1506,22 @@ fn source_free_runtime_tracked(
     let mut identity = standing_identity(sql, &view_id);
     identity.input_catalog_hash = stable_bytes_hash(&serde_json::to_vec(catalogs)?);
     identity.output_schema_hash = stable_bytes_hash(&serde_json::to_vec(output_schemas)?);
-    let plan = lower_supported_sql_to_logical_plan(sql, catalogs, &schema)
-        .map_err(|error| format!("ADMISSION_REJECT: {error}"))?;
+    let plan = if decimal || zone.is_some() {
+        velorix_core::view_plan::lower_constant_sql_with_options(sql, &schema, decimal, zone)
+    } else {
+        lower_supported_sql_to_logical_plan(sql, catalogs, &schema)
+    }
+    .map_err(|error| format!("ADMISSION_REJECT: {error}"))?;
     if matches!(
         plan.execution,
         VelorixLogicalViewExecutionV1::NativeDag { .. }
     ) {
         identity.checkpoint_codec_identity = "velorix-materialized-view-state-v1".into();
     }
-    let runtime = create_standing_runtime_with_sql_and_catalogs(
+    let runtime = create_standing_runtime_with_logical_plan_and_catalogs(
         &identity,
         catalogs,
-        sql,
+        plan,
         input_schemas,
         output_schemas,
     )
@@ -1470,6 +1556,39 @@ fn source_free_identity_is_bound_to_real_catalog_and_output_schema() {
         .err()
         .expect("tampered identity must fail");
         assert!(error.contains("generic_runtime_state"), "{field}: {error}");
+    }
+}
+
+#[test]
+fn arrow_numeric_literals_preserve_width_and_value_after_restore() {
+    let sql = "SELECT arrow_cast(-128,'Int8') AS a, arrow_cast(32767,'Int16') AS b,
+        arrow_cast(-2147483648,'Int32') AS c, arrow_cast(255,'UInt8') AS d,
+        arrow_cast(65535,'UInt16') AS e, arrow_cast(4294967295,'UInt32') AS f,
+        arrow_cast('18446744073709551615','UInt64') AS g,
+        arrow_cast(2.5,'Float32') AS h, arrow_cast(NULL,'Int8') AS i";
+    let (identity, schema, mut runtime) = source_free_runtime(sql).unwrap();
+    runtime
+        .apply_changes(
+            1,
+            EpochIdempotencyKey::new("numeric-literals").unwrap(),
+            vec![],
+        )
+        .unwrap();
+    let restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+    for instance in [runtime.as_ref(), restored.as_ref()] {
+        let rows = snapshot_slt_rows(
+            instance,
+            &identity,
+            &identity.view_ids[0],
+            &schema,
+            "IIIIIIIRI",
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            render_slt_rows(&rows),
+            ["-128 32767 -2147483648 255 65535 4294967295 18446744073709551615 2.5 NULL"]
+        );
     }
 }
 
@@ -1510,7 +1629,7 @@ async fn execute_source_free_case(
     attempts: &NativeAttempts,
 ) -> Result<SltRows, DynError> {
     let (identity, output_schema, mut runtime) =
-        source_free_runtime_tracked(&case.query_sql, attempts)?;
+        source_free_runtime_tracked(&case.query_sql, &case.setup_sql, attempts)?;
     for sql in &case.setup_sql {
         if !is_external_setup(sql) {
             oracle
@@ -1611,7 +1730,7 @@ async fn execute_source_free_case(
         }
         return Err(format!("runtime/DataFusion mismatch: {actual:?} vs {oracle_rows:?}").into());
     }
-    Ok(actual)
+    Ok(actual_for_compare)
 }
 
 fn validate_native_oracle_schema(
@@ -1976,49 +2095,90 @@ async fn execute_native_case_with_oracle_tracked(
     {
         Ok(plan) => plan,
         Err(error @ ViewPlanError::UnsupportedShape { .. }) => {
-            let columns = infer_generic_dag_output_columns(&case.query_sql, &catalogs)
-                .map_err(|_| format!("ADMISSION_REJECT: {error}"))?;
-            validate_native_oracle_schema(&columns, &oracle_schema)?;
-            if columns
-                .iter()
-                .zip(oracle_schema.fields())
-                .any(|(native, oracle)| native.nullable != oracle.is_nullable())
-            {
-                return Err("ORACLE_BLOCKED: native and oracle output nullability differs".into());
-            }
-            validate_join_projection_aliases(
-                &case.query_sql,
-                &columns
-                    .iter()
-                    .map(|column| column.name.as_str())
-                    .collect::<Vec<_>>(),
-                &output_schema
-                    .columns
-                    .iter()
-                    .map(|column| column.name.as_str())
-                    .collect::<Vec<_>>(),
-            )?;
-            output_schema.columns = columns;
-            output_schema.primary_key.clear();
-            output_schema.schema_fingerprint = stable_bytes_hash(&serde_json::to_vec(&(
-                &output_schema.relation_id,
-                &output_schema.relation_name,
-                &output_schema.relation_version,
-                &output_schema.columns,
-                &output_schema.primary_key,
-            ))?);
-            let plan =
-                lower_supported_sql_to_logical_plan(&case.query_sql, &catalogs, &output_schema)
+            match infer_generic_dag_output_columns(&case.query_sql, &catalogs) {
+                Ok(columns) => {
+                    validate_native_oracle_schema(&columns, &oracle_schema)?;
+                    if columns
+                        .iter()
+                        .zip(oracle_schema.fields())
+                        .any(|(native, oracle)| native.nullable != oracle.is_nullable())
+                    {
+                        return Err(
+                            "ORACLE_BLOCKED: native and oracle output nullability differs".into(),
+                        );
+                    }
+                    validate_join_projection_aliases(
+                        &case.query_sql,
+                        &columns
+                            .iter()
+                            .map(|column| column.name.as_str())
+                            .collect::<Vec<_>>(),
+                        &output_schema
+                            .columns
+                            .iter()
+                            .map(|column| column.name.as_str())
+                            .collect::<Vec<_>>(),
+                    )?;
+                    output_schema.columns = columns;
+                    output_schema.primary_key.clear();
+                    output_schema.schema_fingerprint = stable_bytes_hash(&serde_json::to_vec(&(
+                        &output_schema.relation_id,
+                        &output_schema.relation_name,
+                        &output_schema.relation_version,
+                        &output_schema.columns,
+                        &output_schema.primary_key,
+                    ))?);
+                    let plan = lower_supported_sql_to_logical_plan(
+                        &case.query_sql,
+                        &catalogs,
+                        &output_schema,
+                    )
                     .map_err(|error| format!("ADMISSION_REJECT: {error}"))?;
-            if !matches!(
-                &plan.execution,
-                VelorixLogicalViewExecutionV1::NativeDag { .. }
-            ) {
-                return Err(
-                    "ADMISSION_REJECT: inferred generic output did not select NativeDag".into(),
-                );
+                    if !matches!(
+                        &plan.execution,
+                        VelorixLogicalViewExecutionV1::NativeDag { .. }
+                    ) {
+                        return Err(
+                            "ADMISSION_REJECT: inferred generic output did not select NativeDag"
+                                .into(),
+                        );
+                    }
+                    plan
+                }
+                Err(_) if catalogs.len() == 1 => {
+                    match velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_scalar_view(
+                        &case.query_sql,
+                        &catalogs[0],
+                        &output_schema.relation_id,
+                        RuntimeResourceLimits::default(),
+                    )
+                    .await
+                    .map_err(|df_err| format!("ADMISSION_REJECT: {df_err}"))?
+                    {
+                        Some(planned) => {
+                            validate_native_oracle_schema(
+                                &planned.output_schema.columns,
+                                &oracle_schema,
+                            )?;
+                            output_schema.columns = planned.output_schema.columns.clone();
+                            output_schema.primary_key.clear();
+                            output_schema.schema_fingerprint =
+                                planned.output_schema.schema_fingerprint.clone();
+                            velorix_core::view_plan::build_datafusion_scalar_logical_plan(
+                                &case.query_sql,
+                                &input_schemas[0],
+                                &output_schema,
+                                planned.backend_id,
+                                planned.projection_sql,
+                                planned.filter_sql,
+                            )
+                            .map_err(|df_err| format!("ADMISSION_REJECT: {df_err}"))?
+                        }
+                        None => return Err(format!("ADMISSION_REJECT: {error}").into()),
+                    }
+                }
+                Err(_) => return Err(format!("ADMISSION_REJECT: {error}").into()),
             }
-            plan
         }
         Err(error) => return Err(format!("ADMISSION_REJECT: {error}").into()),
     };
@@ -2041,6 +2201,12 @@ async fn execute_native_case_with_oracle_tracked(
         };
         identity.output_schema_hash = stable_bytes_hash(&serde_json::to_vec(&[&output_schema])?);
         identity.checkpoint_codec_identity = "velorix-materialized-view-state-v1".into();
+    } else if let VelorixLogicalViewExecutionV1::DataFusionScalar { backend_id, .. } =
+        &plan.execution
+    {
+        identity.input_catalog_hash = catalogs[0].schema_fingerprint.to_string();
+        identity.output_schema_hash = stable_bytes_hash(&serde_json::to_vec(&[&output_schema])?);
+        configure_scalar_identity(&mut identity, backend_id);
     }
     let mut runtime = create_standing_runtime_with_logical_plan_and_catalogs(
         &identity,
@@ -2139,6 +2305,19 @@ fn validate_join_projection_aliases(
         .body
         .as_select()
         .ok_or("ADMISSION_REJECT: typed join requires SELECT")?;
+    if select.from.iter().any(|source| !source.joins.is_empty())
+        && select.projection.iter().any(|item| {
+            matches!(
+                item,
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
+            )
+        })
+    {
+        if native != oracle {
+            return Err("ORACLE_BLOCKED: expanded output names or order differ".into());
+        }
+        return Ok(());
+    }
     if select.projection.len() != native.len() || native.len() != oracle.len() {
         return Err("ADMISSION_REJECT: typed join projection width differs".into());
     }
@@ -2343,10 +2522,8 @@ fn validate_slt_output_types(expected: &str, actual: &[DataType]) -> Result<(), 
         .into());
     }
     for (ordinal, (expected, actual)) in expected.chars().zip(actual).enumerate() {
-        slt_output_data_type(actual).map_err(|error| format!("OUTPUT_BLOCKED: {error}"))?;
-        if expected == 'R' && matches!(actual, DataType::Decimal128(_, _)) {
-            return Err("OUTPUT_BLOCKED: Decimal R output is not qualified".into());
-        }
+        let logical =
+            slt_output_data_type(actual).map_err(|error| format!("OUTPUT_BLOCKED: {error}"))?;
         let matches = match expected {
             '?' => true,
             'B' => matches!(actual, DataType::Boolean),
@@ -2361,11 +2538,11 @@ fn validate_slt_output_types(expected: &str, actual: &[DataType]) -> Result<(), 
                     | DataType::UInt32
                     | DataType::UInt64
             ),
-            'T' => matches!(
+            'T' => logical == SqlDataType::Utf8,
+            'R' => matches!(
                 actual,
-                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8
+                DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _)
             ),
-            'R' => matches!(actual, DataType::Float32 | DataType::Float64),
             'D' => matches!(actual, DataType::Date32 | DataType::Date64),
             'P' => matches!(actual, DataType::Timestamp(_, _)),
             _ => false,
@@ -2444,12 +2621,8 @@ fn slt_real_comparison_keeps_value_kinds_and_physical_types() {
         .unwrap_err()
         .to_string()
         .contains("SLT_TYPE_MISMATCH"));
-    assert!(
-        validate_slt_output_types("R", &[DataType::Decimal128(10, 2)])
-            .unwrap_err()
-            .to_string()
-            .contains("OUTPUT_BLOCKED")
-    );
+    validate_slt_output_types("R", &[DataType::Decimal128(10, 2)]).unwrap();
+    assert!(validate_slt_output_types("T", &[DataType::Decimal128(10, 2)]).is_err());
     let expected = register_slt_relation(&SltTable {
         name: "items".into(),
         columns: vec!["value".into()],
@@ -2567,6 +2740,20 @@ async fn official_boolean_without_order_by_matches_as_a_bag() {
         official_report.records[0].detail,
         "DataFusion and official expected rows matched"
     );
+}
+
+#[tokio::test]
+async fn arrow_cast_on_computed_int32_keeps_inferred_nullability() {
+    let fixture = "statement ok\nCREATE TABLE names (a TEXT NOT NULL, b TEXT);\n\nstatement ok\nINSERT INTO names VALUES ('A', NULL), ('B', 'C');\n\nquery II rowsort\nSELECT arrow_cast(ascii(a), 'Int32') AS x, arrow_cast(ascii(b), 'Int32') AS y FROM names;\n----\n65 NULL\n66 67\n";
+    let report = run_slt_fixture(fixture).await;
+    assert_eq!(report.counts.pass, 1, "{:?}", report.records);
+}
+
+#[tokio::test]
+async fn ordered_map_retains_duplicates_and_explicit_null_placement() {
+    let fixture = "statement ok\nCREATE TABLE samples (n INTEGER, label TEXT);\n\nstatement ok\nINSERT INTO samples VALUES (2,'x'),(NULL,'a'),(2,NULL),(1,'z'),(2,'x');\n\nquery IT\nSELECT n AS rank_key, label FROM samples ORDER BY rank_key DESC NULLS LAST, 2 ASC NULLS FIRST;\n----\n2 NULL\n2 x\n2 x\n1 z\nNULL a\n";
+    let report = run_slt_fixture(fixture).await;
+    assert_eq!(report.counts.pass, 1, "{:?}", report.records);
 }
 
 #[tokio::test]
@@ -2820,7 +3007,7 @@ query IT\nSELECT * FROM t;\n----\n";
     let case = adapt_blocks(&parse_slt(fixture).unwrap()).unwrap();
     assert_eq!(
         case.tables[0].types,
-        vec![SltColumnType::Int32, SltColumnType::Text]
+        vec![SltColumnType::Int32, SltColumnType::TextView]
     );
     assert_eq!(case.tables[0].nullable, vec![false, true]);
     assert_eq!(
@@ -2872,6 +3059,33 @@ fn ctas_constant_numeric_widths_and_mixed_arithmetic() {
 }
 
 #[test]
+fn ctas_arrow_cast_accepts_only_constant_scalar_conversions() {
+    let sql = "CREATE TABLE t AS VALUES (arrow_cast(-128, 'Int8'), arrow_cast(2 + 3, 'UInt64'))";
+    let Statement::CreateTable(create) = parse_one(sql).unwrap() else {
+        panic!("CTAS")
+    };
+    let (types, _, rows) = prepare_ctas_values(&create.query.unwrap().body, sql, None).unwrap();
+    assert_eq!(types, vec![SltColumnType::Int8, SltColumnType::UInt64]);
+    assert_eq!(
+        rows,
+        vec![vec![SltValue::Integer(-128), SltValue::Unsigned(5)]]
+    );
+}
+
+#[test]
+fn ctas_arrow_cast_preserves_boundaries_and_nan_without_converting_to_null() {
+    let sql = "CREATE TABLE t AS VALUES (arrow_cast(-9223372036854775808, 'Int64'), arrow_cast('18446744073709551615', 'UInt64'), arrow_cast('NAN', 'Float64'), arrow_cast(NULL, 'Float32'))";
+    let Statement::CreateTable(create) = parse_one(sql).unwrap() else {
+        panic!("CTAS")
+    };
+    let (_, _, rows) = prepare_ctas_values(&create.query.unwrap().body, sql, None).unwrap();
+    assert_eq!(rows[0][0], SltValue::Integer(i64::MIN));
+    assert_eq!(rows[0][1], SltValue::Unsigned(u64::MAX));
+    assert!(matches!(rows[0][2], SltValue::Float64(bits) if f64::from_bits(bits).is_nan()));
+    assert_eq!(rows[0][3], SltValue::Null);
+}
+
+#[test]
 fn ctas_constant_expressions_reject_invalid_and_unsafe_neighbors() {
     for expr in [
         "CAST('not-an-int' AS INTEGER)",
@@ -2881,6 +3095,12 @@ fn ctas_constant_expressions_reject_invalid_and_unsafe_neighbors() {
         "unknown_name",
         "TRY_CAST('1' AS INTEGER)",
         "CAST(NULL AS INTEGER[])",
+        "arrow_cast(random(), 'Int64')",
+        "arrow_cast(1, lower('Int64'))",
+        "arrow_cast(1, 'List(Int64)')",
+        "arrow_cast(1, 'Dictionary(Int8, Int32)')",
+        "arrow_cast(1, 'Dictionary(Float32, Utf8)')",
+        "arrow_cast(1, 'Int64') OVER ()",
     ] {
         let sql = format!("CREATE TABLE t AS VALUES (1), ({expr})");
         let Statement::CreateTable(create) = parse_one(&sql).unwrap() else {
@@ -2912,7 +3132,7 @@ async fn explicit_ctas_values_matches_declared_cross_type_schema_and_nullability
         vec![
             SltColumnType::Boolean,
             SltColumnType::Int32,
-            SltColumnType::Text
+            SltColumnType::TextView
         ]
     );
     assert_eq!(adapted.tables[0].columns, vec!["flag", "amount", "label"]);
@@ -4185,6 +4405,95 @@ fn is_external_setup(sql: &str) -> bool {
 }
 
 #[tokio::test]
+async fn location_lists_and_complete_directories_preserve_bag_counts() {
+    let root = tempfile::tempdir().unwrap();
+    let mut bindings = datafusion_fixture_policy::FileBindings {
+        root: root.path().into(),
+        workspace: PathBuf::new(),
+        manifest: "# directory\tparts\t3\n".into(),
+    };
+    std::fs::create_dir(root.path().join("parts")).unwrap();
+    for n in 0..3 {
+        let file = format!("parts/{n}.csv");
+        let bytes = b"1\n1\n";
+        std::fs::write(root.path().join(&file), bytes).unwrap();
+        bindings.manifest.push_str(&format!(
+            "{file}\t4\t{}\n",
+            datafusion_fixture_policy::sha256_hex(bytes)
+        ));
+    }
+    let sql = |location: &str| {
+        format!("CREATE EXTERNAL TABLE items (n INT) STORED AS CSV LOCATION {location} OPTIONS ('format.has_header' 'false');")
+    };
+    for (location, count) in [("'parts'", 6), ("('parts/0.csv', 'parts/2.csv')", 4)] {
+        let source = format!(
+            "statement ok\n{}\n\nquery I\nSELECT count(*) FROM items;\n----\n{count}\n",
+            sql(location)
+        );
+        let case =
+            adapt_blocks_with_bindings(&parse_slt(&source).unwrap(), Some(&bindings)).unwrap();
+        assert_eq!(
+            execute_case(&case).await.unwrap(),
+            vec![vec![SltValue::Integer(count)]]
+        );
+    }
+    for location in [
+        "('parts', 'parts/0.csv')",
+        "('parts/0.csv', 'parts/./0.csv')",
+        "'../parts'",
+    ] {
+        assert!(load_external_table(&sql(location), &bindings).is_err());
+    }
+    bindings.manifest = bindings.manifest.replace("parts\t3", "parts\t4");
+    assert!(load_external_table(&sql("'parts'"), &bindings).is_err());
+}
+
+#[tokio::test]
+async fn partitioned_csv_binds_manifest_members_and_rejects_invalid_keys() {
+    let root = tempfile::tempdir().unwrap();
+    let mut bindings = datafusion_fixture_policy::FileBindings {
+        root: root.path().into(),
+        workspace: PathBuf::new(),
+        manifest: String::new(),
+    };
+    let payload = b"7\n7\n";
+    bindings.manifest.push_str("# directory\tfiles\t2\n");
+    for part in ["zone=b/shard=2", "zone=a/shard=1"] {
+        let member = format!("files/{part}/rows.csv");
+        std::fs::create_dir_all(root.path().join("files").join(part)).unwrap();
+        std::fs::write(root.path().join(&member), payload).unwrap();
+        bindings.manifest.push_str(&format!(
+            "{member}\t{}\t{}\n",
+            payload.len(),
+            datafusion_fixture_policy::sha256_hex(payload)
+        ));
+    }
+    std::fs::write(
+        root.path().join("files/zone=a/shard=1/unlisted.csv"),
+        b"99\n",
+    )
+    .unwrap();
+    let create="CREATE EXTERNAL TABLE items (shard INT, n BIGINT, zone STRING) STORED AS CSV LOCATION 'files/' PARTITIONED BY (zone, shard) OPTIONS ('format.has_header' 'false');";
+    let source=format!("statement ok\n{create}\n\nquery ITI rowsort\nSELECT n, zone, shard FROM items;\n----\n7 a 1\n7 a 1\n7 b 2\n7 b 2\n");
+    let case = adapt_blocks_with_bindings(&parse_slt(&source).unwrap(), Some(&bindings)).unwrap();
+    assert_eq!(case.tables[0].columns, ["n", "zone", "shard"]);
+    assert_eq!(case.tables[0].rows.len(), 4);
+    assert_eq!(execute_case(&case).await.unwrap(), case.tables[0].rows);
+    for invalid in [
+        "shard=2147483648",
+        "wrong=1",
+        "shard=__HIVE_DEFAULT_PARTITION__",
+        "x/shard=1",
+    ] {
+        let mut bad = bindings.clone();
+        bad.manifest = bad.manifest.replace("shard=1", invalid);
+        assert!(load_external_table(create, &bad).is_err(), "{invalid}");
+    }
+    std::fs::write(root.path().join("files/zone=b/shard=2/rows.csv"), b"8\n7\n").unwrap();
+    assert!(load_external_table(create, &bindings).is_err());
+}
+
+#[tokio::test]
 async fn external_fixture_csv_and_parquet_reach_native_runtime() {
     let root = tempfile::tempdir().unwrap();
     let schema = Arc::new(Schema::new(vec![
@@ -4206,7 +4515,21 @@ async fn external_fixture_csv_and_parquet_reach_native_runtime() {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
     }
+    let mut file_bytes = Vec::new();
+    let mut stream_bytes = Vec::new();
+    {
+        let mut writer =
+            arrow::ipc::writer::FileWriter::try_new(&mut file_bytes, &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        let mut stream =
+            arrow::ipc::writer::StreamWriter::try_new(&mut stream_bytes, &batch.schema()).unwrap();
+        stream.write(&batch).unwrap();
+        stream.finish().unwrap();
+    }
     for (file, format, options, bytes) in [
+        ("file.arrow", "ARROW", "", file_bytes),
+        ("stream.arrow", "ARROW", "", stream_bytes),
         (
             "synthetic.csv",
             "CSV",
@@ -4239,6 +4562,16 @@ async fn external_fixture_csv_and_parquet_reach_native_runtime() {
             .primary_key_column_ids
             .is_empty());
         assert_eq!(execute_case(&case).await.unwrap(), case.tables[0].rows);
+        let inferred = source.replace("(id BIGINT NOT NULL, amount BIGINT) ", "");
+        let inferred = adapt_blocks_with_bindings(&parse_slt(&inferred).unwrap(), Some(&bindings));
+        if matches!(format, "PARQUET" | "ARROW") {
+            let inferred = inferred.unwrap();
+            assert_eq!(inferred.tables[0].nullable, [false, true]);
+            assert_eq!(inferred.tables[0].types, case.tables[0].types);
+            assert_eq!(execute_case(&inferred).await.unwrap(), case.tables[0].rows);
+        } else {
+            assert!(inferred.is_err());
+        }
     }
 }
 
@@ -4500,7 +4833,24 @@ fn numeric_types_preserve_boundaries_nulls_and_reject_nonfinite_values() {
         Arc::new(arrow::array::Float64Array::from(vec![f64::NAN])) as ArrayRef,
     )])
     .unwrap();
-    assert!(read_slt_rows(&[bad]).unwrap_err().contains("non-finite"));
+    assert!(
+        decode_slt_rows(std::slice::from_ref(&bad), RowPurpose::Fixture)
+            .unwrap_err()
+            .contains("non-finite")
+    );
+    let result = read_slt_rows(&[bad]).unwrap();
+    assert_eq!(render_slt_rows(&result), ["NaN"]);
+    assert!(slt_runtime_rows_match(
+        &result,
+        &vec![vec![SltValue::Float64((-f64::NAN).to_bits())]]
+    ));
+    for other in [
+        SltValue::Null,
+        SltValue::Float64(f64::INFINITY.to_bits()),
+        SltValue::Float32(f32::NAN.to_bits()),
+    ] {
+        assert!(!slt_runtime_rows_match(&result, &vec![vec![other]]));
+    }
     let infinities = RecordBatch::try_from_iter(vec![(
         "f",
         Arc::new(arrow::array::Float64Array::from(vec![
@@ -4557,6 +4907,40 @@ fn csv_numeric_ranges_and_nulls_are_checked() {
 }
 
 #[test]
+fn external_fixture_preserves_temporal_units_and_nulls() {
+    let root = tempfile::tempdir().unwrap();
+    let bytes = b"d,t\n1969-12-31,1969-12-31T23:59:59.999999999\n,1970-01-01T00:00:00.000000001\n";
+    std::fs::write(root.path().join("dates.csv"), bytes).unwrap();
+    let bindings = datafusion_fixture_policy::FileBindings {
+        root: root.path().into(),
+        workspace: PathBuf::new(),
+        manifest: format!(
+            "dates.csv\t{}\t{}\n",
+            bytes.len(),
+            datafusion_fixture_policy::sha256_hex(bytes)
+        ),
+    };
+    let table = load_external_table("CREATE EXTERNAL TABLE items (d DATE, t TIMESTAMP NOT NULL) STORED AS CSV LOCATION 'dates.csv' OPTIONS ('format.has_header' 'true');", &bindings).unwrap();
+    assert_eq!(
+        table.rows,
+        vec![
+            vec![SltValue::Integer(-1), SltValue::Integer(-1)],
+            vec![SltValue::Null, SltValue::Integer(1)]
+        ]
+    );
+    let batch = slt_oracle_source_batch(&table);
+    assert_eq!(batch.column(0).data_type(), &DataType::Date32);
+    assert_eq!(
+        batch.column(1).data_type(),
+        &DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, None)
+    );
+    assert_eq!(
+        decode_slt_rows(&[batch], RowPurpose::Fixture).unwrap(),
+        table.rows
+    );
+}
+
+#[test]
 fn external_fixture_accepts_and_validates_declared_order_columns() {
     let root = tempfile::tempdir().unwrap();
     let bytes = b"id\n1\n";
@@ -4578,6 +4962,33 @@ fn external_fixture_accepts_and_validates_declared_order_columns() {
         .unwrap_err()
         .reason
         .contains("undeclared column"));
+}
+
+#[test]
+fn external_fixture_csv_combines_delimiter_quote_escape_and_header() {
+    let root = tempfile::tempdir().unwrap();
+    let bytes = b"id|label\n7|~a|b!~c~\n";
+    std::fs::write(root.path().join("quoted.csv"), bytes).unwrap();
+    let bindings = datafusion_fixture_policy::FileBindings {
+        root: root.path().into(),
+        workspace: PathBuf::new(),
+        manifest: format!(
+            "quoted.csv\t{}\t{}\n",
+            bytes.len(),
+            datafusion_fixture_policy::sha256_hex(bytes)
+        ),
+    };
+    let sql = "CREATE EXTERNAL TABLE items (id BIGINT, label VARCHAR) STORED AS CSV LOCATION 'quoted.csv' OPTIONS ('format.delimiter' '|', 'format.quote' '~', 'format.escape' '!', 'format.has_header' 'true')";
+    let table = load_external_table(sql, &bindings).unwrap();
+    assert_eq!(
+        table.rows,
+        vec![vec![SltValue::Integer(7), SltValue::Text("a|b~c".into())]]
+    );
+    for invalid in ["", "||", "λ"] {
+        assert!(
+            load_external_table(&sql.replace("'|'", &format!("'{invalid}'")), &bindings).is_err()
+        );
+    }
 }
 
 #[test]
@@ -4650,7 +5061,7 @@ fn external_fixture_rejects_bad_options_nulls_and_declared_types_as_setup() {
             "unsupported_type",
             "CSV",
             "",
-            "id DATE",
+            "id INTERVAL",
             b"2020-01-01\n".to_vec(),
             "unsupported declared type",
         ),
@@ -4727,13 +5138,15 @@ fn load_external_table(
         return Err(fail("expected one CREATE EXTERNAL TABLE"));
     };
     if !parsed.is_empty()
-        || create.locations.len() != 1
-        || create.columns.is_empty()
+        || create.locations.is_empty()
+        || (!create.table_partition_cols.is_empty() && create.locations.len() != 1)
+        || (create.columns.is_empty()
+            && !create.file_type.eq_ignore_ascii_case("PARQUET")
+            && !create.file_type.eq_ignore_ascii_case("ARROW"))
         || create.if_not_exists
         || create.or_replace
         || create.temporary
         || create.unbounded
-        || !create.table_partition_cols.is_empty()
         || !create.constraints.is_empty()
     {
         return Err(fail("unsupported external table declaration"));
@@ -4742,9 +5155,135 @@ fn load_external_table(
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err(fail("external table name must be unqualified"));
     }
+    if create.table_partition_cols.is_empty() {
+        let mut combined: Option<SltTable> = None;
+        let mut data = create.clone();
+        for file in bindings.files(&create.locations).map_err(|e| fail(&e))? {
+            data.locations = vec![file];
+            let mut table = load_fixture_file(sql, bindings, &data, name.clone())?;
+            if let Some(existing) = &mut combined {
+                if existing.columns != table.columns
+                    || existing.types != table.types
+                    || existing.nullable != table.nullable
+                {
+                    return Err(fail("inconsistent multi-file fixture schema"));
+                }
+                existing.rows.append(&mut table.rows);
+            } else {
+                combined = Some(table);
+            }
+        }
+        return combined.ok_or_else(|| fail("empty fixture list"));
+    }
+    if !create.order_exprs.is_empty() {
+        return Err(fail("partitioned fixture ordering is not verified"));
+    }
+    let mut data = create.clone();
+    let mut keys = Vec::new();
+    for key in &create.table_partition_cols {
+        let index = data
+            .columns
+            .iter()
+            .position(|column| column.name.value.eq_ignore_ascii_case(key))
+            .ok_or_else(|| fail("missing or repeated partition column"))?;
+        let column = data.columns.remove(index);
+        if !column
+            .options
+            .iter()
+            .all(|o| matches!(o.option, ColumnOption::Null | ColumnOption::NotNull))
+            || data
+                .columns
+                .iter()
+                .any(|c| c.name.value.eq_ignore_ascii_case(key))
+        {
+            return Err(fail("unsupported or ambiguous partition column"));
+        }
+        let kind = parse_column_type(&column.data_type.to_string())
+            .ok_or_else(|| fail("unsupported partition type"))?;
+        keys.push((column.name.value, kind));
+    }
+    if data.columns.is_empty() {
+        return Err(fail("partitioned fixture requires declared data columns"));
+    }
+    let root = &create.locations[0];
+    let mut combined: Option<SltTable> = None;
+    for member in bindings.partition_members(root).map_err(|e| fail(&e))? {
+        let components = member.split('/').collect::<Vec<_>>();
+        if components.len() != keys.len() + 1 {
+            return Err(fail("wrong partition depth"));
+        }
+        let mut values = Vec::new();
+        for ((key, kind), component) in keys.iter().zip(components) {
+            let (name, value) = component
+                .split_once('=')
+                .ok_or_else(|| fail("missing partition value"))?;
+            if name != key
+                || value.is_empty()
+                || value.contains('%')
+                || value == "__HIVE_DEFAULT_PARTITION__"
+            {
+                return Err(fail("invalid or unsupported partition path"));
+            }
+            values.push(match kind {
+                SltColumnType::Text => SltValue::Text(value.to_owned()),
+                SltColumnType::Boolean => SltValue::Boolean(
+                    value
+                        .parse()
+                        .map_err(|_| fail("invalid boolean partition"))?,
+                ),
+                _ => parse_numeric_literal(value, *kind, sql)?,
+            });
+        }
+        data.locations[0] = format!("{}/{member}", root.trim_end_matches('/'));
+        let mut table = load_fixture_file(sql, bindings, &data, name.clone())?;
+        for row in &mut table.rows {
+            row.extend_from_slice(&values);
+        }
+        if let Some(existing) = &mut combined {
+            existing.rows.append(&mut table.rows);
+        } else {
+            combined = Some(table);
+        }
+    }
+    let mut table = combined.ok_or_else(|| fail("empty partition directory"))?;
+    for (key, kind) in keys {
+        table.columns.push(key);
+        table.types.push(kind);
+        table.nullable.push(false);
+    }
+    Ok(table)
+}
+
+fn load_fixture_file(
+    sql: &str,
+    bindings: &datafusion_fixture_policy::FileBindings,
+    create: &datafusion::sql::parser::CreateExternalTable,
+    name: String,
+) -> Result<SltTable, AdapterBlocked> {
+    let fail = |reason: &str| blocked(sql, &format!("fixture setup: {reason}"));
     let bytes = bindings
         .read(&create.locations[0])
         .map_err(|error| fail(&error))?;
+    decode_fixture_file(sql, create, name, bytes)
+}
+
+fn decode_fixture_file(
+    sql: &str,
+    create: &datafusion::sql::parser::CreateExternalTable,
+    name: String,
+    bytes: Vec<u8>,
+) -> Result<SltTable, AdapterBlocked> {
+    decode_fixture_bytes(sql, create, name, bytes, false)
+}
+
+fn decode_fixture_bytes(
+    sql: &str,
+    create: &datafusion::sql::parser::CreateExternalTable,
+    name: String,
+    bytes: Vec<u8>,
+    generated_parquet: bool,
+) -> Result<SltTable, AdapterBlocked> {
+    let fail = |reason: &str| blocked(sql, &format!("fixture setup: {reason}"));
     let mut columns = Vec::new();
     let mut types = Vec::new();
     let mut nullable = Vec::new();
@@ -4757,8 +5296,12 @@ fn load_external_table(
         {
             return Err(fail("unsupported column option"));
         }
-        let kind = parse_column_type(&column.data_type.to_string())
-            .ok_or_else(|| fail(&format!("unsupported declared type {}", column.data_type)))?;
+        let kind = match column.data_type.to_string().to_ascii_uppercase().as_str() {
+            "DATE" => SltColumnType::Date32,
+            "TIMESTAMP" => SltColumnType::TimestampNanosecond,
+            other => parse_column_type(other)
+                .ok_or_else(|| fail(&format!("unsupported declared type {}", column.data_type)))?,
+        };
         let is_nullable = !column
             .options
             .iter()
@@ -4769,6 +5312,125 @@ fn load_external_table(
         types.push(kind);
         nullable.push(is_nullable);
     }
+    let bytes = bytes::Bytes::from(bytes);
+    let binary = if create.file_type.eq_ignore_ascii_case("PARQUET")
+        || create.file_type.eq_ignore_ascii_case("ARROW")
+    {
+        if !create.options.is_empty() {
+            return Err(fail("unsupported external format or options"));
+        }
+        let cursor = std::io::Cursor::new(bytes.clone());
+        let (source_schema, batches) = if create.file_type.eq_ignore_ascii_case("PARQUET") {
+            let builder =
+                datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                    bytes.clone(),
+                )
+                .map_err(|error| fail(&error.to_string()))?;
+            let reader = builder.build().map_err(|error| fail(&error.to_string()))?;
+            (
+                arrow::record_batch::RecordBatchReader::schema(&reader),
+                reader.collect::<Result<Vec<_>, _>>(),
+            )
+        } else if bytes.starts_with(b"ARROW1") {
+            let reader = arrow::ipc::reader::FileReader::try_new(cursor, None)
+                .map_err(|error| fail(&error.to_string()))?;
+            (reader.schema(), reader.collect::<Result<Vec<_>, _>>())
+        } else {
+            let reader = arrow::ipc::reader::StreamReader::try_new(cursor, None)
+                .map_err(|error| fail(&error.to_string()))?;
+            (reader.schema(), reader.collect::<Result<Vec<_>, _>>())
+        };
+        let mut batches = batches.map_err(|error| fail(&error.to_string()))?;
+        if create.columns.is_empty() {
+            // Read the verified schema even for a stream without batches.
+            for field in source_schema.fields() {
+                let kind = ctas_arrow_type(field.data_type())
+                    .filter(|kind| kind.arrow_type() == *field.data_type())
+                    .ok_or_else(|| {
+                        fail(&format!(
+                            "unsupported binary fixture field type {}",
+                            field.data_type()
+                        ))
+                    })?;
+                if field.name().is_empty()
+                    || columns
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(field.name()))
+                {
+                    return Err(fail("empty or ambiguous binary fixture column name"));
+                }
+                columns.push(field.name().clone());
+                types.push(kind);
+                nullable.push(field.is_nullable());
+                fields.push(field.as_ref().clone());
+            }
+            if columns.is_empty() {
+                return Err(fail("empty binary fixture schema"));
+            }
+        } else if generated_parquet {
+            // Parquet directory members can omit nullable fields or store
+            // them in different orders. Never infer a positional mapping.
+            let schema = Arc::new(Schema::new(fields.clone()));
+            let mut seen = std::collections::BTreeSet::new();
+            for field in source_schema.fields() {
+                if !seen.insert(field.name()) || !columns.contains(field.name()) {
+                    return Err(fail("ambiguous or undeclared Parquet field"));
+                }
+            }
+            if columns
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != columns.len()
+            {
+                return Err(fail("duplicate declared Parquet field"));
+            }
+            // Validate the physical schema even for a file with no row groups.
+            if batches.is_empty() {
+                batches.push(RecordBatch::new_empty(source_schema.clone()));
+            }
+            for batch in &mut batches {
+                let mut arrays = Vec::new();
+                for field in &fields {
+                    let array = match batch.column_by_name(field.name()) {
+                        None if field.is_nullable() => {
+                            arrow::array::new_null_array(field.data_type(), batch.num_rows())
+                        }
+                        Some(array) if array.data_type() == field.data_type() => array.clone(),
+                        Some(array)
+                            if matches!(
+                                (array.data_type(), field.data_type()),
+                                (DataType::Int64, DataType::Int32)
+                                    | (DataType::Utf8View, DataType::Utf8)
+                            ) =>
+                        {
+                            let cast = arrow::compute::cast(array, field.data_type())
+                                .map_err(|e| fail(&e.to_string()))?;
+                            if cast.null_count() != array.null_count() {
+                                return Err(fail("lossy Parquet field cast"));
+                            }
+                            cast
+                        }
+                        _ => return Err(fail("incompatible or missing required Parquet field")),
+                    };
+                    arrays.push(array);
+                }
+                *batch = RecordBatch::try_new(schema.clone(), arrays)
+                    .map_err(|e| fail(&e.to_string()))?;
+            }
+        } else if source_schema.fields().len() != fields.len()
+            || source_schema
+                .fields()
+                .iter()
+                .zip(&fields)
+                .any(|(a, b)| a.name() != b.name() || a.data_type() != b.data_type())
+        {
+            return Err(fail("fixture schema differs from declared schema"));
+        }
+        Some(batches)
+    } else {
+        None
+    };
     for order_group in &create.order_exprs {
         for order in order_group {
             let Expr::Identifier(column) = &order.expr else {
@@ -4782,43 +5444,42 @@ fn load_external_table(
             }
         }
     }
-    let mut header = false;
-    if create.file_type.eq_ignore_ascii_case("CSV") {
-        for (key, value) in &create.options {
-            if !key.eq_ignore_ascii_case("format.has_header") {
-                return Err(fail(&format!("unsupported CSV option {key}")));
-            }
-            header = match value {
-                SqlValue::SingleQuotedString(value) if value.eq_ignore_ascii_case("true") => true,
-                SqlValue::SingleQuotedString(value) if value.eq_ignore_ascii_case("false") => false,
-                _ => return Err(fail("invalid CSV header option")),
-            };
-        }
-        if create.options.len() > 1 {
-            return Err(fail("duplicate CSV options"));
-        }
-    } else if !create.file_type.eq_ignore_ascii_case("PARQUET") || !create.options.is_empty() {
-        return Err(fail("unsupported external format or options"));
-    }
     let schema = Arc::new(Schema::new(fields));
     let batches = if create.file_type.eq_ignore_ascii_case("CSV") {
-        arrow::csv::ReaderBuilder::new(schema.clone())
-            .with_header(header)
+        let mut reader = arrow::csv::ReaderBuilder::new(schema.clone());
+        let mut seen = std::collections::BTreeSet::new();
+        for (key, value) in &create.options {
+            let key = key.to_ascii_lowercase();
+            if !seen.insert(key.clone()) {
+                return Err(fail("duplicate CSV options"));
+            }
+            let SqlValue::SingleQuotedString(value) = value else {
+                return Err(fail("expected a quoted CSV option"));
+            };
+            let byte = || match value.as_bytes() {
+                [b] if b.is_ascii() => Ok(*b),
+                _ => Err(fail(&format!("{key} requires one ASCII byte"))),
+            };
+            reader = match key.as_str() {
+                "format.has_header" => reader.with_header(
+                    value
+                        .to_ascii_lowercase()
+                        .parse()
+                        .map_err(|_| fail("invalid CSV header option"))?,
+                ),
+                "format.delimiter" => reader.with_delimiter(byte()?),
+                "format.quote" => reader.with_quote(byte()?),
+                "format.escape" => reader.with_escape(byte()?),
+                _ => return Err(fail(&format!("unsupported CSV option {key}"))),
+            };
+        }
+        reader
             .build(std::io::Cursor::new(bytes))
             .map_err(|error| fail(&error.to_string()))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| fail(&error.to_string()))?
     } else {
-        let reader =
-            datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-                bytes::Bytes::from(bytes),
-            )
-            .map_err(|error| fail(&error.to_string()))?
-            .build()
-            .map_err(|error| fail(&error.to_string()))?;
-        reader
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| fail(&error.to_string()))?
+        binary.ok_or_else(|| fail("unsupported external format or options"))?
     };
     let mut declared_batches = Vec::new();
     for batch in batches {
@@ -4847,7 +5508,8 @@ fn load_external_table(
                 .map_err(|error| fail(&error.to_string()))?,
         );
     }
-    let rows = read_slt_rows(&declared_batches).map_err(|error| fail(&error))?;
+    let rows =
+        decode_slt_rows(&declared_batches, RowPurpose::Fixture).map_err(|error| fail(&error))?;
     Ok(SltTable {
         name,
         columns,
@@ -4909,7 +5571,7 @@ fn bind_ctas_declared_batches(
         if let Some(column) = create.columns.get(index) {
             columns.push(column.name.value.clone());
             types.push(
-                parse_column_type(&column.data_type.to_string())
+                declared_table_type(&column.data_type.to_string())
                     .ok_or_else(|| blocked(sql, "unsupported explicit CTAS column type"))?,
             );
             nullable.push(
@@ -4932,7 +5594,10 @@ fn bind_ctas_declared_batches(
                 SqlDataType::UInt64 => DataType::UInt64,
                 SqlDataType::Float32 => DataType::Float32,
                 SqlDataType::Float64 => DataType::Float64,
-                SqlDataType::Utf8 => DataType::Utf8,
+                SqlDataType::Utf8 => batches
+                    .first()
+                    .map(|b| b.schema().field(index).data_type().clone())
+                    .unwrap_or(DataType::Utf8),
                 _ => return Err(blocked(sql, "unsupported native CTAS output type")),
             };
             types.push(
@@ -4990,10 +5655,119 @@ fn bind_ctas_declared_batches(
     Ok((columns, types, nullable, rows))
 }
 
+fn configure_scalar_identity(identity: &mut StandingProgramIdentity, backend_id: &str) {
+    identity.checkpoint_codec_identity =
+        velorix_core::view_plan::DATAFUSION_SCALAR_STATE_CODEC_V1.to_string();
+    identity.planner_identity = backend_id.to_owned();
+    identity.builtin_runtime_identities = vec![BuiltinRuntimeIdentity {
+        name: "datafusion-stateless-physical-expr".to_string(),
+        version: "55.1.0".to_string(),
+    }];
+}
+async fn table_backed_ctas_runtime(
+    sql: &str,
+    tables: &[&SltTable],
+) -> Result<(SltSourceRuntime, Vec<RelationInputBatch>), DynError> {
+    let catalogs = tables
+        .iter()
+        .map(|table| register_slt_relation(table))
+        .collect::<Vec<_>>();
+    let input_schemas = catalogs
+        .iter()
+        .map(catalog_input_relation_schema)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("RUNTIME_SETUP: {error}"))?;
+    let view_id = format!("slt_ctas_{}", stable_bytes_hash(sql.as_bytes()));
+    let (schema, plan) =
+        match velorix_core::view_plan::generic_dag::infer_generic_dag_output_columns(sql, &catalogs)
+        {
+            Ok(output_columns) => {
+                let schema = RelationSchema {
+                    relation_id: view_id.clone(),
+                    relation_name: "slt_ctas_output".into(),
+                    relation_version: "v1".into(),
+                    schema_fingerprint: stable_bytes_hash(&serde_json::to_vec(&output_columns)?),
+                    columns: output_columns,
+                    primary_key: Vec::new(),
+                };
+                let plan = lower_supported_sql_to_logical_plan(sql, &catalogs, &schema)
+                    .map_err(|error| format!("ADMISSION_REJECT: {error}"))?;
+                (schema, plan)
+            }
+            Err(error) if catalogs.len() == 1 => {
+                let planned=velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_scalar_view(sql,&catalogs[0],&view_id,RuntimeResourceLimits::default()).await.map_err(|e|format!("ADMISSION_REJECT: {e}"))?.ok_or_else(||format!("ADMISSION_REJECT: {error}"))?;
+                let schema = planned.output_schema;
+                let plan = velorix_core::view_plan::build_datafusion_scalar_logical_plan(
+                    sql,
+                    &input_schemas[0],
+                    &schema,
+                    planned.backend_id,
+                    planned.projection_sql,
+                    planned.filter_sql,
+                )
+                .map_err(|e| format!("ADMISSION_REJECT: {e}"))?;
+                (schema, plan)
+            }
+            Err(e) => return Err(format!("ADMISSION_REJECT: {e}").into()),
+        };
+    let output_schemas = std::slice::from_ref(&schema);
+    let mut identity = standing_identity(sql, &view_id);
+    identity.input_catalog_hash = stable_bytes_hash(&serde_json::to_vec(&catalogs)?);
+    identity.output_schema_hash = stable_bytes_hash(&serde_json::to_vec(output_schemas)?);
+
+    if let VelorixLogicalViewExecutionV1::DataFusionScalar { backend_id, .. } = &plan.execution {
+        identity.input_catalog_hash = catalogs[0].schema_fingerprint.to_string();
+        configure_scalar_identity(&mut identity, backend_id);
+    } else if matches!(
+        plan.execution,
+        VelorixLogicalViewExecutionV1::NativeDag { .. }
+    ) {
+        identity.input_catalog_hash = if catalogs.len() == 1 {
+            catalogs[0].schema_fingerprint.to_string()
+        } else {
+            stable_bytes_hash(&serde_json::to_vec(&input_schemas)?)
+        };
+        identity.checkpoint_codec_identity = "velorix-materialized-view-state-v1".into();
+    }
+    let runtime = create_standing_runtime_with_logical_plan_and_catalogs(
+        &identity,
+        &catalogs,
+        plan,
+        &input_schemas,
+        output_schemas,
+    )
+    .map_err(|error| format!("RUNTIME_SETUP: {error}"))?;
+    let ingest = tables
+        .iter()
+        .zip(&catalogs)
+        .enumerate()
+        .map(|(index, (table, catalog))| RelationInputBatch {
+            encoding: RelationInputEncodingV1::SourceRelationV1,
+            relation_id: catalog.relation_schema.relation_id.clone(),
+            relation_version: catalog.relation_schema.relation_version.clone(),
+            stream_id: format!("slt-ctas-input-{index}"),
+            partition_id: 0,
+            schema_fingerprint: catalog.schema_fingerprint.to_string(),
+            start_offset_inclusive: 0,
+            end_offset_exclusive: table.rows.len() as u64,
+            event_time_watermark: None,
+            batches: vec![slt_source_batch(table)],
+        })
+        .collect();
+    Ok(((identity, schema, runtime), ingest))
+}
+
 async fn adapt_blocks_with_native_ctas(blocks: &[SlTBlock]) -> Result<AdaptedCase, AdapterBlocked> {
+    adapt_blocks_with_generated_tables(blocks, BTreeMap::new()).await
+}
+
+async fn adapt_blocks_with_generated_tables(
+    blocks: &[SlTBlock],
+    mut prepared: BTreeMap<String, SltTable>,
+) -> Result<AdaptedCase, AdapterBlocked> {
     use datafusion::sql::sqlparser::ast::Spanned;
-    let mut prepared = BTreeMap::new();
-    for block in blocks {
+    let bindings = datafusion_fixture_policy::FileBindings::from_environment();
+    for (block_index, block) in blocks.iter().enumerate() {
         let SlTBlock::Statement { header, sql } = block else {
             continue;
         };
@@ -5056,13 +5830,51 @@ async fn adapt_blocks_with_native_ctas(blocks: &[SlTBlock]) -> Result<AdaptedCas
             let inner = sql[start..].to_string();
             (create, inner)
         };
-        let (identity, schema, mut runtime) = source_free_runtime(&inner)
-            .map_err(|error| blocked(sql, &format!("native CTAS admission: {error}")))?;
+        let mut prefix_case: Option<AdaptedCase> = None;
+        let ((identity, schema, mut runtime), ingest) = match source_free_runtime(&inner) {
+            Ok(source_free) => (source_free, Vec::new()),
+            Err(error) => {
+                let msg = error.to_string();
+                let maybe_prefix = if msg
+                    .contains("generic DAG source must match exactly one registered relation")
+                    && block_index > 0
+                {
+                    let mut prefix_blocks = blocks[..block_index].to_vec();
+                    prefix_blocks.push(SlTBlock::Query {
+                        header: "query I".into(),
+                        sql: "SELECT 1".into(),
+                        expected: Vec::new(),
+                    });
+                    adapt_blocks_with_prepared_ctas(&prefix_blocks, bindings.as_ref(), &prepared)
+                        .ok()
+                } else {
+                    None
+                };
+                if let Some(prefix) = maybe_prefix {
+                    let req = required_slt_tables(&inner, &prefix.tables)
+                        .map_err(|err| blocked(sql, &err.reason))?;
+                    if !req.is_empty() {
+                        let result =
+                            table_backed_ctas_runtime(&inner, &req)
+                                .await
+                                .map_err(|err| {
+                                    blocked(sql, &format!("native CTAS admission: {err}"))
+                                })?;
+                        prefix_case = Some(prefix);
+                        result
+                    } else {
+                        return Err(blocked(sql, &format!("native CTAS admission: {error}")));
+                    }
+                } else {
+                    return Err(blocked(sql, &format!("native CTAS admission: {error}")));
+                }
+            }
+        };
         runtime
             .apply_changes(
                 1,
                 EpochIdempotencyKey::new("slt-ctas-epoch-1").unwrap(),
-                vec![],
+                ingest,
             )
             .map_err(|error| blocked(sql, &format!("native CTAS initialization: {error}")))?;
         let page = runtime
@@ -5094,9 +5906,64 @@ async fn adapt_blocks_with_native_ctas(blocks: &[SlTBlock]) -> Result<AdaptedCas
             "native CTAS",
         )
         .map_err(|error| blocked(sql, &error.to_string()))?;
-        let (columns, types, nullable, rows) =
+        let (columns, mut types, nullable, rows) =
             bind_ctas_declared_batches(sql, &create, &schema, page.batches)?;
+        // SQL strings have a logical type, but CTAS re-registration also needs the
+        // physical layout of the original SELECT. Infer it without executing a query.
+        if let Some(prefix) = prefix_case.as_ref().filter(|_| create.columns.is_empty()) {
+            let planner = SessionContext::new();
+            for table in &prefix.tables {
+                let empty = RecordBatch::new_empty(slt_oracle_source_batch(table).schema());
+                planner
+                    .register_batch(&table.name, empty)
+                    .map_err(|e| blocked(sql, &e.to_string()))?;
+            }
+            let state = planner.state();
+            let plan = state
+                .create_logical_plan(&inner)
+                .await
+                .map_err(|e| blocked(sql, &e.to_string()))?;
+            let plan = state
+                .analyzer()
+                .execute_and_check(plan, state.config_options().as_ref(), |_, _| {})
+                .map_err(|e| blocked(sql, &e.to_string()))?;
+            for (kind, field) in types.iter_mut().zip(plan.schema().fields()) {
+                if matches!(
+                    kind,
+                    SltColumnType::Text | SltColumnType::TextView | SltColumnType::LargeText
+                ) {
+                    match field.data_type() {
+                        DataType::LargeUtf8 => *kind = SltColumnType::LargeText,
+                        DataType::Utf8View => *kind = SltColumnType::TextView,
+                        _ => {}
+                    }
+                }
+            }
+        }
         let oracle = SessionContext::new();
+        if let Some(prefix) = &prefix_case {
+            for table in &prefix.tables {
+                if table.external {
+                    oracle
+                        .register_batch(&table.name, slt_oracle_source_batch(table))
+                        .map_err(|error| {
+                            blocked(sql, &format!("oracle CTAS fixture setup: {error}"))
+                        })?;
+                }
+            }
+            for setup in &prefix.setup_sql {
+                if is_external_setup(setup) {
+                    continue;
+                }
+                oracle
+                    .sql(setup)
+                    .await
+                    .map_err(|error| blocked(sql, &format!("oracle CTAS setup: {error}")))?
+                    .collect()
+                    .await
+                    .map_err(|error| blocked(sql, &format!("oracle CTAS setup: {error}")))?;
+            }
+        }
         oracle
             .sql(sql)
             .await
@@ -5149,8 +6016,57 @@ async fn adapt_blocks_with_native_ctas(blocks: &[SlTBlock]) -> Result<AdaptedCas
             },
         );
     }
-    let bindings = datafusion_fixture_policy::FileBindings::from_environment();
     adapt_blocks_with_prepared_ctas(blocks, bindings.as_ref(), &prepared)
+}
+
+#[tokio::test]
+async fn table_backed_ctas_uses_native_runtime_and_oracle() {
+    let fixture = "statement ok\nCREATE TABLE base (id BIGINT, label TEXT);\n\n\
+statement ok\nINSERT INTO base VALUES (1, 'a'), (2, 'b');\n\n\
+statement ok\nCREATE TABLE derived AS SELECT id, UPPER(label) AS up FROM base;\n\n\
+query IT rowsort\nSELECT id, up FROM derived;\n----\n1 A\n2 B\n";
+    let case = adapt_blocks_with_native_ctas(&parse_slt(fixture).unwrap())
+        .await
+        .expect("table-backed CTAS should prepare via native runtime");
+    assert_eq!(case.tables.len(), 2);
+    assert_eq!(case.tables[1].name, "derived");
+    assert_eq!(case.tables[1].columns, ["id", "up"]);
+    assert_eq!(case.tables[1].rows.len(), 2);
+}
+
+#[tokio::test]
+async fn table_backed_ctas_string_slt_probe() {
+    let fixture = "statement ok\ncreate table test_source as values\n\
+  ('Andrew', 'X', 'datafusion📊🔥', '🔥'),\n\
+  (NULL, '%', NULL, NULL);\n\n\
+statement ok\ncreate table test_substr_base (\n\
+    col1 VARCHAR\n\
+) as values ('foo'), ('hello🌏世界'), ('');\n\n\
+statement ok\ncreate table test_datetime_base as values\n\
+  ('2024-08-09T12:13:14', '2024-08-09', '12:13:14'),\n\
+  (NULL, NULL, NULL);\n\n\
+statement ok\ncreate table test_basic_operator as\n\
+select\n\
+    arrow_cast(column1, 'Utf8') as ascii_1,\n\
+    arrow_cast(column2, 'Utf8') as ascii_2,\n\
+    arrow_cast(column3, 'Utf8') as unicode_1,\n\
+    arrow_cast(column4, 'Utf8') as unicode_2\n\
+from test_source;\n\n\
+statement ok\ncreate table test_substr as\n\
+select arrow_cast(col1, 'Utf8') as c1 from test_substr_base;\n\n\
+statement ok\ncreate table test_datetime as\n\
+select\n\
+  arrow_cast(column1, 'Utf8') as ts,\n\
+  arrow_cast(column2, 'Utf8') as d,\n\
+  arrow_cast(column3, 'Utf8') as t\n\
+from test_datetime_base;\n\n\
+query TTTT\nSELECT ascii_1, ascii_2, unicode_1, unicode_2 FROM test_basic_operator;\n----\n\
+Andrew X datafusion📊🔥 🔥\n";
+    let blocks = parse_slt(fixture).unwrap();
+    let case = adapt_blocks_with_native_ctas(&blocks)
+        .await
+        .expect("string.slt table-backed CTAS should prepare");
+    assert_eq!(case.tables.len(), 6);
 }
 
 #[test]
@@ -5233,6 +6149,48 @@ query TT rowsort\nSELECT z_left.left_payload, a_right.right_payload FROM z_left 
 }
 
 #[tokio::test]
+async fn typed_right_join_preserves_original_projection_order_and_unmatched_rows() {
+    for (projection, types, rows) in [
+        (
+            "*",
+            "ITIT",
+            "1 x 1 y\n1 x 1 y\nNULL NULL 2 z\nNULL NULL NULL n",
+        ),
+        (
+            "b.*, a.payload AS label",
+            "ITT",
+            "1 y x\n1 y x\n2 z NULL\nNULL n NULL",
+        ),
+        ("a.*", "IT", "1 x\n1 x\nNULL NULL\nNULL NULL"),
+    ] {
+        let fixture=format!("statement ok\nCREATE TABLE a (id INT, payload TEXT);\n\nstatement ok\nCREATE TABLE b (fk INT, item TEXT);\n\nstatement ok\nINSERT INTO a VALUES (1,'x'),(1,'x'),(NULL,'unused');\n\nstatement ok\nINSERT INTO b VALUES (1,'y'),(2,'z'),(NULL,'n');\n\nquery {types} rowsort\nSELECT {projection} FROM a RIGHT OUTER JOIN b ON a.id = b.fk;\n----\n{rows}\n");
+        let case = adapt_blocks(&parse_slt(&fixture).unwrap()).unwrap();
+        execute_case(&case)
+            .await
+            .unwrap_or_else(|e| panic!("{projection}: {e}"));
+    }
+}
+
+#[tokio::test]
+async fn typed_join_wildcards_preserve_order_nulls_and_duplicate_matches() {
+    for (projection, types, rows) in [
+        ("*", "ITIT", "1 x 1 y\n1 x 1 y\nNULL n NULL NULL"),
+        (
+            "b.*, a.payload AS label",
+            "ITT",
+            "1 y x\n1 y x\nNULL NULL n",
+        ),
+        ("a.*", "IT", "1 x\n1 x\nNULL n"),
+    ] {
+        let fixture=format!("statement ok\nCREATE TABLE a (id INT, payload TEXT);\n\nstatement ok\nCREATE TABLE b (fk INT, item TEXT);\n\nstatement ok\nINSERT INTO a VALUES (1,'x'),(NULL,'n');\n\nstatement ok\nINSERT INTO b VALUES (1,'y'),(1,'y'),(NULL,'z');\n\nquery {types} rowsort\nSELECT {projection} FROM a LEFT JOIN b ON a.id = b.fk;\n----\n{rows}\n");
+        let case = adapt_blocks(&parse_slt(&fixture).unwrap()).unwrap();
+        execute_case(&case)
+            .await
+            .unwrap_or_else(|e| panic!("{projection}: {e}"));
+    }
+}
+
+#[tokio::test]
 async fn keyless_left_join_accepts_an_empty_right_input() {
     let fixture = "statement ok\nCREATE TABLE a (id BIGINT, left_payload TEXT);\n\n\
 statement ok\nCREATE TABLE b (id BIGINT, right_payload TEXT);\n\n\
@@ -5296,9 +6254,13 @@ fn adapt_blocks_with_prepared_ctas(
                     });
                 }
                 if is_external_setup(sql) {
-                    let bindings =
-                        bindings.ok_or_else(|| blocked(sql, "fixture root not configured"))?;
-                    let table = load_external_table(sql, bindings)?;
+                    let table = if let Some(table) = prepared.get(sql).filter(|t| t.external) {
+                        table.clone()
+                    } else {
+                        let bindings =
+                            bindings.ok_or_else(|| blocked(sql, "fixture root not configured"))?;
+                        load_external_table(sql, bindings)?
+                    };
                     if tables
                         .iter()
                         .any(|existing| existing.name.eq_ignore_ascii_case(&table.name))
@@ -5371,7 +6333,7 @@ fn adapt_blocks_with_prepared_ctas(
                                 let mut declared_nullable = Vec::with_capacity(width);
                                 for column in &create.columns {
                                     let declared_type =
-                                        parse_column_type(&column.data_type.to_string())
+                                        ctas_declared_type(&column.data_type.to_string())
                                             .ok_or_else(|| {
                                                 blocked(
                                                     sql,
@@ -5401,7 +6363,14 @@ fn adapt_blocks_with_prepared_ctas(
                                     declared_types.push(declared_type);
                                     declared_nullable.push(is_nullable);
                                 }
-                                let values = if ctas_values_are_literals(query.body.as_ref()) {
+                                let values = if ctas_values_are_literals(query.body.as_ref())
+                                    && !declared_types.iter().any(|ty| {
+                                        matches!(
+                                            ty,
+                                            SltColumnType::Date32
+                                                | SltColumnType::TimestampNanosecond
+                                        )
+                                    }) {
                                     values_from_set_expr(
                                         query.body.as_ref(),
                                         sql,
@@ -5438,7 +6407,7 @@ fn adapt_blocks_with_prepared_ctas(
                                 .iter()
                                 .map(|column| {
                                     let column_type =
-                                        parse_column_type(&column.data_type.to_string())
+                                        declared_table_type(&column.data_type.to_string())
                                             .ok_or_else(|| {
                                                 blocked(sql, "unsupported declared column type")
                                             })?;
@@ -5753,7 +6722,11 @@ fn ordinary_create_shape_supported(create: &datafusion::sql::sqlparser::ast::Cre
             bare_values_query(query) || matches!(query.body.as_ref(), SetExpr::Select(_))
         })
         && create.columns.iter().all(|column| {
-            if parse_column_type(&column.data_type.to_string()).is_none() {
+            let name = column.data_type.to_string();
+            if parse_column_type(&name).is_none()
+                && !(create.query.as_deref().is_some_and(bare_values_query)
+                    && ctas_declared_type(&name).is_some())
+            {
                 return false;
             }
             let mut nullability_seen = false;
@@ -5830,6 +6803,17 @@ fn sql_string_alias_maps_to_text_without_changing_float_width() {
 }
 
 #[tokio::test]
+async fn registered_numeric_round_preserves_precision_and_nullable_scales() {
+    for fixture in [
+        "statement ok\nCREATE TABLE measurements (v BIGINT, dp INT);\n\nstatement ok\nINSERT INTO measurements VALUES (125,-1), (-125,-1), (9007199254740993,0), (50,NULL), (NULL,1);\n\nquery I rowsort\nSELECT ROUND(v,dp) AS rounded FROM measurements;\n----\n-130\n130\n9007199254740993\nNULL\nNULL\n",
+        "statement ok\nCREATE TABLE measurements (v DECIMAL(12,3)) AS VALUES (12.345),(-12.345),(NULL);\n\nquery R rowsort\nSELECT ROUND(v,2) AS rounded FROM measurements;\n----\n-12.35\n12.35\nNULL\n"
+    ] {
+        let case=adapt_blocks(&parse_slt(fixture).unwrap()).unwrap();
+        execute_case(&case).await.unwrap_or_else(|e|panic!("{}: {e}",case.query_sql));
+    }
+}
+
+#[tokio::test]
 async fn decimal_ctas_fixture_preserves_scale_nulls_and_sign() {
     let fixture = "statement ok\nCREATE TABLE prices (amount DECIMAL(10,4)) AS VALUES (0.0001), (-0.5000), (NULL);\n\nquery R rowsort\nSELECT amount FROM prices;\n----\n-0.5000\nNULL\n0.0001\n";
     let case = adapt_blocks(&parse_slt(fixture).unwrap()).unwrap();
@@ -5843,8 +6827,8 @@ async fn decimal_ctas_fixture_preserves_scale_nulls_and_sign() {
     assert_eq!(
         case.tables[0].rows,
         [
-            vec![SltValue::Text("0.0001".into())],
-            vec![SltValue::Text("-0.5000".into())],
+            vec![SltValue::Decimal(1, 4)],
+            vec![SltValue::Decimal(-5000, 4)],
             vec![SltValue::Null],
         ]
     );
@@ -5864,8 +6848,8 @@ async fn decimal_ctas_fixture_preserves_scale_nulls_and_sign() {
         datafusion_slt_query_rows(&case.tables[0], "SELECT amount FROM prices ORDER BY amount")
             .await,
         [
-            vec![SltValue::Text("-0.5000".into())],
-            vec![SltValue::Text("0.0001".into())],
+            vec![SltValue::Decimal(-5000, 4)],
+            vec![SltValue::Decimal(1, 4)],
             vec![SltValue::Null],
         ]
     );
@@ -5888,7 +6872,35 @@ fn ctas_values_are_literals(set: &SetExpr) -> bool {
 }
 
 fn safe_ctas_constant(expr: &Expr) -> bool {
+    use datafusion::sql::sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
     match expr {
+        Expr::TypedString(typed) => {
+            matches!(typed.value.value, SqlValue::SingleQuotedString(_))
+                && matches!(typed.data_type.to_string().as_str(), "DATE" | "TIMESTAMP")
+        }
+        Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("arrow_cast") => {
+            let FunctionArguments::List(args) = &f.args else {
+                return false;
+            };
+            let [FunctionArg::Unnamed(FunctionArgExpr::Expr(input)), FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(target)))] =
+                args.args.as_slice()
+            else {
+                return false;
+            };
+            !f.uses_odbc_syntax
+                && matches!(f.parameters, FunctionArguments::None)
+                && f.filter.is_none()
+                && f.null_treatment.is_none()
+                && f.over.is_none()
+                && f.within_group.is_empty()
+                && args.duplicate_treatment.is_none()
+                && args.clauses.is_empty()
+                && matches!(&target.value, SqlValue::SingleQuotedString(name)
+                    if matches!(name.as_str(), "Int8" | "Int16" | "Int32" | "Int64" |
+                        "UInt8" | "UInt16" | "UInt32" | "UInt64" | "Float32" | "Float64" |
+                        "Boolean" | "Utf8" | "LargeUtf8" | "Utf8View") || safe_text_dictionary(name))
+                && safe_ctas_constant(input)
+        }
         Expr::Value(value) => matches!(
             value.value,
             SqlValue::Number(_, _)
@@ -5921,7 +6933,7 @@ fn safe_ctas_constant(expr: &Expr) -> bool {
             matches!(kind, CastKind::Cast | CastKind::DoubleColon)
                 && !*array
                 && format.is_none()
-                && parse_column_type(&data_type.to_string()).is_some()
+                && ctas_declared_type(&data_type.to_string()).is_some()
                 && safe_ctas_constant(expr)
         }
         _ => false,
@@ -5930,6 +6942,10 @@ fn safe_ctas_constant(expr: &Expr) -> bool {
 
 fn ctas_arrow_type(data_type: &DataType) -> Option<SltColumnType> {
     Some(match data_type {
+        DataType::Date32 => SltColumnType::Date32,
+        DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, None) => {
+            SltColumnType::TimestampNanosecond
+        }
         DataType::Boolean => SltColumnType::Boolean,
         DataType::Int8 => SltColumnType::Int8,
         DataType::Int16 => SltColumnType::Int16,
@@ -5945,7 +6961,18 @@ fn ctas_arrow_type(data_type: &DataType) -> Option<SltColumnType> {
             precision: *precision,
             scale: u8::try_from(*scale).ok()?,
         },
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => SltColumnType::Text,
+        DataType::Dictionary(key, value)
+            if key.is_integer()
+                && matches!(
+                    value.as_ref(),
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ) =>
+        {
+            ctas_arrow_type(value)?
+        }
+        DataType::Utf8 => SltColumnType::Text,
+        DataType::LargeUtf8 => SltColumnType::LargeText,
+        DataType::Utf8View => SltColumnType::TextView,
         _ => return None,
     })
 }
@@ -6060,10 +7087,19 @@ fn prepare_ctas_values(
     let input =
         RecordBatch::try_from_iter(vec![("_", Arc::new(Int32Array::from(vec![0])) as ArrayRef)])
             .map_err(|error| failure(&error))?;
+    // arrow_cast is a planning-only UDF. Lower it after VALUES coercion
+    // so the declared schema still controls each cell's final type.
+    let simplifier = datafusion::optimizer::simplify_expressions::ExprSimplifier::new(
+        datafusion::logical_expr::simplify::SimplifyContext::builder()
+            .with_schema(Arc::new(empty.clone()))
+            .with_config_options(Arc::clone(state.config_options()))
+            .build(),
+    );
     let mut prepared = Vec::with_capacity(values.values.len());
     for row in values.values {
         let mut prepared_row = Vec::with_capacity(row.len());
         for (index, expr) in row.into_iter().enumerate() {
+            let expr = simplifier.simplify(expr).map_err(|error| failure(&error))?;
             let physical = state
                 .create_physical_expr(expr, &empty)
                 .map_err(|error| failure(&error))?;
@@ -6084,7 +7120,9 @@ fn prepare_ctas_values(
             )]));
             let batch =
                 RecordBatch::try_new(schema, vec![array]).map_err(|error| failure(&error))?;
-            let value = read_slt_rows(&[batch])
+            // Explicit SQL constants can include NaN. Keep their exact Arrow
+            // bits without relaxing fixture ingestion or result comparison.
+            let value = decode_slt_rows(&[batch], RowPurpose::Constant)
                 .map_err(|error| failure(&error))?
                 .remove(0)
                 .remove(0);
@@ -6152,7 +7190,14 @@ fn values_from_set_expr(
                             SqlValue::Boolean(value) if kind == SltColumnType::Boolean => {
                                 Ok(SltValue::Boolean(*value))
                             }
-                            SqlValue::SingleQuotedString(text) if kind == SltColumnType::Text => {
+                            SqlValue::SingleQuotedString(text)
+                                if matches!(
+                                    kind,
+                                    SltColumnType::Text
+                                        | SltColumnType::TextView
+                                        | SltColumnType::LargeText
+                                ) =>
+                            {
                                 Ok(SltValue::Text(text.clone()))
                             }
                             SqlValue::Null => Ok(SltValue::Null),
@@ -6279,11 +7324,13 @@ fn parse_numeric_literal(
             .ok_or_else(invalid),
         SltColumnType::Decimal128 { precision, scale } => {
             parse_decimal128_text(number, precision, scale)
-                .map(|_| SltValue::Text(number.to_string()))
+                .map(|n| SltValue::Decimal(n, scale as i8))
                 .ok_or_else(invalid)
         }
-        SltColumnType::Boolean => Err(invalid()),
-        SltColumnType::Text => Err(invalid()),
+        SltColumnType::Boolean | SltColumnType::Date32 | SltColumnType::TimestampNanosecond => {
+            Err(invalid())
+        }
+        SltColumnType::Text | SltColumnType::TextView | SltColumnType::LargeText => Err(invalid()),
     }
 }
 
@@ -6305,6 +7352,13 @@ fn required_slt_tables<'a>(
                 .ok_or_else(|| blocked(sql, "SELECT references an unregistered table"))
         })
         .collect()
+}
+
+fn declared_table_type(name: &str) -> Option<SltColumnType> {
+    match parse_column_type(name)? {
+        SltColumnType::Text => Some(SltColumnType::TextView),
+        other => Some(other),
+    }
 }
 
 fn parse_column_type(data_type: &str) -> Option<SltColumnType> {
@@ -6451,6 +7505,11 @@ fn register_slt_relation(table: &SltTable) -> VelorixRelationCatalogV1 {
                 SltColumnType::Int8 => (VelorixLogicalTypeV1::Int8, ArrowPhysicalTypeV1::Int8),
                 SltColumnType::Int16 => (VelorixLogicalTypeV1::Int16, ArrowPhysicalTypeV1::Int16),
                 SltColumnType::Int32 => (VelorixLogicalTypeV1::Int32, ArrowPhysicalTypeV1::Int32),
+                SltColumnType::Date32 => (VelorixLogicalTypeV1::Date, ArrowPhysicalTypeV1::Date32),
+                SltColumnType::TimestampNanosecond => (
+                    VelorixLogicalTypeV1::Timestamp { timezone: None },
+                    ArrowPhysicalTypeV1::TimestampNanosecond { timezone: None },
+                ),
                 SltColumnType::UInt8 => (VelorixLogicalTypeV1::UInt8, ArrowPhysicalTypeV1::UInt8),
                 SltColumnType::UInt16 => {
                     (VelorixLogicalTypeV1::UInt16, ArrowPhysicalTypeV1::UInt16)
@@ -6478,6 +7537,12 @@ fn register_slt_relation(table: &SltTable) -> VelorixRelationCatalogV1 {
                     },
                 ),
                 SltColumnType::Text => (VelorixLogicalTypeV1::Utf8, ArrowPhysicalTypeV1::Utf8),
+                SltColumnType::LargeText => {
+                    (VelorixLogicalTypeV1::Utf8, ArrowPhysicalTypeV1::LargeUtf8)
+                }
+                SltColumnType::TextView => {
+                    (VelorixLogicalTypeV1::Utf8, ArrowPhysicalTypeV1::Utf8View)
+                }
             };
             RelationColumnV1 {
                 column_id: name.clone(),
@@ -6608,6 +7673,8 @@ fn slt_column_array(table: &SltTable, index: usize) -> ArrayRef {
         SltColumnType::Int8 => array!(Int8Array, Integer, |v| i8::try_from(v).unwrap()),
         SltColumnType::Int16 => array!(Int16Array, Integer, |v| i16::try_from(v).unwrap()),
         SltColumnType::Int32 => array!(Int32Array, Integer, |v| i32::try_from(v).unwrap()),
+        SltColumnType::Date32 => array!(Date32Array, Integer, |v| i32::try_from(v).unwrap()),
+        SltColumnType::TimestampNanosecond => array!(TimestampNanosecondArray, Integer, |v| v),
         SltColumnType::Integer => array!(Int64Array, Integer, |v| v),
         SltColumnType::UInt8 => array!(UInt8Array, Unsigned, |v| u8::try_from(v).unwrap()),
         SltColumnType::UInt16 => array!(UInt16Array, Unsigned, |v| u16::try_from(v).unwrap()),
@@ -6621,10 +7688,8 @@ fn slt_column_array(table: &SltTable, index: usize) -> ArrayRef {
                     .rows
                     .iter()
                     .map(|row| match &row[index] {
-                        SltValue::Text(value) => {
-                            parse_decimal128_text(value, precision, scale).or_else(|| {
-                                panic!("decimal value {value:?} does not fit DECIMAL({precision},{scale})")
-                            })
+                        SltValue::Decimal(value, actual_scale) if *actual_scale == scale as i8 => {
+                            Some(*value)
                         }
                         SltValue::Null => None,
                         _ => unreachable!("value validated against column type"),
@@ -6634,8 +7699,8 @@ fn slt_column_array(table: &SltTable, index: usize) -> ArrayRef {
             .with_precision_and_scale(precision, i8::try_from(scale).unwrap())
             .unwrap(),
         ),
-        SltColumnType::Text => Arc::new(StringArray::from(
-            table
+        kind @ (SltColumnType::Text | SltColumnType::TextView | SltColumnType::LargeText) => {
+            let strings = table
                 .rows
                 .iter()
                 .map(|row| match &row[index] {
@@ -6643,8 +7708,15 @@ fn slt_column_array(table: &SltTable, index: usize) -> ArrayRef {
                     SltValue::Null => None,
                     _ => unreachable!("value validated against column type"),
                 })
-                .collect::<Vec<_>>(),
-        )),
+                .collect::<Vec<_>>();
+            if kind == SltColumnType::LargeText {
+                Arc::new(arrow::array::LargeStringArray::from(strings))
+            } else if kind == SltColumnType::TextView {
+                Arc::new(StringViewArray::from(strings))
+            } else {
+                Arc::new(StringArray::from(strings))
+            }
+        }
     }
 }
 
@@ -7136,6 +8208,20 @@ fn read_int_rows(batches: &[RecordBatch]) -> Result<IntRows, String> {
 }
 
 fn read_slt_rows(batches: &[RecordBatch]) -> Result<SltRows, String> {
+    decode_slt_rows(batches, RowPurpose::Result)
+}
+
+#[derive(Clone, Copy)]
+enum RowPurpose {
+    Result,
+    Fixture,
+    Constant,
+}
+
+fn decode_slt_rows(batches: &[RecordBatch], purpose: RowPurpose) -> Result<SltRows, String> {
+    // Explicit constants and computed results carry Arrow float bits. Keep
+    // external fixture admission separate from SQL result normalization.
+    let allow_nan = !matches!(purpose, RowPurpose::Fixture);
     batches.iter().try_fold(Vec::new(), |mut rows, batch| {
         let batch_rows = (0..batch.num_rows())
             .map(|row| {
@@ -7165,6 +8251,28 @@ fn read_slt_rows(batches: &[RecordBatch]) -> Result<SltRows, String> {
                         {
                             return Ok(SltValue::Text(strings.value(row).to_string()));
                         }
+                        if let arrow::datatypes::DataType::Dictionary(_, value_type) =
+                            array.data_type()
+                        {
+                            if matches!(
+                                value_type.as_ref(),
+                                arrow::datatypes::DataType::Utf8
+                                    | arrow::datatypes::DataType::LargeUtf8
+                                    | arrow::datatypes::DataType::Utf8View
+                            ) {
+                                let cast =
+                                    arrow::compute::cast(array, &arrow::datatypes::DataType::Utf8)
+                                        .map_err(|e| {
+                                            format!("dictionary string cast failed: {e}")
+                                        })?;
+                                if let Some(strings) = cast.as_any().downcast_ref::<StringArray>() {
+                                    if strings.is_null(row) {
+                                        return Ok(SltValue::Null);
+                                    }
+                                    return Ok(SltValue::Text(strings.value(row).to_string()));
+                                }
+                            }
+                        }
                         macro_rules! unsigned {
                             ($ty:ty) => {
                                 if let Some(values) = array.as_any().downcast_ref::<$ty>() {
@@ -7180,7 +8288,7 @@ fn read_slt_rows(batches: &[RecordBatch]) -> Result<SltRows, String> {
                             array.as_any().downcast_ref::<arrow::array::Float32Array>()
                         {
                             let value = values.value(row);
-                            return if value.is_nan() {
+                            return if !allow_nan && value.is_nan() {
                                 Err(format!("non-finite Float32 value at row {row}"))
                             } else {
                                 Ok(SltValue::Float32(value.to_bits()))
@@ -7190,18 +8298,36 @@ fn read_slt_rows(batches: &[RecordBatch]) -> Result<SltRows, String> {
                             array.as_any().downcast_ref::<arrow::array::Float64Array>()
                         {
                             let value = values.value(row);
-                            return if value.is_nan() {
+                            return if !allow_nan && value.is_nan() {
                                 Err(format!("non-finite Float64 value at row {row}"))
                             } else {
                                 Ok(SltValue::Float64(value.to_bits()))
                             };
                         }
+                        // Keep physical epoch units on input; only render dates when comparing results.
+                        if matches!(purpose, RowPurpose::Fixture | RowPurpose::Constant) {
+                            if let Some(days) =
+                                array.as_any().downcast_ref::<arrow::array::Date32Array>()
+                            {
+                                return Ok(SltValue::Integer(i64::from(days.value(row))));
+                            }
+                            if let Some(ns) = array
+                                .as_any()
+                                .downcast_ref::<arrow::array::TimestampNanosecondArray>()
+                            {
+                                return Ok(SltValue::Integer(ns.value(row)));
+                            }
+                        }
+                        if let DataType::Decimal128(_, scale) = array.data_type() {
+                            let decimal = array
+                                .as_any()
+                                .downcast_ref::<arrow::array::Decimal128Array>()
+                                .ok_or("invalid Decimal128 array")?;
+                            return Ok(SltValue::Decimal(decimal.value(row), *scale));
+                        }
                         if matches!(
                             array.data_type(),
-                            DataType::Date32
-                                | DataType::Date64
-                                | DataType::Timestamp(_, _)
-                                | DataType::Decimal128(_, _)
+                            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
                         ) {
                             let formatter =
                                 ArrayFormatter::try_new(array, &FormatOptions::default())
@@ -7269,6 +8395,14 @@ fn slt_output_data_type(data_type: &DataType) -> Result<SqlDataType, String> {
             scale: *scale as u8,
         }),
         DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => Ok(SqlDataType::Utf8),
+        DataType::Dictionary(_, value_type)
+            if matches!(
+                value_type.as_ref(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) =>
+        {
+            Ok(SqlDataType::Utf8)
+        }
         DataType::Date32 | DataType::Date64 => Ok(SqlDataType::Date),
         DataType::Timestamp(_, None) => Ok(SqlDataType::Timestamp { timezone: None }),
         DataType::Timestamp(_, Some(timezone)) => {
@@ -7762,5 +8896,466 @@ fn source_dependency_rejects_quoted_names() {
             expected,
             "{sql}"
         );
+    }
+}
+
+#[test]
+fn slt_text_dictionary_preserves_logical_type_nulls_and_duplicates() {
+    use arrow::array::StringDictionaryBuilder;
+    use arrow::datatypes::Int32Type;
+    let mut builder = StringDictionaryBuilder::<Int32Type>::new();
+    builder.append("x").unwrap();
+    builder.append_null();
+    builder.append("x").unwrap();
+    let batch = RecordBatch::try_from_iter([(
+        "label",
+        Arc::new(builder.finish()) as arrow::array::ArrayRef,
+    )])
+    .unwrap();
+    let types = [batch.column(0).data_type().clone()];
+    validate_slt_output_types("T", &types).unwrap();
+    assert!(validate_slt_output_types("I", &types).is_err());
+    assert!(validate_slt_output_types("T", &[DataType::Int64]).is_err());
+    assert_eq!(
+        read_slt_rows(&[batch]).unwrap(),
+        vec![
+            vec![SltValue::Text("x".into())],
+            vec![SltValue::Null],
+            vec![SltValue::Text("x".into())]
+        ]
+    );
+}
+
+#[tokio::test]
+async fn ctas_preserves_physical_string_types_in_scalar_execution() {
+    for fixture in [
+        "statement ok\nCREATE TABLE t (c VARCHAR) AS VALUES ('a'), (NULL);\n\nquery T rowsort\nSELECT arrow_typeof(c) FROM t;\n----\nUtf8View\nUtf8View\n",
+        "statement ok\nCREATE TABLE t AS VALUES ('a', arrow_cast('b', 'Utf8View'));\n\nquery TT\nSELECT arrow_typeof(column1), arrow_typeof(column2) FROM t;\n----\nUtf8 Utf8View\n",
+    ] {
+        let report = run_slt_fixture(fixture).await;
+        assert_eq!(report.counts.pass, 1, "{:?}", report.records);
+    }
+}
+
+#[test]
+fn decimal_real_preserves_digits_beyond_float_and_rounding_boundaries() {
+    let actual = vec![vec![SltValue::Decimal(900719925474099300000000000001, 14)]];
+    for (cell, matched) in [
+        ("9007199254740993.00000000000001", true),
+        ("9007199254740993.00000000000002", false),
+    ] {
+        let raw = vec![cell.to_string()];
+        let expected = parse_slt_expected_rows("R", &raw).unwrap();
+        assert_eq!(
+            slt_expected_rows_match(&actual, &expected, &raw, "R", false),
+            matched
+        );
+    }
+    assert_eq!(SltValue::Decimal(-5000, 4).render(), "-0.5");
+    assert_eq!(SltValue::Decimal(0, 38).render(), "0");
+}
+
+#[test]
+fn unordered_decimal_expectations_keep_distinct_low_digits_and_duplicates() {
+    let raw = ["1.00000000000002", "1.00000000000001", "1.00000000000002"].map(String::from);
+    let expected = parse_slt_expected_rows("R", &raw).unwrap();
+    let row = |n| vec![SltValue::Decimal(n, 14)];
+    let lo = row(100000000000001);
+    let hi = row(100000000000002);
+    let actual = [lo.clone(), hi.clone(), hi.clone()];
+    assert!(slt_expected_rows_match(&actual, &expected, &raw, "R", true));
+    assert!(!slt_expected_rows_match(
+        &actual, &expected, &raw, "R", false
+    ));
+    assert!(!slt_expected_rows_match(
+        &[lo.clone(), lo, hi],
+        &expected,
+        &raw,
+        "R",
+        true
+    ));
+}
+
+#[tokio::test]
+async fn decimal_oracle_schema_matches_executed_precision_and_scale() {
+    for sql in [
+        "SELECT n * 0 FROM (VALUES (CAST(1 AS DECIMAL(9,2)))) AS t(n)",
+        "SELECT n * 0 FROM (VALUES (arrow_cast(1, 'UInt64'))) AS t(n)",
+        "SELECT round(n, 2::int) FROM (VALUES (CAST(2.345 AS DECIMAL(10,3)))) AS t(n)",
+    ] {
+        let frame = SessionContext::new().sql(sql).await.unwrap();
+        let expected = oracle_query_schema(&frame).unwrap();
+        let batches = frame.collect().await.unwrap();
+        assert_eq!(batches[0].num_rows(), 1);
+        assert!(matches!(
+            expected.field(0).data_type(),
+            DataType::Decimal128(_, _)
+        ));
+        assert_eq!(
+            expected.field(0).data_type(),
+            batches[0].column(0).data_type(),
+            "{sql}"
+        );
+    }
+}
+
+fn session_type_zone(setup: &[String]) -> Result<Option<&str>, DynError> {
+    let mut zone = None;
+    for statement in setup {
+        let sql = statement.trim().trim_end_matches(';').trim();
+        if sql.eq_ignore_ascii_case("RESET datafusion.execution.time_zone") {
+            zone = None;
+        } else if let Some((name, value)) = sql.split_once('=') {
+            if name
+                .trim()
+                .eq_ignore_ascii_case("SET datafusion.execution.time_zone")
+            {
+                zone = Some(
+                    value
+                        .trim()
+                        .strip_prefix('\'')
+                        .and_then(|v| v.strip_suffix('\''))
+                        .ok_or("ADAPTER_BLOCKED: invalid timezone setting")?,
+                );
+            }
+        }
+    }
+    Ok(zone)
+}
+
+fn decimal_literal_mode(setup: &[String]) -> Result<bool, DynError> {
+    let mut enabled = false;
+    for statement in setup {
+        let sql = statement.trim().trim_end_matches(';').trim();
+        if sql.eq_ignore_ascii_case("RESET datafusion.sql_parser.parse_float_as_decimal") {
+            enabled = false;
+        } else if let Some((name, raw)) = sql.split_once('=') {
+            if !name
+                .trim()
+                .eq_ignore_ascii_case("SET datafusion.sql_parser.parse_float_as_decimal")
+            {
+                continue;
+            }
+            enabled = match raw.trim().to_ascii_lowercase().as_str() {
+                "true" | "'true'" => true,
+                "false" | "'false'" => false,
+                _ => return Err("ADAPTER_BLOCKED: unknown decimal parser setting".into()),
+            };
+        }
+    }
+    Ok(enabled)
+}
+
+#[tokio::test]
+async fn explicit_decimal_cast_preserves_precision_type_and_checkpoint() {
+    let sql = "SELECT CAST('10000000000000000000.01' AS DECIMAL(22,2)) AS exact_val, CAST(CAST(-1.25 AS DECIMAL(5,2)) AS DECIMAL(4,1)) AS rounded, CAST(NULL AS DECIMAL(5,4)) AS missing";
+    let frame = SessionContext::new().sql(sql).await.unwrap();
+    let oracle_schema = oracle_query_schema(&frame).unwrap();
+    let oracle = frame.collect().await.unwrap();
+    let expected = read_slt_rows(&oracle).unwrap();
+    assert_eq!(
+        expected,
+        vec![vec![
+            SltValue::Decimal(1000000000000000000001, 2),
+            SltValue::Decimal(-13, 1),
+            SltValue::Null
+        ]]
+    );
+    let (identity, schema, mut runtime) = source_free_runtime(sql).unwrap();
+    validate_native_oracle_schema(&schema.columns, &oracle_schema).unwrap();
+    runtime
+        .apply_changes(1, EpochIdempotencyKey::new("decimal-cast").unwrap(), vec![])
+        .unwrap();
+    let restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+    for instance in [runtime.as_ref(), restored.as_ref()] {
+        assert_eq!(
+            snapshot_slt_rows(
+                instance,
+                &identity,
+                &identity.view_ids[0],
+                &schema,
+                "RRR",
+                1
+            )
+            .unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn decimal_parser_setting_replays_and_restores_without_losing_low_digits() {
+    let setup = "SET datafusion.sql_parser.parse_float_as_decimal = true;";
+    let fixture = "query RR\nSELECT 10000000000000000000.01, -10000000000000000000.01;\n----\n10000000000000000000.01 -10000000000000000000.01\n";
+    let mut case = adapt_blocks(&parse_slt(fixture).unwrap()).unwrap();
+    case.setup_sql.push(setup.into());
+    let actual = execute_native_case(&case).await.unwrap();
+    assert_eq!(
+        actual,
+        vec![vec![
+            SltValue::Decimal(1000000000000000000001, 2),
+            SltValue::Decimal(-1000000000000000000001, 2)
+        ]]
+    );
+    case.setup_sql
+        .push("SET datafusion.sql_parser.parse_float_as_decimal = false".into());
+    let actual = execute_native_case(&case).await.unwrap();
+    assert!(matches!(actual[0][0], SltValue::Float64(_)));
+    assert!(!decimal_literal_mode(&[
+        setup.into(),
+        "RESET datafusion.sql_parser.parse_float_as_decimal".into()
+    ])
+    .unwrap());
+}
+
+fn safe_text_dictionary(name: &str) -> bool {
+    name.len() <= 64
+        && name.starts_with("Dictionary(")
+        && name.parse::<DataType>().is_ok_and(|ty| {
+            matches!(ty, DataType::Dictionary(_, _))
+                && matches!(
+                    ctas_arrow_type(&ty),
+                    Some(SltColumnType::Text | SltColumnType::TextView | SltColumnType::LargeText)
+                )
+        })
+}
+
+#[test]
+fn ctas_text_dictionaries_preserve_nulls_and_duplicate_values() {
+    for key in [
+        "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64",
+    ] {
+        let sql=format!("CREATE TABLE t AS VALUES (arrow_cast('A', 'Dictionary({key}, Utf8)')), (arrow_cast(NULL, 'Dictionary({key}, Utf8)')), (arrow_cast('A', 'Dictionary({key}, Utf8)'))");
+        let Statement::CreateTable(create) = parse_one(&sql).unwrap() else {
+            panic!("CTAS")
+        };
+        let (types, _, rows) =
+            prepare_ctas_values(&create.query.unwrap().body, &sql, None).unwrap();
+        assert_eq!(types, [SltColumnType::Text]);
+        assert_eq!(
+            rows,
+            vec![
+                vec![SltValue::Text("A".into())],
+                vec![SltValue::Null],
+                vec![SltValue::Text("A".into())]
+            ]
+        );
+    }
+}
+
+#[test]
+fn dictionary_valid_key_may_reference_a_null_value() {
+    use arrow::array::DictionaryArray;
+    use arrow::datatypes::Int32Type;
+    let dictionary = DictionaryArray::<Int32Type>::try_new(
+        Int32Array::from(vec![0, 1]),
+        Arc::new(StringArray::from(vec![None, Some("")])),
+    )
+    .unwrap();
+    let batch = RecordBatch::try_from_iter([("label", Arc::new(dictionary) as ArrayRef)]).unwrap();
+    assert_eq!(
+        read_slt_rows(&[batch]).unwrap(),
+        vec![vec![SltValue::Null], vec![SltValue::Text(String::new())]]
+    );
+}
+
+fn ctas_declared_type(name: &str) -> Option<SltColumnType> {
+    match name.to_ascii_uppercase().as_str() {
+        "DATE" => Some(SltColumnType::Date32),
+        "TIMESTAMP" => Some(SltColumnType::TimestampNanosecond),
+        _ => declared_table_type(name),
+    }
+}
+
+#[test]
+fn typed_temporal_ctas_preserves_epoch_and_rejects_zoned_literals() {
+    let prepare = |sql: &str| {
+        let Statement::CreateTable(create) = parse_one(sql).unwrap() else {
+            panic!("expected CTAS")
+        };
+        prepare_ctas_values(&create.query.unwrap().body, sql, None)
+    };
+    let (types, _, rows) = prepare("CREATE TABLE t AS VALUES (DATE '1969-12-31', TIMESTAMP '1970-01-01 00:00:00.000000001'), (NULL, NULL)").unwrap();
+    assert_eq!(
+        types,
+        [SltColumnType::Date32, SltColumnType::TimestampNanosecond]
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![SltValue::Integer(-1), SltValue::Integer(1)],
+            vec![SltValue::Null, SltValue::Null]
+        ]
+    );
+    assert!(prepare(
+        "CREATE TABLE t AS VALUES (TIMESTAMP WITH TIME ZONE '1970-01-01 00:00:00+00:00')"
+    )
+    .is_err());
+    assert!(prepare("CREATE TABLE t AS VALUES (DATE 'not-a-date')").is_err());
+}
+
+#[tokio::test]
+async fn scalar_filter_binds_only_the_visible_table_qualifier() {
+    let setup = "statement ok\nCREATE TABLE dates (dt date) AS VALUES (DATE '2024-01-23'), (DATE '2023-11-30');\n\n";
+    for (source, qualifier) in [("dates t", "t"), ("dates", "dates")] {
+        let report = run_slt_fixture(&format!("{setup}query D\nSELECT {qualifier}.dt FROM {source} WHERE arrow_cast('2024-01-01', 'Utf8View') < {qualifier}.dt;\n----\n2024-01-23\n")).await;
+        assert_eq!(report.counts.pass, 1, "{:?}", report.records);
+    }
+    let catalog = register_slt_relation(&SltTable {
+        name: "dates".into(),
+        columns: vec!["dt".into()],
+        types: vec![SltColumnType::Date32],
+        nullable: vec![true],
+        rows: vec![],
+        external: false,
+    });
+    use velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_scalar_view;
+    let plan = try_plan_datafusion_scalar_view(
+        r#"SELECT "T".* FROM dates AS "T" WHERE "T".dt IS NOT NULL"#,
+        &catalog,
+        "qualified_star",
+        Default::default(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.output_schema.columns.len(), 1);
+    assert_eq!(plan.output_schema.columns[0].name, "dt");
+    let report = run_slt_fixture(&format!("{setup}query D\nSELECT t.* FROM dates t WHERE arrow_cast('2024-01-01', 'Utf8View') < t.dt;\n----\n2024-01-23\n")).await;
+    assert_eq!(report.counts.pass, 1, "{:?}", report.records);
+    for qualifier in ["dates", "__velorix_input", r#""T""#] {
+        for sql in [
+            format!("SELECT {qualifier}.* FROM dates t"),
+            format!("SELECT {qualifier}.dt FROM dates t"),
+            format!("SELECT t.dt FROM dates t WHERE {qualifier}.dt IS NULL"),
+        ] {
+            let plan =
+                try_plan_datafusion_scalar_view(&sql, &catalog, "bad_alias", Default::default())
+                    .await
+                    .unwrap();
+            assert!(plan.is_none(), "{sql}");
+        }
+    }
+}
+
+#[test]
+fn ctas_temporal_values_keep_signed_epoch_and_nanosecond_precision() {
+    let sql = "CREATE TABLE t AS VALUES ('1969-12-31'::date, '1969-12-31T23:59:59.999999999'::timestamp), (NULL, NULL), ('1970-01-01'::date, '1970-01-01T00:00:00.000000001'::timestamp)";
+    let Statement::CreateTable(create) = parse_one(sql).unwrap() else {
+        panic!("CTAS")
+    };
+    let (types, _, rows) = prepare_ctas_values(&create.query.unwrap().body, sql, None).unwrap();
+    assert_eq!(
+        types,
+        [SltColumnType::Date32, SltColumnType::TimestampNanosecond]
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![SltValue::Integer(-1), SltValue::Integer(-1)],
+            vec![SltValue::Null, SltValue::Null],
+            vec![SltValue::Integer(0), SltValue::Integer(1)]
+        ]
+    );
+    assert!(ctas_declared_type("TIMESTAMPTZ").is_none());
+}
+
+#[tokio::test]
+async fn in_list_uses_arrow_float_equality_and_null_probe_short_circuit() {
+    let setup = "statement ok\nCREATE TABLE t AS VALUES (1, 'NaN'::double, 'NaN'::double), (2, '-NaN'::double, 'NaN'::double), (3, 3.0, 3.0);\n\n";
+    for query in [
+        "query I rowsort\nSELECT column1 FROM t WHERE column2 IN (column3, 7.0);\n----\n1\n3\n",
+        "query I rowsort\nSELECT column1 FROM t WHERE NULL IN (column2, column2 + 1);\n----\n",
+    ] {
+        let report = run_slt_fixture(&format!("{setup}{query}")).await;
+        assert_eq!(report.counts.pass, 1, "{:?}", report.records);
+    }
+}
+
+#[tokio::test]
+async fn fixed_string_arguments_infer_bare_null_and_count_unicode_scalars() {
+    let setup = "statement ok\nCREATE TABLE t AS VALUES (1, '한🙂'), (2, ''), (3, NULL);\n\n";
+    for query in [
+        "query I rowsort\nSELECT levenshtein(column2, '한글') FROM t;\n----\n1\n2\nNULL\n",
+        "query I\nSELECT levenshtein('kitten', 'sitting');\n----\n3\n",
+        "query I\nSELECT levenshtein(NULL, NULL);\n----\nNULL\n",
+        "query I\nSELECT character_length(NULL);\n----\nNULL\n",
+    ] {
+        let report = run_slt_fixture(&format!("{setup}{query}")).await;
+        assert_eq!(report.counts.pass, 1, "{:?}", report.records);
+    }
+}
+
+#[tokio::test]
+async fn large_string_distance_and_position_match_oracle_width() {
+    let report = run_slt_fixture("statement ok\nCREATE TABLE src AS VALUES ('ab'), ('abc');\n\nstatement ok\nCREATE TABLE t AS SELECT arrow_cast(column1, 'LargeUtf8') AS s FROM src;\n\nquery III rowsort\nSELECT levenshtein(s, 'abc'), strpos(s, 'b'), levenshtein(s, NULL) FROM t;\n----\n0 2 NULL\n1 2 NULL\n").await;
+    assert_eq!(report.counts.pass, 1, "{:?}", report.records);
+}
+
+#[tokio::test]
+async fn sql_integer_cast_literals_preserve_width_limits_and_nulls() {
+    for query in [
+        "query III\nSELECT CAST(-128 AS TINYINT), 32767::SMALLINT, NULL::TINYINT;\n----\n-128 32767 NULL\n",
+        "query IIII\nSELECT 255::TINYINT UNSIGNED, 65535::SMALLINT UNSIGNED, 4294967295::INTEGER UNSIGNED, '18446744073709551615'::BIGINT UNSIGNED;\n----\n255 65535 4294967295 18446744073709551615\n",
+    ] {
+        let report = run_slt_fixture(query).await;
+        assert_eq!(report.counts.pass, 1, "{:?}", report.records);
+    }
+    for expr in [
+        "128::tinyint",
+        "cast(-1 as smallint unsigned)",
+        "65536::smallint unsigned",
+    ] {
+        let report = run_slt_fixture(&format!("query I\nSELECT {expr};\n----\n0\n")).await;
+        assert!(
+            report.records[0].detail.contains("out-of-range"),
+            "{:?}",
+            report.records
+        );
+    }
+}
+
+#[tokio::test]
+async fn substring_null_controls_are_not_omitted_arguments() {
+    for query in [
+        "query TTTT\nSELECT substr('abc', 2), substr('abc', 2, NULL), substr('abc', CAST(NULL AS INT), -1), substring(NULL FROM 2);\n----\nbc NULL NULL NULL\n",
+        "statement ok\nCREATE TABLE src AS VALUES (1, '한🙂z', 2, 1), (2, 'abc', NULL, -1), (3, 'abc', 1, NULL);\n\nquery IT rowsort\nSELECT column1, substr(column2, column3, column4) AS piece FROM src;\n----\n1 🙂\n2 NULL\n3 NULL\n"
+    ] {
+        let report = run_slt_fixture(query).await;
+        assert_eq!(report.counts.pass,1,"{:?}",report.records);
+    }
+}
+
+#[tokio::test]
+async fn composite_join_null_safety_tracks_sorted_keys_and_preserved_side() {
+    let setup = "statement ok\nCREATE TABLE a (x INT, y INT, label TEXT);\n\nstatement ok\nCREATE TABLE b (i INT, j INT, item TEXT);\n\nstatement ok\nINSERT INTO a VALUES(1,NULL,'a'),(1,NULL,'a'),(NULL,2,'b');\n\nstatement ok\nINSERT INTO b VALUES(1,NULL,'c'),(NULL,2,'d');\n\n";
+    for (join, condition, rows) in [
+        (
+            "INNER",
+            "(b.j IS NOT DISTINCT FROM a.y) AND a.x = b.i",
+            "a c\na c",
+        ),
+        (
+            "RIGHT",
+            "(a.y IS NOT DISTINCT FROM b.j) AND a.x = b.i",
+            "NULL d\na c\na c",
+        ),
+        (
+            "FULL",
+            "(a.y IS NOT DISTINCT FROM b.j) AND a.x = b.i",
+            "NULL d\na c\na c\nb NULL",
+        ),
+        (
+            "LEFT",
+            "(a.y IS NOT DISTINCT FROM b.j) AND (b.i IS NOT DISTINCT FROM a.x)",
+            "a c\na c\nb d",
+        ),
+        ("LEFT", "a.y = b.j AND a.x = b.i", "a NULL\na NULL\nb NULL"),
+    ] {
+        let fixture=format!("{setup}query TT rowsort\nSELECT a.label, b.item FROM a {join} JOIN b ON {condition};\n----\n{rows}\n");
+        let case = adapt_blocks(&parse_slt(&fixture).unwrap()).unwrap();
+        execute_case(&case)
+            .await
+            .unwrap_or_else(|e| panic!("{join}: {e}"));
     }
 }

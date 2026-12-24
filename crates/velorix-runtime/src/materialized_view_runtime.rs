@@ -96,6 +96,7 @@ mod analytic_row_number;
 pub mod analytic_window_frame;
 mod checkpoint_common;
 mod cross_join;
+pub mod datafusion_scalar_expr;
 mod event_time_window;
 mod exact_integer_avg;
 mod exact_percentile;
@@ -245,6 +246,30 @@ pub fn create_standing_runtime_with_logical_plan_and_catalogs_with_limits(
         only_schema(output_schemas, "output_schemas").map_err(|error| error.to_string())?;
     let sql = logical_plan.view_sql.clone();
     match &logical_plan.execution {
+        VelorixLogicalViewExecutionV1::DataFusionScalar {
+            backend_id,
+            projection_sql,
+            filter_sql,
+            output_schema: plan_output_schema,
+            ..
+        } => {
+            let input_schema = only_schema(input_schemas, "input_schemas")
+                .map_err(|error| error.to_string())?;
+            if *plan_output_schema != output_schema {
+                return Err("DataFusionScalar output schema mismatch".into());
+            }
+            datafusion_scalar_expr::DataFusionStatelessRuntime::new_from_plan(
+                identity.clone(),
+                (input_schema.clone(), catalogs.iter().find(|c| c.relation_schema.relation_id == input_schema.relation_id)),
+                output_schema.clone(),
+                backend_id,
+                projection_sql.clone(),
+                filter_sql.clone(),
+                limits,
+            )
+            .map(|runtime| Box::new(runtime) as Box<dyn StandingProgramRuntime + Send>)
+            .map_err(|error| error.to_string())
+        }
         VelorixLogicalViewExecutionV1::NativeDag { .. } => {
             native_dag_runtime::NativeDagRuntime::new_with_limits(
                 identity.clone(), catalogs.to_vec(), input_schemas.to_vec(),
@@ -647,6 +672,13 @@ pub fn restore_standing_runtime_with_limits(
         && runtime_kind.as_deref() != Some(native_dag_runtime::RUNTIME_KIND)
     {
         return Err("no-input proof requires a native constant checkpoint".into());
+    }
+    if checkpoint.checkpoint_codec_identity
+        == datafusion_scalar_expr::DATAFUSION_SCALAR_CHECKPOINT_CODEC_V1
+    {
+        return datafusion_scalar_expr::DataFusionStatelessRuntime::restore(checkpoint)
+            .map(|runtime| Box::new(runtime) as Box<dyn StandingProgramRuntime + Send>)
+            .map_err(|error| error.to_string());
     }
     if runtime_kind.as_deref() == Some(native_dag_runtime::RUNTIME_KIND) {
         return native_dag_runtime::NativeDagRuntime::restore_with_limits(checkpoint, limits)
@@ -3662,6 +3694,8 @@ fn validate_filter_project_hidden_order_column(
             column.physical_arrow_type,
             ArrowPhysicalTypeV1::Boolean
                 | ArrowPhysicalTypeV1::Utf8
+                | ArrowPhysicalTypeV1::Utf8View
+                | ArrowPhysicalTypeV1::LargeUtf8
                 | ArrowPhysicalTypeV1::Int64
                 | ArrowPhysicalTypeV1::Float64
                 | ArrowPhysicalTypeV1::Decimal128 { .. }
@@ -5453,7 +5487,7 @@ fn apply_filtered_join_aggregate_delta(
             let update = match aggregate.function {
                 LogicalPlanAggregateFunctionV1::ArgMax { .. }
                 | LogicalPlanAggregateFunctionV1::ApproxQuantile { .. } => {
-                    return Err(invalid_runtime_state())
+                    return Err(invalid_runtime_state());
                 }
                 LogicalPlanAggregateFunctionV1::PercentileDisc { .. }
                 | LogicalPlanAggregateFunctionV1::PercentileCont { .. } => {
@@ -7305,6 +7339,16 @@ pub(super) const FLOAT64_POSITIVE_INFINITY_SENTINEL: &str =
 pub(super) const FLOAT64_NEGATIVE_INFINITY_SENTINEL: &str =
     "__velorix_runtime_float64_negative_infinity_v1__";
 
+fn decode_nan32(s: &str) -> Option<f32> {
+    let v = f32::from_bits(s.strip_prefix("__velorix_nan32:")?.parse().ok()?);
+    v.is_nan().then_some(v)
+}
+
+fn decode_nan64(s: &str) -> Option<f64> {
+    let v = f64::from_bits(s.strip_prefix("__velorix_nan64:")?.parse().ok()?);
+    v.is_nan().then_some(v)
+}
+
 fn typed_json_value_to_scalar(
     value: Value,
     physical_type: Option<&ArrowPhysicalTypeV1>,
@@ -7325,7 +7369,11 @@ fn typed_json_value_to_scalar(
                 precision: 38,
                 scale: 0,
             },
-            Some(ArrowPhysicalTypeV1::Utf8) => RuntimeScalarTypeV1::Utf8,
+            Some(
+                ArrowPhysicalTypeV1::Utf8
+                | ArrowPhysicalTypeV1::Utf8View
+                | ArrowPhysicalTypeV1::LargeUtf8,
+            ) => RuntimeScalarTypeV1::Utf8,
             Some(ArrowPhysicalTypeV1::Date32) => RuntimeScalarTypeV1::Date32,
             Some(ArrowPhysicalTypeV1::TimestampNanosecond { .. }) => {
                 RuntimeScalarTypeV1::TimestampNanosecond
@@ -7369,6 +7417,7 @@ fn typed_json_value_to_scalar(
                 Some(FLOAT32_NEGATIVE_INFINITY_SENTINEL) => {
                     return Some(RuntimeScalarValue::Float32(f32::NEG_INFINITY));
                 }
+                Some(s) => return decode_nan32(s).map(RuntimeScalarValue::Float32),
                 _ => {}
             }
             value
@@ -7385,6 +7434,7 @@ fn typed_json_value_to_scalar(
                 Some(FLOAT64_NEGATIVE_INFINITY_SENTINEL) => {
                     return Some(RuntimeScalarValue::Float64(f64::NEG_INFINITY));
                 }
+                Some(s) => return decode_nan64(s).map(RuntimeScalarValue::Float64),
                 _ => {}
             }
             value.as_f64().map(RuntimeScalarValue::Float64)
@@ -7393,7 +7443,11 @@ fn typed_json_value_to_scalar(
             .as_str()
             .and_then(|text| text.parse::<i128>().ok())
             .map(|unscaled| RuntimeScalarValue::Decimal128 { unscaled, scale: 0 }),
-        Some(ArrowPhysicalTypeV1::Utf8) => value
+        Some(
+            ArrowPhysicalTypeV1::Utf8
+            | ArrowPhysicalTypeV1::Utf8View
+            | ArrowPhysicalTypeV1::LargeUtf8,
+        ) => value
             .as_str()
             .map(|text| RuntimeScalarValue::Utf8(text.to_string())),
         Some(ArrowPhysicalTypeV1::Date32) => value
@@ -7434,7 +7488,7 @@ fn typed_scalar_value_to_json(
             } else if value.is_finite() {
                 serde_json::to_value(f64::from(value)).map_err(|_| invalid_runtime_state())?
             } else {
-                return Err(invalid_runtime_state());
+                Value::String(format!("__velorix_nan32:{}", value.to_bits()))
             }
         }
         RuntimeScalarValue::Int64(value) => Value::Number(JsonNumber::from(value)),
@@ -7451,7 +7505,7 @@ fn typed_scalar_value_to_json(
             } else if value.is_finite() {
                 serde_json::to_value(value).map_err(|_| invalid_runtime_state())?
             } else {
-                return Err(invalid_runtime_state());
+                Value::String(format!("__velorix_nan64:{}", value.to_bits()))
             }
         }
         RuntimeScalarValue::Decimal128 { unscaled, .. } => Value::String(unscaled.to_string()),
@@ -7592,6 +7646,14 @@ mod typed_numeric_projection_tests {
                 ArrowPhysicalTypeV1::Float64,
                 RuntimeScalarValue::Float64(-0.0),
             ),
+            (
+                ArrowPhysicalTypeV1::Float64,
+                RuntimeScalarValue::Float64(f64::from_bits(0xfff8000000000001)),
+            ),
+            (
+                ArrowPhysicalTypeV1::Float32,
+                RuntimeScalarValue::Float32(f32::NAN),
+            ),
         ] {
             let encoded = typed_scalar_value_to_json(scalar.clone()).unwrap();
             let decoded = typed_json_value_to_scalar(encoded, Some(&physical)).unwrap();
@@ -7605,8 +7667,8 @@ mod typed_numeric_projection_tests {
                 values => panic!("float identity type changed: {values:?}"),
             }
         }
-        assert!(typed_scalar_value_to_json(RuntimeScalarValue::Float32(f32::NAN)).is_err());
-        assert!(typed_scalar_value_to_json(RuntimeScalarValue::Float64(f64::NAN)).is_err());
+        assert!(decode_nan32("__velorix_nan32:0").is_none());
+        assert!(decode_nan64("__velorix_nan64:0").is_none());
     }
 
     #[test]
@@ -9569,7 +9631,7 @@ fn apply_window_row_update(
         match aggregate.function {
             LogicalPlanAggregateFunctionV1::ArgMax { .. }
             | LogicalPlanAggregateFunctionV1::ApproxQuantile { .. } => {
-                return Err(invalid_runtime_state())
+                return Err(invalid_runtime_state());
             }
             LogicalPlanAggregateFunctionV1::Sum => {
                 let Some(amount) = window_aggregate_input_amount(
@@ -9898,6 +9960,24 @@ fn batch_key_value(
     row_index: usize,
 ) -> Result<Value, StandingProgramRuntimeError> {
     match physical_type {
+        ArrowPhysicalTypeV1::Utf8View => Ok(Value::String(
+            batch
+                .column(column_index)
+                .as_any()
+                .downcast_ref::<arrow::array::StringViewArray>()
+                .ok_or_else(invalid_runtime_state)?
+                .value(row_index)
+                .to_string(),
+        )),
+        ArrowPhysicalTypeV1::LargeUtf8 => Ok(Value::String(
+            batch
+                .column(column_index)
+                .as_any()
+                .downcast_ref::<arrow::array::LargeStringArray>()
+                .ok_or_else(invalid_runtime_state)?
+                .value(row_index)
+                .to_string(),
+        )),
         ArrowPhysicalTypeV1::Utf8 => Ok(Value::String(
             batch
                 .column(column_index)
@@ -10912,7 +10992,10 @@ fn sql_type_from_catalog_column(
             precision: *precision,
             scale: *scale,
         },
-        ArrowPhysicalTypeV1::Utf8 | ArrowPhysicalTypeV1::DictionaryUtf8 { .. } => SqlDataType::Utf8,
+        ArrowPhysicalTypeV1::Utf8
+        | ArrowPhysicalTypeV1::Utf8View
+        | ArrowPhysicalTypeV1::LargeUtf8
+        | ArrowPhysicalTypeV1::DictionaryUtf8 { .. } => SqlDataType::Utf8,
         ArrowPhysicalTypeV1::Binary => SqlDataType::Varbinary,
         ArrowPhysicalTypeV1::JsonUtf8 => SqlDataType::Json,
         ArrowPhysicalTypeV1::Date32 => SqlDataType::Date,
@@ -11258,6 +11341,8 @@ fn compare_row_number_values(column: &RelationColumnV1, left: &Value, right: &Va
             .and_then(|left| right.as_f64().and_then(|right| left.partial_cmp(&right)))
             .unwrap_or(Ordering::Equal),
         ArrowPhysicalTypeV1::Utf8
+        | ArrowPhysicalTypeV1::Utf8View
+        | ArrowPhysicalTypeV1::LargeUtf8
         | ArrowPhysicalTypeV1::DictionaryUtf8 { .. }
         | ArrowPhysicalTypeV1::JsonUtf8 => left.as_str().cmp(&right.as_str()),
         ArrowPhysicalTypeV1::Boolean => left.as_bool().cmp(&right.as_bool()),
@@ -11753,48 +11838,59 @@ fn percentile_value(
             .get("value")
             .and_then(Value::as_i64)
             .ok_or_else(invalid_runtime_state)?;
-        entries.push((candidate, weight));
+        entries.push((candidate as u64, i128::from(weight)));
     }
-    entries.sort_by_key(|(value, _)| *value);
-    let total: i64 = entries.iter().map(|(_, weight)| weight).sum();
-    if total <= 0 {
+    let total: i128 = entries.iter().map(|(_, weight)| weight).sum();
+    if total == 0 {
         return Ok(Value::Null);
     }
     match function {
         LogicalPlanAggregateFunctionV1::PercentileDisc { .. } => {
-            let rank = (percentile * total as f64).ceil().max(1.0) as i64;
-            let mut remaining = rank;
-            for (value, weight) in entries {
+            entries.sort_unstable_by_key(|(bits, _)| *bits as i64);
+            let mut remaining = exact_percentile::discrete_rank(total, percentile)
+                .ok_or_else(invalid_runtime_state)?;
+            for (bits, weight) in entries {
                 remaining -= weight;
                 if remaining <= 0 {
-                    return Ok(Value::Number(JsonNumber::from(value)));
+                    return Ok(Value::from(bits as i64));
                 }
             }
             Err(invalid_runtime_state())
         }
         LogicalPlanAggregateFunctionV1::PercentileCont { .. } => {
-            let position = percentile * (total - 1) as f64;
-            let lower_rank = position.floor() as i64;
-            let upper_rank = position.ceil() as i64;
-            let value_at = |rank: i64| -> Result<i64, StandingProgramRuntimeError> {
-                let mut remaining = rank + 1;
-                for (value, weight) in &entries {
-                    remaining -= *weight;
-                    if remaining <= 0 {
-                        return Ok(*value);
-                    }
-                }
-                Err(invalid_runtime_state())
-            };
-            let lower = value_at(lower_rank)?;
-            let upper = value_at(upper_rank)?;
-            let fraction = position - lower_rank as f64;
-            let interpolated = lower as f64 + (upper - lower) as f64 * fraction;
-            Ok(JsonNumber::from_f64(interpolated)
-                .map(Value::Number)
-                .unwrap_or(Value::Null))
+            // Avoid both signed subtraction overflow and premature endpoint rounding.
+            match exact_percentile::percentile(
+                &mut entries,
+                total,
+                RuntimeScalarTypeV1::Int64,
+                percentile.to_bits(),
+                false,
+            ) {
+                Ok(RuntimeScalarValue::Float64(value)) => Ok(Value::from(value)),
+                _ => Err(invalid_runtime_state()),
+            }
         }
         _ => Err(invalid_runtime_state()),
+    }
+}
+
+#[test]
+fn percentile_extreme_signed_endpoints_and_large_multiplicities() {
+    for weight in [1, i64::MAX] {
+        let entries = [
+            serde_json::json!({"value": i64::MAX, "weight": weight}),
+            serde_json::json!({"value": i64::MIN, "weight": weight}),
+        ];
+        let cont = LogicalPlanAggregateFunctionV1::PercentileCont { percentile: 0.5 };
+        assert_eq!(
+            percentile_value(&entries, 0.5, cont).unwrap(),
+            Value::from(-0.5)
+        );
+        let disc = LogicalPlanAggregateFunctionV1::PercentileDisc { percentile: 0.5 };
+        assert_eq!(
+            percentile_value(&entries, 0.5, disc).unwrap(),
+            Value::from(i64::MIN)
+        );
     }
 }
 
@@ -11839,6 +11935,13 @@ pub fn bag_checkpoint_published_output_with_limits(
             limits,
         )
         .map(|runtime| Some(runtime.materialized_delta()));
+    }
+    if checkpoint.checkpoint_codec_identity
+        == datafusion_scalar_expr::DATAFUSION_SCALAR_CHECKPOINT_CODEC_V1
+    {
+        return datafusion_scalar_expr::DataFusionStatelessRuntime::restore(checkpoint.clone())
+            .and_then(|runtime| runtime.materialized_delta())
+            .map(Some);
     }
     if kind.as_deref() == Some(native_dag_runtime::RUNTIME_KIND) {
         return native_dag_runtime::NativeDagRuntime::restore_with_limits(

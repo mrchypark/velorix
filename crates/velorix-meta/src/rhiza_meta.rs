@@ -1,8 +1,9 @@
-//! Rhiza KV backed metadata store.
+//! Rhiza SQL-backed metadata store.
 //!
-//! Rhiza's KV API is deliberately kept small here: the Velorix metadata state
-//! is one bounded, canonical snapshot and every mutation evaluates a fresh
-//! [`InMemoryMetaStore`] before publishing that snapshot with a root CAS.
+//! Stores Velorix control-plane metadata in normalized Rhiza SQL tables
+//! (`velorix_meta_clock` and `velorix_meta_entries`) and commits only the
+//! changed rows per mutation inside an atomic multi-statement Rhiza SQL
+//! transaction guarded by `expected_rows_affected = 1` on `generation`.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -11,9 +12,11 @@ use async_trait::async_trait;
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
-use crate::rhiza_kv::{RhizaKvError, RhizaKvStore};
-use crate::rhiza_kv_snapshot::{CompareExchange, RhizaKvSnapshot, RootToken, SnapshotError};
-use crate::rhiza_snapshot;
+use crate::rhiza_kv::{RhizaKvError, RhizaKvStore, RhizaNotificationStream, RhizaTipStream};
+use crate::rhiza_sql_store::{
+    rows_to_state, state_to_rows, MetaClockRow, RhizaSqlStateStore, RowMap, SqlCommitOutcome,
+    SqlStoreError, VELORIX_META_CLOCK_TABLE,
+};
 use crate::{
     AcquirePartitionAuthorityOutcome, AcquirePartitionAuthorityRequest,
     AcquireRelationPartitionAuthorityOutcome, AcquireRelationPartitionAuthorityRequest,
@@ -39,22 +42,34 @@ use crate::{
 
 const MAX_CAS_ATTEMPTS: usize = 8;
 
-type CachedRootState = (RootToken, Arc<RwLock<crate::InMemoryMetaState>>);
+/// Zero-consensus QUIC ephemeral topic emitted when a metadata root commit
+/// succeeds on [`RhizaKvMetaStore`].
+pub const META_ROOT_CHANGED_TOPIC: &str = "velorix.meta.root";
+
+type CachedSqlState = (
+    MetaClockRow,
+    Arc<RowMap>,
+    Arc<RwLock<crate::InMemoryMetaState>>,
+);
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// A metadata store using only Rhiza's linearizable KV operations.
+/// A metadata store backed by Rhiza's linearizable SQL tables and atomic
+/// multi-statement transactions.
 #[derive(Clone)]
 pub struct RhizaKvMetaStore {
-    snapshot: RhizaKvSnapshot,
-    /// Process-local cache of the decoded snapshot, valid only while the KV
-    /// root token still matches the cached token.
-    cache: Arc<RwLock<Option<CachedRootState>>>,
-    /// Serializes full snapshot loads so one root change decodes once.
+    sql: RhizaSqlStateStore,
+    /// Process-local cache of the decoded state and normalized row map, valid
+    /// only while `velorix_meta_clock.generation` matches the cached clock.
+    cache: Arc<RwLock<Option<CachedSqlState>>>,
+    /// Serializes full table reloads so one generation change loads once.
     full_load_lock: Arc<Mutex<()>>,
-    /// Serializes same-process mutations before they read the root and clock.
+    /// Serializes same-process mutations before they read the clock.
     write_lock: Arc<Mutex<()>>,
+    /// When enabled, publishes a best-effort zero-consensus QUIC ephemeral
+    /// wakeup on [`META_ROOT_CHANGED_TOPIC`] after each applied commit.
+    root_notifications: bool,
     #[cfg(test)]
     full_loads: Arc<AtomicUsize>,
     /// Forces one simulated CAS conflict for the retry regression test.
@@ -63,14 +78,15 @@ pub struct RhizaKvMetaStore {
 }
 
 struct LoadedState {
-    root: Option<RootToken>,
+    clock: Option<MetaClockRow>,
+    rows: Arc<RowMap>,
     state: Arc<RwLock<crate::InMemoryMetaState>>,
     cache_hit: bool,
 }
 
 impl RhizaKvMetaStore {
     pub fn new(kv: RhizaKvStore) -> Self {
-        Self::from_snapshot(RhizaKvSnapshot::new(kv))
+        Self::from_sql_store(RhizaSqlStateStore::new(kv))
     }
 
     pub async fn open(
@@ -92,12 +108,13 @@ impl RhizaKvMetaStore {
         ))
     }
 
-    pub fn from_snapshot(snapshot: RhizaKvSnapshot) -> Self {
+    pub fn from_sql_store(sql: RhizaSqlStateStore) -> Self {
         Self {
-            snapshot,
+            sql,
             cache: Arc::new(RwLock::new(None)),
             full_load_lock: Arc::new(Mutex::new(())),
             write_lock: Arc::new(Mutex::new(())),
+            root_notifications: true,
             #[cfg(test)]
             full_loads: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
@@ -105,34 +122,119 @@ impl RhizaKvMetaStore {
         }
     }
 
+    /// Reads the linearizable metadata clock row (`generation`, `logical_tick`,
+    /// `ingest_catalog_epoch`), or `None` before the first commit.
+    pub async fn clock(&self) -> Result<Option<MetaClockRow>, MetaStoreError> {
+        self.sql.clock().await.map_err(sql_store_error)
+    }
+
+    /// Opts this store into publishing zero-consensus QUIC ephemeral wakeups on
+    /// [`META_ROOT_CHANGED_TOPIC`] after each committed transaction.
+    pub fn with_root_notifications(mut self, enabled: bool) -> Self {
+        self.root_notifications = enabled;
+        self
+    }
+
+    /// Returns Rhiza's object-store operation telemetry JSON.
+    pub async fn object_store_stats(&self) -> Result<serde_json::Value, MetaStoreError> {
+        self.sql
+            .kv()
+            .object_store_stats()
+            .await
+            .map_err(rhiza_error)
+    }
+
+    /// Returns Rhiza's current cluster membership status.
+    pub async fn membership_status(&self) -> Result<rhizadb::MembershipStatus, MetaStoreError> {
+        self.sql.kv().membership_status().await.map_err(rhiza_error)
+    }
+
+    /// Subscribes to zero-consensus local apply tip advances (`db.watch_tip`).
+    pub async fn watch_tip(
+        &self,
+        channel_capacity: usize,
+    ) -> Result<RhizaTipStream, MetaStoreError> {
+        self.sql
+            .kv()
+            .watch_tip(channel_capacity)
+            .await
+            .map_err(rhiza_error)
+    }
+
+    /// Subscribes to zero-consensus local apply tip advances filtered to
+    /// `tables` (`db.watch_tables`).
+    pub async fn watch_tables(
+        &self,
+        tables: Vec<String>,
+        channel_capacity: usize,
+    ) -> Result<RhizaTipStream, MetaStoreError> {
+        self.sql
+            .kv()
+            .watch_tables(tables, channel_capacity)
+            .await
+            .map_err(rhiza_error)
+    }
+
+    /// Subscribes to zero-consensus local apply tip advances specifically on
+    /// the `velorix_meta_clock` table (`db.watch_tables`).
+    pub async fn watch_clock(
+        &self,
+        channel_capacity: usize,
+    ) -> Result<RhizaTipStream, MetaStoreError> {
+        self.watch_tables(vec![VELORIX_META_CLOCK_TABLE.into()], channel_capacity)
+            .await
+    }
+
+    /// Returns the cumulative count of dropped QUIC ephemeral messages on this
+    /// Rhiza node.
+    pub async fn ephemeral_drops(&self) -> Result<u64, MetaStoreError> {
+        self.sql.kv().ephemeral_drops().await.map_err(rhiza_error)
+    }
+
+    /// Subscribes to zero-consensus QUIC ephemeral metadata root-change hints
+    /// on [`META_ROOT_CHANGED_TOPIC`].
+    pub async fn subscribe_root_changes(
+        &self,
+        channel_capacity: usize,
+    ) -> Result<RhizaNotificationStream, MetaStoreError> {
+        self.sql
+            .kv()
+            .subscribe_ephemeral(META_ROOT_CHANGED_TOPIC, channel_capacity)
+            .await
+            .map_err(rhiza_error)
+    }
+
     /// Close the native node after all metadata callers have stopped.
     pub async fn close(self) -> Result<(), MetaStoreError> {
-        self.snapshot.close().await.map_err(snapshot_error)
+        self.sql.close().await.map_err(sql_store_error)
     }
 
     async fn load_state(&self) -> Result<LoadedState, MetaStoreError> {
-        let Some(root) = self.snapshot.root().await.map_err(snapshot_error)? else {
+        let Some(clock) = self.sql.clock().await.map_err(sql_store_error)? else {
             *self.cache.write().await = None;
             return Ok(LoadedState {
-                root: None,
+                clock: None,
+                rows: Arc::new(RowMap::new()),
                 state: Arc::new(RwLock::new(crate::InMemoryMetaState::default())),
                 cache_hit: false,
             });
         };
-        if let Some((cached_root, state)) = self.cache.read().await.as_ref() {
-            if *cached_root == root {
+        if let Some((cached_clock, rows, state)) = self.cache.read().await.as_ref() {
+            if *cached_clock == clock {
                 return Ok(LoadedState {
-                    root: Some(root),
+                    clock: Some(clock),
+                    rows: Arc::clone(rows),
                     state: Arc::clone(state),
                     cache_hit: true,
                 });
             }
         }
         let _guard = self.full_load_lock.lock().await;
-        if let Some((cached_root, state)) = self.cache.read().await.as_ref() {
-            if *cached_root == root {
+        if let Some((cached_clock, rows, state)) = self.cache.read().await.as_ref() {
+            if *cached_clock == clock {
                 return Ok(LoadedState {
-                    root: Some(root),
+                    clock: Some(clock),
+                    rows: Arc::clone(rows),
                     state: Arc::clone(state),
                     cache_hit: true,
                 });
@@ -140,14 +242,14 @@ impl RhizaKvMetaStore {
         }
         #[cfg(test)]
         self.full_loads.fetch_add(1, Ordering::SeqCst);
-        let (loaded_root, bytes) = self.snapshot.load_at(root).await.map_err(snapshot_error)?;
+        let loaded_rows = Arc::new(self.sql.load_entries().await.map_err(sql_store_error)?);
         let state = Arc::new(RwLock::new(
-            rhiza_snapshot::decode(&bytes)
-                .map_err(|error| MetaStoreError::Serialization(error.to_string()))?,
+            rows_to_state(clock, &loaded_rows).map_err(sql_store_error)?,
         ));
-        *self.cache.write().await = Some((loaded_root.clone(), Arc::clone(&state)));
+        *self.cache.write().await = Some((clock, Arc::clone(&loaded_rows), Arc::clone(&state)));
         Ok(LoadedState {
-            root: Some(loaded_root),
+            clock: Some(clock),
+            rows: loaded_rows,
             state,
             cache_hit: false,
         })
@@ -225,10 +327,10 @@ impl RhizaKvMetaStore {
                 }
             };
             let state = evaluator.snapshot_state().await;
-            let encoded = match rhiza_snapshot::encode(&state) {
-                Ok(encoded) => encoded,
+            let after_rows = match state_to_rows(&state) {
+                Ok(rows) => Arc::new(rows),
                 Err(error) => {
-                    result = Err(MetaStoreError::Serialization(error.to_string()));
+                    result = Err(sql_store_error(error));
                     break;
                 }
             };
@@ -237,25 +339,48 @@ impl RhizaKvMetaStore {
                 *self.cache.write().await = None;
                 continue;
             }
+            let expected_generation = loaded.clock.map(|c| c.generation).unwrap_or(0);
             let request_id = Uuid::now_v7().to_string();
-            let exchanged = match self
-                .snapshot
-                .compare_exchange(loaded.root, encoded, request_id)
+            let committed = match self
+                .sql
+                .commit_diff(
+                    expected_generation,
+                    logical_tick,
+                    state.ingest_catalog_epoch,
+                    &loaded.rows,
+                    &after_rows,
+                    request_id,
+                )
                 .await
             {
-                Ok(exchanged) => exchanged,
+                Ok(committed) => committed,
                 Err(error) => {
-                    result = Err(snapshot_error(error));
+                    result = Err(sql_store_error(error));
                     break;
                 }
             };
-            match exchanged {
-                CompareExchange::Applied(new_root) => {
-                    *self.cache.write().await = Some((new_root, Arc::new(RwLock::new(state))));
+            match committed {
+                SqlCommitOutcome::Applied(new_clock) => {
+                    *self.cache.write().await =
+                        Some((new_clock, after_rows, Arc::new(RwLock::new(state))));
+                    if self.root_notifications {
+                        let payload = serde_json::json!({
+                            "operation": operation,
+                            "logical_tick": logical_tick,
+                        })
+                        .to_string()
+                        .into_bytes();
+                        // Best-effort zero-consensus QUIC ephemeral wakeup (v0.54.0).
+                        let _ = self
+                            .sql
+                            .kv()
+                            .ephemeral_publish(META_ROOT_CHANGED_TOPIC, payload)
+                            .await;
+                    }
                     result = Ok(outcome);
                     break;
                 }
-                CompareExchange::Conflict => {
+                SqlCommitOutcome::Conflict => {
                     *self.cache.write().await = None;
                 }
             }
@@ -308,11 +433,10 @@ fn rhiza_error(error: RhizaKvError) -> MetaStoreError {
     }
 }
 
-fn snapshot_error(error: SnapshotError) -> MetaStoreError {
+fn sql_store_error(error: SqlStoreError) -> MetaStoreError {
     match error {
-        SnapshotError::Kv(error) => rhiza_error(error),
-        SnapshotError::TooLarge => MetaStoreError::SnapshotTooLarge,
-        other => MetaStoreError::Serialization(other.to_string()),
+        SqlStoreError::Rhiza(error) => rhiza_error(error),
+        SqlStoreError::Invalid(detail) => MetaStoreError::Serialization(detail),
     }
 }
 
@@ -345,12 +469,12 @@ impl RhizaKvMetaStore {
 
     /// The bound recovery address, if this store started the listener.
     pub fn recovery_address(&self) -> Option<&str> {
-        self.snapshot.recovery_address()
+        self.sql.recovery_address()
     }
 
     /// Native local readiness, which a learner reports before it has a quorum.
     pub async fn ready(&self) -> Result<bool, MetaStoreError> {
-        self.snapshot.ready().await.map_err(snapshot_error)
+        self.sql.ready().await.map_err(sql_store_error)
     }
 
     #[cfg(test)]
@@ -924,6 +1048,23 @@ impl MetaStore for RhizaKvMetaStore {
         )
         .await
     }
+
+    async fn subscribe_root_changes(
+        &self,
+    ) -> Result<tokio::sync::mpsc::Receiver<crate::MetaRootChangeEvent>, MetaStoreError> {
+        let mut raw = self.subscribe_root_changes(64).await?;
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            while let Some(bytes) = raw.recv().await {
+                if let Ok(event) = serde_json::from_slice::<crate::MetaRootChangeEvent>(&bytes) {
+                    if tx.send(event).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(rx)
+    }
 }
 
 #[cfg(test)]
@@ -1020,7 +1161,7 @@ mod tests {
             StoreRelationCatalogOutcome::Created
         );
         let after_write = store.full_loads();
-        let pinned = store.cache.read().await.as_ref().unwrap().1.clone();
+        let pinned = store.cache.read().await.as_ref().unwrap().2.clone();
         for _ in 0..3 {
             store.read_relation_catalog("orders", "v1").await.unwrap();
         }
@@ -1096,7 +1237,7 @@ mod tests {
             }),
         };
 
-        store.snapshot.reset_get_calls();
+        store.sql.reset_get_calls();
         store
             .capture_relation_ingest_source_cuts(source_cut_request)
             .await
@@ -1107,11 +1248,11 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        assert_eq!(store.snapshot.get_calls(), 3);
+        assert_eq!(store.sql.get_calls(), 3);
 
-        store.snapshot.reset_get_calls();
+        store.sql.reset_get_calls();
         let result = store.read_demand_metadata_batch(request).await.unwrap();
-        assert_eq!(store.snapshot.get_calls(), 1);
+        assert_eq!(store.sql.get_calls(), 1);
         assert_eq!(result.source_cuts.unwrap().len(), 1);
         assert_eq!(result.relation_catalogs, vec![relation_catalog]);
         assert!(result.standing_runtime_checkpoint.is_none());
@@ -1139,8 +1280,10 @@ mod tests {
         let before = first.full_loads();
 
         second.store_relation_catalog(catalog("v2")).await.unwrap();
-        // A changed root causes one root read plus its immutable snapshot page.
-        first.snapshot.reset_get_calls();
+        // A changed clock causes one linearizable clock query; normalized
+        // metadata rows are loaded via zero-consensus local SQL without an
+        // extra linearizable round-trip.
+        first.sql.reset_get_calls();
         let request = crate::ReadDemandMetadataBatchRequest {
             source_cuts: None,
             relation_catalogs: vec![crate::DemandRelationCatalogLookup {
@@ -1154,11 +1297,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.relation_catalogs, vec![catalog("v2")]);
-        assert_eq!(first.snapshot.get_calls(), 2);
+        assert_eq!(first.sql.get_calls(), 1);
         assert!(first.full_loads() > before);
-        first.snapshot.reset_get_calls();
+        first.sql.reset_get_calls();
         first.read_demand_metadata_batch(request).await.unwrap();
-        assert_eq!(first.snapshot.get_calls(), 1);
+        assert_eq!(first.sql.get_calls(), 1);
     }
 
     #[tokio::test]
@@ -1246,7 +1389,7 @@ mod tests {
         let (_directory, store) = store().await;
         store.store_relation_catalog(catalog("v1")).await.unwrap();
         store.read_relation_catalog("orders", "v1").await.unwrap();
-        let pinned = store.cache.read().await.as_ref().unwrap().1.clone();
+        let pinned = store.cache.read().await.as_ref().unwrap().2.clone();
         let before = store.full_loads();
         store.force_conflict_once();
         assert_eq!(
@@ -1405,5 +1548,43 @@ mod tests {
                 .authority_clock_kind,
             crate::ROOT_CAS_AUTHORITY_CLOCK_KIND,
         );
+    }
+
+    #[tokio::test]
+    async fn root_change_notifications_emit_after_applied_meta_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RhizaKvMetaStore::open_config(
+            rhizadb::Config::new(dir.path())
+                .node_id("meta-notify-node")
+                .local(),
+        )
+        .await
+        .unwrap()
+        .with_root_notifications(true);
+
+        assert!(store.ready().await.unwrap());
+        let mut sub = store.subscribe_root_changes(8).await.unwrap();
+        let key = RelationPartitionAuthorityKey {
+            namespace: "ns1".into(),
+            relation_id: "rel1".into(),
+            stream_id: "s1".into(),
+            partition_id: 0,
+        };
+        store
+            .acquire_relation_partition_authority(AcquireRelationPartitionAuthorityRequest {
+                key,
+                owner_id: "worker-1".into(),
+                ttl_ms: 10_000,
+                current_token: None,
+            })
+            .await
+            .unwrap();
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(5), sub.recv())
+            .await
+            .expect("root change notification timed out")
+            .expect("root change notification stream closed");
+        let event: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(event["operation"], "acquire_relation_partition_authority");
+        assert!(event["logical_tick"].as_u64().unwrap() >= 1);
     }
 }

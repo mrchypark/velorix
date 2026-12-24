@@ -702,6 +702,8 @@ async fn int32_arithmetic_matches_datafusion_schema_and_survives_restore() {
         ("NULL * NULL", DataType::Int64),
         ("NULL / NULL", DataType::Int64),
         ("NULL % NULL", DataType::Int64),
+        ("ABS(source_value)", DataType::Int32),
+        ("ABS(CAST(source_value AS BIGINT))", DataType::Int64),
         ("source_value + source_value", DataType::Int32),
         ("source_value - source_value", DataType::Int32),
         ("source_value * source_value", DataType::Int32),

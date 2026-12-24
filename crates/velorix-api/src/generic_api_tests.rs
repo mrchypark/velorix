@@ -349,6 +349,29 @@ async fn typed_join_chain_preserves_nonunique_values_and_null_key_semantics() {
         StatusCode::CREATED,
     )
     .await;
+    post(&router, "/v1/views", json!({"view_id":"grove_star", "input_relation_refs":[
+        {"relation_id":"grove_left","relation_version":"v1"},
+        {"relation_id":"grove_right","relation_version":"v1"}],
+        "sql":"SELECT l.*, r.reading AS matched FROM grove_left l LEFT JOIN grove_right r ON l.seed = r.seed",
+        "response_formats":["json"]}), StatusCode::CREATED).await;
+    for (id,sql,status) in [
+        ("grove_null_safe","SELECT l.reading AS lhs, r.reading AS rhs FROM grove_left l JOIN grove_right r ON l.seed IS NOT DISTINCT FROM r.seed", StatusCode::CREATED),
+        ("grove_ambiguous","SELECT reading FROM grove_left l RIGHT JOIN grove_right r USING (seed)", StatusCode::BAD_REQUEST),
+        ("grove_merged","SELECT seed, seed + 1 AS successor, l.reading AS lhs, r.reading AS rhs FROM grove_left l FULL OUTER JOIN grove_right r USING (seed) WHERE seed > 7", StatusCode::CREATED),
+    ] {
+        post(&router, "/v1/views", json!({"view_id":id, "input_relation_refs":[{"relation_id":"grove_left","relation_version":"v1"},{"relation_id":"grove_right","relation_version":"v1"}],"sql":sql,"response_formats":["json"]}), status).await;
+    }
+    post(
+        &router,
+        "/v1/views",
+        json!({"view_id":"grove_right_keys", "input_relation_refs":[
+        {"relation_id":"grove_left","relation_version":"v1"},
+        {"relation_id":"grove_right","relation_version":"v1"}],
+        "sql":"SELECT * FROM grove_left l RIGHT JOIN grove_right r USING (seed, reading)",
+        "response_formats":["json"]}),
+        StatusCode::CREATED,
+    )
+    .await;
     post(&router, "/v1/views", json!({"view_id":"grove_outer", "input_relation_refs":[
         {"relation_id":"grove_left","relation_version":"v1"},
         {"relation_id":"grove_right","relation_version":"v1"}],
@@ -384,6 +407,38 @@ async fn typed_join_chain_preserves_nonunique_values_and_null_key_semantics() {
     )
     .await;
     assert_eq!(joined["rows"].as_array().unwrap().len(), 6);
+    let safe = post(
+        &router,
+        "/v1/views/grove_null_safe/query",
+        json!({}),
+        StatusCode::OK,
+    )
+    .await;
+    let safe = safe["rows"].as_array().unwrap();
+    assert_eq!(safe.len(), 7);
+    assert!(safe.contains(&json!({"lhs":31,"rhs":41})));
+    let star = post(
+        &router,
+        "/v1/views/grove_star/query",
+        json!({}),
+        StatusCode::OK,
+    )
+    .await;
+    let star = star["rows"].as_array().unwrap();
+    assert_eq!(star.len(), 7);
+    assert!(star.contains(&json!({"seed":null,"reading":31,"matched":null})));
+    assert!(star.iter().all(|row| row.as_object().unwrap().len() == 3));
+    let right = post(
+        &router,
+        "/v1/views/grove_right_keys/query",
+        json!({}),
+        StatusCode::OK,
+    )
+    .await;
+    let right = right["rows"].as_array().unwrap();
+    assert_eq!(right.len(), 3);
+    assert!(right.contains(&json!({"seed":null,"reading":41})));
+    assert!(right.contains(&json!({"seed":7,"reading":21})));
     let outer = post(
         &router,
         "/v1/views/grove_outer/query",
@@ -427,6 +482,72 @@ async fn typed_join_chain_preserves_nonunique_values_and_null_key_semantics() {
         filtered["rows"],
         json!([{"reading":11},{"reading":11},{"reading":11},{"reading":11},{"reading":11},{"reading":11}])
     );
+    let star = post(
+        &router,
+        "/v1/views/grove_star/query",
+        json!({}),
+        StatusCode::OK,
+    )
+    .await;
+    let star = star["rows"].as_array().unwrap();
+    assert_eq!(star.len(), 10);
+    assert_eq!(
+        star.iter()
+            .filter(|row| **row == json!({"seed":7,"reading":11,"matched":23}))
+            .count(),
+        2
+    );
+    post(
+        &router,
+        "/v1/relations/grove_left/ingest",
+        json!({
+            "relation_version":"v1","stream_id":"grove_left","partition_id":0,
+            "start_offset_inclusive":4,"rows":[{"seed":7,"reading":21},{"seed":7,"reading":21}]
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let right = post(
+        &router,
+        "/v1/views/grove_right_keys/query",
+        json!({}),
+        StatusCode::OK,
+    )
+    .await;
+    let right = right["rows"].as_array().unwrap();
+    assert_eq!(right.len(), 5);
+    assert_eq!(
+        right
+            .iter()
+            .filter(|row| **row == json!({"seed":7,"reading":21}))
+            .count(),
+        2
+    );
+    assert!(right.contains(&json!({"seed":7,"reading":23})));
+    post(&router,"/v1/relations/grove_right/ingest",json!({"relation_version":"v1","stream_id":"grove_right","partition_id":0,"start_offset_inclusive":4,"rows":[{"seed":8,"reading":90}]}),StatusCode::CREATED).await;
+    let merged = post(
+        &router,
+        "/v1/views/grove_merged/query",
+        json!({}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        merged["rows"],
+        json!([{"seed":8,"successor":9,"lhs":null,"rhs":90}])
+    );
+    post(&router,"/v1/relations/grove_right/ingest",json!({"relation_version":"v1","stream_id":"grove_right","partition_id":0,"start_offset_inclusive":5,"rows":[{"seed":null,"reading":42}]}),StatusCode::CREATED).await;
+    let safe = post(
+        &router,
+        "/v1/views/grove_null_safe/query",
+        json!({}),
+        StatusCode::OK,
+    )
+    .await;
+    let safe = safe["rows"].as_array().unwrap();
+    assert_eq!(safe.len(), 17);
+    assert!(safe.contains(&json!({"lhs":31,"rhs":41})));
+    assert!(safe.contains(&json!({"lhs":31,"rhs":42})));
 }
 
 #[tokio::test]
