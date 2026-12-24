@@ -310,12 +310,9 @@ impl QueryBatchResponse {
         let content_type = match format {
             QueryResponseFormat::Arrow => {
                 let mut metadata = self.schema.metadata().clone();
-                metadata.insert(
-                    "velorix.logical_epoch".into(),
-                    self.logical_epoch.to_string(),
-                );
+                metadata.insert("velorix.logical_epoch", self.logical_epoch.to_string());
                 if let Some(token) = &self.next_page_token {
-                    metadata.insert("velorix.next_page_token".into(), token.clone());
+                    metadata.insert("velorix.next_page_token", token.clone());
                 } else {
                     metadata.remove("velorix.next_page_token");
                 }

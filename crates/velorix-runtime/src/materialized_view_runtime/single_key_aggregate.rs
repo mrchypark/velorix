@@ -1,5 +1,5 @@
 //! Native approximate quantiles retain signed value multiplicities and rebuild only changed groups.
-//! The pinned DataFusion 55.1.0 weighted t-digest is math only: no query engine is invoked.
+//! The pinned DataFusion 56.0.0 weighted t-digest is math only: no query engine is invoked.
 //! Numeric value order, 512-value chunks and max_size 100 define the persisted algorithm identity.
 //! Rebuild cost is O(D log D) for D distinct retained values, independent of expanded multiplicity;
 //! retained state is O(D), with a bounded digest and chunk. No timestamp-age cutoff is applied.
@@ -55,7 +55,7 @@ pub(super) fn bag_input_delta(
 }
 
 pub(crate) const APPROX_QUANTILE_ALGORITHM: &str =
-    "datafusion-55.1.0-tdigest-weighted-sorted-512-max100-v1";
+    "datafusion-56.0.0-tdigest-weighted-sorted-512-max100-v1";
 const APPROX_QUANTILE_MAX_SIZE: usize = 100;
 const APPROX_QUANTILE_CHUNK_SIZE: usize = 512;
 
@@ -103,17 +103,8 @@ pub(crate) fn approx_quantile_estimate(
     values: &[Value],
     percentile: f64,
 ) -> Result<Value, StandingProgramRuntimeError> {
-    use arrow::array::Float64Array;
-    use arrow::datatypes::DataType;
-    use datafusion::{
-        common::ScalarValue,
-        functions_aggregate::{
-            approx_percentile_cont::ApproxPercentileAccumulator,
-            approx_percentile_cont_with_weight::ApproxPercentileWithWeightAccumulator,
-        },
-        logical_expr::Accumulator,
-    };
-    use std::sync::Arc;
+    use datafusion_functions_aggregate_common::tdigest::{Centroid, TDigest};
+
     if !percentile.is_finite() || !(0.0..=1.0).contains(&percentile) {
         return Err(invalid_runtime_state());
     }
@@ -145,31 +136,26 @@ pub(crate) fn approx_quantile_estimate(
         weighted_values.push((value, weight));
     }
     weighted_values.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
-    let mut digest =
-        ApproxPercentileWithWeightAccumulator::new(ApproxPercentileAccumulator::new_with_max_size(
-            percentile,
-            DataType::Float64,
-            APPROX_QUANTILE_MAX_SIZE,
-        ));
+    let mut digest = TDigest::new(APPROX_QUANTILE_MAX_SIZE);
     for chunk in weighted_values.chunks(APPROX_QUANTILE_CHUNK_SIZE) {
-        let means = Float64Array::from(chunk.iter().map(|(value, _)| *value).collect::<Vec<_>>());
-        let weights = Float64Array::from(
-            chunk
-                .iter()
-                .map(|(_, weight)| *weight as f64)
-                .collect::<Vec<_>>(),
-        );
-        digest
-            .update_batch(&[Arc::new(means), Arc::new(weights)])
-            .map_err(|_| invalid_runtime_state())?;
+        // Match DataFusion’s weighted accumulator: merge the prior digest last.
+        let points = chunk
+            .iter()
+            .map(|&(value, weight)| {
+                TDigest::new_with_centroid(
+                    APPROX_QUANTILE_MAX_SIZE,
+                    Centroid::new(value, weight as f64),
+                )
+            })
+            .collect::<Vec<_>>();
+        digest = TDigest::merge_digests(points.iter().chain(std::iter::once(&digest)));
     }
-    match digest.evaluate().map_err(|_| invalid_runtime_state())? {
-        ScalarValue::Float64(None) => Ok(Value::Null),
-        ScalarValue::Float64(Some(value)) => JsonNumber::from_f64(value)
-            .map(Value::Number)
-            .ok_or_else(invalid_runtime_state),
-        _ => Err(invalid_runtime_state()),
+    if digest.count() == 0.0 {
+        return Ok(Value::Null);
     }
+    JsonNumber::from_f64(digest.estimate_quantile(percentile))
+        .map(Value::Number)
+        .ok_or_else(invalid_runtime_state)
 }
 
 pub(crate) fn rebuild_approx_quantile(

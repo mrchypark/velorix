@@ -1,50 +1,96 @@
 # Rhiza KV MetaStore Upgrade and Local-init guidance
 
 Current source configuration is parsed in
-[main.rs](../../crates/velorix-meta/src/main.rs); KV metadata snapshot/root-CAS
+[main.rs](../../crates/velorix-meta/src/main.rs); KV metadata record/root-CAS
 behavior is in [rhiza_meta.rs](../../crates/velorix-meta/src/rhiza_meta.rs),
 [rhiza_kv_snapshot.rs](../../crates/velorix-meta/src/rhiza_kv_snapshot.rs),
-and [rhiza_snapshot.rs](../../crates/velorix-meta/src/rhiza_snapshot.rs).
+and [rhiza_records.rs](../../crates/velorix-meta/src/rhiza_records.rs).
 Historical release and test records below remain historical and are not
 re-verified by this source reconciliation. Run-local `target/` evidence is not
 a public repository artifact or provider/deployment qualification.
 
-## Current upstream release assessment: v0.27.6
+## Rhiza v0.49.2 integration candidate
 
-Velorix pins `rhizadb` v0.27.6. The crate matches its registry checksum
-`82ac4e07b24bf640407b85286f11cf9a6a7f10ce0840266d56858f0ad27c1fc4`; the
-`v0.27.6` tag points to commit `07da163b72ab81c3d7e2199e3cdc930210a08155`.
-Published macOS ARM64, Linux ARM64, and Linux AMD64 archives match their
-release digests and checksum sidecars. Their SHA-256 values are respectively
-`af7a8641b8da1d0e7a56d012d7e7ba700e3a51472948f1f62cc7747b9563b20e`,
-`1a79e8c1be06f30045e4849cd181348ee8fa80ba45c330aa408bc432caf24c92`, and
-`0394bed6cbf822b87fb74ad198640331827dbcee1384048af888913f37270384`.
-Their Go object members identify as Mach-O ARM64, ELF AArch64, and ELF x86-64,
-respectively. The published crate bundles the native
-Go source and vendored dependencies; CI builds it with Go 1.27.4. Linux AMD64
-images fetch a version- and checksum-pinned archive using
-`scripts/fetch-rhiza-native.sh`. Artifact verification is not runtime or
-provider qualification. On macOS ARM64, the opt-in 0.21.2 Local KV fixture
-passed read, CAS, append, and restart against 0.27.6 using the verified native
-archives. It does not test SQL or object-store archive compatibility. Upstream
-managed Graph and HA learner/voter changes do not exercise Velorix Local GCS
-recovery and do not qualify Local GCS. The existing Local GCS
-maintenance-token recovery limitation remains unchanged.
+Cross-version compatibility is not supported. Use a fresh storage namespace per version. Recovery tests cover only restarts and restores on the same version; never reuse a previous version’s WAL or archive.
 
-The optional HTTP service client in Rhiza 0.27.6 is not adopted: Velorix
-continues to call the embedded Rust SDK. Read failover advertised for that
-client therefore does not apply to Velorix. Indeterminate mutations retain
-the existing original-request status lookup; no automatic write resubmission
-is added.
+The workspace pins rhizadb 0.49.2. Build its bundled native sources with Go 1.27.5; do not reuse older FFI archives. The checksum and tag commit are recorded in dependency-governance.json. Earlier recovery results do not qualify this version.
+
+Local Linux ARM64 verification used the 0.49.2 operator chart, supplemental
+`deploy/operator/guarded-recovery-rbac.yaml` scoped to the stable Service,
+and operator digest `sha256:ed4dd9d2039653f8ec0c5cac817501b0d571fa1dd6302f712069d589e4c7d941`.
+Managed App accepts `async-v1` or `before-ack-v1`; only async was run.
+Isolated single-host k3s with Floci S3, no PVC, automatic recovery OFF:
+3 → 5 → 3 voters, ten owner claims checked on all three remaining pods,
+then operator rollout and eleven claims checked across pods. This does not
+test voter restart, generation recovery, or production durability.
+
+## Historical upstream release assessment: v0.37.0
+
+Velorix previously pinned `rhizadb = "=0.37.0"`, crate SHA-256
+`6fd829795872f9cd012a23ca46e6b942b8db32329086dad1daf65d8718e0d51e`,
+from tag commit `c03e553dedb6b6449f1383c91fa756ee9ba75a14`.
+The published macOS ARM64 and Linux AMD64/ARM64 archives were downloaded and
+verified against release digests and checksum sidecars. Native source builds
+require Go 1.27.5; CI and both Rhiza-enabled Dockerfiles pin that version.
+The Docker Linux AMD64 Go archive SHA-256 is
+`174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91`.
+
+This update retains `Db::open(Config)` and the existing `Db::open_from_env`
+recovery-listener path. It does not adopt the new `App::open_from_env` facade,
+change deployment modes, or enable managed recovery. Adopting `App` requires
+separate request/receipt/error and lifecycle integration; its direct mode must
+be explicitly configured. The production metadata path remains embedded KV;
+the public SQL adapter and its tests also consume the SDK.
+
+Use isolated fresh data and archive prefixes for validation. Existing GCS
+archives and user data must not be opened or upgraded during these tests.
+An earlier isolated 0.27.6-to-0.28.0 probe observed an internal catalog upgrade
+that prevented the older binary reopening the directory. Do not assume binary
+rollback, mixed-version HA, or rolling-upgrade compatibility: preserve a
+pre-upgrade backup. Local mode still requires external exclusion of other
+writers. Upstream managed-host recovery results do not qualify this embedded
+deployment or fix an orphaned Local maintenance token.
+
+### Velorix local verification (2026-12-15)
+
+On macOS ARM64, using the repository Rust toolchain and a checksum-verified
+private Go 1.27.5 toolchain, the source-built Rhiza-enabled Meta test targets
+passed 196 top-level tests. Five opt-in fixture tests were ignored in that
+command; they are not counted as passes. API and Rhiza-enabled Meta binaries
+built successfully. The macOS API link emitted an `__eh_frame` compact-unwind
+size warning; this is not a clean linker-warning result or a performance test.
+
+`scripts/check-rhiza-local-recovery.sh` then passed against a fresh,
+source-pinned localhost VersityGW fixture. The native Local before-ack and
+empty-directory restore probe passed. Separate API, worker and Meta processes
+preserved SUM=2.5/COUNT=1 after the first empty-directory Meta restore, applied
+one new input to produce SUM=4/COUNT=2, rejected its same-offset retry as a
+duplicate without changing the descriptor, and preserved 4/2 through a second
+restore. Both views fetched Arrow IPC + ZSTD3 checkpoint bodies. Restored
+queries read zero old source batches; the incremental step read one new batch
+and zero old batches. Fixture processes, state, credentials and caches were
+cleaned up; diagnostic logs and result files remain under local `target/`.
+
+The required pre-push checks also passed: formatting, workspace all-target
+Clippy with `-D warnings`, Rhiza-enabled Meta all-target Clippy, runtime unit
+tests (86), and materialized-view runtime integration tests (263). The Go
+toolchain contract passed and rejected an isolated stale-CI-version fixture.
+
+This is fresh same-version local recovery, not an upgrade of existing user
+state. It does not qualify GCS/Azure, live clouds, Linux execution or images,
+Kubernetes, late-event behavior, performance, mixed versions, or production
+multi-writer/failover safety. Production mode was enforced for Meta admission
+only; API and worker used the harness development/logical-fencing settings.
+No existing GCS archives or user data were opened or modified. The separate
+cross-version fixture is retargeted but was not executed for this update.
 
 ## Historical upstream release assessment: v0.23.3
 
-At that assessment, Velorix pinned `rhizadb` v0.23.3. The crate matched its
-registry checksum
+Velorix pins `rhizadb` v0.23.3. The crate matches its registry checksum
 `7478cd8fd7e10dd35ffd8d457a2fac8dca9cfa45d0a97027663dc4c3de85bb8c`; the
-published macOS ARM64, Linux ARM64, and Linux AMD64 archives matched their
-release digests and checksum sidecars. The native Go requirement was 1.27.3. On
-macOS ARM64, 54 Rhiza-enabled Meta library tests passed, including
+published macOS ARM64, Linux ARM64, and Linux AMD64 archives match their
+release digests and checksum sidecars. The native Go requirement remains
+1.27.3. On macOS ARM64, 54 Rhiza-enabled Meta library tests passed, including
 CAS and Local restart. The opt-in fixture also passed KV read, CAS, append,
 and restart from a disposable v0.21.2 Local DataDir. This does not qualify SQL
 or object-store archive recovery. The existing Local GCS maintenance-token
@@ -90,7 +136,7 @@ counted as a passing rebased check.
 
 The Linux arm64/amd64 Velorix builds, Local GCS, v0.21.2-to-v0.23.0 SQL/archive
 compatibility, and production cloud/deployment qualification remain
-unverified. The opt-in `scripts/check-rhiza-local-cross-version.sh` built a
+unverified. A retired historical probe built a
 separate 0.21.2 writer and passed the 0.23.0 KV read/CAS/append/restart test
 (one test, 3.20 seconds). Both versions used the same node identity and
 checksum-verified matching native archives. The harness subsequently exited
@@ -325,13 +371,12 @@ not an authority clock and cannot replace the atomic epoch-safety primitive;
 expiry should therefore be treated as a liveness hint until an engine-sampled
 consensus timestamp is available.
 
-The KV snapshot stores its root manifest at `velorix/snapshot/root` and pages
-under `velorix/snapshot/page/<sha256-hex-digest>`. Pages are at most 64 KiB;
-the complete KV snapshot is at most 8 MiB (128 pages), and the root manifest
-is capped at 16 KiB. The snapshot codec is canonical JSON and independently
-caps its encoded snapshot at 16 MiB. Page writes precede root publication, and
-there is no page garbage collection: failed or superseded writes can leave
-orphan pages, a current storage limitation.
+The index root is at `velorix/snapshot/root`. Indexes over 32 KiB use pages
+under `velorix/snapshot/page/<sha256-hex-digest>` (8 MiB index limit).
+Records live under `velorix/record/<base64url-sha256>/<chunk>` with chunks
+of at most 64 KiB. Each index charges the larger of encoded and expanded
+bytes for each record against a combined 64 MiB budget. Old and uncommitted
+records and pages are not collected; pinned readers may still need them.
 
 ## Evidence and remaining gates
 

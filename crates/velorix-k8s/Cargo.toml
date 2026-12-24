@@ -10,7 +10,7 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 k8s-openapi = { workspace = true, features = ["v1_35", "schemars"] }
-kube = { workspace = true, features = ["client", "derive", "ring", "runtime", "rustls-tls"] }
+kube = { workspace = true, features = ["client", "derive", "aws-lc-rs", "runtime", "rustls-tls"] }
 object_store = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }

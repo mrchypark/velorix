@@ -5537,10 +5537,13 @@ fn select_into_source(sql: &str) -> Result<Option<(String, String)>, AdapterBloc
     let Some(into) = select.into.take() else {
         return Ok(None);
     };
-    let name = into.name.to_string();
+    let target_ident = match into.targets.as_slice() {
+        [Expr::Identifier(ident)] => ident.clone(),
+        _ => return Err(blocked(sql, "unsupported SELECT INTO target")),
+    };
+    let name = target_ident.value.clone();
     if into.temporary
         || into.unlogged
-        || into.name.0.len() != 1
         || name.is_empty()
         || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
@@ -5775,20 +5778,10 @@ async fn adapt_blocks_with_generated_tables(
             continue;
         }
         let (create, inner) = if let Some((name, inner)) = select_into_source(sql)? {
-            use datafusion::sql::sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
-            let Statement::Query(query) = parse_one(sql)? else {
-                unreachable!()
+            use datafusion::sql::sqlparser::ast::{
+                helpers::stmt_create_table::CreateTableBuilder, Ident, ObjectName,
             };
-            let SetExpr::Select(select) = query.body.as_ref() else {
-                unreachable!()
-            };
-            let target = select
-                .into
-                .as_ref()
-                .expect("SELECT INTO target")
-                .name
-                .clone();
-            debug_assert_eq!(target.to_string(), name);
+            let target = ObjectName::from(vec![Ident::new(&name)]);
             (CreateTableBuilder::new(target).build(), inner)
         } else {
             let Statement::CreateTable(create) = parse_one(sql)? else {
@@ -6927,11 +6920,10 @@ fn safe_ctas_constant(expr: &Expr) -> bool {
             kind,
             expr,
             data_type,
-            array,
             format,
+            ..
         } => {
             matches!(kind, CastKind::Cast | CastKind::DoubleColon)
-                && !*array
                 && format.is_none()
                 && ctas_declared_type(&data_type.to_string()).is_some()
                 && safe_ctas_constant(expr)

@@ -319,7 +319,7 @@ fn signing_key() -> Result<&'static [u8; 32], ApiError> {
     static KEY: std::sync::OnceLock<Result<[u8; 32], ()>> = std::sync::OnceLock::new();
     KEY.get_or_init(|| {
         let mut key = [0u8; 32];
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .secure_random
             .fill(&mut key)
             .map_err(|_| ())?;

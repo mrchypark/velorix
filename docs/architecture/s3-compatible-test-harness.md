@@ -179,7 +179,6 @@ sharing the S3-compatible gate.
 ## Out Of Scope
 
 The current slice intentionally does not validate Foyer, Kubernetes
-coordination, or release-quality S3-compatible baselines. The workspace pins
-DataFusion 55.1.0, which resolves `object_store` 0.13.2; Velorix storage
-resolves `object_store` 0.14.2. The runtime query harness and benchmark keep
-those clients explicit instead of adding an adapter between the versions.
+coordination, or release-quality S3-compatible baselines. DataFusion 56.0.0
+and Velorix storage resolve the same `object_store` 0.14.3 package. This does
+not imply that both paths share an initialized client or its configuration.

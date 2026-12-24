@@ -86,7 +86,7 @@ impl Drop for RhizaTipStream {
 
 #[derive(Clone)]
 pub struct RhizaKvStore {
-    db: Arc<rhizadb::Db>,
+    db: Arc<rhizadb::App>,
     /// The address the native recovery listener actually bound, when
     /// [`RhizaKvStore::open_operator_managed`] started one. `None` means this
     /// store serves no operator endpoints.
@@ -141,7 +141,7 @@ impl RhizaKvStore {
             let address = db.start_operator(&recovery_bind).map_err(operation)?;
             eprintln!("rhiza operator recovery listener bound at {address}");
             Ok(Self {
-                db: Arc::new(db),
+                db: Arc::new(rhizadb::App::Direct(db)),
                 recovery_address: Some(address),
                 #[cfg(test)]
                 get_calls: Arc::new(AtomicUsize::new(0)),
@@ -154,13 +154,37 @@ impl RhizaKvStore {
         })?
     }
 
+    pub async fn open_managed() -> Result<Self, RhizaKvError> {
+        let db = tokio::task::spawn_blocking(rhizadb::App::open_from_env)
+            .await
+            .map_err(|e| RhizaKvError::Operation {
+                code: "join_error".into(),
+                message: e.to_string(),
+            })?
+            .map_err(operation)?;
+        if !matches!(db, rhizadb::App::Managed(_)) {
+            return Err(RhizaKvError::Operation {
+                code: "invalid_config".into(),
+                message: "expected managed Rhiza".into(),
+            });
+        }
+        Ok(Self {
+            db: Arc::new(db),
+            recovery_address: None,
+            #[cfg(test)]
+            get_calls: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+    pub fn guard_handle(&self) -> std::sync::Weak<rhizadb::App> {
+        Arc::downgrade(&self.db)
+    }
     pub fn from_db(db: rhizadb::Db) -> Self {
         Self::shared(db)
     }
 
     fn shared(db: rhizadb::Db) -> Self {
         Self {
-            db: Arc::new(db),
+            db: Arc::new(rhizadb::App::Direct(db)),
             recovery_address: None,
             #[cfg(test)]
             get_calls: Arc::new(AtomicUsize::new(0)),
@@ -187,7 +211,7 @@ impl RhizaKvStore {
     async fn run_blocking<T, F>(&self, f: F) -> Result<T, RhizaKvError>
     where
         T: Send + 'static,
-        F: FnOnce(&rhizadb::Db) -> Result<T, rhizadb::Error> + Send + 'static,
+        F: FnOnce(&rhizadb::App) -> Result<T, rhizadb::Error> + Send + 'static,
     {
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || f(&db).map_err(operation))
@@ -202,18 +226,22 @@ impl RhizaKvStore {
     /// them, and a learner cloning this binary must be able to answer
     /// `/recovery/status` and local readiness before it has a quorum.
     pub async fn ready(&self) -> Result<bool, RhizaKvError> {
-        self.run_blocking(|db| db.ready()).await
+        self.run_blocking(|app| app.ready()).await
     }
 
-    /// Zero-consensus local KV read (`db.kv_get`). Safe for immutable
-    /// content-addressed values verified by digest; callers requiring
-    /// linearizable reads (such as `ROOT_KEY`) must use [`Self::get`].
+    /// Zero-consensus local KV read. Safe for immutable content-addressed
+    /// values verified by digest; callers requiring linearizable reads must
+    /// use [`Self::get`].
     pub async fn get_local(
         &self,
         key: impl Into<String> + Send + 'static,
     ) -> Result<Option<Vec<u8>>, RhizaKvError> {
         let key = key.into();
-        self.run_blocking(move |db| db.kv_get(&key)).await
+        self.run_blocking(move |app| {
+            let read = app.kv_get(key.as_bytes(), "local")?;
+            Ok(if read.found { read.value } else { None })
+        })
+        .await
     }
 
     pub async fn get(
@@ -225,6 +253,12 @@ impl RhizaKvStore {
         let db = Arc::clone(&self.db);
         let key = key.into();
         tokio::task::spawn_blocking(move || {
+            let rhizadb::App::Direct(db) = db.as_ref() else {
+                return db
+                    .kv_get(key.as_bytes(), "linearizable")
+                    .map(|r| r.found.then(|| r.value.unwrap_or_default()))
+                    .map_err(operation);
+            };
             let value: Value = db
                 .call("kv_get", json!({"key": key, "consistency": "linearizable"}))
                 .map_err(|e| RhizaKvError::Operation {
@@ -283,15 +317,8 @@ impl RhizaKvStore {
         value: Vec<u8>,
         durability: Option<WriteDurability>,
     ) -> Result<bool, RhizaKvError> {
-        let key = key.into();
-        check_mutation_size(&key, value.len(), 0)?;
-        self.mutate_with_durability(
-            "kv_cas",
-            request_id,
-            json!({"key": key, "value": STANDARD.encode(value), "expected": "", "expected_exists": false}),
-            durability,
-        )
-        .await
+        self.compare_and_set_with_durability(request_id, key, None, value, durability)
+            .await
     }
 
     pub async fn compare_and_set(
@@ -316,16 +343,40 @@ impl RhizaKvStore {
         durability: Option<WriteDurability>,
     ) -> Result<bool, RhizaKvError> {
         let key = key.into();
-        if let Some(expected_bytes) = expected.as_ref() {
-            check_mutation_size(&key, value.len(), expected_bytes.len())?;
+        let request_expected = expected.is_some();
+        check_mutation_size(&key, value.len(), expected.as_ref().map_or(0, Vec::len))?;
+        if matches!(self.db.as_ref(), rhizadb::App::Managed(_)) {
+            let db = self.db.clone();
+            let request_id = request_id.into();
+            let req = rhizadb::ManagedKVRequest {
+                request_id: request_id.as_bytes().to_vec(),
+                key: key.into_bytes(),
+                value: Some(value),
+                expected_exists: expected.is_some(),
+                expected,
+                ttl_ms: 0,
+            };
+            let id = request_id.clone();
+            return tokio::task::spawn_blocking(move || {
+                let receipt = db.kv_cas(&req).map_err(|e| RhizaKvError::Indeterminate {
+                    request_id: id.clone(),
+                    detail: e.error().to_string(),
+                })?;
+                cas_result(
+                    &id,
+                    Some(&receipt.status),
+                    receipt.error_code.as_deref(),
+                    Some(receipt.applied),
+                )
+            })
+            .await
+            .map_err(|e| RhizaKvError::Indeterminate {
+                request_id,
+                detail: e.to_string(),
+            })?;
         }
-        let expected = expected.map(|v| STANDARD.encode(v));
-        if expected.is_none() {
-            return self
-                .put_if_absent_with_durability(request_id, key, value, durability)
-                .await;
-        }
-        let expected_exists = expected.is_some();
+        let expected = expected.map(|v| STANDARD.encode(v)).unwrap_or_default();
+        let expected_exists = request_expected;
         self.mutate_with_durability(
             "kv_cas",
             request_id,
@@ -347,6 +398,9 @@ impl RhizaKvStore {
         let join_request_id = request_id.clone();
         request["request_id"] = Value::String(request_id.clone());
         tokio::task::spawn_blocking(move || {
+            let rhizadb::App::Direct(db) = db.as_ref() else {
+                unreachable!()
+            };
             let call_result = match durability {
                 Some(dur) => db.call_with_durability::<rhizadb::MutationReceipt>(
                     operation,
@@ -392,8 +446,7 @@ impl RhizaKvStore {
                     })
                 }
             };
-            validate_receipt(&request_id, &receipt)?;
-            Ok(receipt.applied == Some(true))
+            validate_receipt(&request_id, &receipt)
         })
         .await
         .map_err(|e| RhizaKvError::Indeterminate {
@@ -404,12 +457,26 @@ impl RhizaKvStore {
     /// Returns Rhiza's live object-store telemetry (`PUT`/`GET`/`HEAD`/`LIST`
     /// counters and availability) for S3 budget and operational diagnostics.
     pub async fn object_store_stats(&self) -> Result<Value, RhizaKvError> {
-        self.run_blocking(|db| db.object_store_stats()).await
+        self.run_blocking(|app| match app {
+            rhizadb::App::Direct(db) => db.object_store_stats(),
+            rhizadb::App::Managed(_) => Err(rhizadb::Error {
+                code: "unsupported".into(),
+                message: "object_store_stats is only available on direct Rhiza handles".into(),
+            }),
+        })
+        .await
     }
 
     /// Returns the embedded Rhiza node's current cluster membership status.
     pub async fn membership_status(&self) -> Result<rhizadb::MembershipStatus, RhizaKvError> {
-        self.run_blocking(|db| db.membership_status()).await
+        self.run_blocking(|app| match app {
+            rhizadb::App::Direct(db) => db.membership_status(),
+            rhizadb::App::Managed(_) => Err(rhizadb::Error {
+                code: "unsupported".into(),
+                message: "membership_status is only available on direct Rhiza handles".into(),
+            }),
+        })
+        .await
     }
 
     /// Executes a single SQL statement against Rhiza's linearizable SQL engine
@@ -420,25 +487,22 @@ impl RhizaKvStore {
         sql: impl Into<String> + Send + 'static,
         args: Value,
         durability: Option<WriteDurability>,
-    ) -> Result<rhizadb::MutationReceipt, RhizaKvError> {
-        let request_id = request_id.into();
-        let sql = sql.into();
-        let join_request_id = request_id.clone();
-        let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || {
-            let receipt = match durability {
-                Some(dur) => db.execute_with_durability(&request_id, &sql, args, dur),
-                None => db.execute(&request_id, &sql, args),
-            }
-            .map_err(operation)?;
-            validate_receipt(&request_id, &receipt)?;
-            Ok(receipt)
-        })
-        .await
-        .map_err(|e| RhizaKvError::Indeterminate {
-            request_id: join_request_id,
-            detail: e.to_string(),
-        })?
+    ) -> Result<(), RhizaKvError> {
+        let mut stmt = rhizadb::ManagedSqlStatement::new(sql);
+        if let Value::Array(items) = args {
+            stmt.args = items;
+        }
+        let applied = self
+            .sql_execute_batch(request_id, vec![stmt], durability)
+            .await?;
+        if applied {
+            Ok(())
+        } else {
+            Err(RhizaKvError::Operation {
+                code: "precondition_failed".into(),
+                message: "SQL statement precondition failed".into(),
+            })
+        }
     }
 
     /// Executes a linearizable or zero-consensus local SQL query against Rhiza.
@@ -458,13 +522,11 @@ impl RhizaKvStore {
         } else {
             "local"
         };
-        self.run_blocking(move |db| {
-            db.call(
-                "query",
-                json!({"sql": sql, "args": args, "consistency": consistency}),
-            )
-        })
-        .await
+        let mut req = rhizadb::ManagedQueryRequest::new(sql).consistency(consistency);
+        if let Value::Array(items) = args {
+            req = req.args(items);
+        }
+        self.run_blocking(move |app| app.query(&req)).await
     }
 
     /// Executes an atomic multi-statement SQL transaction against Rhiza with
@@ -479,67 +541,97 @@ impl RhizaKvStore {
         statements: Vec<rhizadb::ManagedSqlStatement>,
         durability: Option<WriteDurability>,
     ) -> Result<bool, RhizaKvError> {
-        let db = Arc::clone(&self.db);
+        let app = Arc::clone(&self.db);
         let request_id = request_id.into();
         let join_request_id = request_id.clone();
-        let request = json!({
-            "request_id": request_id,
-            "statements": statements,
-        });
-        tokio::task::spawn_blocking(move || {
-            let call_result = match durability {
-                Some(dur) => {
-                    db.call_with_durability::<rhizadb::MutationReceipt>("execute", request, dur)
-                }
-                None => db.call::<rhizadb::MutationReceipt>("execute", request),
-            };
-            let receipt = match call_result {
-                Ok(r) => r,
-                Err(e)
-                    if matches!(
-                        e.code.as_str(),
-                        "commit_unknown" | "timeout" | "deadline_exceeded" | "invalid_response"
-                    ) =>
-                {
-                    let status = db.request_status("sql", &request_id).map_err(|x| {
-                        RhizaKvError::Indeterminate {
-                            request_id: request_id.clone(),
-                            detail: x.to_string(),
+        tokio::task::spawn_blocking(move || match app.as_ref() {
+            rhizadb::App::Managed(mdb) => {
+                let req = rhizadb::ManagedExecuteRequest::sql(request_id.clone(), "")
+                    .statements(statements);
+                let result = match durability {
+                    Some(dur) => mdb.execute_with_durability(&req, dur),
+                    None => mdb.execute(&req),
+                };
+                match result {
+                    Ok(res) => match res.receipt.status.as_deref() {
+                        Some("committed") => Ok(true),
+                        Some("rejected")
+                            if res.receipt.error_code.as_deref() == Some("precondition_failed") =>
+                        {
+                            Ok(false)
                         }
-                    })?;
-                    match (status.state.as_str(), status.receipt) {
-                        ("committed", Some(r)) if r.status.as_deref() == Some("committed") => r,
-                        ("rejected", Some(r)) if r.status.as_deref() == Some("rejected") => r,
-                        _ => {
-                            return Err(RhizaKvError::Indeterminate {
+                        Some("rejected") => Err(RhizaKvError::Operation {
+                            code: res.receipt.error_code.unwrap_or_else(|| "rejected".into()),
+                            message: "SQL transaction was rejected".into(),
+                        }),
+                        _ => Err(RhizaKvError::Indeterminate {
+                            request_id,
+                            detail: "managed SQL response has no valid commit status".into(),
+                        }),
+                    },
+                    Err(e) if e.code == "precondition_failed" => Ok(false),
+                    Err(e) => Err(operation(e)),
+                }
+            }
+            rhizadb::App::Direct(db) => {
+                let request = json!({
+                    "request_id": request_id,
+                    "statements": statements,
+                });
+                let call_result = match durability {
+                    Some(dur) => {
+                        db.call_with_durability::<rhizadb::MutationReceipt>("execute", request, dur)
+                    }
+                    None => db.call::<rhizadb::MutationReceipt>("execute", request),
+                };
+                let receipt = match call_result {
+                    Ok(r) => r,
+                    Err(e)
+                        if matches!(
+                            e.code.as_str(),
+                            "commit_unknown" | "timeout" | "deadline_exceeded" | "invalid_response"
+                        ) =>
+                    {
+                        let status = db.request_status("sql", &request_id).map_err(|x| {
+                            RhizaKvError::Indeterminate {
                                 request_id: request_id.clone(),
-                                detail: format!("request status is {}", status.state),
-                            });
+                                detail: x.to_string(),
+                            }
+                        })?;
+                        match (status.state.as_str(), status.receipt) {
+                            ("committed", Some(r)) if r.status.as_deref() == Some("committed") => r,
+                            ("rejected", Some(r)) if r.status.as_deref() == Some("rejected") => r,
+                            _ => {
+                                return Err(RhizaKvError::Indeterminate {
+                                    request_id: request_id.clone(),
+                                    detail: format!("request status is {}", status.state),
+                                });
+                            }
                         }
                     }
+                    Err(e) => {
+                        return Err(RhizaKvError::Operation {
+                            code: e.code,
+                            message: e.message,
+                        });
+                    }
+                };
+                match receipt.status.as_deref() {
+                    Some("committed") => Ok(true),
+                    Some("rejected")
+                        if receipt.error_code.as_deref() == Some("precondition_failed") =>
+                    {
+                        Ok(false)
+                    }
+                    Some("rejected") => Err(RhizaKvError::Operation {
+                        code: receipt.error_code.unwrap_or_else(|| "rejected".into()),
+                        message: "SQL transaction was rejected".into(),
+                    }),
+                    _ => Err(RhizaKvError::Indeterminate {
+                        request_id,
+                        detail: "SQL transaction response has no valid commit status".into(),
+                    }),
                 }
-                Err(e) => {
-                    return Err(RhizaKvError::Operation {
-                        code: e.code,
-                        message: e.message,
-                    });
-                }
-            };
-            match receipt.status.as_deref() {
-                Some("committed") => Ok(true),
-                Some("rejected")
-                    if receipt.error_code.as_deref() == Some("precondition_failed") =>
-                {
-                    Ok(false)
-                }
-                Some("rejected") => Err(RhizaKvError::Operation {
-                    code: receipt.error_code.unwrap_or_else(|| "rejected".into()),
-                    message: "SQL transaction was rejected".into(),
-                }),
-                _ => Err(RhizaKvError::Indeterminate {
-                    request_id,
-                    detail: "SQL transaction response has no valid commit status".into(),
-                }),
             }
         })
         .await
@@ -556,19 +648,37 @@ impl RhizaKvStore {
         cypher: impl Into<String> + Send + 'static,
         args: Value,
         durability: Option<WriteDurability>,
-    ) -> Result<rhizadb::MutationReceipt, RhizaKvError> {
+    ) -> Result<(), RhizaKvError> {
         let request_id = request_id.into();
         let cypher = cypher.into();
         let join_request_id = request_id.clone();
-        let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || {
-            let receipt = match durability {
-                Some(dur) => db.graph_execute_with_durability(&request_id, &cypher, args, dur),
-                None => db.graph_execute(&request_id, &cypher, args),
+        let app = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || match app.as_ref() {
+            rhizadb::App::Direct(db) => {
+                let receipt = match durability {
+                    Some(dur) => db.graph_execute_with_durability(&request_id, &cypher, args, dur),
+                    None => db.graph_execute(&request_id, &cypher, args),
+                }
+                .map_err(operation)?;
+                validate_receipt(&request_id, &receipt)?;
+                Ok(())
             }
-            .map_err(operation)?;
-            validate_receipt(&request_id, &receipt)?;
-            Ok(receipt)
+            rhizadb::App::Managed(_) => {
+                if !matches!(args, Value::Null)
+                    && !args.as_object().is_some_and(|map| map.is_empty())
+                {
+                    return Err(RhizaKvError::Operation {
+                        code: "unsupported_managed_graph_args".into(),
+                        message: "managed Rhiza graph_execute does not support JSON args".into(),
+                    });
+                }
+                let receipt = match durability {
+                    Some(dur) => app.graph_execute_with_durability(&request_id, &cypher, dur),
+                    None => app.graph_execute(&request_id, &cypher),
+                }
+                .map_err(|e| operation(e.into_error()))?;
+                receipt.require_committed().map_err(operation)
+            }
         })
         .await
         .map_err(|e| RhizaKvError::Indeterminate {
@@ -584,7 +694,7 @@ impl RhizaKvStore {
         request: rhizadb::GraphReachableRequest,
         direction: rhizadb::GraphReachableDirection,
     ) -> Result<Value, RhizaKvError> {
-        self.run_blocking(move |db| db.graph_reachable_directed(request, direction))
+        self.run_blocking(move |app| app.graph_reachable_directed(request, direction))
             .await
     }
 
@@ -596,7 +706,7 @@ impl RhizaKvStore {
     where
         T: Send + 'static,
         F: FnOnce(
-                Arc<rhizadb::Db>,
+                Arc<rhizadb::App>,
                 mpsc::Sender<T>,
                 Arc<AtomicBool>,
                 tokio::sync::oneshot::Sender<Result<(), RhizaKvError>>,
@@ -639,23 +749,45 @@ impl RhizaKvStore {
         channel_capacity: usize,
     ) -> Result<RhizaTipStream, RhizaKvError> {
         let (rx, stop) = self
-            .spawn_subscription(channel_capacity, move |db, tx, stop_flag, init_tx| {
-                let sub_res = match &tables {
-                    Some(t) => {
-                        let refs: Vec<&str> = t.iter().map(String::as_str).collect();
-                        db.watch_tables(&refs)
+            .spawn_subscription(
+                channel_capacity,
+                move |app, tx, stop_flag, init_tx| match app.as_ref() {
+                    rhizadb::App::Direct(db) => {
+                        let sub_res = match &tables {
+                            Some(t) => {
+                                let refs: Vec<&str> = t.iter().map(String::as_str).collect();
+                                db.watch_tables(&refs)
+                            }
+                            None => db.watch_tip(),
+                        };
+                        drive_subscription(
+                            sub_res,
+                            tx,
+                            stop_flag,
+                            init_tx,
+                            |sub| sub.recv_timeout(100),
+                            |sub| sub.unsubscribe(),
+                        );
                     }
-                    None => db.watch_tip(),
-                };
-                drive_subscription(
-                    sub_res,
-                    tx,
-                    stop_flag,
-                    init_tx,
-                    |sub| sub.recv_timeout(100),
-                    |sub| sub.unsubscribe(),
-                );
-            })
+                    rhizadb::App::Managed(mdb) => {
+                        let sub_res = match &tables {
+                            Some(t) => {
+                                let refs: Vec<&str> = t.iter().map(String::as_str).collect();
+                                mdb.watch_tables(&refs)
+                            }
+                            None => mdb.watch_tip(),
+                        };
+                        drive_subscription(
+                            sub_res,
+                            tx,
+                            stop_flag,
+                            init_tx,
+                            |sub| sub.recv_timeout(100),
+                            |sub| sub.unsubscribe(),
+                        );
+                    }
+                },
+            )
             .await?;
         Ok(RhizaTipStream { rx, stop })
     }
@@ -668,8 +800,11 @@ impl RhizaKvStore {
         payload: Vec<u8>,
     ) -> Result<(), RhizaKvError> {
         let topic = topic.into();
-        self.run_blocking(move |db| db.ephemeral_publish(&topic, &payload))
-            .await
+        self.run_blocking(move |app| match app {
+            rhizadb::App::Direct(db) => db.ephemeral_publish(&topic, &payload),
+            rhizadb::App::Managed(mdb) => mdb.ephemeral_publish(&topic, &payload),
+        })
+        .await
     }
 
     /// Subscribes to zero-consensus QUIC ephemeral messages on `topic`
@@ -682,16 +817,27 @@ impl RhizaKvStore {
     ) -> Result<RhizaNotificationStream, RhizaKvError> {
         let topic = topic.into();
         let (rx, stop) = self
-            .spawn_subscription(channel_capacity, move |db, tx, stop_flag, init_tx| {
-                drive_subscription(
-                    db.ephemeral_subscribe(&topic),
-                    tx,
-                    stop_flag,
-                    init_tx,
-                    |sub| sub.recv_timeout(100),
-                    |sub| sub.unsubscribe(),
-                );
-            })
+            .spawn_subscription(
+                channel_capacity,
+                move |app, tx, stop_flag, init_tx| match app.as_ref() {
+                    rhizadb::App::Direct(db) => drive_subscription(
+                        db.ephemeral_subscribe(&topic),
+                        tx,
+                        stop_flag,
+                        init_tx,
+                        |sub| sub.recv_timeout(100),
+                        |sub| sub.unsubscribe(),
+                    ),
+                    rhizadb::App::Managed(mdb) => drive_subscription(
+                        mdb.ephemeral_subscribe(&topic),
+                        tx,
+                        stop_flag,
+                        init_tx,
+                        |sub| sub.recv_timeout(100),
+                        |sub| sub.unsubscribe(),
+                    ),
+                },
+            )
             .await?;
         Ok(RhizaNotificationStream { rx, stop })
     }
@@ -699,7 +845,11 @@ impl RhizaKvStore {
     /// Returns the cumulative count of dropped QUIC ephemeral messages on this
     /// node (`db.ephemeral_drops`).
     pub async fn ephemeral_drops(&self) -> Result<u64, RhizaKvError> {
-        self.run_blocking(|db| db.ephemeral_drops()).await
+        self.run_blocking(|app| match app {
+            rhizadb::App::Direct(db) => db.ephemeral_drops(),
+            rhizadb::App::Managed(mdb) => mdb.ephemeral_drops(),
+        })
+        .await
     }
 
     pub async fn close(self) -> Result<(), RhizaKvError> {
@@ -795,19 +945,40 @@ fn check_mutation_size(
 fn validate_receipt(
     request_id: &str,
     receipt: &rhizadb::MutationReceipt,
-) -> Result<(), RhizaKvError> {
-    match receipt.status.as_deref() {
-        Some("committed") => Ok(()),
+) -> Result<bool, RhizaKvError> {
+    // 0.49.2 native/internal/types/value.go: direct and recovered receipts
+    // omit false Applied, but always serialize Slot and RetryThroughSlot.
+    let applied = receipt.applied.or_else(|| {
+        (receipt.slot.is_some() && receipt.retry_through_slot.is_some()).then_some(false)
+    });
+    cas_result(
+        request_id,
+        receipt.status.as_deref(),
+        receipt.error_code.as_deref(),
+        applied,
+    )
+}
+
+fn cas_result(
+    request_id: &str,
+    status: Option<&str>,
+    error_code: Option<&str>,
+    applied: Option<bool>,
+) -> Result<bool, RhizaKvError> {
+    match status {
+        Some("committed") if error_code.is_none() => {
+            applied.ok_or_else(|| RhizaKvError::Indeterminate {
+                request_id: request_id.into(),
+                detail: "incomplete committed CAS receipt".into(),
+            })
+        }
         Some("rejected") => Err(RhizaKvError::Operation {
-            code: receipt
-                .error_code
-                .clone()
-                .unwrap_or_else(|| "rejected".into()),
+            code: error_code.unwrap_or("rejected").into(),
             message: "mutation was rejected".into(),
         }),
         _ => Err(RhizaKvError::Indeterminate {
             request_id: request_id.into(),
-            detail: "mutation response has no valid commit status".into(),
+            detail: format!("ambiguous CAS receipt: status={status:?}, error_code={error_code:?}"),
         }),
     }
 }
@@ -831,6 +1002,31 @@ mod tests {
 
     fn receipt(status: &str, code: Option<&str>) -> rhizadb::MutationReceipt {
         serde_json::from_value(json!({"status": status, "error_code": code})).unwrap()
+    }
+
+    #[test]
+    fn direct_cas_preserves_omitted_false_only_with_wire_metadata() {
+        let mut r = receipt("committed", None);
+        assert!(matches!(
+            validate_receipt("id", &r),
+            Err(RhizaKvError::Indeterminate { .. })
+        ));
+        r.slot = Some(17);
+        r.retry_through_slot = Some(900);
+        assert!(!validate_receipt("id", &r).unwrap());
+        r.applied = Some(true);
+        assert!(validate_receipt("id", &r).unwrap());
+    }
+
+    #[test]
+    fn managed_cas_distinguishes_conflict_from_uncertainty() {
+        assert!(!cas_result("id", Some("committed"), None, Some(false)).unwrap());
+        for status in ["unknown", "committed"] {
+            assert!(matches!(
+                cas_result("id", Some(status), Some("commit_unknown"), Some(false)),
+                Err(RhizaKvError::Indeterminate { request_id, .. }) if request_id == "id"
+            ));
+        }
     }
 
     #[test]

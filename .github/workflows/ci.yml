@@ -2,7 +2,6 @@ name: CI
 
 on:
   pull_request:
-  workflow_dispatch:
   push:
     branches:
       - main
@@ -11,12 +10,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  sql-corpus-inventory:
-    name: SQL corpus inventory
-    uses: ./.github/workflows/sql-corpus-inventory.yml
-    permissions:
-      contents: read
-
   fmt:
     name: cargo fmt
     runs-on: ubuntu-latest
@@ -24,8 +17,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.100.1
-        uses: ./.github/actions/install-build-rust
+      - name: Install Rust 1.98.1
+        uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: rustfmt
 
       - name: Check formatting
         run: cargo fmt --check
@@ -49,7 +44,6 @@ jobs:
           bash -n scripts/run-versitygw-s3-gate.sh
           bash -n scripts/check-no-external-runtime-artifacts.sh
           sh -n scripts/check-rust-toolchain-contract.sh
-          sh -n scripts/generate-sql-support-registry.sh
           sh -n scripts/check-rhiza-operator-manifests-contract.sh
           sh -n scripts/check-rhiza-go-toolchain-contract.sh
           sh -n scripts/check-rhiza-local-k8s-contract.sh
@@ -79,6 +73,7 @@ jobs:
           sh scripts/check-rhiza-go-toolchain-contract.sh
           sh scripts/check-all-image-entrypoint-contract.sh
           sh scripts/check-rhiza-chaos-contract.sh
+          sh deploy/rhiza-k8s/managed/test-timeline.sh
           sh scripts/check-vendor-integrity.sh
 
   msrv:
@@ -104,8 +99,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.100.1
-        uses: ./.github/actions/install-build-rust
+      - name: Install Rust 1.98.1
+        uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy
 
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2
@@ -120,8 +117,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.100.1
-        uses: ./.github/actions/install-build-rust
+      - name: Install Rust 1.98.1
+        uses: dtolnay/rust-toolchain@1.98.1
 
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2
@@ -138,14 +135,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.100.1
-        uses: ./.github/actions/install-build-rust
+      - name: Install Rust 1.98.1
+        uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy
 
       - name: Install Go 1.27.5
         uses: actions/setup-go@v6
         with:
           go-version: '1.27.5'
-          # Go builds Rhiza's bundled native sources, fixtures, and validators.
+          # The published SDK's Go module is bundled inside Cargo's registry;
+          # this repository has no Go module/sum path for setup-go to cache.
           cache: false
 
       - name: Install pinned offline manifest validators
@@ -196,8 +196,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.100.1
-        uses: ./.github/actions/install-build-rust
+      - name: Install Rust 1.98.1
+        uses: dtolnay/rust-toolchain@1.98.1
 
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
@@ -237,8 +237,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.100.1
-        uses: ./.github/actions/install-build-rust
+      - name: Install Rust 1.98.1
+        uses: dtolnay/rust-toolchain@1.98.1
 
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2

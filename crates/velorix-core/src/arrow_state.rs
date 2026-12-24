@@ -517,7 +517,7 @@ impl ArrowState {
     pub fn metadata(bytes: &[u8], limit: usize) -> Result<HashMap<String, String>, StateError> {
         preflight(bytes, limit)?;
         let r = StreamReader::try_new(Cursor::new(bytes), None).map_err(err)?;
-        Ok(r.schema().metadata().clone())
+        Ok(r.schema().metadata().clone().into())
     }
     pub fn as_bytes(&self) -> &[u8] {
         self.0.as_ref().map_or(&[], |s| s.bytes.as_slice())
