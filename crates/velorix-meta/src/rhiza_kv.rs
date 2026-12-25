@@ -554,7 +554,7 @@ impl RhizaKvStore {
                 };
                 match result {
                     Ok(res) => match res.receipt.status.as_deref() {
-                        Some("committed") => Ok(true),
+                        Some("committed") if res.receipt.error_code.is_none() => Ok(true),
                         Some("rejected")
                             if res.receipt.error_code.as_deref() == Some("precondition_failed") =>
                         {
@@ -570,6 +570,45 @@ impl RhizaKvStore {
                         }),
                     },
                     Err(e) if e.code == "precondition_failed" => Ok(false),
+                    Err(e)
+                        if matches!(
+                            e.code.as_str(),
+                            "commit_unknown" | "timeout" | "deadline_exceeded" | "invalid_response"
+                        ) =>
+                    {
+                        let status = mdb
+                            .request_status(rhizadb::MutationKind::Sql, request_id.as_bytes())
+                            .map_err(|x| RhizaKvError::Indeterminate {
+                                request_id: request_id.clone(),
+                                detail: x.to_string(),
+                            })?;
+                        match (status.state.as_str(), status.receipt) {
+                            ("committed", Some(rhizadb::ManagedRequestReceipt::Sql(r)))
+                                if r.status.as_deref() == Some("committed")
+                                    && r.error_code.is_none() =>
+                            {
+                                Ok(true)
+                            }
+                            ("rejected", Some(rhizadb::ManagedRequestReceipt::Sql(r)))
+                                if r.status.as_deref() == Some("rejected")
+                                    && r.error_code.as_deref() == Some("precondition_failed") =>
+                            {
+                                Ok(false)
+                            }
+                            ("rejected", Some(rhizadb::ManagedRequestReceipt::Sql(r)))
+                                if r.status.as_deref() == Some("rejected") =>
+                            {
+                                Err(RhizaKvError::Operation {
+                                    code: r.error_code.unwrap_or_else(|| "rejected".into()),
+                                    message: "SQL transaction was rejected".into(),
+                                })
+                            }
+                            _ => Err(RhizaKvError::Indeterminate {
+                                request_id: request_id.clone(),
+                                detail: format!("request status is {}", status.state),
+                            }),
+                        }
+                    }
                     Err(e) => Err(operation(e)),
                 }
             }
@@ -599,7 +638,12 @@ impl RhizaKvStore {
                             }
                         })?;
                         match (status.state.as_str(), status.receipt) {
-                            ("committed", Some(r)) if r.status.as_deref() == Some("committed") => r,
+                            ("committed", Some(r))
+                                if r.status.as_deref() == Some("committed")
+                                    && r.error_code.is_none() =>
+                            {
+                                r
+                            }
                             ("rejected", Some(r)) if r.status.as_deref() == Some("rejected") => r,
                             _ => {
                                 return Err(RhizaKvError::Indeterminate {
@@ -617,7 +661,7 @@ impl RhizaKvStore {
                     }
                 };
                 match receipt.status.as_deref() {
-                    Some("committed") => Ok(true),
+                    Some("committed") if receipt.error_code.is_none() => Ok(true),
                     Some("rejected")
                         if receipt.error_code.as_deref() == Some("precondition_failed") =>
                     {
@@ -695,6 +739,19 @@ impl RhizaKvStore {
         direction: rhizadb::GraphReachableDirection,
     ) -> Result<Value, RhizaKvError> {
         self.run_blocking(move |app| app.graph_reachable_directed(request, direction))
+            .await
+    }
+
+    /// Executes a read-only Cypher query against Rhiza's native graph engine.
+    pub async fn graph_query(
+        &self,
+        cypher: impl Into<String> + Send + 'static,
+        args: Value,
+        consistency: impl Into<String> + Send + 'static,
+    ) -> Result<rhizadb::QueryResult, RhizaKvError> {
+        let cypher = cypher.into();
+        let consistency = consistency.into();
+        self.run_blocking(move |app| app.graph_query(&cypher, args, &consistency))
             .await
     }
 
