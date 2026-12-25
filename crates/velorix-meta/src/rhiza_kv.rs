@@ -554,7 +554,7 @@ impl RhizaKvStore {
                 };
                 match result {
                     Ok(res) => match res.receipt.status.as_deref() {
-                        Some("committed") => Ok(true),
+                        Some("committed") if res.receipt.error_code.is_none() => Ok(true),
                         Some("rejected")
                             if res.receipt.error_code.as_deref() == Some("precondition_failed") =>
                         {
@@ -584,7 +584,8 @@ impl RhizaKvStore {
                             })?;
                         match (status.state.as_str(), status.receipt) {
                             ("committed", Some(rhizadb::ManagedRequestReceipt::Sql(r)))
-                                if r.status.as_deref() == Some("committed") =>
+                                if r.status.as_deref() == Some("committed")
+                                    && r.error_code.is_none() =>
                             {
                                 Ok(true)
                             }
@@ -637,7 +638,12 @@ impl RhizaKvStore {
                             }
                         })?;
                         match (status.state.as_str(), status.receipt) {
-                            ("committed", Some(r)) if r.status.as_deref() == Some("committed") => r,
+                            ("committed", Some(r))
+                                if r.status.as_deref() == Some("committed")
+                                    && r.error_code.is_none() =>
+                            {
+                                r
+                            }
                             ("rejected", Some(r)) if r.status.as_deref() == Some("rejected") => r,
                             _ => {
                                 return Err(RhizaKvError::Indeterminate {
@@ -655,7 +661,7 @@ impl RhizaKvStore {
                     }
                 };
                 match receipt.status.as_deref() {
-                    Some("committed") => Ok(true),
+                    Some("committed") if receipt.error_code.is_none() => Ok(true),
                     Some("rejected")
                         if receipt.error_code.as_deref() == Some("precondition_failed") =>
                     {

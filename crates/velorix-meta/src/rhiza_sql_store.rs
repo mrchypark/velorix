@@ -44,6 +44,9 @@ const MAX_SQL_FILTER_PARAMS: usize = 400;
 const CLOCK_SENTINEL_SECTION: &str = "__velorix_clock__";
 /// Maximum retries when a multi-chunk `load_scoped` observes clock drift.
 const MAX_LOAD_CLOCK_RETRIES: usize = 8;
+/// Maximum estimated JSON bytes per legacy `scope_key` backfill batch
+/// (comfortably below Rhiza's 128 KiB replicated command limit).
+const MAX_BACKFILL_BATCH_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MetaClockRow {
@@ -239,18 +242,38 @@ impl RhizaSqlStateStore {
             }
         }
         if !backfill.is_empty() {
-            let ok = self
-                .kv
-                .sql_execute_batch(
-                    format!("velorix-meta-backfill-{}", Uuid::now_v7()),
-                    backfill,
-                    None,
-                )
-                .await?;
-            if !ok {
-                return Err(SqlStoreError::Invalid(
-                    "metadata scope_key backfill was unexpectedly rejected".into(),
-                ));
+            let mut idx = 0;
+            while idx < backfill.len() {
+                let mut chunk = Vec::new();
+                let mut chunk_bytes = 0usize;
+                while idx < backfill.len() {
+                    let est = backfill[idx].sql.len()
+                        + backfill[idx]
+                            .args
+                            .iter()
+                            .map(|v| v.to_string().len() + 2)
+                            .sum::<usize>()
+                        + 64;
+                    if !chunk.is_empty() && chunk_bytes + est > MAX_BACKFILL_BATCH_BYTES {
+                        break;
+                    }
+                    chunk_bytes += est;
+                    chunk.push(backfill[idx].clone());
+                    idx += 1;
+                }
+                let ok = self
+                    .kv
+                    .sql_execute_batch(
+                        format!("velorix-meta-backfill-{}", Uuid::now_v7()),
+                        chunk,
+                        None,
+                    )
+                    .await?;
+                if !ok {
+                    return Err(SqlStoreError::Invalid(
+                        "metadata scope_key backfill was unexpectedly rejected".into(),
+                    ));
+                }
             }
         }
 
@@ -403,6 +426,12 @@ impl RhizaSqlStateStore {
     ) -> Result<(Option<MetaClockRow>, ScopedRowMap), SqlStoreError> {
         if exact_keys.is_empty() && scopes.is_empty() && full_sections.is_empty() {
             return Ok((self.clock().await?, BTreeMap::new()));
+        }
+        if !self.schema_ready.load(Ordering::Acquire) {
+            if self.clock().await?.is_none() {
+                return Ok((None, BTreeMap::new()));
+            }
+            self.ensure_schema().await?;
         }
 
         // Build predicate clauses bounded below SQLite's bind parameter limit.

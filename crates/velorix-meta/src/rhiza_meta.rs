@@ -118,6 +118,9 @@ pub struct RhizaKvMetaStore {
     /// Separate lock for `strict_tick_cas` lease/authority mutations that
     /// serialize on `velorix_meta_clock.logical_tick`.
     tick_lock: Arc<Mutex<()>>,
+    /// Per-view locks serializing best-effort native Rhiza Graph dependency
+    /// reconciliation so concurrent updates never overwrite newer edges.
+    graph_sync_locks: Arc<Vec<Mutex<()>>>,
     /// When enabled, publishes a best-effort zero-consensus QUIC ephemeral
     /// wakeup on [`META_ROOT_CHANGED_TOPIC`] after each applied commit.
     root_notifications: bool,
@@ -158,14 +161,24 @@ impl RhizaKvMetaStore {
 
     pub fn from_sql_store(sql: RhizaSqlStateStore) -> Self {
         let stripes = (0..STRIPE_COUNT).map(|_| Mutex::new(())).collect();
+        let graph_sync_locks = (0..STRIPE_COUNT).map(|_| Mutex::new(())).collect();
         Self {
             sql,
             stripes: Arc::new(stripes),
             tick_lock: Arc::new(Mutex::new(())),
+            graph_sync_locks: Arc::new(graph_sync_locks),
             root_notifications: true,
             #[cfg(test)]
             conflict_once: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn graph_sync_stripe(&self, scope: &crate::ActiveViewRegistryScopeV1, view_id: &str) -> usize {
+        let mut hasher = DefaultHasher::new();
+        scope.authority_store_id.hash(&mut hasher);
+        scope.namespace.hash(&mut hasher);
+        view_id.hash(&mut hasher);
+        (hasher.finish() as usize) % self.graph_sync_locks.len()
     }
 
     fn stripe_index(&self, scope: &MutationScope) -> usize {
@@ -358,41 +371,85 @@ impl RhizaKvMetaStore {
 
     async fn sync_view_dependency_edges(
         &self,
-        tenant_hint: &str,
-        record: &velorix_storage::materialized_view_registry::ActiveMaterializedViewRecord,
+        scope: &crate::ActiveViewRegistryScopeV1,
+        view_id: &str,
+        fallback_tenant: Option<&str>,
     ) {
+        let _guard = self.graph_sync_locks[self.graph_sync_stripe(scope, view_id)]
+            .lock()
+            .await;
+        // Re-read the authoritative committed record under the per-view lock so
+        // concurrent post-commit syncs always converge to the latest SQL state.
+        let snapshot = match self
+            .read_active_view_registry_snapshot(crate::ActiveViewRegistryReadRequestV1 {
+                scope: scope.clone(),
+            })
+            .await
+        {
+            Ok(snap) => snap,
+            Err(err) => {
+                if std::env::var_os("VELORIX_META_DIAGNOSTICS").is_some() {
+                    eprintln!(
+                        "meta_graph_sync_snapshot_failed view={view_id} ns={} err={err}",
+                        scope.namespace
+                    );
+                }
+                return;
+            }
+        };
+        let record = snapshot
+            .records
+            .into_iter()
+            .find(|entry| entry.record.view_id == view_id)
+            .map(|entry| entry.record);
         let consumer_tenant = record
-            .runtime
             .as_ref()
+            .and_then(|r| r.runtime.as_ref())
             .map(|rt| rt.standing_program_identity.tenant_id.as_str())
-            .unwrap_or(tenant_hint);
-        let Ok(consumer_key) = view_graph_node_key(consumer_tenant, &record.view_id) else {
+            .unwrap_or(&scope.namespace);
+
+        // If a previous tenant was specified and differs from the authoritative
+        // tenant (e.g. runtime cleared to None), remove its orphaned edges too.
+        let mut tenants_to_clear = vec![consumer_tenant];
+        if let Some(prev) = fallback_tenant {
+            if prev != consumer_tenant {
+                tenants_to_clear.push(prev);
+            }
+        }
+        for tenant in tenants_to_clear {
+            let Ok(key) = view_graph_node_key(tenant, view_id) else {
+                continue;
+            };
+            let Ok(esc) = cypher_escape(&key) else {
+                continue;
+            };
+            let delete_cypher = format!(
+                "MATCH (c:{VIEW_NODE_LABEL} {{{VIEW_KEY_PROP}: '{esc}'}})-[r:{VIEW_DEPENDS_EDGE}]->() \
+                 DELETE r"
+            );
+            if let Err(err) = self
+                .sql
+                .kv()
+                .graph_execute(
+                    format!("velorix-graph-del-{}", Uuid::now_v7()),
+                    delete_cypher,
+                    json!({}),
+                    None,
+                )
+                .await
+            {
+                report_graph_sync_error(&key, "*", &err);
+                return;
+            }
+        }
+
+        let Some(runtime) = record.as_ref().and_then(|r| r.runtime.as_ref()) else {
+            return;
+        };
+        let Ok(consumer_key) = view_graph_node_key(consumer_tenant, view_id) else {
             return;
         };
         let Ok(c_esc) = cypher_escape(&consumer_key) else {
-            return;
-        };
-        // Reconcile full outgoing edge set so updated/removed dependencies and
-        // views whose runtime was cleared never leave stale DEPENDS_ON edges.
-        let delete_cypher = format!(
-            "MATCH (c:{VIEW_NODE_LABEL} {{{VIEW_KEY_PROP}: '{c_esc}'}})-[r:{VIEW_DEPENDS_EDGE}]->() \
-             DELETE r"
-        );
-        if let Err(err) = self
-            .sql
-            .kv()
-            .graph_execute(
-                format!("velorix-graph-del-{}", Uuid::now_v7()),
-                delete_cypher,
-                json!({}),
-                None,
-            )
-            .await
-        {
-            report_graph_sync_error(&consumer_key, "*", &err);
-            return;
-        }
-        let Some(runtime) = record.runtime.as_ref() else {
             return;
         };
         for binding in &runtime.input_bindings {
@@ -796,8 +853,8 @@ impl MetaStore for RhizaKvMetaStore {
         request: crate::CreateActiveViewRecordRequestV1,
     ) -> Result<CreateActiveViewRecordOutcomeV1, MetaStoreError> {
         let scope = MutationScope::default().key("active_view_registries", &request.scope)?;
-        let tenant_hint = request.scope.namespace.clone();
-        let record_for_graph = request.record.clone();
+        let registry_scope = request.scope.clone();
+        let view_id = request.record.view_id.clone();
         let outcome = self
             .mutate_scoped("create_active_view_record", scope, move |store| {
                 let request = request.clone();
@@ -805,7 +862,7 @@ impl MetaStore for RhizaKvMetaStore {
             })
             .await?;
         if matches!(outcome, CreateActiveViewRecordOutcomeV1::Created(_)) {
-            self.sync_view_dependency_edges(&tenant_hint, &record_for_graph)
+            self.sync_view_dependency_edges(&registry_scope, &view_id, None)
                 .await;
         }
         Ok(outcome)
@@ -826,8 +883,9 @@ impl MetaStore for RhizaKvMetaStore {
                 .strict_tick()
                 .guarded_key("standing_runtime_owners", &owner_key)?;
         }
-        let tenant_hint = request.scope.namespace.clone();
-        let record_for_graph = request.record.clone();
+        let registry_scope = request.scope.clone();
+        let view_id = request.record.view_id.clone();
+        let fallback_tenant = request.scope.namespace.clone();
         let outcome = self
             .mutate_scoped("compare_exchange_active_view_record", scope, move |store| {
                 let request = request.clone();
@@ -838,7 +896,7 @@ impl MetaStore for RhizaKvMetaStore {
             outcome,
             CompareExchangeActiveViewRecordOutcomeV1::Updated(_)
         ) {
-            self.sync_view_dependency_edges(&tenant_hint, &record_for_graph)
+            self.sync_view_dependency_edges(&registry_scope, &view_id, Some(&fallback_tenant))
                 .await;
         }
         Ok(outcome)
@@ -849,8 +907,8 @@ impl MetaStore for RhizaKvMetaStore {
         request: crate::ImportActiveViewRegistryRequestV1,
     ) -> Result<ImportActiveViewRegistryOutcomeV1, MetaStoreError> {
         let scope = MutationScope::default().key("active_view_registries", &request.scope)?;
-        let tenant_hint = request.scope.namespace.clone();
-        let records_for_graph = request.records.clone();
+        let registry_scope = request.scope.clone();
+        let view_ids: Vec<String> = request.records.iter().map(|r| r.view_id.clone()).collect();
         let outcome = self
             .mutate_scoped("import_active_view_registry", scope, move |store| {
                 let request = request.clone();
@@ -858,8 +916,9 @@ impl MetaStore for RhizaKvMetaStore {
             })
             .await?;
         if matches!(outcome, ImportActiveViewRegistryOutcomeV1::Imported) {
-            for record in &records_for_graph {
-                self.sync_view_dependency_edges(&tenant_hint, record).await;
+            for view_id in &view_ids {
+                self.sync_view_dependency_edges(&registry_scope, view_id, None)
+                    .await;
             }
         }
         Ok(outcome)
@@ -880,8 +939,9 @@ impl MetaStore for RhizaKvMetaStore {
             .guarded_key("standing_runtime_checkpoints", &key)?
             .key("view_bootstraps", &key)?
             .key("active_view_registries", &request.scope)?;
-        let tenant_hint = request.bootstrap.tenant_id.clone();
-        let record_for_graph = request.record.clone();
+        let registry_scope = request.scope.clone();
+        let view_id = request.record.view_id.clone();
+        let fallback_tenant = request.bootstrap.tenant_id.clone();
         let outcome = self
             .mutate_scoped(
                 "promote_view_bootstrap_with_active_view_record",
@@ -897,7 +957,7 @@ impl MetaStore for RhizaKvMetaStore {
             )
             .await?;
         if matches!(outcome, PromoteViewBootstrapOutcome::Promoted(_)) {
-            self.sync_view_dependency_edges(&tenant_hint, &record_for_graph)
+            self.sync_view_dependency_edges(&registry_scope, &view_id, Some(&fallback_tenant))
                 .await;
         }
         Ok(outcome)
@@ -2270,11 +2330,8 @@ mod tests {
         .await
         .unwrap();
         let reopened = RhizaKvMetaStore::new(kv);
-        // Trigger ensure_schema via a write; backfill must repopulate scope_key.
-        reopened
-            .store_relation_catalog(catalog("v3"))
-            .await
-            .unwrap();
+        // A read-only scoped query must self-heal un-backfilled scope_key = ''
+        // rows without requiring an unrelated write first.
         assert_eq!(
             reopened
                 .list_relation_authoritative_ingest_publications(&rel_key)
