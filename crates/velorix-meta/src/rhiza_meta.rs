@@ -1,21 +1,28 @@
-//! Rhiza SQL-backed metadata store.
-//!
-//! Stores Velorix control-plane metadata in normalized Rhiza SQL tables
-//! (`velorix_meta_clock` and `velorix_meta_entries`) and commits only the
-//! changed rows per mutation inside an atomic multi-statement Rhiza SQL
-//! transaction guarded by `expected_rows_affected = 1` on `generation`.
+//! Rhiza-native metadata store backed directly by:
+//! - Indexed Rhiza SQL tables (`velorix_meta_clock` + `velorix_meta_entries` with
+//!   `scope_key` secondary index and per-row `rev` optimistic CAS) — zero
+//!   whole-DB RAM mirror and zero full-table scans on point/scoped operations.
+//! - Dual wakeup stream (`db.watch_tables` + zero-consensus QUIC
+//!   `ephemeral_subscribe`) for `MetaStore::subscribe_root_changes`.
+//! - Native Rhiza Graph (`graph_execute` + `graph_reachable_directed`) tracking
+//!   view-on-view dependency closures.
 
+use std::collections::hash_map::DefaultHasher;
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tokio::sync::{Mutex, RwLock};
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
 
 use crate::rhiza_kv::{RhizaKvError, RhizaKvStore, RhizaNotificationStream, RhizaTipStream};
 use crate::rhiza_sql_store::{
-    rows_to_state, state_to_rows, MetaClockRow, RhizaSqlStateStore, RowMap, SqlCommitOutcome,
-    SqlStoreError, VELORIX_META_CLOCK_TABLE,
+    entry_key, relation_pub_scope, scoped_rows_to_state, state_to_rows, stream_partition_scope,
+    view_pub_scope, MetaClockRow, RhizaSqlStateStore, ScopedRowMap, SqlCommitOutcome,
+    SqlStoreError, VELORIX_META_CLOCK_TABLE, VELORIX_META_ENTRIES_TABLE,
 };
 use crate::{
     AcquirePartitionAuthorityOutcome, AcquirePartitionAuthorityRequest,
@@ -24,7 +31,9 @@ use crate::{
     AuthoritativeIngestPublication, BeginViewBootstrapOutcome, BeginViewBootstrapRequest,
     CaptureIngestSourceCutRequest, CaptureRelationIngestSourceCutRequest,
     CaptureRelationIngestSourceCutsRequest, CommitIngestRangeOutcome,
-    FixViewBootstrapActivationCutOutcome, FixViewBootstrapActivationCutRequest, InMemoryMetaStore,
+    CompareExchangeActiveViewRecordOutcomeV1, CreateActiveViewRecordOutcomeV1,
+    FixViewBootstrapActivationCutOutcome, FixViewBootstrapActivationCutRequest,
+    ImportActiveViewRegistryOutcomeV1, InMemoryMetaState, InMemoryMetaStore,
     IngestRangeReservation, IngestSourceCutV1, MetaStore, MetaStoreCapabilities, MetaStoreError,
     PartitionAuthorityCapability, PartitionAuthorityKey, PartitionAuthorityToken,
     PartitionCheckpointPointer, PromoteViewBootstrapOutcome, PromoteViewBootstrapRequest,
@@ -40,48 +49,87 @@ use crate::{
     StoreRelationCatalogOutcome, VelorixRelationCatalogV1, ViewBootstrapControlV1,
 };
 
-const MAX_CAS_ATTEMPTS: usize = 8;
+const MAX_CAS_ATTEMPTS: usize = 32;
+const STRIPE_COUNT: usize = 64;
 
-/// Zero-consensus QUIC ephemeral topic emitted when a metadata root commit
-/// succeeds on [`RhizaKvMetaStore`].
+/// Zero-consensus QUIC ephemeral topic emitted when a metadata commit succeeds
+/// on [`RhizaKvMetaStore`].
 pub const META_ROOT_CHANGED_TOPIC: &str = "velorix.meta.root";
 
-type CachedSqlState = (
-    MetaClockRow,
-    Arc<RowMap>,
-    Arc<RwLock<crate::InMemoryMetaState>>,
-);
+/// Native Rhiza Graph node label and relationship type for view dependencies.
+const VIEW_NODE_LABEL: &str = "VelorixView";
+const VIEW_KEY_PROP: &str = "view_key";
+const VIEW_DEPENDS_EDGE: &str = "DEPENDS_ON";
 
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// A metadata store backed by Rhiza's linearizable SQL tables and atomic
-/// multi-statement transactions.
+/// Explicit SQL read/write footprint for one `MetaStore` operation.
+#[derive(Clone, Debug, Default)]
+struct MutationScope {
+    exact_keys: Vec<(String, String)>,
+    scopes: Vec<(String, String)>,
+    full_sections: Vec<&'static str>,
+    guarded_read_keys: Vec<(String, String)>,
+    strict_tick_cas: bool,
+}
+
+impl MutationScope {
+    fn key<K: Serialize>(mut self, section: &str, key: &K) -> Result<Self, MetaStoreError> {
+        let k = entry_key(key).map_err(sql_store_error)?;
+        self.exact_keys.push((section.to_owned(), k));
+        Ok(self)
+    }
+
+    fn guarded_key<K: Serialize>(mut self, section: &str, key: &K) -> Result<Self, MetaStoreError> {
+        let k = entry_key(key).map_err(sql_store_error)?;
+        let pair = (section.to_owned(), k);
+        self.guarded_read_keys.push(pair.clone());
+        self.exact_keys.push(pair);
+        Ok(self)
+    }
+
+    fn scope(mut self, section: &str, scope_key: String) -> Self {
+        self.scopes.push((section.to_owned(), scope_key));
+        self
+    }
+
+    fn full_section(mut self, section: &'static str) -> Self {
+        self.full_sections.push(section);
+        self
+    }
+
+    fn strict_tick(mut self) -> Self {
+        self.strict_tick_cas = true;
+        self
+    }
+}
+
+/// A metadata store leaning directly on Rhiza's indexed SQL tables, atomic
+/// multi-statement per-row CAS transactions, `watch_tables` + QUIC ephemeral
+/// subscriptions, and native graph engine.
 #[derive(Clone)]
 pub struct RhizaKvMetaStore {
     sql: RhizaSqlStateStore,
-    /// Process-local cache of the decoded state and normalized row map, valid
-    /// only while `velorix_meta_clock.generation` matches the cached clock.
-    cache: Arc<RwLock<Option<CachedSqlState>>>,
-    /// Serializes full table reloads so one generation change loads once.
-    full_load_lock: Arc<Mutex<()>>,
-    /// Serializes same-process mutations before they read the clock.
-    write_lock: Arc<Mutex<()>>,
+    /// Per-key striped locks serialize same-entity bursts before they reach
+    /// Rhiza's bounded Raft mutation queue while allowing disjoint entities
+    /// to execute concurrently.
+    stripes: Arc<Vec<Mutex<()>>>,
+    /// Separate lock for `strict_tick_cas` lease/authority mutations that
+    /// serialize on `velorix_meta_clock.logical_tick`.
+    tick_lock: Arc<Mutex<()>>,
     /// When enabled, publishes a best-effort zero-consensus QUIC ephemeral
     /// wakeup on [`META_ROOT_CHANGED_TOPIC`] after each applied commit.
     root_notifications: bool,
-    #[cfg(test)]
-    full_loads: Arc<AtomicUsize>,
     /// Forces one simulated CAS conflict for the retry regression test.
     #[cfg(test)]
     conflict_once: Arc<AtomicBool>,
 }
 
-struct LoadedState {
+struct LoadedScoped {
     clock: Option<MetaClockRow>,
-    rows: Arc<RowMap>,
-    state: Arc<RwLock<crate::InMemoryMetaState>>,
-    cache_hit: bool,
+    rows: ScopedRowMap,
+    state: InMemoryMetaState,
 }
 
 impl RhizaKvMetaStore {
@@ -109,17 +157,27 @@ impl RhizaKvMetaStore {
     }
 
     pub fn from_sql_store(sql: RhizaSqlStateStore) -> Self {
+        let stripes = (0..STRIPE_COUNT).map(|_| Mutex::new(())).collect();
         Self {
             sql,
-            cache: Arc::new(RwLock::new(None)),
-            full_load_lock: Arc::new(Mutex::new(())),
-            write_lock: Arc::new(Mutex::new(())),
+            stripes: Arc::new(stripes),
+            tick_lock: Arc::new(Mutex::new(())),
             root_notifications: true,
-            #[cfg(test)]
-            full_loads: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             conflict_once: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn stripe_index(&self, scope: &MutationScope) -> usize {
+        let mut hasher = DefaultHasher::new();
+        if let Some(first) = scope.exact_keys.first() {
+            first.hash(&mut hasher);
+        } else if let Some(first) = scope.scopes.first() {
+            first.hash(&mut hasher);
+        } else if let Some(first) = scope.full_sections.first() {
+            first.hash(&mut hasher);
+        }
+        (hasher.finish() as usize) % self.stripes.len()
     }
 
     /// Reads the linearizable metadata clock row (`generation`, `logical_tick`,
@@ -204,60 +262,165 @@ impl RhizaKvMetaStore {
             .map_err(rhiza_error)
     }
 
+    /// Queries transitive view-on-view dependencies directly from Rhiza's
+    /// native graph engine (`graph_reachable_directed`).
+    ///
+    /// - `Outgoing`: upstream producers that `view_id` depends on.
+    /// - `Incoming`: downstream consumers that depend on `view_id`.
+    pub async fn query_view_dependency_graph(
+        &self,
+        tenant_id: &str,
+        view_id: &str,
+        direction: rhizadb::GraphReachableDirection,
+    ) -> Result<Vec<String>, MetaStoreError> {
+        let start_key = format!("{tenant_id}:{view_id}");
+        let req = rhizadb::GraphReachableRequest {
+            start_label: VIEW_NODE_LABEL.into(),
+            start_property: VIEW_KEY_PROP.into(),
+            start_value: json!(start_key),
+            edge_type: VIEW_DEPENDS_EDGE.into(),
+            node_label: Some(VIEW_NODE_LABEL.into()),
+            node_filters: None,
+            result_property: VIEW_KEY_PROP.into(),
+            max_depth: 64,
+            max_results: 4096,
+            max_scanned_edges: 16_384,
+            max_bytes: 1024 * 1024,
+            require_applied_slot: None,
+        };
+        let mut results = Vec::new();
+        match self.sql.kv().graph_reachable_directed(req, direction).await {
+            Ok(value) => {
+                if let Some(items) = value
+                    .get("nodes")
+                    .or_else(|| value.get("values"))
+                    .or_else(|| value.get("results"))
+                    .and_then(Value::as_array)
+                {
+                    for item in items {
+                        let key = item
+                            .as_str()
+                            .or_else(|| item.get("value").and_then(Value::as_str))
+                            .or_else(|| item.get(VIEW_KEY_PROP).and_then(Value::as_str));
+                        if let Some(s) = key {
+                            if s != start_key {
+                                results.push(s.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(RhizaKvError::Operation { ref message, .. })
+                if message.contains("node property index does not exist") =>
+            {
+                // When RHIZA_LOCAL_GRAPH_NODE_PROPERTY_INDEXES is not configured,
+                // run the same directed closure via Rhiza's native Cypher engine.
+                let edge = match direction {
+                    rhizadb::GraphReachableDirection::Outgoing => {
+                        format!("-[:{VIEW_DEPENDS_EDGE}*1..64]->")
+                    }
+                    rhizadb::GraphReachableDirection::Incoming => {
+                        format!("<-[:{VIEW_DEPENDS_EDGE}*1..64]-")
+                    }
+                };
+                let cypher = format!(
+                    "MATCH (s:{VIEW_NODE_LABEL} {{{VIEW_KEY_PROP}: $start}}){edge}\
+                     (t:{VIEW_NODE_LABEL}) RETURN t.{VIEW_KEY_PROP}"
+                );
+                let qr = self
+                    .sql
+                    .kv()
+                    .graph_query(cypher, json!({ "start": start_key }), "local")
+                    .await
+                    .map_err(rhiza_error)?;
+                for row in qr.rows {
+                    if let Some(s) = row.first().and_then(Value::as_str) {
+                        if s != start_key {
+                            results.push(s.to_owned());
+                        }
+                    }
+                }
+            }
+            Err(err) => return Err(rhiza_error(err)),
+        }
+        results.sort();
+        results.dedup();
+        Ok(results)
+    }
+
+    async fn sync_view_dependency_edges(
+        &self,
+        record: &velorix_storage::materialized_view_registry::ActiveMaterializedViewRecord,
+    ) {
+        let Some(runtime) = record.runtime.as_ref() else {
+            return;
+        };
+        let consumer_tenant = &runtime.standing_program_identity.tenant_id;
+        let consumer_key = format!("{consumer_tenant}:{}", record.view_id);
+        for binding in &runtime.input_bindings {
+            if let velorix_core::view_contract::StandingInputBindingV1::PublishedView {
+                producer_tenant_id,
+                producer_program_id,
+                published_relation,
+                ..
+            } = binding
+            {
+                let producer_id = if published_relation.producer_view_id.is_empty() {
+                    producer_program_id
+                } else {
+                    &published_relation.producer_view_id
+                };
+                let producer_key = format!("{producer_tenant_id}:{producer_id}");
+                let c_esc = cypher_escape(&consumer_key);
+                let p_esc = cypher_escape(&producer_key);
+                let statements = [
+                    format!("MERGE (n:{VIEW_NODE_LABEL} {{{VIEW_KEY_PROP}: '{c_esc}'}})"),
+                    format!("MERGE (n:{VIEW_NODE_LABEL} {{{VIEW_KEY_PROP}: '{p_esc}'}})"),
+                    format!(
+                        "MATCH (c:{VIEW_NODE_LABEL} {{{VIEW_KEY_PROP}: '{c_esc}'}}), \
+                         (p:{VIEW_NODE_LABEL} {{{VIEW_KEY_PROP}: '{p_esc}'}}) \
+                         MERGE (c)-[:{VIEW_DEPENDS_EDGE}]->(p)"
+                    ),
+                ];
+                for cypher in statements {
+                    let request_id = format!("velorix-graph-dep-{}", Uuid::now_v7());
+                    if let Err(err) = self
+                        .sql
+                        .kv()
+                        .graph_execute(request_id, cypher, json!({}), None)
+                        .await
+                    {
+                        // Best-effort sync so non-graph managed policies keep serving.
+                        report_graph_sync_error(&consumer_key, &producer_key, &err);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     /// Close the native node after all metadata callers have stopped.
     pub async fn close(self) -> Result<(), MetaStoreError> {
         self.sql.close().await.map_err(sql_store_error)
     }
 
-    async fn load_state(&self) -> Result<LoadedState, MetaStoreError> {
-        let Some(clock) = self.sql.clock().await.map_err(sql_store_error)? else {
-            *self.cache.write().await = None;
-            return Ok(LoadedState {
-                clock: None,
-                rows: Arc::new(RowMap::new()),
-                state: Arc::new(RwLock::new(crate::InMemoryMetaState::default())),
-                cache_hit: false,
-            });
+    async fn load_scoped(&self, scope: &MutationScope) -> Result<LoadedScoped, MetaStoreError> {
+        let (clock, rows) = self
+            .sql
+            .load_scoped(&scope.exact_keys, &scope.scopes, &scope.full_sections)
+            .await
+            .map_err(sql_store_error)?;
+        let state = match clock {
+            Some(c) => scoped_rows_to_state(c, &rows).map_err(sql_store_error)?,
+            None => InMemoryMetaState::default(),
         };
-        if let Some((cached_clock, rows, state)) = self.cache.read().await.as_ref() {
-            if *cached_clock == clock {
-                return Ok(LoadedState {
-                    clock: Some(clock),
-                    rows: Arc::clone(rows),
-                    state: Arc::clone(state),
-                    cache_hit: true,
-                });
-            }
-        }
-        let _guard = self.full_load_lock.lock().await;
-        if let Some((cached_clock, rows, state)) = self.cache.read().await.as_ref() {
-            if *cached_clock == clock {
-                return Ok(LoadedState {
-                    clock: Some(clock),
-                    rows: Arc::clone(rows),
-                    state: Arc::clone(state),
-                    cache_hit: true,
-                });
-            }
-        }
-        #[cfg(test)]
-        self.full_loads.fetch_add(1, Ordering::SeqCst);
-        let loaded_rows = Arc::new(self.sql.load_entries().await.map_err(sql_store_error)?);
-        let state = Arc::new(RwLock::new(
-            rows_to_state(clock, &loaded_rows).map_err(sql_store_error)?,
-        ));
-        *self.cache.write().await = Some((clock, Arc::clone(&loaded_rows), Arc::clone(&state)));
-        Ok(LoadedState {
-            clock: Some(clock),
-            rows: loaded_rows,
-            state,
-            cache_hit: false,
-        })
+        Ok(LoadedScoped { clock, rows, state })
     }
 
-    async fn read_eval<R, F, Fut>(
+    async fn read_scoped<R, F, Fut>(
         &self,
         operation: &'static str,
+        scope: MutationScope,
         evaluate: F,
     ) -> Result<R, MetaStoreError>
     where
@@ -265,12 +428,11 @@ impl RhizaKvMetaStore {
         Fut: Future<Output = Result<R, MetaStoreError>>,
     {
         let started = std::time::Instant::now();
-        let loaded = self.load_state().await;
-        let cache_hit = loaded.as_ref().is_ok_and(|loaded| loaded.cache_hit);
+        let loaded = self.load_scoped(&scope).await;
         let result = match loaded {
             Ok(loaded) => {
-                let logical_tick = loaded.state.read().await.partition_authority_now_unix_ms;
-                evaluate(InMemoryMetaStore::from_shared_state_for_evaluation(
+                let logical_tick = loaded.state.partition_authority_now_unix_ms;
+                evaluate(InMemoryMetaStore::from_state_for_evaluation(
                     loaded.state,
                     logical_tick,
                 ))
@@ -278,13 +440,14 @@ impl RhizaKvMetaStore {
             }
             Err(error) => Err(error),
         };
-        report_diag(operation, cache_hit, started);
+        report_diag(operation, false, started);
         result
     }
 
-    async fn mutate<R, F, Fut>(
+    async fn mutate_scoped<R, F, Fut>(
         &self,
         operation: &'static str,
+        scope: MutationScope,
         evaluate: F,
     ) -> Result<R, MetaStoreError>
     where
@@ -293,30 +456,35 @@ impl RhizaKvMetaStore {
         R: Send,
     {
         let started = std::time::Instant::now();
-        let mut cache_hit = None;
-        let _write_guard = self.write_lock.lock().await;
+        let _tick_guard = if scope.strict_tick_cas {
+            Some(self.tick_lock.lock().await)
+        } else {
+            None
+        };
+        let _stripe_guard = if !scope.strict_tick_cas {
+            Some(self.stripes[self.stripe_index(&scope)].lock().await)
+        } else {
+            None
+        };
         let mut result = Err(MetaStoreError::RhizaContention {
             attempts: MAX_CAS_ATTEMPTS,
         });
         for _ in 0..MAX_CAS_ATTEMPTS {
-            let loaded = match self.load_state().await {
+            let loaded = match self.load_scoped(&scope).await {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     result = Err(error);
                     break;
                 }
             };
-            cache_hit = Some(loaded.cache_hit);
-            // Mutations always own a deep candidate copy. A failed root CAS
-            // must leave any same-root read evaluation pinned to its old state.
-            let mut candidate = loaded.state.read().await.clone();
-            let logical_tick = match candidate.partition_authority_now_unix_ms.checked_add(1) {
+            let logical_tick = match loaded.state.partition_authority_now_unix_ms.checked_add(1) {
                 Some(tick) => tick,
                 None => {
                     result = Err(MetaStoreError::TimestampOverflow);
                     break;
                 }
             };
+            let mut candidate = loaded.state;
             candidate.partition_authority_now_unix_ms = logical_tick;
             let evaluator = InMemoryMetaStore::from_state_for_evaluation(candidate, logical_tick);
             let outcome = match evaluate(evaluator.clone()).await {
@@ -328,7 +496,7 @@ impl RhizaKvMetaStore {
             };
             let state = evaluator.snapshot_state().await;
             let after_rows = match state_to_rows(&state) {
-                Ok(rows) => Arc::new(rows),
+                Ok(rows) => rows,
                 Err(error) => {
                     result = Err(sql_store_error(error));
                     break;
@@ -336,19 +504,19 @@ impl RhizaKvMetaStore {
             };
             #[cfg(test)]
             if self.conflict_once.swap(false, Ordering::SeqCst) {
-                *self.cache.write().await = None;
                 continue;
             }
-            let expected_generation = loaded.clock.map(|c| c.generation).unwrap_or(0);
             let request_id = Uuid::now_v7().to_string();
             let committed = match self
                 .sql
-                .commit_diff(
-                    expected_generation,
+                .commit_scoped_diff(
+                    loaded.clock,
+                    scope.strict_tick_cas,
                     logical_tick,
                     state.ingest_catalog_epoch,
                     &loaded.rows,
                     &after_rows,
+                    &scope.guarded_read_keys,
                     request_id,
                 )
                 .await
@@ -361,12 +529,10 @@ impl RhizaKvMetaStore {
             };
             match committed {
                 SqlCommitOutcome::Applied(new_clock) => {
-                    *self.cache.write().await =
-                        Some((new_clock, after_rows, Arc::new(RwLock::new(state))));
                     if self.root_notifications {
                         let payload = serde_json::json!({
                             "operation": operation,
-                            "logical_tick": logical_tick,
+                            "logical_tick": new_clock.logical_tick,
                         })
                         .to_string()
                         .into_bytes();
@@ -380,12 +546,10 @@ impl RhizaKvMetaStore {
                     result = Ok(outcome);
                     break;
                 }
-                SqlCommitOutcome::Conflict => {
-                    *self.cache.write().await = None;
-                }
+                SqlCommitOutcome::Conflict => continue,
             }
         }
-        report_diag(operation, cache_hit.unwrap_or(false), started);
+        report_diag(operation, false, started);
         result
     }
 
@@ -421,6 +585,16 @@ impl RhizaKvMetaStore {
             durable_across_restart: true,
         };
         capabilities
+    }
+}
+
+fn cypher_escape(input: &str) -> String {
+    input.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn report_graph_sync_error(consumer: &str, producer: &str, err: &RhizaKvError) {
+    if std::env::var_os("VELORIX_META_DIAGNOSTICS").is_some() {
+        eprintln!("meta_graph_sync_skipped consumer={consumer} producer={producer} err={err}");
     }
 }
 
@@ -478,11 +652,6 @@ impl RhizaKvMetaStore {
     }
 
     #[cfg(test)]
-    fn full_loads(&self) -> usize {
-        self.full_loads.load(Ordering::SeqCst)
-    }
-
-    #[cfg(test)]
     fn force_conflict_once(&self) {
         self.conflict_once.store(true, Ordering::SeqCst);
     }
@@ -491,20 +660,23 @@ impl RhizaKvMetaStore {
 #[async_trait]
 impl MetaStore for RhizaKvMetaStore {
     async fn read_meta_store_capabilities(&self) -> Result<MetaStoreCapabilities, MetaStoreError> {
-        self.read_eval("read_meta_store_capabilities", |store| async move {
-            store
-                .read_meta_store_capabilities()
-                .await
-                .map(Self::capabilities)
-        })
-        .await
+        let store = InMemoryMetaStore::default();
+        store
+            .read_meta_store_capabilities()
+            .await
+            .map(Self::capabilities)
     }
 
     async fn store_relation_catalog(
         &self,
         catalog: VelorixRelationCatalogV1,
     ) -> Result<StoreRelationCatalogOutcome, MetaStoreError> {
-        self.mutate("store_relation_catalog", move |store| {
+        let key = (
+            catalog.relation_schema.relation_id.clone(),
+            catalog.relation_schema.relation_version.clone(),
+        );
+        let scope = MutationScope::default().key("relation_catalogs", &key)?;
+        self.mutate_scoped("store_relation_catalog", scope, move |store| {
             let catalog = catalog.clone();
             async move { store.store_relation_catalog(catalog).await }
         })
@@ -516,9 +688,11 @@ impl MetaStore for RhizaKvMetaStore {
         relation_id: &str,
         relation_version: &str,
     ) -> Result<VelorixRelationCatalogV1, MetaStoreError> {
+        let key = (relation_id.to_owned(), relation_version.to_owned());
+        let scope = MutationScope::default().key("relation_catalogs", &key)?;
         let relation_id = relation_id.to_owned();
         let relation_version = relation_version.to_owned();
-        self.read_eval("read_relation_catalog", move |store| async move {
+        self.read_scoped("read_relation_catalog", scope, move |store| async move {
             store
                 .read_relation_catalog(&relation_id, &relation_version)
                 .await
@@ -530,8 +704,10 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: crate::ActiveViewRegistryReadRequestV1,
     ) -> Result<crate::ActiveViewRegistrySnapshotV1, MetaStoreError> {
-        self.read_eval(
+        let scope = MutationScope::default().key("active_view_registries", &request.scope)?;
+        self.read_scoped(
             "read_active_view_registry_snapshot",
+            scope,
             move |store| async move { store.read_active_view_registry_snapshot(request).await },
         )
         .await
@@ -540,52 +716,113 @@ impl MetaStore for RhizaKvMetaStore {
     async fn create_active_view_record(
         &self,
         request: crate::CreateActiveViewRecordRequestV1,
-    ) -> Result<crate::CreateActiveViewRecordOutcomeV1, MetaStoreError> {
-        self.mutate("create_active_view_record", move |store| {
-            let request = request.clone();
-            async move { store.create_active_view_record(request).await }
-        })
-        .await
+    ) -> Result<CreateActiveViewRecordOutcomeV1, MetaStoreError> {
+        let scope = MutationScope::default()
+            .key("active_view_registries", &request.scope)?
+            .key("view_dependency_graph_revisions", &request.scope.namespace)?;
+        let record_for_graph = request.record.clone();
+        let outcome = self
+            .mutate_scoped("create_active_view_record", scope, move |store| {
+                let request = request.clone();
+                async move { store.create_active_view_record(request).await }
+            })
+            .await?;
+        if matches!(outcome, CreateActiveViewRecordOutcomeV1::Created(_)) {
+            self.sync_view_dependency_edges(&record_for_graph).await;
+        }
+        Ok(outcome)
     }
 
     async fn compare_exchange_active_view_record(
         &self,
         request: crate::CompareExchangeActiveViewRecordRequestV1,
-    ) -> Result<crate::CompareExchangeActiveViewRecordOutcomeV1, MetaStoreError> {
-        self.mutate("compare_exchange_active_view_record", move |store| {
-            let request = request.clone();
-            async move { store.compare_exchange_active_view_record(request).await }
-        })
-        .await
+    ) -> Result<CompareExchangeActiveViewRecordOutcomeV1, MetaStoreError> {
+        let mut scope = MutationScope::default()
+            .key("active_view_registries", &request.scope)?
+            .key("view_dependency_graph_revisions", &request.scope.namespace)?;
+        if let Some(owner) = request.owner.as_ref() {
+            let owner_key = (
+                owner.tenant_id.clone(),
+                owner.program_id.clone(),
+                owner.view_id.clone(),
+            );
+            scope = scope.guarded_key("standing_runtime_owners", &owner_key)?;
+        }
+        let record_for_graph = request.record.clone();
+        let outcome = self
+            .mutate_scoped("compare_exchange_active_view_record", scope, move |store| {
+                let request = request.clone();
+                async move { store.compare_exchange_active_view_record(request).await }
+            })
+            .await?;
+        if matches!(
+            outcome,
+            CompareExchangeActiveViewRecordOutcomeV1::Updated(_)
+        ) {
+            self.sync_view_dependency_edges(&record_for_graph).await;
+        }
+        Ok(outcome)
     }
 
     async fn import_active_view_registry(
         &self,
         request: crate::ImportActiveViewRegistryRequestV1,
-    ) -> Result<crate::ImportActiveViewRegistryOutcomeV1, MetaStoreError> {
-        self.mutate("import_active_view_registry", move |store| {
-            let request = request.clone();
-            async move { store.import_active_view_registry(request).await }
-        })
-        .await
+    ) -> Result<ImportActiveViewRegistryOutcomeV1, MetaStoreError> {
+        let scope = MutationScope::default()
+            .key("active_view_registries", &request.scope)?
+            .key("view_dependency_graph_revisions", &request.scope.namespace)?;
+        let records_for_graph = request.records.clone();
+        let outcome = self
+            .mutate_scoped("import_active_view_registry", scope, move |store| {
+                let request = request.clone();
+                async move { store.import_active_view_registry(request).await }
+            })
+            .await?;
+        if matches!(outcome, ImportActiveViewRegistryOutcomeV1::Imported) {
+            for record in &records_for_graph {
+                self.sync_view_dependency_edges(record).await;
+            }
+        }
+        Ok(outcome)
     }
 
     async fn promote_view_bootstrap_with_active_view_record(
         &self,
         request: crate::PromoteViewBootstrapWithActiveViewRecordRequestV1,
     ) -> Result<PromoteViewBootstrapOutcome, MetaStoreError> {
-        self.mutate(
-            "promote_view_bootstrap_with_active_view_record",
-            move |store| {
-                let request = request.clone();
-                async move {
-                    store
-                        .promote_view_bootstrap_with_active_view_record(request)
-                        .await
-                }
-            },
-        )
-        .await
+        let key = (
+            request.bootstrap.tenant_id.clone(),
+            request.bootstrap.program_id.clone(),
+            request.bootstrap.view_id.clone(),
+        );
+        let scope = MutationScope::default()
+            .guarded_key("standing_runtime_owners", &key)?
+            .guarded_key("standing_runtime_checkpoints", &key)?
+            .key("view_bootstraps", &key)?
+            .key("active_view_registries", &request.scope)?
+            .key(
+                "view_dependency_graph_revisions",
+                &request.bootstrap.tenant_id,
+            )?;
+        let record_for_graph = request.record.clone();
+        let outcome = self
+            .mutate_scoped(
+                "promote_view_bootstrap_with_active_view_record",
+                scope,
+                move |store| {
+                    let request = request.clone();
+                    async move {
+                        store
+                            .promote_view_bootstrap_with_active_view_record(request)
+                            .await
+                    }
+                },
+            )
+            .await?;
+        if matches!(outcome, PromoteViewBootstrapOutcome::Promoted(_)) {
+            self.sync_view_dependency_edges(&record_for_graph).await;
+        }
+        Ok(outcome)
     }
 
     async fn read_demand_metadata_batch(
@@ -593,9 +830,37 @@ impl MetaStore for RhizaKvMetaStore {
         request: crate::ReadDemandMetadataBatchRequest,
     ) -> Result<crate::ReadDemandMetadataBatchResponse, MetaStoreError> {
         request.validate()?;
-        self.read_eval("read_demand_metadata_batch", move |store| async move {
-            super::read_demand_metadata_batch_from_state(store, request).await
-        })
+        let mut scope = MutationScope::default();
+        for lookup in &request.relation_catalogs {
+            let key = (lookup.relation_id.clone(), lookup.relation_version.clone());
+            scope = scope.key("relation_catalogs", &key)?;
+        }
+        if let Some(cp) = &request.standing_runtime_checkpoint {
+            let key = (
+                cp.tenant_id.clone(),
+                cp.program_id.clone(),
+                cp.view_id.clone(),
+            );
+            scope = scope.key("standing_runtime_checkpoints", &key)?;
+        }
+        if let Some(cuts) = &request.source_cuts {
+            scope = scope
+                .full_section("relation_ingest_reservations")
+                .full_section("relation_authority_reservation_keys");
+            for rel in &cuts.relations {
+                scope = scope.scope(
+                    "relation_authoritative_ingest_publications",
+                    relation_pub_scope(&cuts.namespace, &rel.relation_id),
+                );
+            }
+        }
+        self.read_scoped(
+            "read_demand_metadata_batch",
+            scope,
+            move |store| async move {
+                super::read_demand_metadata_batch_from_state(store, request).await
+            },
+        )
         .await
     }
 
@@ -603,7 +868,13 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         reservation: IngestRangeReservation,
     ) -> Result<ReserveIngestRangeOutcome, MetaStoreError> {
-        self.mutate("reserve_ingest_range", move |store| {
+        let sp_key = (reservation.stream_id.clone(), reservation.partition_id);
+        let scope = MutationScope::default()
+            .strict_tick()
+            .full_section("view_bootstraps")
+            .key("ingest_reservations", &sp_key)?
+            .key("legacy_batch_keys", &reservation.batch_key)?;
+        self.mutate_scoped("reserve_ingest_range", scope, move |store| {
             let reservation = reservation.clone();
             async move { store.reserve_ingest_range(reservation).await }
         })
@@ -614,7 +885,20 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: ReserveAuthoritativeIngestRangeRequest,
     ) -> Result<ReserveIngestRangeOutcome, MetaStoreError> {
-        self.mutate("reserve_authoritative_ingest_range", move |store| {
+        let sp_key = (
+            request.reservation.stream_id.clone(),
+            request.reservation.partition_id,
+        );
+        let sp_scope = stream_partition_scope(
+            &request.reservation.stream_id,
+            request.reservation.partition_id,
+        );
+        let scope = MutationScope::default()
+            .guarded_key("partition_authorities", &request.authority.key)?
+            .key("ingest_reservations", &sp_key)?
+            .key("legacy_batch_keys", &request.reservation.batch_key)?
+            .scope("authoritative_ingest_reservation_keys", sp_scope);
+        self.mutate_scoped("reserve_authoritative_ingest_range", scope, move |store| {
             let request = request.clone();
             async move { store.reserve_authoritative_ingest_range(request).await }
         })
@@ -625,7 +909,11 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         reservation: IngestRangeReservation,
     ) -> Result<CommitIngestRangeOutcome, MetaStoreError> {
-        self.mutate("commit_ingest_range", move |store| {
+        let sp_key = (reservation.stream_id.clone(), reservation.partition_id);
+        let scope = MutationScope::default()
+            .key("ingest_reservations", &sp_key)?
+            .key("committed_ingest_batch_keys", &reservation.batch_key)?;
+        self.mutate_scoped("commit_ingest_range", scope, move |store| {
             let reservation = reservation.clone();
             async move { store.commit_ingest_range(reservation).await }
         })
@@ -636,7 +924,23 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: PublishIngestReservationRequest,
     ) -> Result<PublishIngestReservationOutcome, MetaStoreError> {
-        self.mutate("publish_ingest_reservation", move |store| {
+        let sp_key = (
+            request.reservation.stream_id.clone(),
+            request.reservation.partition_id,
+        );
+        let scope = MutationScope::default()
+            .guarded_key("partition_authorities", &request.authority.key)?
+            .key("authoritative_ingest_publications", &request.request_id)?
+            .key(
+                "authoritative_ingest_reservation_keys",
+                &request.reservation,
+            )?
+            .key("ingest_reservations", &sp_key)?
+            .key(
+                "committed_ingest_batch_keys",
+                &request.reservation.batch_key,
+            )?;
+        self.mutate_scoped("publish_ingest_reservation", scope, move |store| {
             let request = request.clone();
             async move { store.publish_ingest_reservation(request).await }
         })
@@ -647,14 +951,12 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request_id: &str,
     ) -> Result<Option<AuthoritativeIngestPublication>, MetaStoreError> {
-        let request_id = request_id.to_owned();
-        self.read_eval(
+        let req_id = request_id.to_owned();
+        let scope = MutationScope::default().key("authoritative_ingest_publications", &req_id)?;
+        self.read_scoped(
             "read_authoritative_ingest_publication",
-            move |store| async move {
-                store
-                    .read_authoritative_ingest_publication(&request_id)
-                    .await
-            },
+            scope,
+            move |store| async move { store.read_authoritative_ingest_publication(&req_id).await },
         )
         .await
     }
@@ -664,8 +966,18 @@ impl MetaStore for RhizaKvMetaStore {
         key: &PartitionAuthorityKey,
     ) -> Result<Vec<AuthoritativeIngestPublication>, MetaStoreError> {
         let key = key.clone();
-        self.read_eval(
+        let scope = MutationScope::default().scope(
+            "authoritative_ingest_publications",
+            view_pub_scope(
+                &key.namespace,
+                &key.view_id,
+                &key.stream_id,
+                key.partition_id,
+            ),
+        );
+        self.read_scoped(
             "list_authoritative_ingest_publications",
+            scope,
             move |store| async move { store.list_authoritative_ingest_publications(&key).await },
         )
         .await
@@ -675,7 +987,14 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         reservations: Vec<IngestRangeReservation>,
     ) -> Result<Vec<CommitIngestRangeOutcome>, MetaStoreError> {
-        self.mutate("commit_ingest_ranges", move |store| {
+        let mut scope = MutationScope::default();
+        for r in &reservations {
+            let sp_key = (r.stream_id.clone(), r.partition_id);
+            scope = scope
+                .key("ingest_reservations", &sp_key)?
+                .key("committed_ingest_batch_keys", &r.batch_key)?;
+        }
+        self.mutate_scoped("commit_ingest_ranges", scope, move |store| {
             let reservations = reservations.clone();
             async move { store.commit_ingest_ranges(reservations).await }
         })
@@ -686,24 +1005,25 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: CaptureIngestSourceCutRequest,
     ) -> Result<IngestSourceCutV1, MetaStoreError> {
-        self.read_eval("capture_ingest_source_cut", move |store| {
-            let request = request.clone();
-            async move { store.capture_ingest_source_cut(request).await }
-        })
+        let scope = MutationScope::default()
+            .full_section("ingest_reservations")
+            .full_section("committed_ingest_batch_keys");
+        self.read_scoped(
+            "capture_ingest_source_cut",
+            scope,
+            move |store| async move { store.capture_ingest_source_cut(request).await },
+        )
         .await
     }
 
     async fn read_relation_ingest_capability(
         &self,
     ) -> Result<RelationIngestCapability, MetaStoreError> {
-        self.read_eval("read_relation_ingest_capability", |store| async move {
-            store.read_relation_ingest_capability().await
-        })
-        .await
-        .map(|mut capability| {
-            capability.backend_name = "rhiza-kv".into();
-            capability.durable_across_restart = true;
-            capability
+        Ok(RelationIngestCapability {
+            backend_name: "rhiza-kv".into(),
+            relation_scoped_authority: true,
+            committed_publication_source_cut: true,
+            durable_across_restart: true,
         })
     }
 
@@ -711,10 +1031,15 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: CaptureRelationIngestSourceCutRequest,
     ) -> Result<RelationIngestSourceCutV1, MetaStoreError> {
-        self.read_eval("capture_relation_ingest_source_cut", move |store| {
-            let request = request.clone();
-            async move { store.capture_relation_ingest_source_cut(request).await }
-        })
+        let scope = MutationScope::default().scope(
+            "relation_authoritative_ingest_publications",
+            relation_pub_scope(&request.authority.namespace, &request.authority.relation_id),
+        );
+        self.read_scoped(
+            "capture_relation_ingest_source_cut",
+            scope,
+            move |store| async move { store.capture_relation_ingest_source_cut(request).await },
+        )
         .await
     }
 
@@ -722,10 +1047,20 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: CaptureRelationIngestSourceCutsRequest,
     ) -> Result<Vec<RelationIngestSourceIdentityCutV1>, MetaStoreError> {
-        self.read_eval("capture_relation_ingest_source_cuts", move |store| {
-            let request = request.clone();
-            async move { store.capture_relation_ingest_source_cuts(request).await }
-        })
+        let mut scope = MutationScope::default()
+            .full_section("relation_ingest_reservations")
+            .full_section("relation_authority_reservation_keys");
+        for rel in &request.relations {
+            scope = scope.scope(
+                "relation_authoritative_ingest_publications",
+                relation_pub_scope(&request.namespace, &rel.relation_id),
+            );
+        }
+        self.read_scoped(
+            "capture_relation_ingest_source_cuts",
+            scope,
+            move |store| async move { store.capture_relation_ingest_source_cuts(request).await },
+        )
         .await
     }
 
@@ -733,7 +1068,17 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: BeginViewBootstrapRequest,
     ) -> Result<BeginViewBootstrapOutcome, MetaStoreError> {
-        self.mutate("begin_view_bootstrap", move |store| {
+        let key = (
+            request.tenant_id.clone(),
+            request.program_id.clone(),
+            request.view_id.clone(),
+        );
+        let scope = MutationScope::default()
+            .strict_tick()
+            .key("view_bootstraps", &key)?
+            .full_section("ingest_reservations")
+            .full_section("committed_ingest_batch_keys");
+        self.mutate_scoped("begin_view_bootstrap", scope, move |store| {
             let request = request.clone();
             async move { store.begin_view_bootstrap(request).await }
         })
@@ -746,10 +1091,16 @@ impl MetaStore for RhizaKvMetaStore {
         program_id: &str,
         view_id: &str,
     ) -> Result<Option<ViewBootstrapControlV1>, MetaStoreError> {
+        let key = (
+            tenant_id.to_owned(),
+            program_id.to_owned(),
+            view_id.to_owned(),
+        );
+        let scope = MutationScope::default().key("view_bootstraps", &key)?;
         let tenant_id = tenant_id.to_owned();
         let program_id = program_id.to_owned();
         let view_id = view_id.to_owned();
-        self.read_eval("read_view_bootstrap", move |store| async move {
+        self.read_scoped("read_view_bootstrap", scope, move |store| async move {
             store
                 .read_view_bootstrap(&tenant_id, &program_id, &view_id)
                 .await
@@ -761,7 +1112,19 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: FixViewBootstrapActivationCutRequest,
     ) -> Result<FixViewBootstrapActivationCutOutcome, MetaStoreError> {
-        self.mutate("fix_view_bootstrap_activation_cut", move |store| {
+        let key = (
+            request.tenant_id.clone(),
+            request.program_id.clone(),
+            request.view_id.clone(),
+        );
+        let scope = MutationScope::default()
+            .strict_tick()
+            .guarded_key("standing_runtime_owners", &key)?
+            .guarded_key("standing_runtime_checkpoints", &key)?
+            .key("view_bootstraps", &key)?
+            .full_section("ingest_reservations")
+            .full_section("committed_ingest_batch_keys");
+        self.mutate_scoped("fix_view_bootstrap_activation_cut", scope, move |store| {
             let request = request.clone();
             async move { store.fix_view_bootstrap_activation_cut(request).await }
         })
@@ -772,7 +1135,16 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: PromoteViewBootstrapRequest,
     ) -> Result<PromoteViewBootstrapOutcome, MetaStoreError> {
-        self.mutate("promote_view_bootstrap", move |store| {
+        let key = (
+            request.tenant_id.clone(),
+            request.program_id.clone(),
+            request.view_id.clone(),
+        );
+        let scope = MutationScope::default()
+            .guarded_key("standing_runtime_owners", &key)?
+            .guarded_key("standing_runtime_checkpoints", &key)?
+            .key("view_bootstraps", &key)?;
+        self.mutate_scoped("promote_view_bootstrap", scope, move |store| {
             let request = request.clone();
             async move { store.promote_view_bootstrap(request).await }
         })
@@ -783,7 +1155,15 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: AcquireStandingRuntimeOwnerRequest,
     ) -> Result<AcquireStandingRuntimeOwnerOutcome, MetaStoreError> {
-        self.mutate("acquire_standing_runtime_owner", move |store| {
+        let key = (
+            request.tenant_id.clone(),
+            request.program_id.clone(),
+            request.view_id.clone(),
+        );
+        let scope = MutationScope::default()
+            .strict_tick()
+            .key("standing_runtime_owners", &key)?;
+        self.mutate_scoped("acquire_standing_runtime_owner", scope, move |store| {
             let request = request.clone();
             async move { store.acquire_standing_runtime_owner(request).await }
         })
@@ -795,8 +1175,17 @@ impl MetaStore for RhizaKvMetaStore {
         request: AcquireStandingRuntimeOwnerRequest,
         owner_endpoint: String,
     ) -> Result<AcquireStandingRuntimeOwnerOutcome, MetaStoreError> {
-        self.mutate(
+        let key = (
+            request.tenant_id.clone(),
+            request.program_id.clone(),
+            request.view_id.clone(),
+        );
+        let scope = MutationScope::default()
+            .strict_tick()
+            .key("standing_runtime_owners", &key)?;
+        self.mutate_scoped(
             "acquire_standing_runtime_owner_with_endpoint",
+            scope,
             move |store| {
                 let request = request.clone();
                 let owner_endpoint = owner_endpoint.clone();
@@ -815,7 +1204,15 @@ impl MetaStore for RhizaKvMetaStore {
         owner: StandingRuntimeOwnerToken,
         ttl_ms: u64,
     ) -> Result<StandingRuntimeOwnerClaim, MetaStoreError> {
-        self.mutate("renew_standing_runtime_owner", move |store| {
+        let key = (
+            owner.tenant_id.clone(),
+            owner.program_id.clone(),
+            owner.view_id.clone(),
+        );
+        let scope = MutationScope::default()
+            .strict_tick()
+            .key("standing_runtime_owners", &key)?;
+        self.mutate_scoped("renew_standing_runtime_owner", scope, move |store| {
             let owner = owner.clone();
             async move { store.renew_standing_runtime_owner(owner, ttl_ms).await }
         })
@@ -826,7 +1223,15 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: ReacquireStandingRuntimeOwnerRequest,
     ) -> Result<AcquireStandingRuntimeOwnerOutcome, MetaStoreError> {
-        self.mutate("reacquire_standing_runtime_owner", move |store| {
+        let key = (
+            request.expected_current.tenant_id.clone(),
+            request.expected_current.program_id.clone(),
+            request.expected_current.view_id.clone(),
+        );
+        let scope = MutationScope::default()
+            .strict_tick()
+            .key("standing_runtime_owners", &key)?;
+        self.mutate_scoped("reacquire_standing_runtime_owner", scope, move |store| {
             let request = request.clone();
             async move { store.reacquire_standing_runtime_owner(request).await }
         })
@@ -839,14 +1244,24 @@ impl MetaStore for RhizaKvMetaStore {
         program_id: &str,
         view_id: &str,
     ) -> Result<Option<StandingRuntimeOwnerClaim>, MetaStoreError> {
+        let key = (
+            tenant_id.to_owned(),
+            program_id.to_owned(),
+            view_id.to_owned(),
+        );
+        let scope = MutationScope::default().key("standing_runtime_owners", &key)?;
         let tenant_id = tenant_id.to_owned();
         let program_id = program_id.to_owned();
         let view_id = view_id.to_owned();
-        self.read_eval("read_standing_runtime_owner", move |store| async move {
-            store
-                .read_standing_runtime_owner(&tenant_id, &program_id, &view_id)
-                .await
-        })
+        self.read_scoped(
+            "read_standing_runtime_owner",
+            scope,
+            move |store| async move {
+                store
+                    .read_standing_runtime_owner(&tenant_id, &program_id, &view_id)
+                    .await
+            },
+        )
         .await
     }
 
@@ -854,7 +1269,30 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: PublishStandingRuntimeCheckpointRequest,
     ) -> Result<PublishStandingRuntimeCheckpointOutcome, MetaStoreError> {
-        self.mutate("publish_standing_runtime_checkpoint", move |store| {
+        let key = (
+            request.candidate.tenant_id.clone(),
+            request.candidate.program_id.clone(),
+            request.candidate.view_id.clone(),
+        );
+        let mut scope = MutationScope::default()
+            .guarded_key("standing_runtime_owners", &key)?
+            .guarded_key("view_bootstraps", &key)?
+            .key("standing_runtime_checkpoints", &key)?;
+        if let Some(expected_cuts) = request.expected_relation_source_cuts.as_deref() {
+            // Strict tick CAS guarantees linearizable snapshot isolation for
+            // source-cut verification across concurrent ingest publications.
+            scope = scope
+                .strict_tick()
+                .full_section("relation_ingest_reservations")
+                .full_section("relation_authority_reservation_keys");
+            for entry in expected_cuts {
+                scope = scope.scope(
+                    "relation_authoritative_ingest_publications",
+                    relation_pub_scope(&entry.cut.namespace, &entry.relation.relation_id),
+                );
+            }
+        }
+        self.mutate_scoped("publish_standing_runtime_checkpoint", scope, move |store| {
             let request = request.clone();
             async move { store.publish_standing_runtime_checkpoint(request).await }
         })
@@ -867,11 +1305,18 @@ impl MetaStore for RhizaKvMetaStore {
         program_id: &str,
         view_id: &str,
     ) -> Result<Option<StandingRuntimeCheckpointPointer>, MetaStoreError> {
+        let key = (
+            tenant_id.to_owned(),
+            program_id.to_owned(),
+            view_id.to_owned(),
+        );
+        let scope = MutationScope::default().key("standing_runtime_checkpoints", &key)?;
         let tenant_id = tenant_id.to_owned();
         let program_id = program_id.to_owned();
         let view_id = view_id.to_owned();
-        self.read_eval(
+        self.read_scoped(
             "read_standing_runtime_checkpoint",
+            scope,
             move |store| async move {
                 store
                     .read_standing_runtime_checkpoint(&tenant_id, &program_id, &view_id)
@@ -884,24 +1329,23 @@ impl MetaStore for RhizaKvMetaStore {
     async fn read_partition_authority_capability(
         &self,
     ) -> Result<PartitionAuthorityCapability, MetaStoreError> {
-        self.read_eval("read_partition_authority_capability", |store| async move {
-            store.read_partition_authority_capability().await
-        })
-        .await
-        .map(|mut capability| {
-            capability.backend_name = "rhiza-kv".into();
-            capability.backend_owned_time = false;
-            capability.durable_across_restart = true;
-            capability.production_safe = false;
-            capability
-        })
+        let store = InMemoryMetaStore::default();
+        let mut capability = store.read_partition_authority_capability().await?;
+        capability.backend_name = "rhiza-kv".into();
+        capability.backend_owned_time = false;
+        capability.durable_across_restart = true;
+        capability.production_safe = false;
+        Ok(capability)
     }
 
     async fn acquire_partition_authority(
         &self,
         request: AcquirePartitionAuthorityRequest,
     ) -> Result<AcquirePartitionAuthorityOutcome, MetaStoreError> {
-        self.mutate("acquire_partition_authority", move |store| {
+        let scope = MutationScope::default()
+            .strict_tick()
+            .key("partition_authorities", &request.key)?;
+        self.mutate_scoped("acquire_partition_authority", scope, move |store| {
             let request = request.clone();
             async move { store.acquire_partition_authority(request).await }
         })
@@ -913,7 +1357,8 @@ impl MetaStore for RhizaKvMetaStore {
         key: &PartitionAuthorityKey,
     ) -> Result<Option<PartitionAuthorityToken>, MetaStoreError> {
         let key = key.clone();
-        self.read_eval("read_partition_authority", move |store| async move {
+        let scope = MutationScope::default().key("partition_authorities", &key)?;
+        self.read_scoped("read_partition_authority", scope, move |store| async move {
             store.read_partition_authority(&key).await
         })
         .await
@@ -923,10 +1368,17 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: AcquireRelationPartitionAuthorityRequest,
     ) -> Result<AcquireRelationPartitionAuthorityOutcome, MetaStoreError> {
-        self.mutate("acquire_relation_partition_authority", move |store| {
-            let request = request.clone();
-            async move { store.acquire_relation_partition_authority(request).await }
-        })
+        let scope = MutationScope::default()
+            .strict_tick()
+            .key("relation_partition_authorities", &request.key)?;
+        self.mutate_scoped(
+            "acquire_relation_partition_authority",
+            scope,
+            move |store| {
+                let request = request.clone();
+                async move { store.acquire_relation_partition_authority(request).await }
+            },
+        )
         .await
     }
 
@@ -934,10 +1386,17 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: AcquireRelationPartitionAuthorityRequest,
     ) -> Result<AcquireRelationPartitionAuthorityOutcome, MetaStoreError> {
-        self.mutate("reacquire_relation_partition_authority", move |store| {
-            let request = request.clone();
-            async move { store.reacquire_relation_partition_authority(request).await }
-        })
+        let scope = MutationScope::default()
+            .strict_tick()
+            .key("relation_partition_authorities", &request.key)?;
+        self.mutate_scoped(
+            "reacquire_relation_partition_authority",
+            scope,
+            move |store| {
+                let request = request.clone();
+                async move { store.reacquire_relation_partition_authority(request).await }
+            },
+        )
         .await
     }
 
@@ -946,8 +1405,10 @@ impl MetaStore for RhizaKvMetaStore {
         key: &RelationPartitionAuthorityKey,
     ) -> Result<Option<RelationPartitionAuthorityToken>, MetaStoreError> {
         let key = key.clone();
-        self.read_eval(
+        let scope = MutationScope::default().key("relation_partition_authorities", &key)?;
+        self.read_scoped(
             "read_relation_partition_authority",
+            scope,
             move |store| async move { store.read_relation_partition_authority(&key).await },
         )
         .await
@@ -957,8 +1418,32 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: ReserveRelationAuthoritativeIngestRangeRequest,
     ) -> Result<ReserveIngestRangeOutcome, MetaStoreError> {
-        self.mutate(
+        let sp_key = (
+            request.reservation.stream_id.clone(),
+            request.reservation.partition_id,
+        );
+        let sp_scope = stream_partition_scope(
+            &request.reservation.stream_id,
+            request.reservation.partition_id,
+        );
+        let scope = MutationScope::default()
+            .guarded_key("relation_partition_authorities", &request.authority.key)?
+            .key("ingest_reservations", &sp_key)?
+            .key("legacy_batch_keys", &request.reservation.batch_key)?
+            .key("relation_ingest_reservations", &sp_key)?
+            .key("relation_batch_keys", &request.reservation.batch_key)?
+            .scope("relation_authority_reservation_keys", sp_scope.clone())
+            .scope("relation_reservation_publications", sp_scope)
+            .scope(
+                "relation_authoritative_ingest_publications",
+                relation_pub_scope(
+                    &request.authority.key.namespace,
+                    &request.authority.key.relation_id,
+                ),
+            );
+        self.mutate_scoped(
             "reserve_relation_authoritative_ingest_range",
+            scope,
             move |store| {
                 let request = request.clone();
                 async move {
@@ -975,7 +1460,16 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: PublishRelationIngestReservationRequest,
     ) -> Result<PublishIngestReservationOutcome, MetaStoreError> {
-        self.mutate("publish_relation_ingest_reservation", move |store| {
+        let scope = MutationScope::default()
+            .guarded_key("relation_partition_authorities", &request.authority.key)?
+            .key(
+                "relation_authoritative_ingest_publications",
+                &request.request_id,
+            )?
+            .key("relation_reservation_publications", &request.reservation)?
+            .key("relation_authority_reservation_keys", &request.reservation)?
+            .key("relation_batch_keys", &request.reservation.batch_key)?;
+        self.mutate_scoped("publish_relation_ingest_reservation", scope, move |store| {
             let request = request.clone();
             async move { store.publish_relation_ingest_reservation(request).await }
         })
@@ -986,12 +1480,15 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request_id: &str,
     ) -> Result<Option<RelationAuthoritativeIngestPublication>, MetaStoreError> {
-        let request_id = request_id.to_owned();
-        self.read_eval(
+        let req_id = request_id.to_owned();
+        let scope =
+            MutationScope::default().key("relation_authoritative_ingest_publications", &req_id)?;
+        self.read_scoped(
             "read_relation_authoritative_ingest_publication",
+            scope,
             move |store| async move {
                 store
-                    .read_relation_authoritative_ingest_publication(&request_id)
+                    .read_relation_authoritative_ingest_publication(&req_id)
                     .await
             },
         )
@@ -1003,8 +1500,13 @@ impl MetaStore for RhizaKvMetaStore {
         key: &RelationPartitionAuthorityKey,
     ) -> Result<Vec<RelationAuthoritativeIngestPublication>, MetaStoreError> {
         let key = key.clone();
-        self.read_eval(
+        let scope = MutationScope::default().scope(
+            "relation_authoritative_ingest_publications",
+            relation_pub_scope(&key.namespace, &key.relation_id),
+        );
+        self.read_scoped(
             "list_relation_authoritative_ingest_publications",
+            scope,
             move |store| async move {
                 store
                     .list_relation_authoritative_ingest_publications(&key)
@@ -1018,10 +1520,17 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: PublishPartitionCheckpointPointerRequest,
     ) -> Result<PublishPartitionCheckpointPointerOutcome, MetaStoreError> {
-        self.mutate("publish_partition_checkpoint_pointer", move |store| {
-            let request = request.clone();
-            async move { store.publish_partition_checkpoint_pointer(request).await }
-        })
+        let scope = MutationScope::default()
+            .guarded_key("partition_authorities", &request.candidate.key)?
+            .key("partition_checkpoint_pointers", &request.candidate.key)?;
+        self.mutate_scoped(
+            "publish_partition_checkpoint_pointer",
+            scope,
+            move |store| {
+                let request = request.clone();
+                async move { store.publish_partition_checkpoint_pointer(request).await }
+            },
+        )
         .await
     }
 
@@ -1030,8 +1539,10 @@ impl MetaStore for RhizaKvMetaStore {
         key: &PartitionAuthorityKey,
     ) -> Result<Option<PartitionCheckpointPointer>, MetaStoreError> {
         let key = key.clone();
-        self.read_eval(
+        let scope = MutationScope::default().key("partition_checkpoint_pointers", &key)?;
+        self.read_scoped(
             "read_partition_checkpoint_pointer",
+            scope,
             move |store| async move { store.read_partition_checkpoint_pointer(&key).await },
         )
         .await
@@ -1041,24 +1552,67 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         tenant_id: &str,
     ) -> Result<u64, MetaStoreError> {
-        let tenant_id = tenant_id.to_owned();
-        self.read_eval(
+        let tenant = tenant_id.to_owned();
+        let scope = MutationScope::default().key("view_dependency_graph_revisions", &tenant)?;
+        self.read_scoped(
             "read_view_dependency_graph_revision",
-            move |store| async move { store.read_view_dependency_graph_revision(&tenant_id).await },
+            scope,
+            move |store| async move { store.read_view_dependency_graph_revision(&tenant).await },
         )
         .await
     }
 
+    /// Dual zero-consensus wakeup stream combining:
+    /// - Rhiza QUIC ephemeral pub/sub (`META_ROOT_CHANGED_TOPIC`) for fast
+    ///   cross-node wakeup.
+    /// - Rhiza `watch_tables` on `velorix_meta_clock` & `velorix_meta_entries`
+    ///   so local commits always wake subscribers even without ephemeral hints.
     async fn subscribe_root_changes(
         &self,
-    ) -> Result<tokio::sync::mpsc::Receiver<crate::MetaRootChangeEvent>, MetaStoreError> {
-        let mut raw = self.subscribe_root_changes(64).await?;
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
+    ) -> Result<mpsc::Receiver<crate::MetaRootChangeEvent>, MetaStoreError> {
+        let mut ephemeral = self.subscribe_root_changes(64).await?;
+        let mut tables = self
+            .watch_tables(
+                vec![
+                    VELORIX_META_CLOCK_TABLE.into(),
+                    VELORIX_META_ENTRIES_TABLE.into(),
+                ],
+                64,
+            )
+            .await?;
+        let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
-            while let Some(bytes) = raw.recv().await {
-                if let Ok(event) = serde_json::from_slice::<crate::MetaRootChangeEvent>(&bytes) {
-                    if tx.send(event).await.is_err() {
-                        break;
+            let mut eph_open = true;
+            let mut tbl_open = true;
+            while eph_open || tbl_open {
+                tokio::select! {
+                    msg = ephemeral.recv(), if eph_open => {
+                        match msg {
+                            Some(bytes) => {
+                                if let Ok(event) =
+                                    serde_json::from_slice::<crate::MetaRootChangeEvent>(&bytes)
+                                {
+                                    if tx.send(event).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            None => eph_open = false,
+                        }
+                    }
+                    tip = tables.recv(), if tbl_open => {
+                        match tip {
+                            Some(tip_slot) => {
+                                let event = crate::MetaRootChangeEvent {
+                                    operation: "rhiza_table_commit".into(),
+                                    logical_tick: tip_slot,
+                                };
+                                if tx.send(event).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => tbl_open = false,
+                        }
                     }
                 }
             }
@@ -1080,9 +1634,13 @@ mod tests {
     };
 
     fn catalog(version: &str) -> VelorixRelationCatalogV1 {
+        catalog_named("orders", version)
+    }
+
+    fn catalog_named(relation_id: &str, version: &str) -> VelorixRelationCatalogV1 {
         let relation_schema = VelorixRelationSchemaV1 {
-            relation_id: "orders".into(),
-            relation_name: "orders".into(),
+            relation_id: relation_id.into(),
+            relation_name: relation_id.into(),
             relation_version: version.into(),
             columns: vec![
                 RelationColumnV1 {
@@ -1127,10 +1685,10 @@ mod tests {
             schema_fingerprint: schema_fingerprint.clone(),
             datafusion_registration: DataFusionRegistrationV1 {
                 mode: DataFusionRegistrationModeV1::View,
-                name: "orders".into(),
+                name: relation_id.into(),
             },
             incremental_relation: IncrementalRelationBindingV1 {
-                relation_id: "orders".into(),
+                relation_id: relation_id.into(),
                 schema_fingerprint,
             },
             incremental_adapter: IncrementalAdapterBindingV1 {
@@ -1141,11 +1699,9 @@ mod tests {
 
     async fn store() -> (tempfile::TempDir, RhizaKvMetaStore) {
         let directory = tempfile::tempdir().unwrap();
-        // Local mode skips peer/operator listeners, which sandboxed test runs
-        // cannot bind.
         let store = RhizaKvMetaStore::open_config(
             rhizadb::Config::new(directory.path())
-                .node_id("meta-cache")
+                .node_id("meta-scoped")
                 .local(),
         )
         .await
@@ -1154,61 +1710,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn consecutive_reads_share_one_full_load() {
-        let (_directory, store) = store().await;
-        assert_eq!(
-            store.store_relation_catalog(catalog("v1")).await.unwrap(),
-            StoreRelationCatalogOutcome::Created
-        );
-        let after_write = store.full_loads();
-        let pinned = store.cache.read().await.as_ref().unwrap().2.clone();
-        for _ in 0..3 {
-            store.read_relation_catalog("orders", "v1").await.unwrap();
-        }
-        let same_root = store.load_state().await.unwrap().state;
-        assert!(Arc::ptr_eq(&pinned, &same_root));
-        assert_eq!(store.full_loads(), after_write);
-    }
-
-    #[tokio::test]
-    async fn shared_read_evaluation_uses_persisted_partition_logical_clock() {
-        let memory = InMemoryMetaStore::default();
-        memory.set_partition_authority_clock_for_test(100).await;
-        let key = crate::PartitionAuthorityKey {
-            namespace: "tenant".into(),
-            view_id: "view".into(),
-            stream_id: "stream".into(),
-            partition_id: 0,
-        };
-        assert!(matches!(
-            memory
-                .acquire_partition_authority(crate::AcquirePartitionAuthorityRequest {
-                    key: key.clone(),
-                    owner_id: "owner".into(),
-                    current_token: None,
-                    ttl_ms: 10,
-                })
-                .await
-                .unwrap(),
-            crate::AcquirePartitionAuthorityOutcome::Acquired(_)
-        ));
-
-        let shared =
-            InMemoryMetaStore::from_shared_state_for_evaluation(Arc::clone(&memory.inner), 110);
-        assert!(shared
-            .read_partition_authority(&key)
-            .await
-            .unwrap()
-            .is_some());
-        assert!(memory
-            .read_partition_authority(&key)
-            .await
-            .unwrap()
-            .is_some());
-    }
-
-    #[tokio::test]
-    async fn demand_metadata_batch_pins_one_fresh_root_for_all_typed_lookups() {
+    async fn scoped_reads_and_demand_batch_pin_one_clock_without_full_scan() {
         let (_directory, store) = store().await;
         let relation_catalog = catalog("v1");
         store
@@ -1259,13 +1761,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn root_change_from_another_store_forces_reload() {
-        // Two stores over one native node keep independent caches, which is
-        // how a writer in another process changes the root.
+    async fn shared_read_evaluation_uses_persisted_partition_logical_clock() {
+        let memory = InMemoryMetaStore::default();
+        memory.set_partition_authority_clock_for_test(100).await;
+        let key = crate::PartitionAuthorityKey {
+            namespace: "tenant".into(),
+            view_id: "view".into(),
+            stream_id: "stream".into(),
+            partition_id: 0,
+        };
+        assert!(matches!(
+            memory
+                .acquire_partition_authority(crate::AcquirePartitionAuthorityRequest {
+                    key: key.clone(),
+                    owner_id: "owner".into(),
+                    current_token: None,
+                    ttl_ms: 10,
+                })
+                .await
+                .unwrap(),
+            crate::AcquirePartitionAuthorityOutcome::Acquired(_)
+        ));
+
+        let shared =
+            InMemoryMetaStore::from_shared_state_for_evaluation(Arc::clone(&memory.inner), 110);
+        assert!(shared
+            .read_partition_authority(&key)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(memory
+            .read_partition_authority(&key)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn parallel_disjoint_writes_and_cross_store_reads_succeed() {
         let directory = tempfile::tempdir().unwrap();
         let kv = RhizaKvStore::open_config(
             rhizadb::Config::new(directory.path())
-                .node_id("meta-cache")
+                .node_id("meta-disjoint")
                 .local(),
         )
         .await
@@ -1273,44 +1810,31 @@ mod tests {
         let first = RhizaKvMetaStore::new(kv.clone());
         let second = RhizaKvMetaStore::new(kv);
         first.store_relation_catalog(catalog("v1")).await.unwrap();
-        assert_eq!(
-            first.read_relation_catalog("orders", "v1").await.unwrap(),
-            catalog("v1")
+
+        let (a, b) = tokio::join!(
+            first.store_relation_catalog(catalog_named("customers", "v1")),
+            second.store_relation_catalog(catalog_named("events", "v1")),
         );
-        let before = first.full_loads();
-
-        second.store_relation_catalog(catalog("v2")).await.unwrap();
-        // A changed clock causes one linearizable clock query; normalized
-        // metadata rows are loaded via zero-consensus local SQL without an
-        // extra linearizable round-trip.
-        first.sql.reset_get_calls();
-        let request = crate::ReadDemandMetadataBatchRequest {
-            source_cuts: None,
-            relation_catalogs: vec![crate::DemandRelationCatalogLookup {
-                relation_id: "orders".into(),
-                relation_version: "v2".into(),
-            }],
-            standing_runtime_checkpoint: None,
-        };
-        let result = first
-            .read_demand_metadata_batch(request.clone())
-            .await
-            .unwrap();
-        assert_eq!(result.relation_catalogs, vec![catalog("v2")]);
-        assert_eq!(first.sql.get_calls(), 1);
-        assert!(first.full_loads() > before);
-        first.sql.reset_get_calls();
-        first.read_demand_metadata_batch(request).await.unwrap();
-        assert_eq!(first.sql.get_calls(), 1);
-    }
-
-    #[tokio::test]
-    async fn applied_mutation_caches_without_reload() {
-        let (_directory, store) = store().await;
-        store.store_relation_catalog(catalog("v1")).await.unwrap();
-        let after_apply = store.full_loads();
-        store.read_relation_catalog("orders", "v1").await.unwrap();
-        assert_eq!(store.full_loads(), after_apply);
+        assert_eq!(a.unwrap(), StoreRelationCatalogOutcome::Created);
+        assert_eq!(b.unwrap(), StoreRelationCatalogOutcome::Created);
+        assert_eq!(
+            first
+                .read_relation_catalog("events", "v1")
+                .await
+                .unwrap()
+                .relation_schema
+                .relation_id,
+            "events"
+        );
+        assert_eq!(
+            second
+                .read_relation_catalog("customers", "v1")
+                .await
+                .unwrap()
+                .relation_schema
+                .relation_id,
+            "customers"
+        );
     }
 
     #[tokio::test]
@@ -1385,29 +1909,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conflict_invalidates_cache_and_retries() {
+    async fn conflict_retries_cleanly_without_losing_write() {
         let (_directory, store) = store().await;
         store.store_relation_catalog(catalog("v1")).await.unwrap();
-        store.read_relation_catalog("orders", "v1").await.unwrap();
-        let pinned = store.cache.read().await.as_ref().unwrap().2.clone();
-        let before = store.full_loads();
         store.force_conflict_once();
         assert_eq!(
             store.store_relation_catalog(catalog("v2")).await.unwrap(),
             StoreRelationCatalogOutcome::Created
         );
-        assert!(store.full_loads() > before, "conflict must reload");
-        let pinned_state = pinned.read().await;
-        assert_eq!(
-            pinned_state
-                .relation_catalogs
-                .get(&("orders".into(), "v1".into())),
-            Some(&catalog("v1"))
-        );
-        assert!(!pinned_state
-            .relation_catalogs
-            .contains_key(&("orders".into(), "v2".into())));
-        drop(pinned_state);
         assert_eq!(
             store.read_relation_catalog("orders", "v2").await.unwrap(),
             catalog("v2")
@@ -1417,14 +1926,7 @@ mod tests {
     #[tokio::test]
     async fn relation_authority_logical_tick_is_cas_serialized_and_restart_stable() {
         async fn logical_clock(store: &RhizaKvMetaStore) -> u64 {
-            store
-                .load_state()
-                .await
-                .unwrap()
-                .state
-                .read()
-                .await
-                .partition_authority_now_unix_ms
+            store.clock().await.unwrap().map_or(0, |c| c.logical_tick)
         }
         let directory = tempfile::tempdir().unwrap();
         let config = || {
@@ -1551,6 +2053,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_three_column_sql_table_migrates_and_backfills_scope_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = RhizaKvStore::open_config(
+            rhizadb::Config::new(dir.path())
+                .node_id("meta-legacy-migrate")
+                .local(),
+        )
+        .await
+        .unwrap();
+        let cat = catalog("v1");
+        let key_json = entry_key(&("orders".to_owned(), "v1".to_owned())).unwrap();
+        let val_json = serde_json::to_string(&cat).unwrap();
+        // Seed legacy 3-column v0.7.0 schema directly via Rhiza SQL.
+        kv.sql_execute_batch(
+            "seed-legacy-schema",
+            vec![
+                rhizadb::ManagedSqlStatement::new(
+                    "CREATE TABLE velorix_meta_clock (\
+                        id INTEGER PRIMARY KEY CHECK (id = 1), \
+                        generation INTEGER NOT NULL, \
+                        logical_tick INTEGER NOT NULL, \
+                        ingest_catalog_epoch INTEGER NOT NULL\
+                    )",
+                ),
+                rhizadb::ManagedSqlStatement::new(
+                    "CREATE TABLE velorix_meta_entries (\
+                        section TEXT NOT NULL, \
+                        entry_key TEXT NOT NULL, \
+                        value_json TEXT NOT NULL, \
+                        PRIMARY KEY (section, entry_key)\
+                    )",
+                ),
+                {
+                    let mut s = rhizadb::ManagedSqlStatement::new(
+                        "INSERT INTO velorix_meta_clock (id, generation, logical_tick, ingest_catalog_epoch) VALUES (1, 1, 1, 0)",
+                    );
+                    s.expected_rows_affected = Some(1);
+                    s
+                },
+                {
+                    let mut s = rhizadb::ManagedSqlStatement::new(
+                        "INSERT INTO velorix_meta_entries (section, entry_key, value_json) VALUES ('relation_catalogs', ?, ?)",
+                    );
+                    s.args = vec![json!(key_json), json!(val_json)];
+                    s.expected_rows_affected = Some(1);
+                    s
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let store = RhizaKvMetaStore::new(kv);
+        // Scoped read triggers automatic migration from 3 columns to 5 columns.
+        assert_eq!(
+            store.read_relation_catalog("orders", "v1").await.unwrap(),
+            cat
+        );
+        assert_eq!(
+            store.store_relation_catalog(catalog("v2")).await.unwrap(),
+            StoreRelationCatalogOutcome::Created
+        );
+        assert_eq!(
+            store.read_relation_catalog("orders", "v2").await.unwrap(),
+            catalog("v2")
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_tables_delivers_root_changes_without_ephemeral_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RhizaKvMetaStore::open_config(
+            rhizadb::Config::new(dir.path())
+                .node_id("meta-watch-tables-node")
+                .local(),
+        )
+        .await
+        .unwrap()
+        .with_root_notifications(false);
+        let mut sub = MetaStore::subscribe_root_changes(&store).await.unwrap();
+        store.store_relation_catalog(catalog("v1")).await.unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), sub.recv())
+            .await
+            .expect("watch_tables fallback timed out")
+            .expect("root change channel closed");
+        assert_eq!(event.operation, "rhiza_table_commit");
+        assert!(event.logical_tick >= 1);
+    }
+
+    #[tokio::test]
     async fn root_change_notifications_emit_after_applied_meta_commit() {
         let dir = tempfile::tempdir().unwrap();
         let store = RhizaKvMetaStore::open_config(
@@ -1559,32 +2152,170 @@ mod tests {
                 .local(),
         )
         .await
-        .unwrap()
-        .with_root_notifications(true);
-
-        assert!(store.ready().await.unwrap());
+        .unwrap();
         let mut sub = store.subscribe_root_changes(8).await.unwrap();
-        let key = RelationPartitionAuthorityKey {
-            namespace: "ns1".into(),
-            relation_id: "rel1".into(),
-            stream_id: "s1".into(),
-            partition_id: 0,
+        store.store_relation_catalog(catalog("v1")).await.unwrap();
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), sub.recv())
+            .await
+            .expect("timed out waiting for root-change notification")
+            .expect("root-change stream closed");
+        let event: crate::MetaRootChangeEvent = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(event.operation, "store_relation_catalog");
+        assert!(event.logical_tick >= 1);
+    }
+
+    #[tokio::test]
+    async fn native_graph_tracks_view_dependencies_and_survives_restart() {
+        use velorix_core::standing_program::{
+            BuiltinRuntimeIdentity, NativeCodePolicy, StandingProgramIdentity,
         };
+        use velorix_core::view_contract::{
+            ColumnSchema, PublishedRelationBindingV1, RelationSchema, SqlDataType,
+            StandingInputBindingV1, PUBLISHED_RELATION_BINDING_SCHEMA_VERSION_V1,
+            PUBLISHED_RELATION_DELTA_CODEC_V1, PUBLISHED_RELATION_FRONTIER_KIND_V1,
+        };
+        use velorix_storage::materialized_view_registry::{
+            ActiveMaterializedViewRecord, MaterializedViewRuntimeBinding,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = || {
+            rhizadb::Config::new(dir.path())
+                .node_id("meta-graph-deps")
+                .local()
+        };
+        let scope = crate::ActiveViewRegistryScopeV1 {
+            authority_store_id: "store-g".into(),
+            namespace: "default".into(),
+        };
+        let mk_view = |view_id: &str, producer: Option<&str>| {
+            let mut bindings = Vec::new();
+            if let Some(prod) = producer {
+                let schema = RelationSchema {
+                    relation_id: prod.into(),
+                    relation_name: prod.into(),
+                    relation_version: "v1".into(),
+                    schema_fingerprint: format!("sha256:{}", "1".repeat(64)),
+                    columns: vec![ColumnSchema {
+                        name: "k".into(),
+                        data_type: SqlDataType::Int64,
+                        nullable: false,
+                    }],
+                    primary_key: vec!["k".into()],
+                };
+                let pub_rel = PublishedRelationBindingV1 {
+                    schema_version: PUBLISHED_RELATION_BINDING_SCHEMA_VERSION_V1,
+                    producer_view_id: prod.into(),
+                    producer_view_generation: 1,
+                    producer_plan_hash: format!("velorix-logical-view-plan-sha256-v1:{prod}"),
+                    relation: schema,
+                    output_schema_hash: format!("sha256:{}", "2".repeat(64)),
+                    key_descriptor_hash: format!("sha256:{}", "3".repeat(64)),
+                    output_stream_id: format!("view-out:{prod}"),
+                    delta_codec_identity: PUBLISHED_RELATION_DELTA_CODEC_V1.into(),
+                    frontier_kind: PUBLISHED_RELATION_FRONTIER_KIND_V1.into(),
+                };
+                bindings.push(StandingInputBindingV1::PublishedView {
+                    edge_id: format!("{prod}->{view_id}"),
+                    producer_tenant_id: "default".into(),
+                    producer_program_id: prod.into(),
+                    published_relation: pub_rel,
+                    graph_revision: 1,
+                    bootstrap_cursor: None,
+                });
+            }
+            let identity = StandingProgramIdentity {
+                tenant_id: "default".into(),
+                program_id: view_id.into(),
+                view_ids: vec![view_id.into()],
+                sql_hash: format!("sha256:{}", "a".repeat(64)),
+                input_catalog_hash: format!("sha256:{}", "b".repeat(64)),
+                output_schema_hash: format!("sha256:{}", "c".repeat(64)),
+                planner_identity: "velorix-logical-view-planner".into(),
+                builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+                    name: "materialized_view_runtime".into(),
+                    version: "builtin-v1".into(),
+                }],
+                runtime_capabilities: vec!["materialized_view_runtime".into()],
+                runtime_compatibility: "velorix-materialized-view-runtime-v1".into(),
+                checkpoint_codec_identity: "velorix-materialized-view-state-v1".into(),
+                native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+            };
+            ActiveMaterializedViewRecord {
+                schema_version: 3,
+                view_id: view_id.into(),
+                spec_hash: format!("sha256:{}", "d".repeat(64)),
+                execution_mode: Some(
+                    velorix_storage::materialized_view_registry::MaterializedViewExecutionMode::StandingRuntime,
+                ),
+                api: None,
+                artifact: None,
+                runtime: Some(MaterializedViewRuntimeBinding {
+                    runtime_kind: "materialized_view_runtime".into(),
+                    runtime_version: "builtin-v1".into(),
+                    standing_program_identity: identity,
+                    logical_plan: None,
+                    published_relations: Vec::new(),
+                    input_bindings: bindings,
+                }),
+                lifecycle: None,
+            }
+        };
+
+        let store = RhizaKvMetaStore::open_config(config()).await.unwrap();
         store
-            .acquire_relation_partition_authority(AcquireRelationPartitionAuthorityRequest {
-                key,
-                owner_id: "worker-1".into(),
-                ttl_ms: 10_000,
-                current_token: None,
+            .create_active_view_record(crate::CreateActiveViewRecordRequestV1 {
+                scope: scope.clone(),
+                record: mk_view("v1", None),
             })
             .await
             .unwrap();
-        let raw = tokio::time::timeout(std::time::Duration::from_secs(5), sub.recv())
+        store
+            .create_active_view_record(crate::CreateActiveViewRecordRequestV1 {
+                scope: scope.clone(),
+                record: mk_view("v2", Some("v1")),
+            })
             .await
-            .expect("root change notification timed out")
-            .expect("root change notification stream closed");
-        let event: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(event["operation"], "acquire_relation_partition_authority");
-        assert!(event["logical_tick"].as_u64().unwrap() >= 1);
+            .unwrap();
+        store
+            .create_active_view_record(crate::CreateActiveViewRecordRequestV1 {
+                scope,
+                record: mk_view("v3", Some("v2")),
+            })
+            .await
+            .unwrap();
+
+        let upstream = store
+            .query_view_dependency_graph(
+                "default",
+                "v3",
+                rhizadb::GraphReachableDirection::Outgoing,
+            )
+            .await
+            .unwrap();
+        assert_eq!(upstream, vec!["default:v1", "default:v2"]);
+        let downstream = store
+            .query_view_dependency_graph(
+                "default",
+                "v1",
+                rhizadb::GraphReachableDirection::Incoming,
+            )
+            .await
+            .unwrap();
+        assert_eq!(downstream, vec!["default:v2", "default:v3"]);
+        drop(store);
+
+        let reopened = RhizaKvMetaStore::open_config(config()).await.unwrap();
+        assert_eq!(
+            reopened
+                .query_view_dependency_graph(
+                    "default",
+                    "v3",
+                    rhizadb::GraphReachableDirection::Outgoing,
+                )
+                .await
+                .unwrap(),
+            vec!["default:v1", "default:v2"]
+        );
     }
 }

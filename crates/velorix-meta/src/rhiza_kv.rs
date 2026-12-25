@@ -698,6 +698,19 @@ impl RhizaKvStore {
             .await
     }
 
+    /// Executes a read-only Cypher query against Rhiza's native graph engine.
+    pub async fn graph_query(
+        &self,
+        cypher: impl Into<String> + Send + 'static,
+        args: Value,
+        consistency: impl Into<String> + Send + 'static,
+    ) -> Result<rhizadb::QueryResult, RhizaKvError> {
+        let cypher = cypher.into();
+        let consistency = consistency.into();
+        self.run_blocking(move |app| app.graph_query(&cypher, args, &consistency))
+            .await
+    }
+
     async fn spawn_subscription<T, F>(
         &self,
         channel_capacity: usize,

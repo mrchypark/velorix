@@ -1,4 +1,21 @@
-# Embedded Velorix Meta — Rhiza 0.49.2
+# Embedded Velorix Meta — Rhiza 0.54.0
+
+`velorix-meta` targets **`rhizadb = "=0.54.0"`** (`rhiza-backend`) and leans
+directly on Rhiza's native engines:
+- **Indexed scoped SQL** (`velorix_meta_clock` + `velorix_meta_entries` with
+  `scope_key` secondary index and per-row `rev` optimistic CAS, automatic
+  migration from legacy 3-column v0.7.0/v0.8.0 tables).
+- **Dual zero-consensus wakeup** (`db.watch_tables` on `velorix_meta_clock` /
+  `velorix_meta_entries` multiplexed with QUIC `ephemeral_subscribe` on
+  `velorix.meta.root`).
+- **Native Graph view dependency DAG** (`graph_execute` +
+  `graph_reachable_directed`) synced on active view mutations.
+
+For Operator-managed Kubernetes deployments, pair with the matching upstream
+Helm chart (`-f operator-values.yaml`) in a dedicated namespace. Historical
+0.49.2 rehearsal notes are retained below for provenance.
+
+### Historical Deployment Notes (Rhiza 0.49.2)
 
 Use the **0.49.2** upstream Helm chart with `-f operator-values.yaml` in a
 dedicated namespace. Install the same revision's guarded-recovery RBAC,

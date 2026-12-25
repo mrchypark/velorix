@@ -27,6 +27,19 @@ pub const VELORIX_META_ENTRIES_TABLE: &str = "velorix_meta_entries";
 
 pub type RowMap = BTreeMap<(String, String), String>;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScopedEntry {
+    pub value_json: String,
+    pub scope_key: String,
+    pub rev: u64,
+}
+
+pub type ScopedRowMap = BTreeMap<(String, String), ScopedEntry>;
+
+/// Maximum SQL bind parameters per chunked `load_scoped` query (well under
+/// SQLite's default parameter limit).
+const MAX_SQL_FILTER_PARAMS: usize = 400;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MetaClockRow {
     pub generation: u64,
@@ -106,6 +119,8 @@ impl RhizaSqlStateStore {
                     section TEXT NOT NULL, \
                     entry_key TEXT NOT NULL, \
                     value_json TEXT NOT NULL, \
+                    scope_key TEXT NOT NULL DEFAULT '', \
+                    rev INTEGER NOT NULL DEFAULT 1, \
                     PRIMARY KEY (section, entry_key)\
                 )",
             ),
@@ -125,6 +140,119 @@ impl RhizaSqlStateStore {
                 "metadata schema DDL was unexpectedly rejected".into(),
             ));
         }
+
+        // Migrate legacy 3-column velorix_meta_entries (v0.7.0 / v0.8.0) by
+        // adding `scope_key` and `rev` and backfilling secondary scope keys.
+        let cols = self
+            .kv
+            .sql_query("PRAGMA table_info(velorix_meta_entries)", json!([]), false)
+            .await?;
+        let mut has_scope = false;
+        let mut has_rev = false;
+        for row in &cols.rows {
+            if let Some(name) = row.get(1).and_then(Value::as_str) {
+                match name {
+                    "scope_key" => has_scope = true,
+                    "rev" => has_rev = true,
+                    _ => {}
+                }
+            }
+        }
+        let mut migrate_stmts = Vec::new();
+        if !has_scope {
+            migrate_stmts.push(rhizadb::ManagedSqlStatement::new(
+                "ALTER TABLE velorix_meta_entries ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''",
+            ));
+        }
+        if !has_rev {
+            migrate_stmts.push(rhizadb::ManagedSqlStatement::new(
+                "ALTER TABLE velorix_meta_entries ADD COLUMN rev INTEGER NOT NULL DEFAULT 1",
+            ));
+        }
+        if !migrate_stmts.is_empty() {
+            let migrated = self
+                .kv
+                .sql_execute_batch(
+                    format!("velorix-meta-migrate-{}", Uuid::now_v7()),
+                    migrate_stmts,
+                    Some(WriteDurability::Async),
+                )
+                .await?;
+            if !migrated {
+                return Err(SqlStoreError::Invalid(
+                    "metadata schema migration was unexpectedly rejected".into(),
+                ));
+            }
+        }
+        if !has_scope {
+            // Backfill scope_key for pre-existing rows in indexed sections.
+            let existing = self
+                .kv
+                .sql_query(
+                    "SELECT section, entry_key, value_json FROM velorix_meta_entries \
+                     WHERE section IN (\
+                         'relation_authoritative_ingest_publications', \
+                         'relation_authority_reservation_keys', \
+                         'relation_reservation_publications', \
+                         'authoritative_ingest_publications', \
+                         'authoritative_ingest_reservation_keys'\
+                     )",
+                    json!([]),
+                    true,
+                )
+                .await?;
+            let mut backfill = Vec::new();
+            for row in existing.rows {
+                if row.len() != 3 {
+                    continue;
+                }
+                let section = parse_str(&row[0], "section")?;
+                let entry_key = parse_str(&row[1], "entry_key")?;
+                let value_json = parse_str(&row[2], "value_json")?;
+                let scope_key = scope_key_for_entry(&section, &entry_key, &value_json)?;
+                if !scope_key.is_empty() {
+                    let mut stmt = rhizadb::ManagedSqlStatement::new(
+                        "UPDATE velorix_meta_entries SET scope_key = ? \
+                         WHERE section = ? AND entry_key = ?",
+                    );
+                    stmt.args = vec![json!(scope_key), json!(section), json!(entry_key)];
+                    backfill.push(stmt);
+                }
+            }
+            if !backfill.is_empty() {
+                let ok = self
+                    .kv
+                    .sql_execute_batch(
+                        format!("velorix-meta-backfill-{}", Uuid::now_v7()),
+                        backfill,
+                        Some(WriteDurability::Async),
+                    )
+                    .await?;
+                if !ok {
+                    return Err(SqlStoreError::Invalid(
+                        "metadata scope_key backfill was unexpectedly rejected".into(),
+                    ));
+                }
+            }
+        }
+
+        let idx_ok = self
+            .kv
+            .sql_execute_batch(
+                format!("velorix-meta-idx-{}", Uuid::now_v7()),
+                vec![rhizadb::ManagedSqlStatement::new(
+                    "CREATE INDEX IF NOT EXISTS idx_velorix_meta_entries_scope \
+                     ON velorix_meta_entries (section, scope_key)",
+                )],
+                Some(WriteDurability::Async),
+            )
+            .await?;
+        if !idx_ok {
+            return Err(SqlStoreError::Invalid(
+                "metadata scope index creation was unexpectedly rejected".into(),
+            ));
+        }
+
         self.schema_ready.store(true, Ordering::Release);
         Ok(())
     }
@@ -209,6 +337,273 @@ impl RhizaSqlStateStore {
         }
     }
 
+    /// Loads only the requested exact `(section, entry_key)` pairs,
+    /// `(section, scope_key)` indexed slices, and `full_sections` using one
+    /// linearizable [`Self::clock`] read followed by zero-consensus local SQL
+    /// queries (zero full-table scan).
+    pub async fn load_scoped(
+        &self,
+        exact_keys: &[(String, String)],
+        scopes: &[(String, String)],
+        full_sections: &[&str],
+    ) -> Result<(Option<MetaClockRow>, ScopedRowMap), SqlStoreError> {
+        let Some(clock) = self.clock().await? else {
+            return Ok((None, BTreeMap::new()));
+        };
+        if exact_keys.is_empty() && scopes.is_empty() && full_sections.is_empty() {
+            return Ok((Some(clock), BTreeMap::new()));
+        }
+
+        // Build predicate clauses bounded below SQLite's bind parameter limit.
+        let mut clauses: Vec<(String, Vec<Value>)> = Vec::new();
+        for (section, entry_key) in exact_keys {
+            clauses.push((
+                "(section = ? AND entry_key = ?)".to_string(),
+                vec![json!(section), json!(entry_key)],
+            ));
+        }
+        for (section, scope_key) in scopes {
+            clauses.push((
+                "(section = ? AND scope_key = ?)".to_string(),
+                vec![json!(section), json!(scope_key)],
+            ));
+        }
+        for section in full_sections {
+            clauses.push(("(section = ?)".to_string(), vec![json!(section)]));
+        }
+
+        let mut rows = BTreeMap::new();
+        let mut idx = 0;
+        while idx < clauses.len() {
+            let mut sql_parts = Vec::new();
+            let mut args = Vec::new();
+            while idx < clauses.len() && args.len() + clauses[idx].1.len() <= MAX_SQL_FILTER_PARAMS
+            {
+                sql_parts.push(clauses[idx].0.as_str());
+                args.extend(clauses[idx].1.iter().cloned());
+                idx += 1;
+            }
+            let query = format!(
+                "SELECT section, entry_key, value_json, scope_key, rev \
+                 FROM velorix_meta_entries WHERE {}",
+                sql_parts.join(" OR ")
+            );
+            let result = self.kv.sql_query(query, Value::Array(args), false).await;
+            match result {
+                Ok(qr) => {
+                    for row in qr.rows {
+                        if row.len() != 5 {
+                            return Err(SqlStoreError::Invalid(format!(
+                                "expected 5 entry columns, got {}",
+                                row.len()
+                            )));
+                        }
+                        let section = parse_str(&row[0], "section")?;
+                        let entry_key = parse_str(&row[1], "entry_key")?;
+                        let value_json = parse_str(&row[2], "value_json")?;
+                        let scope_key = parse_str(&row[3], "scope_key")?;
+                        let rev = parse_u64(&row[4], "rev")?;
+                        rows.insert(
+                            (section, entry_key),
+                            ScopedEntry {
+                                value_json,
+                                scope_key,
+                                rev,
+                            },
+                        );
+                    }
+                }
+                Err(RhizaKvError::Operation { ref message, .. })
+                    if message.contains("no such table") || message.contains("no such column") =>
+                {
+                    if message.contains("no such column") {
+                        // Legacy 3-column table not yet migrated: trigger
+                        // schema migration and retry once.
+                        self.schema_ready.store(false, Ordering::Release);
+                        self.ensure_schema().await?;
+                        return Box::pin(self.load_scoped(exact_keys, scopes, full_sections)).await;
+                    }
+                    return Ok((Some(clock), BTreeMap::new()));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok((Some(clock), rows))
+    }
+
+    /// Atomically commits a scoped row diff using per-row `rev` optimistic CAS
+    /// (and optional `strict_tick_cas` on `velorix_meta_clock.logical_tick`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_scoped_diff(
+        &self,
+        expected_clock: Option<MetaClockRow>,
+        strict_tick_cas: bool,
+        new_logical_tick: u64,
+        new_ingest_catalog_epoch: u64,
+        before_rows: &ScopedRowMap,
+        after_rows: &RowMap,
+        guarded_read_keys: &[(String, String)],
+        request_id: impl Into<String> + Send + 'static,
+    ) -> Result<SqlCommitOutcome, SqlStoreError> {
+        self.ensure_schema().await?;
+        let tick_i64 = i64::try_from(new_logical_tick)
+            .map_err(|_| SqlStoreError::Invalid("logical_tick exceeds i64".into()))?;
+        let epoch_i64 = i64::try_from(new_ingest_catalog_epoch)
+            .map_err(|_| SqlStoreError::Invalid("ingest_catalog_epoch exceeds i64".into()))?;
+
+        let mut statements = Vec::new();
+        let (next_generation, next_tick, next_epoch) = match expected_clock {
+            None => {
+                let mut guard = rhizadb::ManagedSqlStatement::new(
+                    "INSERT OR IGNORE INTO velorix_meta_clock \
+                     (id, generation, logical_tick, ingest_catalog_epoch) \
+                     VALUES (1, 1, ?, ?)",
+                );
+                guard.args = vec![json!(tick_i64), json!(epoch_i64)];
+                guard.expected_rows_affected = Some(1);
+                statements.push(guard);
+                (1u64, new_logical_tick, new_ingest_catalog_epoch)
+            }
+            Some(c) if strict_tick_cas => {
+                let expected_tick_i64 = i64::try_from(c.logical_tick).map_err(|_| {
+                    SqlStoreError::Invalid("expected logical_tick exceeds i64".into())
+                })?;
+                let next_gen = c
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| SqlStoreError::Invalid("generation overflow".into()))?;
+                let mut guard = rhizadb::ManagedSqlStatement::new(
+                    "UPDATE velorix_meta_clock \
+                     SET generation = generation + 1, \
+                         logical_tick = ?, \
+                         ingest_catalog_epoch = CASE WHEN ? > ingest_catalog_epoch THEN ? ELSE ingest_catalog_epoch END \
+                     WHERE id = 1 AND logical_tick = ?",
+                );
+                guard.args = vec![
+                    json!(tick_i64),
+                    json!(epoch_i64),
+                    json!(epoch_i64),
+                    json!(expected_tick_i64),
+                ];
+                guard.expected_rows_affected = Some(1);
+                statements.push(guard);
+                (
+                    next_gen,
+                    new_logical_tick,
+                    c.ingest_catalog_epoch.max(new_ingest_catalog_epoch),
+                )
+            }
+            Some(c) => {
+                let next_gen = c
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| SqlStoreError::Invalid("generation overflow".into()))?;
+                let mut guard = rhizadb::ManagedSqlStatement::new(
+                    "UPDATE velorix_meta_clock \
+                     SET generation = generation + 1, \
+                         logical_tick = logical_tick + 1, \
+                         ingest_catalog_epoch = CASE WHEN ? > ingest_catalog_epoch THEN ? ELSE ingest_catalog_epoch END \
+                     WHERE id = 1",
+                );
+                guard.args = vec![json!(epoch_i64), json!(epoch_i64)];
+                guard.expected_rows_affected = Some(1);
+                statements.push(guard);
+                (
+                    next_gen,
+                    c.logical_tick.saturating_add(1),
+                    c.ingest_catalog_epoch.max(new_ingest_catalog_epoch),
+                )
+            }
+        };
+
+        // Read-dependency guards ensure rows validated during evaluation (e.g.
+        // active owner lease or bootstrap control) were not mutated concurrently.
+        let guarded_set: BTreeSet<&(String, String)> = guarded_read_keys.iter().collect();
+        for key in &guarded_set {
+            if let Some(before) = before_rows.get(*key) {
+                if after_rows.get(*key) == Some(&before.value_json) {
+                    let rev_i64 = i64::try_from(before.rev)
+                        .map_err(|_| SqlStoreError::Invalid("rev exceeds i64".into()))?;
+                    let mut stmt = rhizadb::ManagedSqlStatement::new(
+                        "UPDATE velorix_meta_entries SET rev = rev \
+                         WHERE section = ? AND entry_key = ? AND rev = ?",
+                    );
+                    stmt.args = vec![json!(key.0), json!(key.1), json!(rev_i64)];
+                    stmt.expected_rows_affected = Some(1);
+                    statements.push(stmt);
+                }
+            }
+        }
+
+        for (key, after_val) in after_rows {
+            match before_rows.get(key) {
+                Some(before) if before.value_json == *after_val => {}
+                Some(before) => {
+                    let rev_i64 = i64::try_from(before.rev)
+                        .map_err(|_| SqlStoreError::Invalid("rev exceeds i64".into()))?;
+                    let scope_key = scope_key_for_entry(&key.0, &key.1, after_val)?;
+                    let mut stmt = rhizadb::ManagedSqlStatement::new(
+                        "UPDATE velorix_meta_entries \
+                         SET value_json = ?, scope_key = ?, rev = rev + 1 \
+                         WHERE section = ? AND entry_key = ? AND rev = ?",
+                    );
+                    stmt.args = vec![
+                        json!(after_val),
+                        json!(scope_key),
+                        json!(key.0),
+                        json!(key.1),
+                        json!(rev_i64),
+                    ];
+                    stmt.expected_rows_affected = Some(1);
+                    statements.push(stmt);
+                }
+                None => {
+                    let scope_key = scope_key_for_entry(&key.0, &key.1, after_val)?;
+                    let mut stmt = rhizadb::ManagedSqlStatement::new(
+                        "INSERT OR IGNORE INTO velorix_meta_entries \
+                         (section, entry_key, value_json, scope_key, rev) \
+                         VALUES (?, ?, ?, ?, 1)",
+                    );
+                    stmt.args = vec![
+                        json!(key.0),
+                        json!(key.1),
+                        json!(after_val),
+                        json!(scope_key),
+                    ];
+                    stmt.expected_rows_affected = Some(1);
+                    statements.push(stmt);
+                }
+            }
+        }
+        for (key, before) in before_rows {
+            if !after_rows.contains_key(key) {
+                let rev_i64 = i64::try_from(before.rev)
+                    .map_err(|_| SqlStoreError::Invalid("rev exceeds i64".into()))?;
+                let mut stmt = rhizadb::ManagedSqlStatement::new(
+                    "DELETE FROM velorix_meta_entries \
+                     WHERE section = ? AND entry_key = ? AND rev = ?",
+                );
+                stmt.args = vec![json!(key.0), json!(key.1), json!(rev_i64)];
+                stmt.expected_rows_affected = Some(1);
+                statements.push(stmt);
+            }
+        }
+
+        let applied = self
+            .kv
+            .sql_execute_batch(request_id, statements, None)
+            .await?;
+        if applied {
+            Ok(SqlCommitOutcome::Applied(MetaClockRow {
+                generation: next_generation,
+                logical_tick: next_tick,
+                ingest_catalog_epoch: next_epoch,
+            }))
+        } else {
+            Ok(SqlCommitOutcome::Conflict)
+        }
+    }
+
     /// Atomically commits a per-mutation row diff guarded by an optimistic CAS
     /// on `velorix_meta_clock.generation`.
     pub async fn commit_diff(
@@ -261,11 +656,17 @@ impl RhizaSqlStateStore {
 
         for (key, after_val) in after_rows {
             if before_rows.get(key) != Some(after_val) {
+                let scope_key = scope_key_for_entry(&key.0, &key.1, after_val)?;
                 let mut stmt = rhizadb::ManagedSqlStatement::new(
                     "INSERT OR REPLACE INTO velorix_meta_entries \
-                     (section, entry_key, value_json) VALUES (?, ?, ?)",
+                     (section, entry_key, value_json, scope_key, rev) VALUES (?, ?, ?, ?, 1)",
                 );
-                stmt.args = vec![json!(key.0), json!(key.1), json!(after_val)];
+                stmt.args = vec![
+                    json!(key.0),
+                    json!(key.1),
+                    json!(after_val),
+                    json!(scope_key),
+                ];
                 statements.push(stmt);
             }
         }
@@ -428,90 +829,207 @@ pub(crate) fn state_to_rows(state: &InMemoryMetaState) -> Result<RowMap, SqlStor
     Ok(rows)
 }
 
-pub(crate) fn rows_to_state(
+pub(crate) fn entry_key<K: Serialize>(key: &K) -> Result<String, SqlStoreError> {
+    serde_json::to_string(key).map_err(|e| SqlStoreError::Invalid(e.to_string()))
+}
+
+pub(crate) fn relation_pub_scope(namespace: &str, relation_id: &str) -> String {
+    format!("{namespace}\u{1f}{relation_id}")
+}
+
+pub(crate) fn stream_partition_scope(stream_id: &str, partition_id: u32) -> String {
+    format!("{stream_id}\u{1f}{partition_id}")
+}
+
+pub(crate) fn view_pub_scope(
+    namespace: &str,
+    view_id: &str,
+    stream_id: &str,
+    partition_id: u32,
+) -> String {
+    format!("{namespace}\u{1f}{view_id}\u{1f}{stream_id}\u{1f}{partition_id}")
+}
+
+/// Computes the deterministic secondary index `scope_key` for an entry in
+/// `velorix_meta_entries`.
+pub(crate) fn scope_key_for_entry(
+    section: &str,
+    key_json: &str,
+    value_json: &str,
+) -> Result<String, SqlStoreError> {
+    match section {
+        "relation_authoritative_ingest_publications" => {
+            let v: Value = serde_json::from_str(value_json)
+                .map_err(|e| SqlStoreError::Invalid(e.to_string()))?;
+            let ns = v
+                .pointer("/authority_key/namespace")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    SqlStoreError::Invalid(
+                        "missing authority_key.namespace in relation publication".into(),
+                    )
+                })?;
+            let rel_id = v
+                .pointer("/authority_key/relation_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    SqlStoreError::Invalid(
+                        "missing authority_key.relation_id in relation publication".into(),
+                    )
+                })?;
+            Ok(relation_pub_scope(ns, rel_id))
+        }
+        "relation_authority_reservation_keys"
+        | "relation_reservation_publications"
+        | "authoritative_ingest_reservation_keys" => {
+            let k: Value = serde_json::from_str(key_json)
+                .map_err(|e| SqlStoreError::Invalid(e.to_string()))?;
+            let stream_id = k.get("stream_id").and_then(Value::as_str).ok_or_else(|| {
+                SqlStoreError::Invalid("missing stream_id in reservation key".into())
+            })?;
+            let partition_id = k
+                .get("partition_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    SqlStoreError::Invalid("missing partition_id in reservation key".into())
+                })?;
+            Ok(stream_partition_scope(
+                stream_id,
+                u32::try_from(partition_id)
+                    .map_err(|_| SqlStoreError::Invalid("partition_id overflow".into()))?,
+            ))
+        }
+        "authoritative_ingest_publications" => {
+            let v: Value = serde_json::from_str(value_json)
+                .map_err(|e| SqlStoreError::Invalid(e.to_string()))?;
+            let ns = v
+                .pointer("/publication/authority_key/namespace")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    SqlStoreError::Invalid("missing authority_key.namespace in publication".into())
+                })?;
+            let view_id = v
+                .pointer("/publication/authority_key/view_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    SqlStoreError::Invalid("missing authority_key.view_id in publication".into())
+                })?;
+            let stream_id = v
+                .pointer("/publication/authority_key/stream_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    SqlStoreError::Invalid("missing authority_key.stream_id in publication".into())
+                })?;
+            let partition_id = v
+                .pointer("/publication/authority_key/partition_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    SqlStoreError::Invalid(
+                        "missing authority_key.partition_id in publication".into(),
+                    )
+                })?;
+            Ok(view_pub_scope(
+                ns,
+                view_id,
+                stream_id,
+                u32::try_from(partition_id)
+                    .map_err(|_| SqlStoreError::Invalid("partition_id overflow".into()))?,
+            ))
+        }
+        _ => Ok(String::new()),
+    }
+}
+
+pub(crate) fn scoped_rows_to_state(
     clock: MetaClockRow,
-    rows: &RowMap,
+    rows: &ScopedRowMap,
 ) -> Result<InMemoryMetaState, SqlStoreError> {
     let mut state = InMemoryMetaState {
         partition_authority_now_unix_ms: clock.logical_tick,
         ingest_catalog_epoch: clock.ingest_catalog_epoch,
         ..InMemoryMetaState::default()
     };
-    for ((section, key_json), val_json) in rows {
-        match section.as_str() {
-            "relation_catalogs" => decode_entry(&mut state.relation_catalogs, key_json, val_json)?,
-            "ingest_reservations" => {
-                decode_entry(&mut state.ingest_reservations, key_json, val_json)?
-            }
-            "legacy_batch_keys" => decode_entry(&mut state.legacy_batch_keys, key_json, val_json)?,
-            "authoritative_ingest_reservation_keys" => decode_entry(
-                &mut state.authoritative_ingest_reservation_keys,
-                key_json,
-                val_json,
-            )?,
-            "committed_ingest_batch_keys" => {
-                let item: String = serde_json::from_str(key_json)
-                    .map_err(|e| SqlStoreError::Invalid(e.to_string()))?;
-                state.committed_ingest_batch_keys.insert(item);
-            }
-            "authoritative_ingest_publications" => decode_entry(
-                &mut state.authoritative_ingest_publications,
-                key_json,
-                val_json,
-            )?,
-            "view_bootstraps" => decode_entry(&mut state.view_bootstraps, key_json, val_json)?,
-            "active_view_registries" => {
-                decode_entry(&mut state.active_view_registries, key_json, val_json)?
-            }
-            "view_dependency_graph_revisions" => decode_entry(
-                &mut state.view_dependency_graph_revisions,
-                key_json,
-                val_json,
-            )?,
-            "standing_runtime_owners" => {
-                decode_entry(&mut state.standing_runtime_owners, key_json, val_json)?
-            }
-            "standing_runtime_checkpoints" => {
-                decode_entry(&mut state.standing_runtime_checkpoints, key_json, val_json)?
-            }
-            "partition_authorities" => {
-                decode_entry(&mut state.partition_authorities, key_json, val_json)?
-            }
-            "partition_checkpoint_pointers" => {
-                decode_entry(&mut state.partition_checkpoint_pointers, key_json, val_json)?
-            }
-            "relation_partition_authorities" => decode_entry(
-                &mut state.relation_partition_authorities,
-                key_json,
-                val_json,
-            )?,
-            "relation_ingest_reservations" => {
-                decode_entry(&mut state.relation_ingest_reservations, key_json, val_json)?
-            }
-            "relation_authority_reservation_keys" => decode_entry(
-                &mut state.relation_authority_reservation_keys,
-                key_json,
-                val_json,
-            )?,
-            "relation_batch_keys" => {
-                decode_entry(&mut state.relation_batch_keys, key_json, val_json)?
-            }
-            "relation_authoritative_ingest_publications" => decode_entry(
-                &mut state.relation_authoritative_ingest_publications,
-                key_json,
-                val_json,
-            )?,
-            "relation_reservation_publications" => decode_entry(
-                &mut state.relation_reservation_publications,
-                key_json,
-                val_json,
-            )?,
-            other => {
-                return Err(SqlStoreError::Invalid(format!(
-                    "unknown metadata section `{other}`"
-                )));
-            }
-        }
+    for ((section, key_json), entry) in rows {
+        decode_section_entry(&mut state, section, key_json, &entry.value_json)?;
     }
     Ok(state)
+}
+
+fn decode_section_entry(
+    state: &mut InMemoryMetaState,
+    section: &str,
+    key_json: &str,
+    val_json: &str,
+) -> Result<(), SqlStoreError> {
+    match section {
+        "relation_catalogs" => decode_entry(&mut state.relation_catalogs, key_json, val_json)?,
+        "ingest_reservations" => decode_entry(&mut state.ingest_reservations, key_json, val_json)?,
+        "legacy_batch_keys" => decode_entry(&mut state.legacy_batch_keys, key_json, val_json)?,
+        "authoritative_ingest_reservation_keys" => decode_entry(
+            &mut state.authoritative_ingest_reservation_keys,
+            key_json,
+            val_json,
+        )?,
+        "committed_ingest_batch_keys" => {
+            let item: String = serde_json::from_str(key_json)
+                .map_err(|e| SqlStoreError::Invalid(e.to_string()))?;
+            state.committed_ingest_batch_keys.insert(item);
+        }
+        "authoritative_ingest_publications" => decode_entry(
+            &mut state.authoritative_ingest_publications,
+            key_json,
+            val_json,
+        )?,
+        "view_bootstraps" => decode_entry(&mut state.view_bootstraps, key_json, val_json)?,
+        "active_view_registries" => {
+            decode_entry(&mut state.active_view_registries, key_json, val_json)?
+        }
+        "view_dependency_graph_revisions" => decode_entry(
+            &mut state.view_dependency_graph_revisions,
+            key_json,
+            val_json,
+        )?,
+        "standing_runtime_owners" => {
+            decode_entry(&mut state.standing_runtime_owners, key_json, val_json)?
+        }
+        "standing_runtime_checkpoints" => {
+            decode_entry(&mut state.standing_runtime_checkpoints, key_json, val_json)?
+        }
+        "partition_authorities" => {
+            decode_entry(&mut state.partition_authorities, key_json, val_json)?
+        }
+        "partition_checkpoint_pointers" => {
+            decode_entry(&mut state.partition_checkpoint_pointers, key_json, val_json)?
+        }
+        "relation_partition_authorities" => decode_entry(
+            &mut state.relation_partition_authorities,
+            key_json,
+            val_json,
+        )?,
+        "relation_ingest_reservations" => {
+            decode_entry(&mut state.relation_ingest_reservations, key_json, val_json)?
+        }
+        "relation_authority_reservation_keys" => decode_entry(
+            &mut state.relation_authority_reservation_keys,
+            key_json,
+            val_json,
+        )?,
+        "relation_batch_keys" => decode_entry(&mut state.relation_batch_keys, key_json, val_json)?,
+        "relation_authoritative_ingest_publications" => decode_entry(
+            &mut state.relation_authoritative_ingest_publications,
+            key_json,
+            val_json,
+        )?,
+        "relation_reservation_publications" => decode_entry(
+            &mut state.relation_reservation_publications,
+            key_json,
+            val_json,
+        )?,
+        other => {
+            return Err(SqlStoreError::Invalid(format!(
+                "unknown metadata section `{other}`"
+            )));
+        }
+    }
+    Ok(())
 }

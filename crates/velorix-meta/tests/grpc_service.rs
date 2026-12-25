@@ -2326,12 +2326,25 @@ async fn grpc_watch_root_changes_streams_rhiza_ephemeral_events() {
         .store_relation_catalog(common::orders_relation_catalog("v1"))
         .await
         .unwrap();
-    let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-        .await
-        .expect("timed out waiting for WatchRootChanges gRPC event")
-        .expect("WatchRootChanges stream closed");
-    assert_eq!(event.operation, "store_relation_catalog");
-    assert!(event.logical_tick >= 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut saw_ephemeral = false;
+    while std::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let event = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out waiting for WatchRootChanges gRPC event")
+            .expect("WatchRootChanges stream closed");
+        assert!(event.logical_tick >= 1);
+        if event.operation == "store_relation_catalog" {
+            saw_ephemeral = true;
+            break;
+        }
+        assert_eq!(event.operation, "rhiza_table_commit");
+    }
+    assert!(
+        saw_ephemeral,
+        "expected store_relation_catalog ephemeral event on WatchRootChanges stream"
+    );
 
     drop(rx);
     server.abort();

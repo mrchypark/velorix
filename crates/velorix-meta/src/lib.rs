@@ -1879,6 +1879,7 @@ impl InMemoryMetaStore {
     }
 
     #[cfg(feature = "rhiza-backend")]
+    #[cfg(test)]
     pub(crate) fn from_shared_state_for_evaluation(
         inner: Arc<RwLock<InMemoryMetaState>>,
         now_unix_ms: u64,
