@@ -998,13 +998,20 @@ fn invalid_retraction_or_later_batch_rolls_back_everything_and_retry_is_idempote
 fn unsupported_window_shapes_fail_admission() {
     let catalog = catalog();
     for sql in [
+        "select id, sum(metric) over (partition by group_id order by ts range between unbounded preceding and 1 preceding) as x from events",
+        "select id, sum(metric) over (partition by group_id order by ts groups between 1 preceding and current row) as x from events",
+        "select id, lag(metric, 1, 0) ignore nulls over (partition by group_id order by ts) as x from events",
+        "select id, lag(metric, 1) over (partition by group_id order by ts rows between 1 preceding and current row) as x from events",
+    ] {
+        assert!(validate_supported_ordered_window_sql(sql, &catalog).is_err(), "unexpected admission: {sql}");
+    }
+    for sql in [
         "select id, max(metric) over (partition by group_id order by ts) as x from events",
         "select id, sum(metric) over (partition by group_id order by ts rows between 1 preceding and current row) as x from events",
-        "select id, sum(metric) over (partition by group_id order by ts range between unbounded preceding and 1 preceding) as x from events",
         "select id, lag(metric, 1, 0) over (partition by group_id order by ts) as x from events",
         "select id, sum(metric) over (partition by group_id order by ts, day) as x from events",
     ] {
-        assert!(validate_supported_ordered_window_sql(sql, &catalog).is_err(), "unexpected admission: {sql}");
+        assert!(validate_supported_ordered_window_sql(sql, &catalog).is_ok(), "expected admission: {sql}");
     }
 }
 
