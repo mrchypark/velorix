@@ -125,6 +125,7 @@ async fn read_legacy_output_record(
         {
             (None, true)
         }
+        VelorixLogicalViewExecutionV1::NativeDag { .. } => (None, true),
         _ => {
             return Err(ApiError::bad_request(
                 "pinned persisted output reader does not support this plan",

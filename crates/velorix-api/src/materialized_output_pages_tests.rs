@@ -1060,6 +1060,7 @@ async fn publication_duplicate_and_orphan_reuse_original_descriptor_bytes() {
                 &state_key,
             ),
             replay_checkpoints: Vec::new(),
+            output_event_time_watermarks: Vec::new(),
             manifest_hash: String::new(),
         };
         let original =

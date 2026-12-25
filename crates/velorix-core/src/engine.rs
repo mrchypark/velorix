@@ -215,6 +215,25 @@ impl KeyedAggregateKernel {
         })
     }
 
+    pub fn prepare_factorized_sum_count_epoch(
+        &self,
+        logical_epoch: LogicalEpoch,
+        deltas: &[(crate::delta::DeltaKey, i128, i128)],
+    ) -> Result<PreparedKeyedAggregateEpoch, EngineError> {
+        if logical_epoch <= self.logical_epoch {
+            return Err(EngineError::NonMonotonicLogicalEpoch {
+                current: self.logical_epoch,
+                attempted: logical_epoch,
+            });
+        }
+        Ok(PreparedKeyedAggregateEpoch {
+            logical_epoch,
+            base_epoch: self.logical_epoch,
+            kernel_instance_id: self.instance_id,
+            changes: self.aggregate.prepare_factorized_sum_count_deltas(deltas)?,
+        })
+    }
+
     /// Applies a token produced by this exact kernel generation.  All checks
     /// occur before mutation, so stale, out-of-order, and cross-kernel tokens
     /// fail closed in release builds.

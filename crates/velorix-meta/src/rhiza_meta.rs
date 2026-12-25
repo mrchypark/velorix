@@ -2589,6 +2589,7 @@ mod tests {
                     output_stream_id: format!("view-out:{prod}"),
                     delta_codec_identity: PUBLISHED_RELATION_DELTA_CODEC_V1.into(),
                     frontier_kind: PUBLISHED_RELATION_FRONTIER_KIND_V1.into(),
+                    event_time_column_id: None,
                 };
                 bindings.push(StandingInputBindingV1::PublishedView {
                     edge_id: format!("{prod}->{view_id}"),

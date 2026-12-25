@@ -2,8 +2,10 @@ use super::query_response::{QueryBatchResponse, QueryResponseFormat};
 use super::*;
 use axum::http::HeaderMap;
 use velorix_runtime::runtime_contract::{
-    acquire_query_permit, query_record_batches_table_with_bindings_and_policy_and_permit,
-    QueryExecutionPermit,
+    acquire_query_permit, extract_sql_referenced_tables,
+    query_multi_table_record_batches_with_bindings_and_policy_and_permit,
+    query_record_batches_table_with_bindings_and_policy_and_permit,
+    validate_record_batch_table_query_with_bindings_and_policy, QueryExecutionPermit,
 };
 
 struct QueryHandlerTimer(std::time::Instant);
@@ -362,6 +364,169 @@ pub(super) fn request_query_value_for_api_field(
     Ok(value)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MultiViewQueryRequest {
+    sql: String,
+    #[serde(default)]
+    parameters: BTreeMap<String, Value>,
+    #[serde(default)]
+    query_policy_id: Option<String>,
+}
+
+/// Executes arbitrary read-only analytical SQL across one or more admitted
+/// materialized views via DataFusion without ever scanning raw source relations.
+pub(super) async fn query_multi_view_post(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<MultiViewQueryRequest>,
+) -> Result<Response, ApiError> {
+    let _handler_timer = QueryHandlerTimer::start();
+    let format = QueryResponseFormat::negotiate(&headers)?;
+    let query_policy = query_policy_for_view_api(
+        &state,
+        &MaterializedViewApiMetadata {
+            query_policy_id: request.query_policy_id.clone(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let permit = acquire_query_permit(query_policy.policy, query_policy.limiter.as_ref())
+        .map_err(ApiError::bad_request)?;
+    let bound = render_caller_sql_as_parameterized_bound_sql(&request.sql, &request.parameters)?;
+    let table_names = extract_sql_referenced_tables(&bound.sql, query_policy.policy)
+        .map_err(ApiError::bad_request)?;
+    if table_names.is_empty() {
+        return Err(ApiError::bad_request(
+            "POST /v1/query must reference at least one admitted materialized view",
+        ));
+    }
+
+    let mut registered_tables = Vec::with_capacity(table_names.len());
+    let mut max_epoch = 0u64;
+    for view_name in &table_names {
+        let (active, registry_snapshot) = ActiveViewReadSnapshot::load_one(&state, view_name)
+            .await
+            .map_err(|err| {
+                if err.status == StatusCode::NOT_FOUND {
+                    ApiError::bad_request(format!(
+                        "table `{view_name}` is not an admitted materialized view"
+                    ))
+                } else {
+                    err
+                }
+            })?;
+        if active.lifecycle.admission_status != MaterializedViewAdmissionStatus::Admitted {
+            return Err(ApiError::service_unavailable(format!(
+                "materialized view `{view_name}` is not admitted"
+            )));
+        }
+        let output_id = resolve_view_query_output_id(&active, None)?;
+        let is_demand = ingest_epoch::is_demand_managed_view_with_snapshot(
+            &state,
+            &active,
+            Some(&registry_snapshot),
+        )
+        .await?;
+        let (active, page) = if is_demand {
+            let outcome = demand_materialization::materialize_demand_with_snapshot(
+                &state,
+                &active,
+                &demand_materialization::DemandRequest::default(),
+                demand_materialization::DemandOrder::Forward,
+                true,
+                Some(registry_snapshot.clone()),
+            )
+            .await?;
+            if !outcome.complete {
+                return Ok((
+                    StatusCode::ACCEPTED,
+                    Json(serde_json::json!({"materialization": outcome})),
+                )
+                    .into_response());
+            }
+            let identity = active_standing_runtime_identity(&active)
+                .ok_or_else(|| ApiError::bad_request("demand runtime identity unavailable"))?;
+            let record = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+                &state,
+                identity,
+                &active.spec.view_id,
+            )
+            .await?
+            .ok_or_else(|| ApiError::conflict("completed demand checkpoint unavailable"))?;
+            let prepared = demand_pagination::prepare_page(
+                &state,
+                &active,
+                &output_id,
+                &QueryViewRequest {
+                    sql: Some(bound.sql.clone()),
+                    parameters: BTreeMap::new(),
+                    epoch: None,
+                    page_token: None,
+                    max_rows: None,
+                },
+                None,
+                Some(record),
+                (query_policy.policy, &registry_snapshot),
+            )
+            .await?;
+            let (page, _) = demand_pagination::read_output_record(
+                &state,
+                &active,
+                &prepared.record,
+                &output_id,
+                None,
+                None,
+                query_policy.policy,
+            )
+            .await?;
+            (active, page)
+        } else {
+            let active = ensure_view_query_ready(&state, active).await?;
+            ensure_view_execution_allowed(&active)?;
+            let page = standing_runtime_page(
+                &state,
+                &active,
+                &output_id,
+                SnapshotPageRequest::default(),
+                query_policy.policy,
+            )
+            .await?;
+            (active, page)
+        };
+        validate_standing_runtime_full_snapshot_page(&active, &output_id, &page, None)?;
+        max_epoch = max_epoch.max(page.logical_epoch);
+        registered_tables.push((view_name.clone(), page.batches));
+    }
+
+    let batches = query_multi_table_record_batches_with_bindings_and_policy_and_permit(
+        registered_tables,
+        &bound.sql,
+        &bound.bind_values,
+        query_policy.policy,
+        &permit,
+    )
+    .await
+    .map_err(ApiError::bad_request)?;
+    let schema = batches
+        .first()
+        .map(RecordBatch::schema)
+        .ok_or_else(|| ApiError::internal("query returned no typed result schema"))?;
+    ViewQueryBatches {
+        response: QueryBatchResponse {
+            schema,
+            batches,
+            logical_epoch: max_epoch,
+            next_page_token: None,
+        },
+        policy: query_policy.policy,
+        json_view_schema: None,
+        response_schema: None,
+        permit,
+    }
+    .into_http(format)
+}
+
 pub(super) async fn query_view_rows_post(
     State(state): State<ApiState>,
     AxumPath(view_id): AxumPath<String>,
@@ -562,15 +727,12 @@ async fn query_physical_demand(
     let scoped_sql = normalize_view_query_sql(&scoped_sql, &output);
     view_dependencies::demand_stage("query_setup", setup_started.elapsed(), 0, 0, 0);
     let sql_validation_started = std::time::Instant::now();
-    query_record_batches_table_with_bindings_and_policy_and_permit(
+    validate_record_batch_table_query_with_bindings_and_policy(
         &output,
-        vec![RecordBatch::new_empty(
-            arrow_schema_from_incremental_relation_schema(schema)?,
-        )],
+        arrow_schema_from_incremental_relation_schema(schema)?,
         &scoped_sql,
         &binds,
         query_policy.policy,
-        &permit,
     )
     .await
     .map_err(ApiError::bad_request)?;

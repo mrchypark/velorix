@@ -2138,7 +2138,10 @@ async fn commit_demand_unit_inner(
                 .with_demand_materialization(progress)
                 .with_owner_renewal(Arc::clone(&lease.failure))
                 .with_event_time_state(applied.staged_event_time_state)
-                .with_published_relation(published_relation_binding_for_active_view(active)?);
+                .with_published_relation(published_relation_binding_for_active_view(active)?)
+                .with_producer_logical_plan(
+                    active.runtime.as_ref().and_then(|r| r.logical_plan.clone()),
+                );
         if let Some(cuts) = publication.source_cuts {
             context = context.with_expected_relation_source_cuts(cuts);
         }

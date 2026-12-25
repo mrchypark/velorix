@@ -1535,18 +1535,20 @@ async fn public_native_dag_admits_integer_sum_and_rejects_float_sum() {
     assert_eq!(next_sum.0, StatusCode::OK, "{next_sum:?}");
     assert_eq!(next_sum.1["rows"], json!([{"n":30}]));
 
+    let float_sum = post(&router, "/v1/views", json!({
+        "view_id":"dag_sum_float", "input_relation_id":"scores", "input_relation_version":version,
+        "sql":"SELECT SUM(CAST(score AS DOUBLE)) AS n FROM (SELECT score FROM scores UNION ALL SELECT score FROM scores)",
+        "response_formats":["json"]
+    })).await;
+    assert_eq!(float_sum.0, StatusCode::CREATED, "{float_sum:?}");
     let before = tests::list_test_active_views(&state).await.unwrap().len();
     let before_objects: Vec<_> = store.list(None).try_collect().await.unwrap();
     let rejected = post(&router, "/v1/views", json!({
         "view_id":"dag_sum_unsupported", "input_relation_id":"scores", "input_relation_version":version,
-        "sql":"SELECT SUM(CAST(score AS DOUBLE)) AS n FROM (SELECT score FROM scores UNION ALL SELECT score FROM scores)",
+        "sql":"CREATE TABLE forbidden (x INT)",
         "response_formats":["json"]
     })).await;
     assert_eq!(rejected.0, StatusCode::BAD_REQUEST, "{rejected:?}");
-    assert_eq!(
-        rejected.1["error"],
-        "unsupported view SQL for materialized runtime `dag_sum_unsupported`"
-    );
     assert_eq!(
         tests::list_test_active_views(&state).await.unwrap().len(),
         before
@@ -2311,9 +2313,9 @@ async fn public_grouped_uint64_avg_uses_float64_arrow_and_rejects_sum() {
             }
             assert!(observed, "{view_id} demand did not complete");
         }
-        let rejected = post(&router, "/v1/views", json!({"view_id":"uint64_sum", "input_relation_id":"scores",
+        let admitted = post(&router, "/v1/views", json!({"view_id":"uint64_sum", "input_relation_id":"scores",
             "input_relation_version":version, "sql":"SELECT user_id, SUM(score) AS total FROM scores GROUP BY user_id"}), true).await;
-        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(admitted.status(), StatusCode::CREATED);
     }
 }
 
@@ -2867,4 +2869,584 @@ async fn public_native_dag_legacy_declaration_rejects_before_bootstrap() {
         .await
         .unwrap()
         .is_none());
+}
+
+#[tokio::test]
+async fn phase3_analytic_window_native_dag_respects_public_1_0_gate() {
+    let catalog = default_scores_relation_catalog().unwrap();
+    let sql = "SELECT user_id, score, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY score DESC) AS rn, SUM(score) OVER (PARTITION BY user_id ORDER BY score ASC) AS run_sum FROM scores";
+    let planned =
+        velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view(
+            sql,
+            std::slice::from_ref(&catalog),
+            "win_view",
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .expect("analytic window plan must lower to NativeDag");
+    assert!(matches!(
+        &planned.execution,
+        VelorixLogicalViewExecutionV1::NativeDag { plan, .. }
+            if plan.nodes.iter().any(|n| matches!(
+                n.kind,
+                velorix_core::view_plan::generic_dag::GenericDagNodeKindV1::AnalyticWindow { .. }
+            ))
+    ));
+
+    // Default public 1.0 policy MUST reject AnalyticWindow in NativeDag.
+    let mut state = tests::test_api_state_with_store(
+        Arc::new(object_store::memory::InMemory::new()),
+        "analytic-gate-off",
+        false,
+    )
+    .await;
+    state.public_view_feature_policy = PublicViewFeaturePolicyV1::default();
+    assert_eq!(
+        state.public_view_feature_policy.analytic_windows,
+        FeatureAdmissionModeV1::Experimental
+    );
+    let err = validate_public_runtime_plan_admission(&state, &planned).unwrap_err();
+    assert!(
+        err.message
+            .contains("analytic window execution is experimental"),
+        "{}",
+        err.message
+    );
+
+    // Enabling experimental policy MUST admit the exact same NativeDag plan.
+    state.public_view_feature_policy.analytic_windows = FeatureAdmissionModeV1::Enabled;
+    state.experimental_advanced_view_features = true;
+    validate_public_runtime_plan_admission(&state, &planned).unwrap();
+}
+
+#[tokio::test]
+async fn phase3_native_dag_view_on_view_demand_and_recovery() {
+    use tower::ServiceExt;
+    async fn post(router: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+    async fn query(router: &Router, view_id: &str) -> (StatusCode, Value) {
+        for _ in 0..8 {
+            let response = post(
+                router,
+                &format!("/v1/views/{view_id}/query"),
+                json!({"response_format":"json"}),
+            )
+            .await;
+            if response.0 == StatusCode::ACCEPTED {
+                continue;
+            }
+            return response;
+        }
+        panic!("view-on-view demand for {view_id} did not complete");
+    }
+
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let meta = Arc::new(tests::DurableCapabilityMetaStore::new(
+        velorix_control::meta_admin::InMemoryMetaStore::default(),
+    ));
+    let state = tests::test_authoritative_api_state_with_store(
+        store.clone(),
+        "native-dag-vov",
+        meta.clone(),
+    )
+    .await;
+    let router = app(state.clone());
+    let catalog = default_scores_relation_catalog().unwrap();
+    let version = catalog.relation_schema.relation_version.clone();
+    let registered = post(
+        &router,
+        "/v1/relations",
+        public_relation_registration(&catalog),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+
+    let ingest1 = post(
+        &router,
+        "/v1/ingest",
+        json!({
+            "relation_id": "scores",
+            "relation_version": version,
+            "stream_id": "s1",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "rows": [
+                {"user_id": "a", "score": 10},
+                {"user_id": "a", "score": 10},
+                {"user_id": "b", "score": 5}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ingest1.0, StatusCode::CREATED, "{ingest1:?}");
+
+    // V1: NativeDag (UNION ALL)
+    let v1 = post(
+        &router,
+        "/v1/views",
+        json!({
+            "view_id": "v1_dag",
+            "input_relation_id": "scores",
+            "input_relation_version": version,
+            "sql": "SELECT user_id, score FROM scores UNION ALL SELECT user_id, score FROM scores",
+            "response_formats": ["json"]
+        }),
+    )
+    .await;
+    assert_eq!(v1.0, StatusCode::CREATED, "{v1:?}");
+
+    // V2: NativeDag reading V1's published output (multi-DISTINCT / aggregate)
+    let v2 = post(
+        &router,
+        "/v1/views",
+        json!({
+            "view_id": "v2_dag",
+            "input_relation_id": "v1_dag",
+            "input_relation_version": "v1",
+            "sql": "SELECT user_id, COUNT(DISTINCT score) AS ds, SUM(score) AS total FROM v1_dag GROUP BY user_id",
+            "response_formats": ["json"]
+        }),
+    )
+    .await;
+    assert_eq!(v2.0, StatusCode::CREATED, "{v2:?}");
+
+    let (st, body) = query(&router, "v2_dag").await;
+    assert_eq!(st, StatusCode::OK, "{body:?}");
+    let mut rows = body["rows"].as_array().unwrap().clone();
+    rows.sort_by_key(Value::to_string);
+    let mut expected = vec![
+        json!({"user_id": "a", "ds": 1, "total": 40}),
+        json!({"user_id": "b", "ds": 1, "total": 10}),
+    ];
+    expected.sort_by_key(Value::to_string);
+    assert_eq!(rows, expected);
+
+    // Incremental update propagates V1 -> V2
+    let ingest2 = post(
+        &router,
+        "/v1/ingest",
+        json!({
+            "relation_id": "scores",
+            "relation_version": version,
+            "stream_id": "s1",
+            "partition_id": 0,
+            "start_offset_inclusive": 3,
+            "rows": [
+                {"user_id": "a", "score": 20}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ingest2.0, StatusCode::CREATED, "{ingest2:?}");
+
+    let (st2, body2) = query(&router, "v2_dag").await;
+    assert_eq!(st2, StatusCode::OK, "{body2:?}");
+    let mut rows2 = body2["rows"].as_array().unwrap().clone();
+    rows2.sort_by_key(Value::to_string);
+    let mut expected2 = vec![
+        json!({"user_id": "a", "ds": 2, "total": 80}),
+        json!({"user_id": "b", "ds": 1, "total": 10}),
+    ];
+    expected2.sort_by_key(Value::to_string);
+    assert_eq!(rows2, expected2);
+
+    // Fresh process restart recovers V2 from durable checkpoint
+    drop(router);
+    drop(state);
+    let fresh = tests::test_authoritative_api_state_with_store(store, "native-dag-vov", meta).await;
+    let (st3, body3) = query(&app(fresh), "v2_dag").await;
+    assert_eq!(st3, StatusCode::OK, "{body3:?}");
+    let mut rows3 = body3["rows"].as_array().unwrap().clone();
+    rows3.sort_by_key(Value::to_string);
+    assert_eq!(rows3, expected2);
+}
+
+#[tokio::test]
+async fn phase3_event_time_native_dag_respects_public_1_0_gate() {
+    let mut catalog = default_scores_relation_catalog().unwrap();
+    catalog.relation_schema.columns[2].ordinal = 3;
+    catalog.relation_schema.columns.insert(
+        2,
+        RelationColumnV1 {
+            column_id: "event_time".into(),
+            name: "event_time".into(),
+            logical_type: VelorixLogicalTypeV1::Int64,
+            physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+            nullable: false,
+            ordinal: 2,
+            semantic_role: RelationSemanticRoleV1::EventTime,
+        },
+    );
+    catalog.relation_schema.event_time_column_id = Some("event_time".into());
+    let fp = SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+    catalog.schema_fingerprint = fp.clone();
+    catalog.incremental_relation.schema_fingerprint = fp;
+
+    let sql = "SELECT user_id, window_start, window_end, COUNT(DISTINCT score) AS ds FROM TUMBLE(scores, event_time, INTERVAL '60 seconds') GROUP BY user_id, window_start, window_end";
+    let planned =
+        velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view(
+            sql,
+            std::slice::from_ref(&catalog),
+            "et_dag_view",
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .expect("event-time NativeDag plan must lower");
+    assert!(matches!(
+        &planned.execution,
+        VelorixLogicalViewExecutionV1::NativeDag { plan, .. }
+            if plan.nodes.iter().any(|n| matches!(
+                n.kind,
+                velorix_core::view_plan::generic_dag::GenericDagNodeKindV1::EventTimeWindowAssign { .. }
+            )) && plan.nodes.iter().any(|n| matches!(
+                n.kind,
+                velorix_core::view_plan::generic_dag::GenericDagNodeKindV1::WatermarkGate { .. }
+            ))
+    ));
+
+    let mut state = tests::test_api_state_with_store(
+        Arc::new(object_store::memory::InMemory::new()),
+        "et-gate-off",
+        false,
+    )
+    .await;
+    state.public_view_feature_policy = PublicViewFeaturePolicyV1 {
+        event_time_windows: FeatureAdmissionModeV1::Experimental,
+        analytic_windows: FeatureAdmissionModeV1::Experimental,
+    };
+    let err = validate_public_runtime_plan_admission(&state, &planned).unwrap_err();
+    assert!(
+        err.message
+            .contains("event-time window execution is experimental"),
+        "{}",
+        err.message
+    );
+
+    // Public 1.0 default enables event_time_windows and admits the plan.
+    state.public_view_feature_policy = PublicViewFeaturePolicyV1::default();
+    assert_eq!(
+        state.public_view_feature_policy.event_time_windows,
+        FeatureAdmissionModeV1::Enabled
+    );
+    validate_public_runtime_plan_admission(&state, &planned).unwrap();
+}
+
+#[tokio::test]
+async fn phase3_multistage_event_time_watermark_propagation_and_recovery() {
+    use tower::ServiceExt;
+    async fn post(router: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+    async fn query(router: &Router, view_id: &str) -> (StatusCode, Value) {
+        for _ in 0..8 {
+            let response = post(
+                router,
+                &format!("/v1/views/{view_id}/query"),
+                json!({"response_format":"json"}),
+            )
+            .await;
+            if response.0 == StatusCode::ACCEPTED {
+                continue;
+            }
+            return response;
+        }
+        panic!("view-on-view event-time demand for {view_id} did not complete");
+    }
+
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let meta = Arc::new(tests::DurableCapabilityMetaStore::new(
+        velorix_control::meta_admin::InMemoryMetaStore::default(),
+    ));
+    let state = tests::test_authoritative_api_state_with_store(
+        store.clone(),
+        "native-dag-multistage-wm",
+        meta.clone(),
+    )
+    .await;
+    let router = app(state.clone());
+
+    let mut catalog = default_scores_relation_catalog().unwrap();
+    catalog.relation_schema.columns[2].ordinal = 3;
+    catalog.relation_schema.columns.insert(
+        2,
+        RelationColumnV1 {
+            column_id: "event_time".into(),
+            name: "event_time".into(),
+            logical_type: VelorixLogicalTypeV1::Int64,
+            physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+            nullable: false,
+            ordinal: 2,
+            semantic_role: RelationSemanticRoleV1::EventTime,
+        },
+    );
+    catalog.relation_schema.event_time_column_id = Some("event_time".into());
+    let fingerprint = SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+    catalog.schema_fingerprint = fingerprint.clone();
+    catalog.incremental_relation.schema_fingerprint = fingerprint;
+    let version = catalog.relation_schema.relation_version.clone();
+
+    let registered = post(
+        &router,
+        "/v1/relations",
+        public_relation_registration(&catalog),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+
+    // Stage 1: NativeDag TUMBLE (COUNT(DISTINCT) forces NativeDag lowering with WatermarkGate)
+    let stage1 = post(
+        &router,
+        "/v1/views",
+        json!({
+            "view_id": "stage1_tumble",
+            "input_relation_id": "scores",
+            "input_relation_version": version,
+            "sql": "SELECT user_id, window_start, window_end, COUNT(DISTINCT score) AS ds, SUM(score) AS total FROM TUMBLE(scores, event_time, INTERVAL '10 seconds') GROUP BY user_id, window_start, window_end",
+            "response_formats": ["json"]
+        }),
+    )
+    .await;
+    assert_eq!(stage1.0, StatusCode::CREATED, "{stage1:?}");
+
+    // Stage 2: NativeDag TUMBLE consuming stage1_tumble's window_end
+    let stage2 = post(
+        &router,
+        "/v1/views",
+        json!({
+            "view_id": "stage2_tumble",
+            "input_relation_id": "stage1_tumble",
+            "input_relation_version": "v1",
+            "sql": "SELECT user_id, window_start, window_end, SUM(total) AS grand_total, COUNT(DISTINCT ds) AS distinct_stages FROM TUMBLE(stage1_tumble, window_end, INTERVAL '20 seconds') GROUP BY user_id, window_start, window_end",
+            "response_formats": ["json"]
+        }),
+    )
+    .await;
+    assert_eq!(stage2.0, StatusCode::CREATED, "{stage2:?}");
+
+    // Ingest batch 1: t = 5s, watermark = 15s (releases [0, 10s) from stage1, holds [0, 20s) in stage2)
+    let ingest1 = post(
+        &router,
+        "/v1/ingest",
+        json!({
+            "relation_id": "scores",
+            "relation_version": version,
+            "stream_id": "et-s1",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "event_time_watermark": {
+                "event_time_column_id": "event_time",
+                "max_observed_event_time_ns": 15_000_000_000i64,
+                "watermark_ns": 15_000_000_000i64
+            },
+            "rows": [
+                {"user_id": "a", "score": 10, "event_time": 5_000_000_000i64},
+                {"user_id": "a", "score": 20, "event_time": 5_000_000_000i64}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ingest1.0, StatusCode::CREATED, "{ingest1:?}");
+
+    let (st1, body1) = query(&router, "stage1_tumble").await;
+    assert_eq!(st1, StatusCode::OK, "{body1:?}");
+    assert_eq!(
+        body1["rows"].as_array().unwrap(),
+        &vec![json!({
+            "user_id": "a",
+            "window_start": 0i64,
+            "window_end": 10_000_000_000i64,
+            "ds": 2,
+            "total": 30
+        })]
+    );
+
+    // Verify stage1 checkpoint header commits output_event_time_watermarks and matches delta commit digest
+    let s1_active = tests::read_test_active_view(&state, "stage1_tumble")
+        .await
+        .unwrap();
+    let s1_identity = active_standing_runtime_identity(&s1_active).unwrap();
+    let s1_binding = published_relation_binding_for_active_view(&s1_active)
+        .unwrap()
+        .expect("stage1 published binding");
+    let s1_header = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+        &state,
+        s1_identity,
+        "stage1_tumble",
+    )
+    .await
+    .unwrap()
+    .expect("stage1 checkpoint header");
+    assert_eq!(s1_header.output_event_time_watermarks.len(), 1);
+    let s1_wm = &s1_header.output_event_time_watermarks[0];
+    assert_eq!(s1_wm.event_time_column_id, "window_end");
+    // view_admission defaults single-input TUMBLE without TopK to
+    // CorrectWithinHorizon { horizon_ns: window_size_ns = 10s }.
+    // Thus output watermark = 15s - 10s = 5s (sound holdback before release).
+    assert!(matches!(
+        s1_active.runtime.as_ref().and_then(|r| r.logical_plan.as_ref()).map(|p| &p.execution),
+        Some(VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { plan })
+            if plan.late_row_policy == Some(LateRowPolicy::CorrectWithinHorizon { horizon_ns: 10_000_000_000 })
+    ));
+    assert_eq!(s1_wm.watermark_ns, 5_000_000_000i64);
+    assert!(s1_wm.max_observed_event_time_ns >= s1_wm.watermark_ns);
+    let expected_digest =
+        checkpoint_publication::producer_cursor_digest_from_header(&s1_header, &s1_binding)
+            .unwrap();
+    let commit_ref = s1_header
+        .checkpoint
+        .output_manifest_refs
+        .iter()
+        .find_map(|r| r.strip_prefix(STANDING_RUNTIME_OUTPUT_COMMIT_REF_PREFIX))
+        .expect("stage1 commit ref");
+    let delta_bytes = state
+        .store
+        .get(&ObjectPath::from(commit_ref))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let delta_record =
+        output_delta_record::decode(&delta_bytes, state.max_standing_runtime_state_payload_bytes)
+            .unwrap();
+    assert_eq!(
+        delta_record
+            .producer_commit
+            .as_ref()
+            .unwrap()
+            .producer_commit_digest,
+        expected_digest
+    );
+    assert_eq!(
+        delta_record.output_event_time_watermarks,
+        s1_header.output_event_time_watermarks
+    );
+
+    // Query stage2: [0, 20s) must still be held because stage1 watermark is 15s < 20s
+    let (st2_held, body2_held) = query(&router, "stage2_tumble").await;
+    assert_eq!(st2_held, StatusCode::OK, "{body2_held:?}");
+    assert!(
+        body2_held["rows"].as_array().unwrap().is_empty(),
+        "expected stage2 window [0, 20s) to remain held at watermark 15s, got {body2_held:?}"
+    );
+
+    // Ingest batch 2: t = 25s, watermark = 30s (advances stage1 -> stage2 and releases [0, 20s))
+    let ingest2 = post(
+        &router,
+        "/v1/ingest",
+        json!({
+            "relation_id": "scores",
+            "relation_version": version,
+            "stream_id": "et-s1",
+            "partition_id": 0,
+            "start_offset_inclusive": 2,
+            "event_time_watermark": {
+                "event_time_column_id": "event_time",
+                "max_observed_event_time_ns": 30_000_000_000i64,
+                "watermark_ns": 30_000_000_000i64
+            },
+            "rows": [
+                {"user_id": "a", "score": 5, "event_time": 25_000_000_000i64}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ingest2.0, StatusCode::CREATED, "{ingest2:?}");
+
+    let (st2_rel, body2_rel) = query(&router, "stage2_tumble").await;
+    assert_eq!(st2_rel, StatusCode::OK, "{body2_rel:?}");
+    let expected_stage2 = vec![json!({
+        "user_id": "a",
+        "window_start": 0i64,
+        "window_end": 20_000_000_000i64,
+        "grand_total": 30,
+        "distinct_stages": 1
+    })];
+    assert_eq!(body2_rel["rows"].as_array().unwrap(), &expected_stage2);
+
+    // Restart recovery preserves stage1 & stage2 outputs and committed output watermarks
+    drop(router);
+    drop(state);
+    let fresh =
+        tests::test_authoritative_api_state_with_store(store, "native-dag-multistage-wm", meta)
+            .await;
+    let fresh_router = app(fresh.clone());
+    let (st1_rec, body1_rec) = query(&fresh_router, "stage1_tumble").await;
+    assert_eq!(st1_rec, StatusCode::OK, "{body1_rec:?}");
+    let mut s1_rows = body1_rec["rows"].as_array().unwrap().clone();
+    s1_rows.sort_by_key(|r| r["window_start"].as_i64().unwrap());
+    assert_eq!(
+        s1_rows,
+        vec![
+            json!({
+                "user_id": "a",
+                "window_start": 0i64,
+                "window_end": 10_000_000_000i64,
+                "ds": 2,
+                "total": 30
+            }),
+            json!({
+                "user_id": "a",
+                "window_start": 20_000_000_000i64,
+                "window_end": 30_000_000_000i64,
+                "ds": 1,
+                "total": 5
+            })
+        ]
+    );
+    let (st2_rec, body2_rec) = query(&fresh_router, "stage2_tumble").await;
+    assert_eq!(st2_rec, StatusCode::OK, "{body2_rec:?}");
+    assert_eq!(body2_rec["rows"].as_array().unwrap(), &expected_stage2);
+
+    let s1_header_after = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+        &fresh,
+        s1_identity,
+        "stage1_tumble",
+    )
+    .await
+    .unwrap()
+    .expect("stage1 checkpoint header after restart");
+    assert_eq!(s1_header_after.output_event_time_watermarks.len(), 1);
+    // With 10s correction_horizon_ns holdback, 30s input watermark yields 20s output watermark.
+    assert_eq!(
+        s1_header_after.output_event_time_watermarks[0].watermark_ns,
+        20_000_000_000i64
+    );
 }

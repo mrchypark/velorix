@@ -206,6 +206,11 @@ impl PlannerRelationInput {
             },
         }
     }
+
+    pub fn with_event_time_column_id(mut self, event_time_column_id: Option<String>) -> Self {
+        self.event_time_column_id = event_time_column_id;
+        self
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -4272,6 +4277,11 @@ fn logical_node_kind(node: &VelorixLogicalViewPlanNodeV1) -> &'static str {
             generic_dag::GenericDagNodeKindV1::Join { .. } => "join",
             generic_dag::GenericDagNodeKindV1::UnionAll { .. } => "union_all",
             generic_dag::GenericDagNodeKindV1::Aggregate { .. } => "aggregate",
+            generic_dag::GenericDagNodeKindV1::AnalyticWindow { .. } => "analytic_window",
+            generic_dag::GenericDagNodeKindV1::EventTimeWindowAssign { .. } => {
+                "event_time_window_assign"
+            }
+            generic_dag::GenericDagNodeKindV1::WatermarkGate { .. } => "watermark_gate",
             generic_dag::GenericDagNodeKindV1::Output { .. } => "output",
         },
         VelorixLogicalViewPlanNodeV1::Constant { .. } => "constant",
@@ -4832,7 +4842,29 @@ fn derive_node_state(node: &VelorixLogicalViewPlanNodeV1) -> Option<StateContrac
         VelorixLogicalViewPlanNodeV1::GenericOperator { node, .. }
             if matches!(
                 &node.kind,
+                generic_dag::GenericDagNodeKindV1::WatermarkGate { .. }
+            ) =>
+        {
+            if let generic_dag::GenericDagNodeKindV1::WatermarkGate {
+                window_end_ordinal,
+                lateness_allowance_ns,
+                ..
+            } = &node.kind
+            {
+                StateBoundednessV1::WatermarkBounded {
+                    event_time_column_id: window_end_ordinal.to_string(),
+                    allowed_lateness_ns: u64::try_from((*lateness_allowance_ns).max(0))
+                        .unwrap_or(u64::MAX),
+                }
+            } else {
+                unreachable!()
+            }
+        }
+        VelorixLogicalViewPlanNodeV1::GenericOperator { node, .. }
+            if matches!(
+                &node.kind,
                 generic_dag::GenericDagNodeKindV1::Aggregate { .. }
+                    | generic_dag::GenericDagNodeKindV1::AnalyticWindow { .. }
             ) =>
         {
             StateBoundednessV1::Unbounded

@@ -761,7 +761,10 @@ async fn replay_committed_ingest_into_standing_runtime_limited_locked_inner(
                 )
                 .with_owner_renewal(Arc::clone(&lease.failure))
                 .with_event_time_state(apply_result.staged_event_time_state.clone())
-                .with_published_relation(published_relation_binding_for_active_view(active)?),
+                .with_published_relation(published_relation_binding_for_active_view(active)?)
+                .with_producer_logical_plan(
+                    active.runtime.as_ref().and_then(|r| r.logical_plan.clone()),
+                ),
                 None,
             )
             .await
@@ -810,7 +813,10 @@ async fn replay_committed_ingest_into_standing_runtime_limited_locked_inner(
             StandingRuntimeCheckpointPersistContext::new(None, coalesced_replay_checkpoints, owner)
                 .with_owner_renewal(Arc::clone(&lease.failure))
                 .with_event_time_state(apply_result.staged_event_time_state.clone())
-                .with_published_relation(published_relation_binding_for_active_view(active)?),
+                .with_published_relation(published_relation_binding_for_active_view(active)?)
+                .with_producer_logical_plan(
+                    active.runtime.as_ref().and_then(|r| r.logical_plan.clone()),
+                ),
             None,
         )
         .await

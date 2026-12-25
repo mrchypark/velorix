@@ -45,10 +45,74 @@ const INGEST_ADMISSION_INDEX_MAX_ADVANCES: usize = 10_000;
 
 type AdmissionLockMap = HashMap<(String, u32), Arc<AsyncMutex<()>>>;
 
+const INGEST_OBJECT_CACHE_MAX_ENTRIES: usize = 16_384;
+
+type CacheMetaKey = (String, Option<String>, u64, i64);
+
+fn cache_meta_key(meta: &object_store::ObjectMeta) -> CacheMetaKey {
+    (
+        meta.location.to_string(),
+        meta.e_tag.clone(),
+        meta.size,
+        meta.last_modified.timestamp_nanos_opt().unwrap_or(0),
+    )
+}
+
+#[derive(Default, Debug)]
+struct ImmutableObjectCache {
+    admissions: HashMap<CacheMetaKey, Arc<(Bytes, DurableIngestAdmissionRecordV1)>>,
+    expiries: HashMap<CacheMetaKey, Arc<DurableIngestAdmissionExpiryDecisionRecordV1>>,
+    transitions: HashMap<CacheMetaKey, Arc<RangeAdmissionIndexTransitionRecordV1>>,
+    committed_validations: HashSet<(CacheMetaKey, CacheMetaKey)>,
+}
+
+impl ImmutableObjectCache {
+    fn insert_admission(
+        &mut self,
+        key: CacheMetaKey,
+        value: Arc<(Bytes, DurableIngestAdmissionRecordV1)>,
+    ) {
+        if self.admissions.len() >= INGEST_OBJECT_CACHE_MAX_ENTRIES {
+            self.admissions.clear();
+        }
+        self.admissions.insert(key, value);
+    }
+
+    fn insert_expiry(
+        &mut self,
+        key: CacheMetaKey,
+        value: Arc<DurableIngestAdmissionExpiryDecisionRecordV1>,
+    ) {
+        if self.expiries.len() >= INGEST_OBJECT_CACHE_MAX_ENTRIES {
+            self.expiries.clear();
+        }
+        self.expiries.insert(key, value);
+    }
+
+    fn insert_transition(
+        &mut self,
+        key: CacheMetaKey,
+        value: Arc<RangeAdmissionIndexTransitionRecordV1>,
+    ) {
+        if self.transitions.len() >= INGEST_OBJECT_CACHE_MAX_ENTRIES {
+            self.transitions.clear();
+        }
+        self.transitions.insert(key, value);
+    }
+
+    fn insert_committed_validation(&mut self, pair: (CacheMetaKey, CacheMetaKey)) {
+        if self.committed_validations.len() >= INGEST_OBJECT_CACHE_MAX_ENTRIES {
+            self.committed_validations.clear();
+        }
+        self.committed_validations.insert(pair);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct IngestLog {
     store: Arc<dyn ObjectStore>,
     relation_catalog: Option<RelationCatalogRegistry>,
+    object_cache: Arc<Mutex<ImmutableObjectCache>>,
 }
 
 #[derive(Clone, Debug)]
@@ -790,26 +854,24 @@ impl DurableIngestAdmission {
     /// append-only under the per-partition admission lock, so the cache is
     /// loaded once and extended on each successful append; it must only be
     /// used from within this coordinator.
-    async fn committed_descriptors(
-        &self,
-    ) -> Result<Arc<Vec<IngestBatchDescriptor>>, IngestLogError> {
+    async fn committed_descriptors(&self) -> Result<Arc<[IngestBatchDescriptor]>, IngestLogError> {
         {
             let cache = self.committed_cache.lock().unwrap();
             if let Some(committed) = cache.as_ref() {
-                // Convert Arc<[T]> back to Arc<Vec<T>> for callers
-                let vec: Vec<IngestBatchDescriptor> = committed.iter().cloned().collect();
-                return Ok(Arc::new(vec));
+                return Ok(Arc::clone(committed));
             }
         }
         // Cache miss: LIST on hot path (admission conflict check)
         self.hot_path_metrics
             .record_list("ingest_committed_cache_miss", true);
         let loaded = self.log.list_committed().await?;
+        let arc: Arc<[IngestBatchDescriptor]> = loaded.into_boxed_slice().into();
         let mut cache = self.committed_cache.lock().unwrap();
-        if cache.is_none() {
-            *cache = Some(loaded.as_slice().into());
+        if let Some(existing) = cache.as_ref() {
+            return Ok(Arc::clone(existing));
         }
-        Ok(Arc::new(loaded))
+        *cache = Some(Arc::clone(&arc));
+        Ok(arc)
     }
 
     /// Extends the in-process committed cache after a successful append so
@@ -1732,6 +1794,7 @@ impl IngestLog {
         Self {
             store,
             relation_catalog: None,
+            object_cache: Arc::new(Mutex::new(ImmutableObjectCache::default())),
         }
     }
 
@@ -1767,6 +1830,7 @@ impl IngestLog {
         Ok(Self {
             store,
             relation_catalog: Some(relation_catalog),
+            object_cache: Arc::new(Mutex::new(ImmutableObjectCache::default())),
         })
     }
 
@@ -2135,6 +2199,20 @@ impl IngestLog {
     }
 
     pub async fn list_committed(&self) -> Result<Vec<IngestBatchDescriptor>, IngestLogError> {
+        self.list_committed_with_meta()
+            .await
+            .map(|(descriptors, _)| descriptors)
+    }
+
+    async fn list_committed_with_meta(
+        &self,
+    ) -> Result<
+        (
+            Vec<IngestBatchDescriptor>,
+            HashMap<ObjectKey, (IngestBatchDescriptor, CacheMetaKey)>,
+        ),
+        IngestLogError,
+    > {
         let mut objects = self
             .store
             .list(Some(&Path::from(format!("{INGEST_PREFIX}/"))))
@@ -2143,14 +2221,125 @@ impl IngestLog {
 
         objects.sort_by(|left, right| left.location.cmp(&right.location));
 
-        let descriptors = objects
-            .into_iter()
-            .map(|object| parse_ingest_descriptor(object.location.as_ref()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut descriptors = Vec::with_capacity(objects.len());
+        let mut by_key = HashMap::with_capacity(objects.len());
+        for object in objects {
+            let meta_key = cache_meta_key(&object);
+            let descriptor = parse_ingest_descriptor(object.location.as_ref())?;
+            by_key.insert(
+                descriptor.object_key.clone(),
+                (descriptor.clone(), meta_key),
+            );
+            descriptors.push(descriptor);
+        }
 
         validate_non_overlapping_ranges(&descriptors)?;
 
-        Ok(descriptors)
+        Ok((descriptors, by_key))
+    }
+
+    async fn load_admission_object(
+        &self,
+        object: &object_store::ObjectMeta,
+    ) -> Result<(CacheMetaKey, Arc<(Bytes, DurableIngestAdmissionRecordV1)>), IngestLogError> {
+        let meta_key = cache_meta_key(object);
+        if let Some(cached) = self.object_cache.lock().unwrap().admissions.get(&meta_key) {
+            return Ok((meta_key, Arc::clone(cached)));
+        }
+        let bytes = self.store.get(&object.location).await?.bytes().await?;
+        let record: DurableIngestAdmissionRecordV1 = serde_json::from_slice(&bytes)?;
+        record.validate_key()?;
+        if object.location != Path::from(record.admission_record_key.as_str()) {
+            return Err(IngestLogError::MalformedIngestAdmissionRecord {
+                key: object.location.to_string(),
+                reason: format!(
+                    "stored path does not match body admission_record_key `{}`",
+                    record.admission_record_key
+                ),
+            });
+        }
+        let entry = Arc::new((bytes, record));
+        self.object_cache
+            .lock()
+            .unwrap()
+            .insert_admission(meta_key.clone(), Arc::clone(&entry));
+        Ok((meta_key, entry))
+    }
+
+    async fn load_expiry_object(
+        &self,
+        object: &object_store::ObjectMeta,
+    ) -> Result<Arc<DurableIngestAdmissionExpiryDecisionRecordV1>, IngestLogError> {
+        let meta_key = cache_meta_key(object);
+        if let Some(cached) = self.object_cache.lock().unwrap().expiries.get(&meta_key) {
+            return Ok(Arc::clone(cached));
+        }
+        let bytes = self.store.get(&object.location).await?.bytes().await?;
+        let record: DurableIngestAdmissionExpiryDecisionRecordV1 = serde_json::from_slice(&bytes)?;
+        record.validate_key()?;
+        if object.location != Path::from(record.expiry_decision_key.as_str()) {
+            return Err(IngestLogError::MalformedIngestAdmissionExpiryDecision {
+                key: object.location.to_string(),
+                reason: format!(
+                    "stored path does not match body expiry_decision_key `{}`",
+                    record.expiry_decision_key
+                ),
+            });
+        }
+        let entry = Arc::new(record);
+        self.object_cache
+            .lock()
+            .unwrap()
+            .insert_expiry(meta_key, Arc::clone(&entry));
+        Ok(entry)
+    }
+
+    /// Reads both admission records and expiry decisions from a single `list`
+    /// over `v1/ingest-admission`, using the `ObjectMeta`-keyed immutable cache.
+    #[allow(clippy::type_complexity)]
+    async fn list_admission_namespace_entries(
+        &self,
+    ) -> Result<
+        (
+            Vec<(CacheMetaKey, Arc<(Bytes, DurableIngestAdmissionRecordV1)>)>,
+            Vec<Arc<DurableIngestAdmissionExpiryDecisionRecordV1>>,
+        ),
+        IngestLogError,
+    > {
+        let mut objects = self
+            .store
+            .list(Some(&Path::from("v1/ingest-admission")))
+            .try_collect::<Vec<_>>()
+            .await?;
+        objects.sort_by(|left, right| left.location.cmp(&right.location));
+
+        let mut admissions = Vec::new();
+        let mut expiries = Vec::new();
+        for object in objects {
+            if object.location.as_ref().ends_with(".admission.json") {
+                ObjectKey::parse(object.location.to_string()).map_err(|error| {
+                    IngestLogError::MalformedIngestAdmissionRecord {
+                        key: object.location.to_string(),
+                        reason: error.to_string(),
+                    }
+                })?;
+                admissions.push(self.load_admission_object(&object).await?);
+            } else if object.location.as_ref().ends_with(".expiry.json") {
+                ObjectKey::parse(object.location.to_string()).map_err(|error| {
+                    IngestLogError::MalformedIngestAdmissionExpiryDecision {
+                        key: object.location.to_string(),
+                        reason: error.to_string(),
+                    }
+                })?;
+                expiries.push(self.load_expiry_object(&object).await?);
+            } else {
+                return Err(IngestLogError::MalformedIngestAdmissionRecord {
+                    key: object.location.to_string(),
+                    reason: "unexpected object under v1/ingest-admission".to_string(),
+                });
+            }
+        }
+        Ok((admissions, expiries))
     }
 
     async fn list_admission_records(
@@ -2195,19 +2384,8 @@ impl IngestLog {
                     reason: error.to_string(),
                 }
             })?;
-            let bytes = self.store.get(&object.location).await?.bytes().await?;
-            let record: DurableIngestAdmissionRecordV1 = serde_json::from_slice(&bytes)?;
-            record.validate_key()?;
-            if object.location != Path::from(record.admission_record_key.as_str()) {
-                return Err(IngestLogError::MalformedIngestAdmissionRecord {
-                    key: object.location.to_string(),
-                    reason: format!(
-                        "stored path does not match body admission_record_key `{}`",
-                        record.admission_record_key
-                    ),
-                });
-            }
-            records.push((bytes, record));
+            let (_, entry) = self.load_admission_object(&object).await?;
+            records.push((*entry).clone());
         }
 
         Ok(records)
@@ -2247,31 +2425,11 @@ impl IngestLog {
                     reason: error.to_string(),
                 }
             })?;
-            let bytes = self.store.get(&object.location).await?.bytes().await?;
-            let record: DurableIngestAdmissionExpiryDecisionRecordV1 =
-                serde_json::from_slice(&bytes)?;
-            record.validate_key()?;
-            if object.location != Path::from(record.expiry_decision_key.as_str()) {
-                return Err(IngestLogError::MalformedIngestAdmissionExpiryDecision {
-                    key: object.location.to_string(),
-                    reason: format!(
-                        "stored path does not match body expiry_decision_key `{}`",
-                        record.expiry_decision_key
-                    ),
-                });
-            }
-            records.push(record);
+            let entry = self.load_expiry_object(&object).await?;
+            records.push((*entry).clone());
         }
 
         Ok(records)
-    }
-
-    async fn list_active_admission_records(
-        &self,
-    ) -> Result<Vec<DurableIngestAdmissionRecordV1>, IngestLogError> {
-        self.reconstruct_admission_namespace()
-            .await
-            .map(|reconstruction| reconstruction.active_records)
     }
 
     async fn list_range_admission_index_transitions(
@@ -2279,6 +2437,9 @@ impl IngestLog {
         stream_id: &str,
         partition_id: u32,
         require_materialized_admission: bool,
+        materialized_by_key: Option<
+            &HashMap<ObjectKey, Arc<(Bytes, DurableIngestAdmissionRecordV1)>>,
+        >,
     ) -> Result<Vec<RangeAdmissionIndexTransitionRecordV1>, IngestLogError> {
         let prefix = range_admission_index_partition_prefix(stream_id, partition_id);
         let mut objects = self
@@ -2298,16 +2459,59 @@ impl IngestLog {
                     reason: "unexpected object under v1/ingest-admission-index".to_string(),
                 });
             }
-
-            let bytes = self.store.get(&object.location).await?.bytes().await?;
-            let transition: RangeAdmissionIndexTransitionRecordV1 = serde_json::from_slice(&bytes)?;
-            transition.validate_key(&key)?;
-            self.validate_index_transition_materialized_admission(
-                &transition,
-                require_materialized_admission,
-            )
-            .await?;
-            transitions.push(transition);
+            let meta_key = cache_meta_key(&object);
+            let cached = self
+                .object_cache
+                .lock()
+                .unwrap()
+                .transitions
+                .get(&meta_key)
+                .cloned();
+            let transition = if let Some(cached) = cached {
+                cached
+            } else {
+                let bytes = self.store.get(&object.location).await?.bytes().await?;
+                let parsed: RangeAdmissionIndexTransitionRecordV1 = serde_json::from_slice(&bytes)?;
+                parsed.validate_key(&key)?;
+                let entry = Arc::new(parsed);
+                self.object_cache
+                    .lock()
+                    .unwrap()
+                    .insert_transition(meta_key, Arc::clone(&entry));
+                entry
+            };
+            if let Some(by_key) = materialized_by_key {
+                if let Some(entry) = by_key.get(&transition.admitted.admission_record_key) {
+                    let expected_bytes = Bytes::from(serde_json::to_vec(&transition.admitted)?);
+                    if entry.1 != transition.admitted || entry.0 != expected_bytes {
+                        return Err(IngestLogError::MalformedIngestAdmissionIndexTransition {
+                            key: range_admission_index_transition_key(
+                                &transition.stream_id,
+                                transition.partition_id,
+                                &transition.previous_state_digest,
+                            )?,
+                            reason: "materialized admission does not match indexed transition"
+                                .to_string(),
+                        });
+                    }
+                } else if require_materialized_admission {
+                    return Err(IngestLogError::MalformedIngestAdmissionIndexTransition {
+                        key: range_admission_index_transition_key(
+                            &transition.stream_id,
+                            transition.partition_id,
+                            &transition.previous_state_digest,
+                        )?,
+                        reason: "indexed transition is missing materialized admission".to_string(),
+                    });
+                }
+            } else {
+                self.validate_index_transition_materialized_admission(
+                    &transition,
+                    require_materialized_admission,
+                )
+                .await?;
+            }
+            transitions.push((*transition).clone());
         }
 
         Ok(transitions)
@@ -2373,33 +2577,60 @@ impl IngestLog {
         partition_id: u32,
         require_materialized_admission: bool,
     ) -> Result<RangeAdmissionIndexState, IngestLogError> {
+        // Single consistent pass over v1/ingest-admission and v1/ingest for
+        // transitions, expired-orphan detection, indexed admissions, and active
+        // admissions. Cross-writer safety still relies on the index CAS.
+        let (admission_entries, expiry_decisions) = self.list_admission_namespace_entries().await?;
+        let materialized_by_key: HashMap<ObjectKey, Arc<(Bytes, DurableIngestAdmissionRecordV1)>> =
+            admission_entries
+                .iter()
+                .map(|(_, entry)| (entry.1.admission_record_key.clone(), Arc::clone(entry)))
+                .collect();
         let transitions = self
             .list_range_admission_index_transitions(
                 stream_id,
                 partition_id,
                 require_materialized_admission,
+                Some(&materialized_by_key),
             )
             .await?;
-        // Reuse this observation only within this load. Active-state reconstruction
-        // below remains fresh; cross-writer safety still relies on the index CAS.
-        let admission_bodies = self.list_admission_record_bodies().await?;
-        let indexed_expired_admission_keys = self
-            .list_expired_orphan_admission_keys(stream_id, partition_id, &admission_bodies)
-            .await?;
-        let mut indexed_admissions = admission_bodies
-            .into_iter()
-            .map(|(_, admission)| admission)
-            .filter(|admission| {
-                admission.stream_id == stream_id && admission.partition_id == partition_id
-            })
-            .collect::<Vec<_>>();
+        let (_, committed_by_key) = self.list_committed_with_meta().await?;
+
+        let mut indexed_expired_admission_keys = HashSet::new();
+        let mut indexed_admissions = Vec::new();
+        let mut active_admissions = Vec::new();
+        for (admission_meta, entry) in &admission_entries {
+            let (admission_bytes, admission) = entry.as_ref();
+            let in_partition =
+                admission.stream_id == stream_id && admission.partition_id == partition_id;
+            if in_partition {
+                indexed_admissions.push(admission.clone());
+            }
+            let committed = committed_by_key.get(&admission.batch_key);
+            let expired = expiry_decisions
+                .iter()
+                .any(|decision| decision.expires_admission(admission_bytes, admission));
+            if let Some((descriptor, committed_meta)) = committed {
+                self.validate_committed_admission_cached(
+                    admission_meta,
+                    committed_meta,
+                    admission,
+                    descriptor,
+                )
+                .await?;
+                if in_partition {
+                    active_admissions.push(admission.clone());
+                }
+            } else if in_partition {
+                if expired && !self.object_exists(&admission.batch_key).await? {
+                    indexed_expired_admission_keys.insert(admission.admission_record_key.clone());
+                }
+                if !expired {
+                    active_admissions.push(admission.clone());
+                }
+            }
+        }
         sort_admission_records(&mut indexed_admissions);
-        let mut active_admissions = self
-            .list_active_admission_records()
-            .await?
-            .into_iter()
-            .filter(|active| active.stream_id == stream_id && active.partition_id == partition_id)
-            .collect::<Vec<_>>();
         sort_admission_records(&mut active_admissions);
         let mut state = RangeAdmissionIndexState {
             state_digest: range_admission_index_state_digest(
@@ -2477,58 +2708,32 @@ impl IngestLog {
         Ok(partitions)
     }
 
-    async fn list_expired_orphan_admission_keys(
-        &self,
-        stream_id: &str,
-        partition_id: u32,
-        admission_bodies: &[(Bytes, DurableIngestAdmissionRecordV1)],
-    ) -> Result<HashSet<ObjectKey>, IngestLogError> {
-        let expiry_decisions = self.list_admission_expiry_decisions().await?;
-        let mut expired = HashSet::new();
-
-        for (admission_bytes, admission) in admission_bodies {
-            if admission.stream_id != stream_id || admission.partition_id != partition_id {
-                continue;
-            }
-            if self.object_exists(&admission.batch_key).await? {
-                continue;
-            }
-            if expiry_decisions
-                .iter()
-                .any(|decision| decision.expires_admission(admission_bytes, admission))
-            {
-                expired.insert(admission.admission_record_key.clone());
-            }
-        }
-
-        Ok(expired)
-    }
-
     async fn reconstruct_admission_namespace(
         &self,
     ) -> Result<IngestAdmissionReconstruction, IngestLogError> {
-        let committed_by_key = self
-            .list_committed()
-            .await?
-            .into_iter()
-            .map(|descriptor| (descriptor.object_key.clone(), descriptor))
-            .collect::<HashMap<_, _>>();
-        let expiry_decisions = self.list_admission_expiry_decisions().await?;
+        let (_, committed_by_key) = self.list_committed_with_meta().await?;
+        let (admission_entries, expiry_decisions) = self.list_admission_namespace_entries().await?;
         let mut active_records = Vec::new();
         let mut expired_orphan_admission_records = 0;
 
-        for (admission_bytes, admission) in self.list_admission_record_bodies().await? {
+        for (admission_meta, entry) in &admission_entries {
+            let (admission_bytes, admission) = entry.as_ref();
             let committed = committed_by_key.get(&admission.batch_key);
             let expired = expiry_decisions
                 .iter()
-                .any(|decision| decision.expires_admission(&admission_bytes, &admission));
+                .any(|decision| decision.expires_admission(admission_bytes, admission));
 
-            if let Some(descriptor) = committed {
-                self.validate_committed_admission(&admission, descriptor)
-                    .await?;
-                active_records.push(admission);
+            if let Some((descriptor, committed_meta)) = committed {
+                self.validate_committed_admission_cached(
+                    admission_meta,
+                    committed_meta,
+                    admission,
+                    descriptor,
+                )
+                .await?;
+                active_records.push(admission.clone());
             } else if !expired {
-                active_records.push(admission);
+                active_records.push(admission.clone());
             } else {
                 expired_orphan_admission_records += 1;
             }
@@ -2538,6 +2743,32 @@ impl IngestLog {
             active_records,
             expired_orphan_admission_records,
         })
+    }
+
+    async fn validate_committed_admission_cached(
+        &self,
+        admission_meta: &CacheMetaKey,
+        committed_meta: &CacheMetaKey,
+        admission: &DurableIngestAdmissionRecordV1,
+        descriptor: &IngestBatchDescriptor,
+    ) -> Result<(), IngestLogError> {
+        let pair = (admission_meta.clone(), committed_meta.clone());
+        if self
+            .object_cache
+            .lock()
+            .unwrap()
+            .committed_validations
+            .contains(&pair)
+        {
+            return Ok(());
+        }
+        self.validate_committed_admission(admission, descriptor)
+            .await?;
+        self.object_cache
+            .lock()
+            .unwrap()
+            .insert_committed_validation(pair);
+        Ok(())
     }
 
     async fn admission_has_matching_expiry(

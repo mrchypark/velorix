@@ -2335,3 +2335,293 @@ async fn grouped_top_k_api_process_restart() {
     objects.close().unwrap();
     cache_dir.close().unwrap();
 }
+
+#[tokio::test]
+async fn phase2_rollup_filtered_exists_except_distinct_api_and_multiview_query() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let meta = Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let owner = "phase2-mv-api-owner";
+    let state = test_authoritative_api_state_with_store(store.clone(), owner, meta.clone()).await;
+    let router = app(state.clone());
+
+    let register_table = |name: &'static str,
+                          cols: Vec<(
+        &'static str,
+        VelorixLogicalTypeV1,
+        ArrowPhysicalTypeV1,
+        bool,
+        RelationSemanticRoleV1,
+    )>| {
+        let columns = cols
+            .into_iter()
+            .enumerate()
+            .map(
+                |(
+                    ordinal,
+                    (col_name, logical_type, physical_arrow_type, nullable, semantic_role),
+                )| {
+                    RelationColumnV1 {
+                        column_id: col_name.into(),
+                        name: col_name.into(),
+                        logical_type,
+                        physical_arrow_type,
+                        nullable,
+                        ordinal: ordinal as u32,
+                        semantic_role,
+                    }
+                },
+            )
+            .collect();
+        let schema = VelorixRelationSchemaV1 {
+            relation_id: name.into(),
+            relation_name: name.into(),
+            relation_version: "v1".into(),
+            columns,
+            primary_key_column_ids: vec![],
+            weight_column_id: "weight".into(),
+            allowed_operations: vec![RelationOperationV1::Insert],
+            event_time_column_id: None,
+        };
+        VelorixRelationCatalogV1::from_relation_schema(
+            schema,
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap()
+    };
+
+    let sales_cat = register_table(
+        "p2_sales",
+        vec![
+            (
+                "region",
+                VelorixLogicalTypeV1::Utf8,
+                ArrowPhysicalTypeV1::Utf8,
+                false,
+                RelationSemanticRoleV1::Value,
+            ),
+            (
+                "cat",
+                VelorixLogicalTypeV1::Utf8,
+                ArrowPhysicalTypeV1::Utf8,
+                false,
+                RelationSemanticRoleV1::Value,
+            ),
+            (
+                "amount",
+                VelorixLogicalTypeV1::Int64,
+                ArrowPhysicalTypeV1::Int64,
+                true,
+                RelationSemanticRoleV1::Value,
+            ),
+            (
+                "weight",
+                VelorixLogicalTypeV1::Int64,
+                ArrowPhysicalTypeV1::Int64,
+                false,
+                RelationSemanticRoleV1::Weight,
+            ),
+        ],
+    );
+    let active_cat = register_table(
+        "p2_active",
+        vec![
+            (
+                "cat",
+                VelorixLogicalTypeV1::Utf8,
+                ArrowPhysicalTypeV1::Utf8,
+                false,
+                RelationSemanticRoleV1::Value,
+            ),
+            (
+                "weight",
+                VelorixLogicalTypeV1::Int64,
+                ArrowPhysicalTypeV1::Int64,
+                false,
+                RelationSemanticRoleV1::Weight,
+            ),
+        ],
+    );
+    for cat in [&sales_cat, &active_cat] {
+        let resp = call_json(
+            &router,
+            Method::POST,
+            "/v1/relations",
+            json!({"catalog": public_catalog_fixture(cat)}),
+        )
+        .await;
+        assert_eq!(resp.0, StatusCode::CREATED, "{resp:?}");
+    }
+
+    // Create 4 Phase 2 MVs: ROLLUP, FILTER (WHERE ...), COUNT(DISTINCT), EXISTS
+    let views = [
+        (
+            "p2_rollup_mv",
+            json!([{"relation_id": "p2_sales", "relation_version": "v1"}]),
+            "SELECT region, cat, SUM(amount) AS total, COUNT(*) AS cnt FROM p2_sales GROUP BY ROLLUP(region, cat)",
+        ),
+        (
+            "p2_filtered_mv",
+            json!([{"relation_id": "p2_sales", "relation_version": "v1"}]),
+            "SELECT region, SUM(amount) FILTER (WHERE cat = 'a') AS a_sum FROM p2_sales GROUP BY region",
+        ),
+        (
+            "p2_distinct_mv",
+            json!([{"relation_id": "p2_sales", "relation_version": "v1"}]),
+            "SELECT region, COUNT(DISTINCT cat) AS distinct_cats FROM p2_sales GROUP BY region",
+        ),
+        (
+            "p2_exists_mv",
+            json!([
+                {"relation_id": "p2_sales", "relation_version": "v1"},
+                {"relation_id": "p2_active", "relation_version": "v1"}
+            ]),
+            "SELECT s.region, s.cat, s.amount FROM p2_sales s WHERE EXISTS (SELECT 1 FROM p2_active a WHERE a.cat = s.cat)",
+        ),
+    ];
+    for (view_id, refs, sql) in views {
+        let resp = call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": view_id,
+                "input_relation_refs": refs,
+                "sql": sql,
+                "response_formats": ["json"]
+            }),
+        )
+        .await;
+        assert_eq!(resp.0, StatusCode::CREATED, "{view_id}: {resp:?}");
+    }
+
+    // Initial ingest
+    let ingest_sales = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/p2_sales/ingest",
+        json!({
+            "relation_version": "v1",
+            "stream_id": "s1",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "rows": [
+                {"region": "east", "cat": "a", "amount": 10},
+                {"region": "east", "cat": "b", "amount": 20},
+                {"region": "west", "cat": "a", "amount": 30}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ingest_sales.0, StatusCode::CREATED, "{ingest_sales:?}");
+    let ingest_active = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/p2_active/ingest",
+        json!({
+            "relation_version": "v1",
+            "stream_id": "a1",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "rows": [{"cat": "a"}]
+        }),
+    )
+    .await;
+    assert_eq!(ingest_active.0, StatusCode::CREATED, "{ingest_active:?}");
+
+    let rollup_rows = demand_rows(&router, "p2_rollup_mv", "initial").await;
+    assert_eq!(rollup_rows.as_array().unwrap().len(), 6, "{rollup_rows:?}");
+    let filtered_rows = demand_rows(&router, "p2_filtered_mv", "initial").await;
+    assert_eq!(
+        filtered_rows.as_array().unwrap().len(),
+        2,
+        "{filtered_rows:?}"
+    );
+    let distinct_rows = demand_rows(&router, "p2_distinct_mv", "initial").await;
+    assert_eq!(
+        distinct_rows.as_array().unwrap().len(),
+        2,
+        "{distinct_rows:?}"
+    );
+    let exists_rows = demand_rows(&router, "p2_exists_mv", "initial").await;
+    assert_eq!(exists_rows.as_array().unwrap().len(), 2, "{exists_rows:?}");
+
+    // Multi-view query across admitted MVs via POST /v1/query
+    let mv_query = call_json(
+        &router,
+        Method::POST,
+        "/v1/query",
+        json!({
+            "sql": "SELECT f.region, f.a_sum, d.distinct_cats, r.total AS grand_total \
+                    FROM p2_filtered_mv f \
+                    JOIN p2_distinct_mv d ON d.region = f.region \
+                    JOIN p2_rollup_mv r ON r.region = f.region AND r.cat IS NULL \
+                    ORDER BY f.region"
+        }),
+    )
+    .await;
+    assert_eq!(mv_query.0, StatusCode::OK, "{mv_query:?}");
+    assert_eq!(
+        mv_query.1["rows"],
+        json!([
+            {"region": "east", "a_sum": 10, "distinct_cats": 2, "grand_total": 30},
+            {"region": "west", "a_sum": 30, "distinct_cats": 1, "grand_total": 30}
+        ])
+    );
+
+    // Restart with fresh API state over same store/meta after shortening the
+    // old lease via its normal token renewal API and waiting for real expiry.
+    for view_id in [
+        "p2_rollup_mv",
+        "p2_filtered_mv",
+        "p2_distinct_mv",
+        "p2_exists_mv",
+    ] {
+        let active = read_test_active_view(&state, view_id).await.unwrap();
+        let identity = active_standing_runtime_identity(&active).unwrap().clone();
+        if let Some(claim) = meta
+            .read_standing_runtime_owner(&identity.tenant_id, &identity.program_id, view_id)
+            .await
+            .unwrap()
+        {
+            let _ = meta
+                .renew_standing_runtime_owner(standing_runtime_owner_token_from_claim(&claim), 1)
+                .await;
+            while meta
+                .read_standing_runtime_owner(&identity.tenant_id, &identity.program_id, view_id)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+    drop(router);
+    drop(state);
+    let restarted = test_authoritative_api_state_with_store(store, owner, meta).await;
+    let router = app(restarted);
+    let ingest_active_2 = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/p2_active/ingest",
+        json!({
+            "relation_version": "v1",
+            "stream_id": "a1",
+            "partition_id": 0,
+            "start_offset_inclusive": 1,
+            "rows": [{"cat": "b"}]
+        }),
+    )
+    .await;
+    assert_eq!(
+        ingest_active_2.0,
+        StatusCode::CREATED,
+        "{ingest_active_2:?}"
+    );
+    let exists_after = demand_rows(&router, "p2_exists_mv", "after restart").await;
+    assert_eq!(
+        exists_after.as_array().unwrap().len(),
+        3,
+        "{exists_after:?}"
+    );
+}

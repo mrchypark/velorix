@@ -83,6 +83,7 @@ mod tests {
             source_kind: "standing_runtime_epoch_output_delta".into(),
             output_delta,
             producer_commit: None,
+            output_event_time_watermarks: Vec::new(),
         };
         let bytes = encode(&record, 1024 * 1024).unwrap();
         assert!(serde_json::from_slice::<Value>(&bytes).is_err());

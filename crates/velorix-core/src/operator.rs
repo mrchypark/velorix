@@ -275,6 +275,52 @@ where
         })
     }
 
+    /// Prepares overlays and touched keys in O(|dL| + |dR|) without materializing
+    /// the O(|L_k| * |R_k|) output pair batch. Used by factorized join-aggregate
+    /// execution while keeping uncollapsed left/right checkpoint states intact.
+    pub fn prepare_overlays_only(
+        &self,
+        _logical_epoch: u64,
+        inputs: &[(JoinInputSide, &DeltaBatch)],
+    ) -> Result<PreparedKeyedEquiJoinEpoch, OperatorError> {
+        let mut left_overlay = SideOverlay::default();
+        let mut right_overlay = SideOverlay::default();
+        let mut touched_keys = BTreeMap::new();
+        for (side, input) in inputs {
+            for record in input.records() {
+                let key_str = sql_key(record.key.as_json());
+                let value_str = canonical_json(record.value.as_json());
+                touched_keys
+                    .entry(key_str.clone())
+                    .or_insert_with(|| record.key.clone());
+                match side {
+                    JoinInputSide::Left => apply_overlay_record_with_keys(
+                        &self.left,
+                        &mut left_overlay,
+                        record,
+                        key_str,
+                        value_str,
+                    )?,
+                    JoinInputSide::Right => apply_overlay_record_with_keys(
+                        &self.right,
+                        &mut right_overlay,
+                        record,
+                        key_str,
+                        value_str,
+                    )?,
+                }
+            }
+        }
+        Ok(PreparedKeyedEquiJoinEpoch {
+            base_revision: self.revision,
+            join_instance_id: self.instance_id,
+            left_overlay,
+            right_overlay,
+            touched_keys,
+            output: DeltaBatch::default(),
+        })
+    }
+
     /// Validates the opaque epoch before mutating, then applies precisely its
     /// touched cells.  All arithmetic has already completed in preparation.
     pub fn commit_prepared_epoch(
@@ -582,6 +628,76 @@ impl KeyedSumCountAggregate {
             }
         }
 
+        Ok(PreparedAggregateChanges {
+            changes: prepared,
+            output: DeltaBatch::from_records(output),
+        })
+    }
+
+    pub(crate) fn prepare_factorized_sum_count_deltas(
+        &self,
+        deltas: &[(DeltaKey, i128, i128)],
+    ) -> Result<PreparedAggregateChanges, OperatorError> {
+        if self.track_extrema || self.value_mode != AggregateValueMode::Integer {
+            return Err(OperatorError::InvalidAggregateStateValue);
+        }
+        let mut folded: BTreeMap<String, (DeltaKey, i128, i128)> = BTreeMap::new();
+        for (key, sum_delta, count_delta) in deltas {
+            let key_str = sql_key(key.as_json());
+            let entry = folded.entry(key_str).or_insert_with(|| (key.clone(), 0, 0));
+            entry.1 = entry
+                .1
+                .checked_add(*sum_delta)
+                .ok_or(OperatorError::WeightOverflow)?;
+            entry.2 = entry
+                .2
+                .checked_add(*count_delta)
+                .ok_or(OperatorError::WeightOverflow)?;
+        }
+        let mut output = Vec::with_capacity(folded.len() * 2);
+        let mut prepared = BTreeMap::new();
+        for (key_str, (key, sum_delta, count_delta)) in folded {
+            if sum_delta == 0 && count_delta == 0 {
+                continue;
+            }
+            let before = self.state.get(&key_str);
+            let next_sum = before
+                .map_or(0, |entry| entry.sum)
+                .checked_add(sum_delta)
+                .ok_or(OperatorError::WeightOverflow)?;
+            let next_count = before
+                .map_or(0, |entry| entry.count)
+                .checked_add(count_delta)
+                .ok_or(OperatorError::WeightOverflow)?;
+            if next_count < 0 {
+                return Err(OperatorError::WeightOverflow);
+            }
+            let after = if next_sum == 0 && next_count == 0 {
+                None
+            } else {
+                Some(AggregateEntry {
+                    key: before.map_or(key, |entry| entry.key.clone()),
+                    sum: next_sum,
+                    count: next_count,
+                    values: BTreeMap::new(),
+                })
+            };
+            if before == after.as_ref() {
+                continue;
+            }
+            if let Some(before) = before {
+                output.push(before.to_record(-1, self.value_mode, false)?);
+            }
+            match after {
+                Some(after) => {
+                    output.push(after.to_record(1, self.value_mode, false)?);
+                    prepared.insert(key_str, Some(after));
+                }
+                None => {
+                    prepared.insert(key_str, None);
+                }
+            }
+        }
         Ok(PreparedAggregateChanges {
             changes: prepared,
             output: DeltaBatch::from_records(output),

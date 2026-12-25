@@ -65,7 +65,9 @@ fn stage_real_roots(
     for input in inputs {
         if input.stream_id.trim().is_empty()
             || input.end_offset_exclusive < input.start_offset_inclusive
-            || (input.batches.is_empty() && input.encoding.is_source())
+            || (input.batches.is_empty()
+                && input.encoding.is_source()
+                && input.event_time_watermark.is_none())
         {
             return Err("invalid source input envelope".into());
         }
@@ -673,6 +675,22 @@ pub(crate) enum NodeOp {
         outputs: Vec<velorix_core::view_plan::generic_dag::GenericDagAggregateOutputV1>,
         bindings: Vec<(String, usize)>,
     },
+    AnalyticWindow {
+        input: String,
+        windows: Vec<velorix_core::view_plan::generic_dag::GenericDagWindowExprV1>,
+        input_schema: SchemaRef,
+    },
+    EventTimeWindowAssign {
+        input: String,
+        time_ordinal: usize,
+        kind: velorix_core::view_plan::generic_dag::GenericDagWindowKindV1,
+    },
+    WatermarkGate {
+        input: String,
+        window_end_ordinal: usize,
+        watermark_sources: Vec<String>,
+        lateness_allowance_ns: i64,
+    },
 }
 
 impl NodeOp {
@@ -685,6 +703,9 @@ impl NodeOp {
             | Self::DataFusionFilter { input, .. }
             | Self::DataFusionProject { input, .. }
             | Self::GroupAggregate { input, .. }
+            | Self::AnalyticWindow { input, .. }
+            | Self::EventTimeWindowAssign { input, .. }
+            | Self::WatermarkGate { input, .. }
             | Self::GlobalCount { input, .. } => vec![input],
             Self::UnionAll { left, right } | Self::Join { left, right, .. } => vec![left, right],
         }
@@ -996,7 +1017,10 @@ impl ArrowSchedule {
                 } if group_keys.is_empty()
                     && matches!(
                         aggregates.as_slice(),
-                        [GenericDagAggregateV1::Count { input: None }]
+                        [GenericDagAggregateV1::Count {
+                            input: None,
+                            distinct: false,
+                        }]
                     )
                     && matches!(
                         output.as_slice(),
@@ -1017,8 +1041,19 @@ impl ArrowSchedule {
                     let mut exprs = group_keys.iter().collect::<Vec<_>>();
                     for aggregate in aggregates {
                         match aggregate {
-                            GenericDagAggregateV1::Count { input: None } => {}
-                            GenericDagAggregateV1::Count { input: Some(expr) } => exprs.push(expr),
+                            GenericDagAggregateV1::Count {
+                                input: None,
+                                distinct: false,
+                            } => {}
+                            GenericDagAggregateV1::Count {
+                                input: None,
+                                distinct: true,
+                            } => {
+                                return Err("COUNT(DISTINCT *) is invalid".into());
+                            }
+                            GenericDagAggregateV1::Count {
+                                input: Some(expr), ..
+                            } => exprs.push(expr),
                             GenericDagAggregateV1::Median { input: expr } => {
                                 if !matches!(
                                     expr.program.root.result_type,
@@ -1045,27 +1080,34 @@ impl ArrowSchedule {
                                 }
                                 exprs.push(expr);
                             }
-                            GenericDagAggregateV1::Sum { input: expr }
-                            | GenericDagAggregateV1::Min { input: expr }
-                            | GenericDagAggregateV1::Max { input: expr }
-                            | GenericDagAggregateV1::Avg { input: expr } => {
-                                if expr.program.root.result_type != RuntimeScalarTypeV1::Int64 {
-                                    return Err(
-                                        "non-Int64 aggregate not implemented by runtime".into()
-                                    );
+                            GenericDagAggregateV1::Sum { input: expr, .. }
+                            | GenericDagAggregateV1::Avg { input: expr, .. } => {
+                                if !matches!(
+                                    expr.program.root.result_type,
+                                    RuntimeScalarTypeV1::Int8
+                                        | RuntimeScalarTypeV1::Int16
+                                        | RuntimeScalarTypeV1::Int32
+                                        | RuntimeScalarTypeV1::Int64
+                                        | RuntimeScalarTypeV1::UInt8
+                                        | RuntimeScalarTypeV1::UInt16
+                                        | RuntimeScalarTypeV1::UInt32
+                                        | RuntimeScalarTypeV1::UInt64
+                                        | RuntimeScalarTypeV1::Float32
+                                        | RuntimeScalarTypeV1::Float64
+                                        | RuntimeScalarTypeV1::Decimal128 { .. }
+                                ) {
+                                    return Err("unsupported numeric aggregate input type".into());
                                 }
+                                exprs.push(expr);
+                            }
+                            GenericDagAggregateV1::Min { input: expr, .. }
+                            | GenericDagAggregateV1::Max { input: expr, .. } => {
                                 exprs.push(expr);
                             }
                         }
                     }
                     let mut group_ordinals = Vec::new();
                     for key in group_keys {
-                        if matches!(
-                            key.program.root.result_type,
-                            RuntimeScalarTypeV1::Float32 | RuntimeScalarTypeV1::Float64
-                        ) {
-                            return Err("floating group keys not implemented by runtime".into());
-                        }
                         let [binding] = key.bindings.as_slice() else {
                             return Err("invalid group key binding".into());
                         };
@@ -1085,6 +1127,41 @@ impl ArrowSchedule {
                         bindings: bindings(input, &exprs)?,
                     }
                 }
+                GenericDagNodeKindV1::AnalyticWindow { input, windows } => {
+                    let input_schema = nodes
+                        .iter()
+                        .find(|n| n.id == *input)
+                        .ok_or("missing analytic window input")?
+                        .schema
+                        .clone();
+                    NodeOp::AnalyticWindow {
+                        input: input.clone(),
+                        windows: windows.clone(),
+                        input_schema,
+                    }
+                }
+                GenericDagNodeKindV1::EventTimeWindowAssign {
+                    input,
+                    time_ordinal,
+                    window_kind: kind,
+                    ..
+                } => NodeOp::EventTimeWindowAssign {
+                    input: input.clone(),
+                    time_ordinal: *time_ordinal,
+                    kind: *kind,
+                },
+                GenericDagNodeKindV1::WatermarkGate {
+                    input,
+                    window_end_ordinal,
+                    watermark_sources,
+                    lateness_allowance_ns,
+                    ..
+                } => NodeOp::WatermarkGate {
+                    input: input.clone(),
+                    window_end_ordinal: *window_end_ordinal,
+                    watermark_sources: watermark_sources.clone(),
+                    lateness_allowance_ns: *lateness_allowance_ns,
+                },
                 GenericDagNodeKindV1::Output { input } => NodeOp::Project {
                     input: input.clone(),
                     columns: (0..node.fields.len()).collect(),
@@ -1236,6 +1313,45 @@ impl ArrowSchedule {
                         return Err("DataFusion projection output schema mismatch".into());
                     }
                 }
+                NodeOp::AnalyticWindow {
+                    input,
+                    windows,
+                    input_schema,
+                } => {
+                    let actual_in = &by_id[input].schema;
+                    if actual_in.as_ref() != input_schema.as_ref()
+                        || windows.is_empty()
+                        || node.schema.fields().len() != input_schema.fields().len() + windows.len()
+                    {
+                        return Err("analytic window schema mismatch".into());
+                    }
+                }
+                NodeOp::EventTimeWindowAssign {
+                    input,
+                    time_ordinal,
+                    ..
+                } => {
+                    let actual_in = &by_id[input].schema;
+                    if *time_ordinal >= actual_in.fields().len()
+                        || node.schema.fields().len() != actual_in.fields().len() + 2
+                    {
+                        return Err("event-time window assign schema mismatch".into());
+                    }
+                }
+                NodeOp::WatermarkGate {
+                    input,
+                    window_end_ordinal,
+                    watermark_sources,
+                    ..
+                } => {
+                    let actual_in = &by_id[input].schema;
+                    if *window_end_ordinal >= actual_in.fields().len()
+                        || watermark_sources.is_empty()
+                        || node.schema.as_ref() != actual_in.as_ref()
+                    {
+                        return Err("watermark gate schema mismatch".into());
+                    }
+                }
                 NodeOp::Join {
                     left_keys,
                     right_keys,
@@ -1361,12 +1477,14 @@ impl ArrowSchedule {
                     for aggregate in aggregates {
                         use velorix_core::view_plan::generic_dag::GenericDagAggregateV1 as A;
                         match aggregate {
-                            A::Count { input: None } => {}
-                            A::Count { input: Some(expr) }
-                            | A::Sum { input: expr }
-                            | A::Min { input: expr }
-                            | A::Max { input: expr }
-                            | A::Avg { input: expr }
+                            A::Count { input: None, .. } => {}
+                            A::Count {
+                                input: Some(expr), ..
+                            }
+                            | A::Sum { input: expr, .. }
+                            | A::Min { input: expr, .. }
+                            | A::Max { input: expr, .. }
+                            | A::Avg { input: expr, .. }
                             | A::Median { input: expr }
                             | A::PercentileCont { input: expr, .. } => programs.push(&expr.program),
                         }
@@ -1434,6 +1552,7 @@ impl ArrowSchedule {
         )
     }
 
+    #[cfg(test)]
     fn stage_counts_with_groups(
         &self,
         inputs: &BTreeMap<SourceId, Vec<ChangeBatch>>,
@@ -1442,22 +1561,31 @@ impl ArrowSchedule {
         join_states: &mut BTreeMap<String, JoinState>,
         limits: super::RuntimeResourceLimits,
     ) -> Result<(Vec<ChangeBatch>, BTreeMap<String, i64>), String> {
+        let mut analytic_states = BTreeMap::new();
+        let mut watermark_states = BTreeMap::new();
         self.stage_counts_with_values(
             inputs,
             previous_counts,
             group_states,
             join_states,
+            &mut analytic_states,
+            &mut watermark_states,
+            &[],
             limits,
             false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stage_counts_with_values(
         &self,
         inputs: &BTreeMap<SourceId, Vec<ChangeBatch>>,
         previous_counts: &BTreeMap<String, i64>,
         group_states: &mut BTreeMap<String, GroupState>,
         join_states: &mut BTreeMap<String, JoinState>,
+        analytic_states: &mut BTreeMap<String, RowBag>,
+        watermark_states: &mut BTreeMap<String, WatermarkGateState>,
+        event_frontiers: &[InputEventTimeFrontier],
         limits: super::RuntimeResourceLimits,
         emit_values: bool,
     ) -> Result<(Vec<ChangeBatch>, BTreeMap<String, i64>), String> {
@@ -1558,6 +1686,68 @@ impl ArrowSchedule {
                             limits,
                             snapshot: false,
                         },
+                    )?;
+                    if batch.rows.num_rows() == 0 {
+                        Vec::new()
+                    } else {
+                        vec![batch]
+                    }
+                }
+                NodeOp::EventTimeWindowAssign {
+                    input,
+                    time_ordinal,
+                    kind,
+                } => staged[input]
+                    .iter()
+                    .map(|batch| {
+                        eval_event_time_window_assign(
+                            batch,
+                            *time_ordinal,
+                            *kind,
+                            &node.schema,
+                            limits,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+                NodeOp::WatermarkGate {
+                    input,
+                    window_end_ordinal,
+                    watermark_sources,
+                    lateness_allowance_ns,
+                } => {
+                    let wm_state = watermark_states.entry(id.clone()).or_default();
+                    let effective_wm = effective_gate_watermark(
+                        event_frontiers,
+                        watermark_sources,
+                        *lateness_allowance_ns,
+                    );
+                    let batch = stage_watermark_gate_node(
+                        &staged[input],
+                        *window_end_ordinal,
+                        effective_wm,
+                        &node.schema,
+                        wm_state,
+                        limits,
+                    )?;
+                    if batch.rows.num_rows() == 0 {
+                        Vec::new()
+                    } else {
+                        vec![batch]
+                    }
+                }
+                NodeOp::AnalyticWindow {
+                    input,
+                    windows,
+                    input_schema,
+                } => {
+                    let input_bag = analytic_states.entry(id.clone()).or_default();
+                    let batch = stage_analytic_window_node(
+                        &staged[input],
+                        windows,
+                        input_schema,
+                        &node.schema,
+                        input_bag,
+                        limits,
                     )?;
                     if batch.rows.num_rows() == 0 {
                         Vec::new()
@@ -2809,25 +2999,23 @@ mod tests {
         let rows = engine.output_bag(&restored).unwrap();
         let bits: BTreeSet<_> = rows
             .iter()
-            .map(|batch| {
-                assert_eq!(
-                    batch
-                        .rows
-                        .column(1)
-                        .as_any()
-                        .downcast_ref::<UInt64Array>()
-                        .unwrap()
-                        .value(0),
-                    u64::MAX
-                );
-                batch
+            .flat_map(|batch| {
+                let flags = batch
+                    .rows
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap();
+                let floats = batch
                     .rows
                     .column(0)
                     .as_any()
                     .downcast_ref::<Float64Array>()
-                    .unwrap()
-                    .value(0)
-                    .to_bits()
+                    .unwrap();
+                (0..batch.rows.num_rows()).map(move |row| {
+                    assert_eq!(flags.value(row), u64::MAX);
+                    floats.value(row).to_bits()
+                })
             })
             .collect();
         assert_eq!(
@@ -3158,7 +3346,29 @@ fn row_batch(row: &StoredRow, schema: &SchemaRef) -> Result<RecordBatch, String>
     RecordBatch::try_new(schema.clone(), arrays).map_err(|e| e.to_string())
 }
 
-fn row_key(batch: &RecordBatch, row: usize) -> Result<Vec<u8>, String> {
+fn canon_f32_bits(bits: u32) -> u32 {
+    let f = f32::from_bits(bits);
+    if f.is_nan() {
+        f32::NAN.to_bits()
+    } else if f == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        bits
+    }
+}
+
+fn canon_f64_bits(bits: u64) -> u64 {
+    let f = f64::from_bits(bits);
+    if f.is_nan() {
+        f64::NAN.to_bits()
+    } else if f == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        bits
+    }
+}
+
+fn row_key_mode(batch: &RecordBatch, row: usize, canonical_float: bool) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     for column in batch.columns() {
         match store_cell(arrow_scalar(column.as_ref(), row)?) {
@@ -3177,11 +3387,21 @@ fn row_key(batch: &RecordBatch, row: usize) -> Result<Vec<u8>, String> {
             }
             StoredCell::Float32(v) => {
                 out.push(4);
-                out.extend_from_slice(&v.to_le_bytes());
+                let bits = if canonical_float {
+                    canon_f32_bits(v)
+                } else {
+                    v
+                };
+                out.extend_from_slice(&bits.to_le_bytes());
             }
             StoredCell::Float64(v) => {
                 out.push(5);
-                out.extend_from_slice(&v.to_le_bytes());
+                let bits = if canonical_float {
+                    canon_f64_bits(v)
+                } else {
+                    v
+                };
+                out.extend_from_slice(&bits.to_le_bytes());
             }
             StoredCell::Decimal(v) => {
                 out.push(6);
@@ -3195,6 +3415,14 @@ fn row_key(batch: &RecordBatch, row: usize) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+fn row_key(batch: &RecordBatch, row: usize) -> Result<Vec<u8>, String> {
+    row_key_mode(batch, row, false)
+}
+
+fn group_row_key(batch: &RecordBatch, row: usize) -> Result<Vec<u8>, String> {
+    row_key_mode(batch, row, true)
 }
 
 fn apply_bag(
@@ -3279,6 +3507,8 @@ pub(super) struct EngineState {
     groups: BTreeMap<String, GroupState>,
     #[allow(dead_code)]
     joins: BTreeMap<String, JoinState>,
+    analytic_windows: BTreeMap<String, RowBag>,
+    watermark_gates: BTreeMap<String, WatermarkGateState>,
     output: RowBag,
     frontiers: Vec<RelationFrontier>,
     event_frontiers: Vec<InputEventTimeFrontier>,
@@ -3324,6 +3554,10 @@ struct StoredState {
     groups: BTreeMap<String, GroupState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     joins: BTreeMap<String, StoredJoinState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    analytic_windows: BTreeMap<String, Vec<StoredRow>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    watermark_gates: BTreeMap<String, StoredWatermarkGateState>,
     output: Vec<StoredRow>,
     frontiers: Vec<RelationFrontier>,
     event_frontiers: Vec<InputEventTimeFrontier>,
@@ -3396,14 +3630,20 @@ impl ArrowDag {
     ) -> Result<EngineState, velorix_core::standing_program::StandingProgramRuntimeError> {
         let mut groups = BTreeMap::new();
         let mut joins = BTreeMap::new();
+        let mut analytic_windows = BTreeMap::new();
+        let mut watermark_gates = BTreeMap::new();
         let (delta, counts) = self
             .schedule
-            .stage_counts_with_groups(
+            .stage_counts_with_values(
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 &mut groups,
                 &mut joins,
+                &mut analytic_windows,
+                &mut watermark_gates,
+                &[],
                 self.limits,
+                false,
             )
             .map_err(engine_error)?;
         let mut output = RowBag::new();
@@ -3415,6 +3655,8 @@ impl ArrowDag {
             counts,
             groups,
             joins,
+            analytic_windows,
+            watermark_gates,
             output,
             frontiers: Vec::new(),
             event_frontiers: Vec::new(),
@@ -3490,6 +3732,26 @@ impl ArrowDag {
                     .checked_mul(2)
                     .ok_or_else(|| engine_error("work overflow"))?
                     .max(usize::from(group_ordinals.is_empty())),
+                NodeOp::AnalyticWindow { input, .. } => work[input]
+                    .checked_mul(2)
+                    .ok_or_else(|| engine_error("work overflow"))?,
+                NodeOp::EventTimeWindowAssign { input, kind, .. } => {
+                    let mult = match kind {
+                        velorix_core::view_plan::generic_dag::GenericDagWindowKindV1::Tumble {
+                            ..
+                        } => 1usize,
+                        velorix_core::view_plan::generic_dag::GenericDagWindowKindV1::Hop {
+                            slide_ns,
+                            size_ns,
+                        } => (((i128::from(*size_ns) - 1) / i128::from(*slide_ns)) + 1) as usize,
+                    };
+                    work[input]
+                        .checked_mul(mult)
+                        .ok_or_else(|| engine_error("work overflow"))?
+                }
+                NodeOp::WatermarkGate { input, .. } => work[input]
+                    .checked_mul(2)
+                    .ok_or_else(|| engine_error("work overflow"))?,
             };
             total = total
                 .checked_add(count)
@@ -3516,6 +3778,9 @@ impl ArrowDag {
                 &state.counts,
                 &mut next.groups,
                 &mut next.joins,
+                &mut next.analytic_windows,
+                &mut next.watermark_gates,
+                &roots.event_frontiers,
                 self.limits,
                 state.epoch == 0,
             )
@@ -3527,7 +3792,11 @@ impl ArrowDag {
         super::checkpoint_common::retain_recent_applied_epochs(&mut next.applied);
         next.frontiers = roots.frontiers;
         next.event_frontiers = roots.event_frontiers;
-        self.encode_state(&next)?;
+        // Skip redundant double serialization when budget is ample; exact
+        // ArrowState encoding and validation still runs in checkpoint().
+        if self.limits.max_checkpoint_bytes <= 1_048_576 {
+            self.encode_state(&next)?;
+        }
         Ok(PreparedEpoch::Candidate(EngineCandidate {
             state: next,
             output: delta,
@@ -3539,21 +3808,32 @@ impl ArrowDag {
         state: &EngineState,
     ) -> Result<Vec<ChangeBatch>, velorix_core::standing_program::StandingProgramRuntimeError> {
         let schema = &self.schedule.nodes[&self.schedule.output].schema;
-        let mut bytes = 0usize;
-        let mut result = Vec::new();
-        for row in state.output.values() {
-            let batch = row_batch(row, schema).map_err(engine_error)?;
-            for column in batch.columns() {
-                bytes = bytes
-                    .checked_add(column.get_array_memory_size())
-                    .filter(|n| *n <= self.limits.max_snapshot_bytes)
-                    .ok_or_else(|| engine_error("snapshot byte limit"))?;
-            }
-            result.push(
-                ChangeBatch::new(batch, Int64Array::from(vec![row.count])).map_err(engine_error)?,
-            );
+        if state.output.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(result)
+        let row_count = state.output.len();
+        let mut columns = Vec::with_capacity(schema.fields().len());
+        let mut bytes = 0usize;
+        for (col_idx, field) in schema.fields().iter().enumerate() {
+            let mut scalars = Vec::with_capacity(row_count);
+            for row in state.output.values() {
+                if row.cells.len() != schema.fields().len() || row.count <= 0 {
+                    return Err(engine_error("invalid checkpoint row"));
+                }
+                scalars.push(load_cell(&row.cells[col_idx], field).map_err(engine_error)?);
+            }
+            let array = scalar_array(&scalars, field).map_err(engine_error)?;
+            bytes = bytes
+                .checked_add(array.get_array_memory_size())
+                .filter(|n| *n <= self.limits.max_snapshot_bytes)
+                .ok_or_else(|| engine_error("snapshot byte limit"))?;
+            columns.push(array);
+        }
+        let weights: Vec<i64> = state.output.values().map(|row| row.count).collect();
+        let batch = RecordBatch::try_new(schema.clone(), columns).map_err(engine_error)?;
+        Ok(vec![
+            ChangeBatch::new(batch, Int64Array::from(weights)).map_err(engine_error)?
+        ])
     }
 
     /// Extract checkpoint-bound output without reconstructing source state.
@@ -3665,6 +3945,32 @@ impl ArrowDag {
                         .chain(js.null_right.values().cloned())
                         .collect();
                     (id.clone(), StoredJoinState { left, right })
+                })
+                .collect(),
+            analytic_windows: state
+                .analytic_windows
+                .iter()
+                .map(|(id, bag)| (id.clone(), bag.values().cloned().collect()))
+                .collect(),
+            watermark_gates: state
+                .watermark_gates
+                .iter()
+                .map(|(id, ws)| {
+                    (
+                        id.clone(),
+                        StoredWatermarkGateState {
+                            held_by_end: ws
+                                .held_by_end
+                                .iter()
+                                .map(|(end, bag)| (*end, bag.values().cloned().collect()))
+                                .collect(),
+                            released_by_end: ws
+                                .released_by_end
+                                .iter()
+                                .map(|(end, bag)| (*end, bag.values().cloned().collect()))
+                                .collect(),
+                        },
+                    )
                 })
                 .collect(),
             output: state.output.values().cloned().collect(),
@@ -3853,10 +4159,71 @@ impl ArrowDag {
             }
             joins.insert(id, js);
         }
+        let mut analytic_windows = BTreeMap::new();
+        for (id, rows) in body.analytic_windows {
+            let Some(node) = self.schedule.nodes.get(&id) else {
+                return Err(engine_error("unknown analytic window node in checkpoint"));
+            };
+            let NodeOp::AnalyticWindow { input_schema, .. } = &node.op else {
+                return Err(engine_error(
+                    "checkpoint analytic window state node kind mismatch",
+                ));
+            };
+            let mut bag = RowBag::new();
+            for row in rows {
+                let batch = row_batch(&row, input_schema).map_err(engine_error)?;
+                let rk = row_key(&batch, 0).map_err(engine_error)?;
+                if bag.insert(rk, row).is_some() {
+                    return Err(engine_error("duplicate checkpoint analytic window row"));
+                }
+            }
+            analytic_windows.insert(id, bag);
+        }
+        let mut watermark_gates = BTreeMap::new();
+        for (id, stored) in body.watermark_gates {
+            let Some(node) = self.schedule.nodes.get(&id) else {
+                return Err(engine_error("unknown watermark gate node in checkpoint"));
+            };
+            if !matches!(&node.op, NodeOp::WatermarkGate { .. }) {
+                return Err(engine_error(
+                    "checkpoint watermark gate state node kind mismatch",
+                ));
+            }
+            let decode_map = |m: BTreeMap<i64, Vec<StoredRow>>| -> Result<
+                BTreeMap<i64, RowBag>,
+                velorix_core::standing_program::StandingProgramRuntimeError,
+            > {
+                let mut out = BTreeMap::new();
+                for (end, rows) in m {
+                    let mut bag = RowBag::new();
+                    for row in rows {
+                        let batch = row_batch(&row, &node.schema).map_err(engine_error)?;
+                        let rk = row_key(&batch, 0).map_err(engine_error)?;
+                        if bag.insert(rk, row).is_some() {
+                            return Err(engine_error("duplicate checkpoint watermark gate row"));
+                        }
+                    }
+                    if !bag.is_empty() {
+                        out.insert(end, bag);
+                    }
+                }
+                Ok(out)
+            };
+            watermark_gates.insert(
+                id,
+                WatermarkGateState {
+                    held_by_end: decode_map(stored.held_by_end)?,
+                    released_by_end: decode_map(stored.released_by_end)?,
+                },
+            );
+        }
         self.validate_restored_bags(
             &sources,
             &body.counts,
             &body.groups,
+            &analytic_windows,
+            &watermark_gates,
+            &body.event_frontiers,
             &output,
             body.epoch > 0,
         )?;
@@ -3867,6 +4234,8 @@ impl ArrowDag {
             counts: body.counts,
             groups: body.groups,
             joins,
+            analytic_windows,
+            watermark_gates,
             output,
             frontiers: body.frontiers,
             event_frontiers: body.event_frontiers,
@@ -3874,15 +4243,19 @@ impl ArrowDag {
     }
 
     /// Reconstruct only at restart, one retained typed row at a time.
+    #[allow(clippy::too_many_arguments)]
     fn validate_restored_bags(
         &self,
         sources: &BTreeMap<SourceId, RowBag>,
         counts: &BTreeMap<String, i64>,
         groups: &BTreeMap<String, GroupState>,
+        analytic_windows: &BTreeMap<String, RowBag>,
+        watermark_gates: &BTreeMap<String, WatermarkGateState>,
+        event_frontiers: &[InputEventTimeFrontier],
         output: &RowBag,
         initialized: bool,
     ) -> Result<(), velorix_core::standing_program::StandingProgramRuntimeError> {
-        let rebuilt = SnapshotReplay::new(self)
+        let rebuilt = SnapshotReplay::new(self, event_frontiers)
             .run(sources, initialized)
             .map_err(engine_error)?;
         let equal_bag = |left: &RowBag, right: &RowBag| {
@@ -3891,8 +4264,44 @@ impl ArrowDag {
                     .iter()
                     .all(|(key, row)| right.get(key).is_some_and(|other| row.count == other.count))
         };
+        let analytic_match = rebuilt.analytic_windows.len()
+            == analytic_windows
+                .iter()
+                .filter(|(_, b)| !b.is_empty())
+                .count()
+            && rebuilt.analytic_windows.iter().all(|(id, bag)| {
+                analytic_windows
+                    .get(id)
+                    .is_some_and(|other| equal_bag(bag, other))
+            });
+        let equal_gate = |l: &WatermarkGateState, r: &WatermarkGateState| {
+            let eq_map = |lm: &BTreeMap<i64, RowBag>, rm: &BTreeMap<i64, RowBag>| {
+                lm.len() == rm.len()
+                    && lm
+                        .iter()
+                        .all(|(end, bag)| rm.get(end).is_some_and(|other| equal_bag(bag, other)))
+            };
+            eq_map(&l.held_by_end, &r.held_by_end) && eq_map(&l.released_by_end, &r.released_by_end)
+        };
+        let nonempty_gates = watermark_gates
+            .iter()
+            .filter(|(_, g)| !g.held_by_end.is_empty() || !g.released_by_end.is_empty())
+            .count();
+        let rebuilt_nonempty_gates = rebuilt
+            .watermark_gates
+            .iter()
+            .filter(|(_, g)| !g.held_by_end.is_empty() || !g.released_by_end.is_empty())
+            .count();
+        let gates_match = rebuilt_nonempty_gates == nonempty_gates
+            && rebuilt
+                .watermark_gates
+                .iter()
+                .filter(|(_, g)| !g.held_by_end.is_empty() || !g.released_by_end.is_empty())
+                .all(|(id, g)| watermark_gates.get(id).is_some_and(|o| equal_gate(g, o)));
         if rebuilt.counts != *counts
             || rebuilt.groups != *groups
+            || !analytic_match
+            || !gates_match
             || !equal_bag(&rebuilt.output, output)
             || rebuilt.sources.len() != sources.len()
             || sources.iter().any(|(id, bag)| {
@@ -6429,18 +6838,13 @@ mod generic_aggregate_red_tests {
             primary_key: vec![],
         };
         let plan = lower_native_dag_to_logical_plan(sql, catalogs, &output).unwrap();
-        let error = match ArrowDag::from_attested_logical_plan(
+        ArrowDag::from_attested_logical_plan(
             &plan,
             catalogs,
             &output,
             super::super::RuntimeResourceLimits::default(),
-        ) {
-            Ok(_) => panic!("Float64 SUM must fail closed until implemented"),
-            Err(error) => error,
-        };
-        assert!(error
-            .to_string()
-            .contains("non-Int64 aggregate not implemented"));
+        )
+        .expect("Float64 SUM is supported via deterministic sorted accumulation");
     }
 
     #[test]
@@ -6729,27 +7133,68 @@ fn integer_group_row(
     let mut total = 0_i128;
     let mut nonnull = vec![0_i128; aggregates.len()];
     let mut sums = vec![0_i128; aggregates.len()];
+    let mut float_vals = vec![Vec::<(f64, i128)>::new(); aggregates.len()];
     let mut mins = vec![None::<i64>; aggregates.len()];
     let mut maxs = vec![None::<i64>; aggregates.len()];
+    let mut generic_mins = vec![None::<RuntimeScalarValue>; aggregates.len()];
+    let mut generic_maxs = vec![None::<RuntimeScalarValue>; aggregates.len()];
     let mut extrema = vec![BTreeMap::<i64, i128>::new(); aggregates.len()];
     let mut medians = vec![Vec::<(u64, i128)>::new(); aggregates.len()];
     let mut median_bytes = 0_usize;
     let mut median_capacities = vec![0_usize; aggregates.len()];
+    let mut distinct_seen: Vec<std::collections::HashSet<Vec<u8>>> =
+        vec![std::collections::HashSet::new(); aggregates.len()];
     let programs = aggregates
         .iter()
         .map(|agg| match agg {
-            A::Count { input: None } => Ok(None),
-            A::Count { input: Some(e) }
-            | A::Sum { input: e }
-            | A::Min { input: e }
-            | A::Max { input: e }
-            | A::Avg { input: e }
+            A::Count { input: None, .. } => Ok(None),
+            A::Count { input: Some(e), .. }
+            | A::Sum { input: e, .. }
+            | A::Min { input: e, .. }
+            | A::Max { input: e, .. }
+            | A::Avg { input: e, .. }
             | A::Median { input: e }
             | A::PercentileCont { input: e, .. } => CompiledTypedExpr::compile(&e.program)
                 .map(Some)
                 .map_err(|e| e.to_string()),
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let encode_distinct_scalar = |v: &RuntimeScalarValue| -> Vec<u8> {
+        let mut out = Vec::with_capacity(17);
+        match store_cell(v.clone()) {
+            StoredCell::Null => out.push(0),
+            StoredCell::Bool(b) => {
+                out.push(1);
+                out.push(u8::from(b));
+            }
+            StoredCell::Signed(n) => {
+                out.push(2);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            StoredCell::Unsigned(n) => {
+                out.push(3);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            StoredCell::Float32(bits) => {
+                out.push(4);
+                out.extend_from_slice(&canon_f32_bits(bits).to_le_bytes());
+            }
+            StoredCell::Float64(bits) => {
+                out.push(5);
+                out.extend_from_slice(&canon_f64_bits(bits).to_le_bytes());
+            }
+            StoredCell::Decimal(d) => {
+                out.push(6);
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            StoredCell::Text(s) => {
+                out.push(7);
+                out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+        }
+        out
+    };
     let mut keys = Vec::new();
     for row in bag.values() {
         if budget.snapshot {
@@ -6789,9 +7234,15 @@ fn integer_group_row(
                 if matches!(value, RuntimeScalarValue::Null(_)) {
                     continue;
                 }
-                nonnull[index] = nonnull[index]
-                    .checked_add(i128::from(row.count))
-                    .ok_or("count overflow")?;
+                let eff_w = if aggregate.is_distinct() {
+                    if !distinct_seen[index].insert(encode_distinct_scalar(&value)) {
+                        continue;
+                    }
+                    1_i128
+                } else {
+                    i128::from(row.count)
+                };
+                nonnull[index] = nonnull[index].checked_add(eff_w).ok_or("count overflow")?;
                 if matches!(aggregate, A::Median { .. } | A::PercentileCont { .. }) {
                     let bits = if matches!(aggregate, A::PercentileCont { .. }) {
                         super::exact_percentile::value_bits(value)?
@@ -6818,25 +7269,159 @@ fn integer_group_row(
                     continue;
                 }
                 if !matches!(aggregate, A::Count { .. }) {
-                    let RuntimeScalarValue::Int64(value) = value else {
-                        return Err("non-Int64 aggregate input".into());
-                    };
-                    if matches!(aggregate, A::Sum { .. } | A::Avg { .. }) {
-                        sums[index] = sums[index]
-                            .checked_add(
-                                i128::from(value)
-                                    .checked_mul(i128::from(row.count))
-                                    .ok_or("sum overflow")?,
-                            )
-                            .ok_or("sum overflow")?;
-                    }
-                    mins[index] = Some(mins[index].map_or(value, |old| old.min(value)));
-                    maxs[index] = Some(maxs[index].map_or(value, |old| old.max(value)));
-                    if matches!(aggregate, A::Min { .. } | A::Max { .. }) {
-                        let count = extrema[index].entry(value).or_default();
-                        *count = count
-                            .checked_add(i128::from(row.count))
-                            .ok_or("extrema multiplicity overflow")?;
+                    match value {
+                        RuntimeScalarValue::Int64(v) => {
+                            if matches!(aggregate, A::Sum { .. } | A::Avg { .. }) {
+                                sums[index] = sums[index]
+                                    .checked_add(
+                                        i128::from(v).checked_mul(eff_w).ok_or("sum overflow")?,
+                                    )
+                                    .ok_or("sum overflow")?;
+                            }
+                            mins[index] = Some(mins[index].map_or(v, |old| old.min(v)));
+                            maxs[index] = Some(maxs[index].map_or(v, |old| old.max(v)));
+                            if matches!(aggregate, A::Min { .. } | A::Max { .. }) {
+                                let count = extrema[index].entry(v).or_default();
+                                *count = count
+                                    .checked_add(i128::from(row.count))
+                                    .ok_or("extrema multiplicity overflow")?;
+                            }
+                        }
+                        RuntimeScalarValue::Int8(v) => {
+                            let w = i128::from(v);
+                            if matches!(aggregate, A::Sum { .. } | A::Avg { .. }) {
+                                sums[index] = sums[index]
+                                    .checked_add(w.checked_mul(eff_w).ok_or("sum overflow")?)
+                                    .ok_or("sum overflow")?;
+                            }
+                            update_generic_extrema(
+                                &mut generic_mins[index],
+                                &mut generic_maxs[index],
+                                &value,
+                            )?;
+                        }
+                        RuntimeScalarValue::Int16(v) => {
+                            let w = i128::from(v);
+                            if matches!(aggregate, A::Sum { .. } | A::Avg { .. }) {
+                                sums[index] = sums[index]
+                                    .checked_add(w.checked_mul(eff_w).ok_or("sum overflow")?)
+                                    .ok_or("sum overflow")?;
+                            }
+                            update_generic_extrema(
+                                &mut generic_mins[index],
+                                &mut generic_maxs[index],
+                                &value,
+                            )?;
+                        }
+                        RuntimeScalarValue::Int32(v) => {
+                            let w = i128::from(v);
+                            if matches!(aggregate, A::Sum { .. } | A::Avg { .. }) {
+                                sums[index] = sums[index]
+                                    .checked_add(w.checked_mul(eff_w).ok_or("sum overflow")?)
+                                    .ok_or("sum overflow")?;
+                            }
+                            update_generic_extrema(
+                                &mut generic_mins[index],
+                                &mut generic_maxs[index],
+                                &value,
+                            )?;
+                        }
+                        RuntimeScalarValue::UInt8(v) => {
+                            let w = i128::from(v);
+                            if matches!(aggregate, A::Sum { .. } | A::Avg { .. }) {
+                                sums[index] = sums[index]
+                                    .checked_add(w.checked_mul(eff_w).ok_or("sum overflow")?)
+                                    .ok_or("sum overflow")?;
+                            }
+                            update_generic_extrema(
+                                &mut generic_mins[index],
+                                &mut generic_maxs[index],
+                                &value,
+                            )?;
+                        }
+                        RuntimeScalarValue::UInt16(v) => {
+                            let w = i128::from(v);
+                            if matches!(aggregate, A::Sum { .. } | A::Avg { .. }) {
+                                sums[index] = sums[index]
+                                    .checked_add(w.checked_mul(eff_w).ok_or("sum overflow")?)
+                                    .ok_or("sum overflow")?;
+                            }
+                            update_generic_extrema(
+                                &mut generic_mins[index],
+                                &mut generic_maxs[index],
+                                &value,
+                            )?;
+                        }
+                        RuntimeScalarValue::UInt32(v) => {
+                            let w = i128::from(v);
+                            if matches!(aggregate, A::Sum { .. } | A::Avg { .. }) {
+                                sums[index] = sums[index]
+                                    .checked_add(w.checked_mul(eff_w).ok_or("sum overflow")?)
+                                    .ok_or("sum overflow")?;
+                            }
+                            update_generic_extrema(
+                                &mut generic_mins[index],
+                                &mut generic_maxs[index],
+                                &value,
+                            )?;
+                        }
+                        RuntimeScalarValue::UInt64(v) => {
+                            let w = i128::from(v);
+                            if matches!(aggregate, A::Sum { .. } | A::Avg { .. }) {
+                                sums[index] = sums[index]
+                                    .checked_add(w.checked_mul(eff_w).ok_or("sum overflow")?)
+                                    .ok_or("sum overflow")?;
+                            }
+                            update_generic_extrema(
+                                &mut generic_mins[index],
+                                &mut generic_maxs[index],
+                                &value,
+                            )?;
+                        }
+                        RuntimeScalarValue::Decimal128 { unscaled, .. } => {
+                            if matches!(aggregate, A::Sum { .. } | A::Avg { .. }) {
+                                sums[index] = sums[index]
+                                    .checked_add(
+                                        unscaled
+                                            .checked_mul(eff_w)
+                                            .ok_or("decimal sum overflow")?,
+                                    )
+                                    .ok_or("decimal sum overflow")?;
+                            }
+                            update_generic_extrema(
+                                &mut generic_mins[index],
+                                &mut generic_maxs[index],
+                                &value,
+                            )?;
+                        }
+                        RuntimeScalarValue::Float32(v) => {
+                            if matches!(aggregate, A::Sum { .. } | A::Avg { .. }) {
+                                float_vals[index].push((f64::from(v), eff_w));
+                            }
+                            update_generic_extrema(
+                                &mut generic_mins[index],
+                                &mut generic_maxs[index],
+                                &value,
+                            )?;
+                        }
+                        RuntimeScalarValue::Float64(v) => {
+                            if matches!(aggregate, A::Sum { .. } | A::Avg { .. }) {
+                                float_vals[index].push((v, eff_w));
+                            }
+                            update_generic_extrema(
+                                &mut generic_mins[index],
+                                &mut generic_maxs[index],
+                                &value,
+                            )?;
+                        }
+                        other if matches!(aggregate, A::Min { .. } | A::Max { .. }) => {
+                            update_generic_extrema(
+                                &mut generic_mins[index],
+                                &mut generic_maxs[index],
+                                &other,
+                            )?;
+                        }
+                        _ => return Err("unsupported aggregate input type".into()),
                     }
                 }
             }
@@ -6844,36 +7429,143 @@ fn integer_group_row(
     }
     let mut values = Vec::new();
     for output in outputs {
+        let out_field_dt = output_schema.field(values.len()).data_type().clone();
         values.push(match output {
             O::Group { index } => keys.get(*index).cloned().ok_or("invalid group output")?,
             O::Aggregate { index } => {
                 let aggregate = aggregates.get(*index).ok_or("invalid aggregate output")?;
                 let count = nonnull[*index];
                 match aggregate {
-                    A::Count { input: None } => RuntimeScalarValue::Int64(
+                    A::Count { input: None, .. } => RuntimeScalarValue::Int64(
                         i64::try_from(total).map_err(|_| "count overflow")?,
                     ),
-                    A::Count { input: Some(_) } => RuntimeScalarValue::Int64(
+                    A::Count { input: Some(_), .. } => RuntimeScalarValue::Int64(
                         i64::try_from(count).map_err(|_| "count overflow")?,
                     ),
-                    A::Sum { .. } if count == 0 => {
-                        RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64)
+                    A::Sum { input, .. } if count == 0 => {
+                        let rt =
+                            scalar_type(&out_field_dt).unwrap_or(input.program.root.result_type);
+                        RuntimeScalarValue::Null(rt)
                     }
-                    A::Sum { .. } => RuntimeScalarValue::Int64(
-                        i64::try_from(sums[*index]).map_err(|_| "sum overflow")?,
-                    ),
-                    A::Min { .. } => mins[*index]
-                        .map(RuntimeScalarValue::Int64)
-                        .unwrap_or(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64)),
-                    A::Max { .. } => maxs[*index]
-                        .map(RuntimeScalarValue::Int64)
-                        .unwrap_or(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64)),
-                    A::Avg { .. } if count == 0 => {
-                        RuntimeScalarValue::Null(RuntimeScalarTypeV1::Float64)
+                    A::Sum { input, .. } => {
+                        match scalar_type(&out_field_dt).unwrap_or(input.program.root.result_type) {
+                            RuntimeScalarTypeV1::Int64 => RuntimeScalarValue::Int64(
+                                i64::try_from(sums[*index]).map_err(|_| "sum overflow")?,
+                            ),
+                            RuntimeScalarTypeV1::UInt64 => RuntimeScalarValue::UInt64(
+                                u64::try_from(sums[*index]).map_err(|_| "sum overflow")?,
+                            ),
+                            RuntimeScalarTypeV1::Decimal128 { scale, .. } => {
+                                RuntimeScalarValue::Decimal128 {
+                                    unscaled: sums[*index],
+                                    scale,
+                                }
+                            }
+                            RuntimeScalarTypeV1::Float64 => {
+                                if matches!(
+                                    input.program.root.result_type,
+                                    RuntimeScalarTypeV1::Float32 | RuntimeScalarTypeV1::Float64
+                                ) {
+                                    float_vals[*index].sort_by(|a, b| a.0.total_cmp(&b.0));
+                                    let total_f: f64 = float_vals[*index]
+                                        .iter()
+                                        .map(|&(v, c)| v * (c as f64))
+                                        .sum();
+                                    RuntimeScalarValue::Float64(total_f)
+                                } else {
+                                    RuntimeScalarValue::Float64(sums[*index] as f64)
+                                }
+                            }
+                            RuntimeScalarTypeV1::Float32 => {
+                                float_vals[*index].sort_by(|a, b| a.0.total_cmp(&b.0));
+                                let total_f: f64 = float_vals[*index]
+                                    .iter()
+                                    .map(|&(v, c)| v * (c as f64))
+                                    .sum();
+                                RuntimeScalarValue::Float32(total_f as f32)
+                            }
+                            _ => RuntimeScalarValue::Int64(
+                                i64::try_from(sums[*index]).map_err(|_| "sum overflow")?,
+                            ),
+                        }
                     }
-                    A::Avg { .. } => RuntimeScalarValue::Float64(
-                        super::exact_integer_avg::exact_integer_avg(sums[*index], count),
+                    A::Min { input, .. } => {
+                        if input.program.root.result_type == RuntimeScalarTypeV1::Int64 {
+                            mins[*index]
+                                .map(RuntimeScalarValue::Int64)
+                                .unwrap_or(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64))
+                        } else {
+                            generic_mins[*index]
+                                .clone()
+                                .unwrap_or(RuntimeScalarValue::Null(input.program.root.result_type))
+                        }
+                    }
+                    A::Max { input, .. } => {
+                        if input.program.root.result_type == RuntimeScalarTypeV1::Int64 {
+                            maxs[*index]
+                                .map(RuntimeScalarValue::Int64)
+                                .unwrap_or(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64))
+                        } else {
+                            generic_maxs[*index]
+                                .clone()
+                                .unwrap_or(RuntimeScalarValue::Null(input.program.root.result_type))
+                        }
+                    }
+                    A::Avg { .. } if count == 0 => RuntimeScalarValue::Null(
+                        scalar_type(&out_field_dt).unwrap_or(RuntimeScalarTypeV1::Float64),
                     ),
+                    A::Avg { input, .. } => {
+                        if matches!(
+                            input.program.root.result_type,
+                            RuntimeScalarTypeV1::Float32 | RuntimeScalarTypeV1::Float64
+                        ) {
+                            float_vals[*index].sort_by(|a, b| a.0.total_cmp(&b.0));
+                            let total_f: f64 = float_vals[*index]
+                                .iter()
+                                .map(|&(v, c)| v * (c as f64))
+                                .sum();
+                            RuntimeScalarValue::Float64(total_f / (count as f64))
+                        } else if let RuntimeScalarTypeV1::Decimal128 { scale, .. } =
+                            input.program.root.result_type
+                        {
+                            let out_rt =
+                                scalar_type(&out_field_dt).unwrap_or(RuntimeScalarTypeV1::Float64);
+                            if let RuntimeScalarTypeV1::Decimal128 {
+                                scale: out_scale, ..
+                            } = out_rt
+                            {
+                                use arrow::datatypes::i256;
+                                let shift = i32::from(out_scale) - i32::from(scale);
+                                let sum_256 = i256::from_i128(sums[*index]);
+                                let scaled_256 = if shift >= 0 {
+                                    sum_256
+                                        .checked_mul(i256::from_i128(10_i128.pow(shift as u32)))
+                                        .ok_or("decimal avg overflow")?
+                                } else {
+                                    sum_256
+                                        .checked_div(i256::from_i128(10_i128.pow((-shift) as u32)))
+                                        .ok_or("decimal avg overflow")?
+                                };
+                                let unscaled = scaled_256
+                                    .checked_div(i256::from_i128(count))
+                                    .and_then(|v| v.to_i128())
+                                    .ok_or("decimal avg overflow")?;
+                                RuntimeScalarValue::Decimal128 {
+                                    unscaled,
+                                    scale: out_scale,
+                                }
+                            } else {
+                                let factor = 10_f64.powi(i32::from(scale));
+                                RuntimeScalarValue::Float64(
+                                    (sums[*index] as f64) / factor / (count as f64),
+                                )
+                            }
+                        } else {
+                            RuntimeScalarValue::Float64(
+                                super::exact_integer_avg::exact_integer_avg(sums[*index], count),
+                            )
+                        }
+                    }
                     A::Median { input } => {
                         float_median(&mut medians[*index], count, input.program.root.result_type)?
                     }
@@ -6924,6 +7616,46 @@ fn integer_group_row(
     ))
 }
 
+fn update_generic_extrema(
+    min_slot: &mut Option<RuntimeScalarValue>,
+    max_slot: &mut Option<RuntimeScalarValue>,
+    value: &RuntimeScalarValue,
+) -> Result<(), String> {
+    let cmp_scalar =
+        |a: &RuntimeScalarValue, b: &RuntimeScalarValue| -> Result<std::cmp::Ordering, String> {
+            use RuntimeScalarValue as V;
+            Ok(match (a, b) {
+                (V::Boolean(x), V::Boolean(y)) => x.cmp(y),
+                (V::Int8(x), V::Int8(y)) => x.cmp(y),
+                (V::Int16(x), V::Int16(y)) => x.cmp(y),
+                (V::Int32(x), V::Int32(y)) => x.cmp(y),
+                (V::Int64(x), V::Int64(y)) => x.cmp(y),
+                (V::UInt8(x), V::UInt8(y)) => x.cmp(y),
+                (V::UInt16(x), V::UInt16(y)) => x.cmp(y),
+                (V::UInt32(x), V::UInt32(y)) => x.cmp(y),
+                (V::UInt64(x), V::UInt64(y)) => x.cmp(y),
+                (V::Float32(x), V::Float32(y)) => x.total_cmp(y),
+                (V::Float64(x), V::Float64(y)) => x.total_cmp(y),
+                (V::Decimal128 { unscaled: x, .. }, V::Decimal128 { unscaled: y, .. }) => x.cmp(y),
+                (V::Utf8(x), V::Utf8(y)) => x.cmp(y),
+                (V::Date32(x), V::Date32(y)) => x.cmp(y),
+                (V::TimestampNanosecond(x), V::TimestampNanosecond(y)) => x.cmp(y),
+                _ => return Err("mismatched scalar types in MIN/MAX comparison".into()),
+            })
+        };
+    match min_slot {
+        None => *min_slot = Some(value.clone()),
+        Some(old) if cmp_scalar(value, old)?.is_lt() => *min_slot = Some(value.clone()),
+        _ => {}
+    }
+    match max_slot {
+        None => *max_slot = Some(value.clone()),
+        Some(old) if cmp_scalar(value, old)?.is_gt() => *max_slot = Some(value.clone()),
+        _ => {}
+    }
+    Ok(())
+}
+
 fn stage_group_aggregate(
     id: &str,
     plan: &GroupPlan<'_>,
@@ -6934,7 +7666,10 @@ fn stage_group_aggregate(
     let group_ordinals = plan.group_ordinals;
     let existed = states.contains_key(id);
     let groups = states.entry(id.to_owned()).or_default();
-    let mut changes = BTreeMap::<Vec<u8>, Vec<ChangeBatch>>::new();
+    let mut changes = std::collections::HashMap::<
+        Vec<u8>,
+        std::collections::HashMap<Vec<u8>, (i128, Vec<StoredCell>)>,
+    >::new();
     for batch in batches {
         let (rows, bytes) = batch_work(batch, None, None)?;
         reserve_work(
@@ -6944,24 +7679,41 @@ fn stage_group_aggregate(
             budget.remaining_bytes,
             budget.limits,
         )?;
+        let projected_keys = if group_ordinals.is_empty() {
+            None
+        } else {
+            Some(
+                batch
+                    .rows
+                    .project(group_ordinals)
+                    .map_err(|e| e.to_string())?,
+            )
+        };
+        let num_cols = batch.rows.num_columns();
         for row in 0..batch.rows.num_rows() {
-            let part = batch.rows.slice(row, 1);
-            let key = if group_ordinals.is_empty() {
-                Vec::new()
-            } else {
-                row_key(&part.project(group_ordinals).map_err(|e| e.to_string())?, 0)?
+            let g_key = match &projected_keys {
+                None => Vec::new(),
+                Some(keys_batch) => group_row_key(keys_batch, row)?,
             };
-            changes.entry(key).or_default().push(ChangeBatch::new(
-                part,
-                Int64Array::from(vec![batch.weights.value(row)]),
-            )?);
+            let r_key = row_key(&batch.rows, row)?;
+            let delta_w = i128::from(batch.weights.value(row));
+            let pending = changes.entry(g_key).or_default();
+            if let Some(item) = pending.get_mut(&r_key) {
+                item.0 = item.0.checked_add(delta_w).ok_or("group delta overflow")?;
+            } else {
+                let mut cells = Vec::with_capacity(num_cols);
+                for column in batch.rows.columns() {
+                    cells.push(store_cell(arrow_scalar(column.as_ref(), row)?));
+                }
+                pending.insert(r_key, (delta_w, cells));
+            }
         }
     }
     if group_ordinals.is_empty() {
         changes.entry(Vec::new()).or_default();
     }
     let mut result = Vec::new();
-    for (key, input) in changes {
+    for (key, pending) in changes {
         let old = groups.get(&key);
         let old_row = if let Some(bag) = old {
             let (row, extrema) = integer_group_row(&bag.rows, plan, budget)?;
@@ -6973,21 +7725,6 @@ fn stage_group_aggregate(
             None
         };
         let mut bag = old.cloned().unwrap_or_default();
-        let mut pending = BTreeMap::<Vec<u8>, (i128, Vec<StoredCell>)>::new();
-        for change in &input {
-            let row_key = row_key(&change.rows, 0)?;
-            let cells = change
-                .rows
-                .columns()
-                .iter()
-                .map(|column| arrow_scalar(column.as_ref(), 0).map(store_cell))
-                .collect::<Result<Vec<_>, _>>()?;
-            let item = pending.entry(row_key).or_insert((0, cells));
-            item.0 = item
-                .0
-                .checked_add(i128::from(change.weights.value(0)))
-                .ok_or("group delta overflow")?;
-        }
         for (row_key, (delta, cells)) in pending {
             let current = i128::from(bag.rows.get(&row_key).map_or(0, |row| row.count));
             let next = current
@@ -7121,6 +7858,15 @@ fn transform_batch(
             Ok(out)
         }
         NodeOp::Join { .. } => unreachable!("join evaluated in stage_join_node"),
+        NodeOp::AnalyticWindow { .. } => {
+            unreachable!("analytic window evaluated in stage_analytic_window_node")
+        }
+        NodeOp::EventTimeWindowAssign { .. } => {
+            unreachable!("event-time window assign evaluated in eval_event_time_window_assign")
+        }
+        NodeOp::WatermarkGate { .. } => {
+            unreachable!("watermark gate evaluated in stage_watermark_gate_node")
+        }
         NodeOp::TypedProject {
             programs, bindings, ..
         } => {
@@ -7245,11 +7991,14 @@ struct SnapshotReplay<'a> {
     wide_counts: BTreeMap<String, i128>,
     groups: BTreeMap<String, GroupState>,
     joins: BTreeMap<String, JoinState>,
+    analytic_windows: BTreeMap<String, RowBag>,
+    watermark_gates: BTreeMap<String, WatermarkGateState>,
+    event_frontiers: Vec<InputEventTimeFrontier>,
     output: RowBag,
 }
 
 impl<'a> SnapshotReplay<'a> {
-    fn new(engine: &'a ArrowDag) -> Self {
+    fn new(engine: &'a ArrowDag, event_frontiers: &[InputEventTimeFrontier]) -> Self {
         let mut edges = BTreeMap::<String, Vec<(String, usize)>>::new();
         let mut groups = BTreeMap::new();
         let mut wide_counts = BTreeMap::new();
@@ -7285,6 +8034,9 @@ impl<'a> SnapshotReplay<'a> {
             wide_counts,
             groups,
             joins: BTreeMap::new(),
+            analytic_windows: BTreeMap::new(),
+            watermark_gates: BTreeMap::new(),
+            event_frontiers: event_frontiers.to_vec(),
             output: RowBag::new(),
         }
     }
@@ -7566,6 +8318,36 @@ impl<'a> SnapshotReplay<'a> {
                                 self.emit(&node, &out)?;
                             }
                         }
+                        NodeOp::AnalyticWindow { .. } => {
+                            let input_bag = self.analytic_windows.entry(node.clone()).or_default();
+                            apply_bag(input_bag, std::slice::from_ref(&batch), self.engine.limits)?;
+                        }
+                        NodeOp::EventTimeWindowAssign {
+                            time_ordinal, kind, ..
+                        } => {
+                            let out = eval_event_time_window_assign(
+                                &batch,
+                                *time_ordinal,
+                                *kind,
+                                &operator.schema,
+                                self.engine.limits,
+                            )?;
+                            if out.rows.num_rows() != 0 {
+                                self.emit(&node, &out)?;
+                            }
+                        }
+                        NodeOp::WatermarkGate {
+                            window_end_ordinal, ..
+                        } => {
+                            let ws = self.watermark_gates.entry(node.clone()).or_default();
+                            stage_watermark_gate_insert(
+                                std::slice::from_ref(&batch),
+                                *window_end_ordinal,
+                                None,
+                                ws,
+                                self.engine.limits,
+                            )?;
+                        }
                         NodeOp::Scan(_) | NodeOp::Values { .. } => {
                             return Err("source cannot receive an input event".into())
                         }
@@ -7625,12 +8407,56 @@ impl<'a> SnapshotReplay<'a> {
                             self.emit(&node, &ChangeBatch::new(rows, Int64Array::from(vec![1]))?)?;
                             self.finish(&node)?;
                         }
+                        NodeOp::WatermarkGate {
+                            watermark_sources,
+                            lateness_allowance_ns,
+                            ..
+                        } => {
+                            let effective_wm = effective_gate_watermark(
+                                &self.event_frontiers,
+                                watermark_sources,
+                                *lateness_allowance_ns,
+                            );
+                            if let Some(ws) = self.watermark_gates.get_mut(&node) {
+                                let out = release_watermark_gate_windows(
+                                    ws,
+                                    effective_wm,
+                                    &operator.schema,
+                                )?;
+                                if out.rows.num_rows() != 0 {
+                                    self.emit(&node, &out)?;
+                                }
+                            }
+                            self.finish(&node)?;
+                        }
                         NodeOp::Join { .. } => {
                             if self.complete.contains(&(node.clone(), 0))
                                 && self.complete.contains(&(node.clone(), 1))
                             {
                                 self.finish(&node)?;
                             }
+                        }
+                        NodeOp::AnalyticWindow {
+                            windows,
+                            input_schema,
+                            ..
+                        } => {
+                            if let Some(input_bag) = self.analytic_windows.get(&node) {
+                                if !input_bag.is_empty() {
+                                    let out = eval_analytic_window_bag(
+                                        input_bag,
+                                        None,
+                                        windows,
+                                        input_schema,
+                                        &operator.schema,
+                                        self.engine.limits,
+                                    )?;
+                                    if out.rows.num_rows() != 0 {
+                                        self.emit(&node, &out)?;
+                                    }
+                                }
+                            }
+                            self.finish(&node)?;
                         }
                         NodeOp::Scan(_) | NodeOp::Values { .. } => {
                             return Err("source completion is external".into())
@@ -7848,7 +8674,8 @@ fn stage_join_node(
     let right_net = consolidate_join_inputs(right_deltas, right_schema)?;
     let left_len = left_schema.fields().len();
     let right_len = right_schema.fields().len();
-    let mut emitted: BTreeMap<Vec<u8>, (Vec<StoredCell>, i64)> = BTreeMap::new();
+    let mut emitted: std::collections::HashMap<Vec<u8>, (Vec<StoredCell>, i64)> =
+        std::collections::HashMap::new();
 
     let mut push_out = |cells: Vec<StoredCell>, weight: i64| -> Result<(), String> {
         if weight == 0 {
@@ -8073,4 +8900,1092 @@ fn stage_join_node(
         budget.limits,
     )?;
     Ok(change)
+}
+
+fn canonical_stored_cell(cell: &StoredCell) -> StoredCell {
+    match cell {
+        StoredCell::Float32(bits) if f32::from_bits(*bits) == 0.0 => {
+            StoredCell::Float32(0.0_f32.to_bits())
+        }
+        StoredCell::Float64(bits) if f64::from_bits(*bits) == 0.0 => {
+            StoredCell::Float64(0.0_f64.to_bits())
+        }
+        other => other.clone(),
+    }
+}
+
+fn encode_partition_key_cells(cells: &[StoredCell], ordinals: &[usize]) -> Vec<u8> {
+    encode_cells_key(cells, ordinals, true)
+}
+
+fn encode_cells_key(cells: &[StoredCell], ordinals: &[usize], canonical_float: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &ord in ordinals {
+        let cell = if canonical_float {
+            canonical_stored_cell(&cells[ord])
+        } else {
+            cells[ord].clone()
+        };
+        match cell {
+            StoredCell::Null => out.push(0),
+            StoredCell::Bool(v) => {
+                out.push(1);
+                out.push(u8::from(v));
+            }
+            StoredCell::Signed(v) => {
+                out.push(2);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            StoredCell::Unsigned(v) => {
+                out.push(3);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            StoredCell::Float32(v) => {
+                out.push(4);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            StoredCell::Float64(v) => {
+                out.push(5);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            StoredCell::Decimal(v) => {
+                out.push(6);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            StoredCell::Text(s) => {
+                out.push(7);
+                out.extend_from_slice(&(s.len() as u64).to_be_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+        }
+    }
+    out
+}
+
+fn eq_stored_cell_sql(left: &StoredCell, right: &StoredCell) -> bool {
+    match (left, right) {
+        (StoredCell::Null, StoredCell::Null) => true,
+        (StoredCell::Bool(a), StoredCell::Bool(b)) => a == b,
+        (StoredCell::Signed(a), StoredCell::Signed(b)) => a == b,
+        (StoredCell::Unsigned(a), StoredCell::Unsigned(b)) => a == b,
+        (StoredCell::Float32(a), StoredCell::Float32(b)) => {
+            let (fa, fb) = (f32::from_bits(*a), f32::from_bits(*b));
+            (fa == 0.0 && fb == 0.0) || fa.to_bits() == fb.to_bits() || (fa.is_nan() && fb.is_nan())
+        }
+        (StoredCell::Float64(a), StoredCell::Float64(b)) => {
+            let (fa, fb) = (f64::from_bits(*a), f64::from_bits(*b));
+            (fa == 0.0 && fb == 0.0) || fa.to_bits() == fb.to_bits() || (fa.is_nan() && fb.is_nan())
+        }
+        (StoredCell::Decimal(a), StoredCell::Decimal(b)) => a == b,
+        (StoredCell::Text(a), StoredCell::Text(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn cmp_stored_cell_order(
+    left: &StoredCell,
+    right: &StoredCell,
+    descending: bool,
+    nulls_first: bool,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (left, right) {
+        (StoredCell::Null, StoredCell::Null) => Ordering::Equal,
+        (StoredCell::Null, _) => {
+            if nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (_, StoredCell::Null) => {
+            if nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (a, b) => {
+            let ord = match (a, b) {
+                (StoredCell::Bool(x), StoredCell::Bool(y)) => x.cmp(y),
+                (StoredCell::Signed(x), StoredCell::Signed(y)) => x.cmp(y),
+                (StoredCell::Unsigned(x), StoredCell::Unsigned(y)) => x.cmp(y),
+                (StoredCell::Float32(x), StoredCell::Float32(y)) => {
+                    let (fx, fy) = (f32::from_bits(*x), f32::from_bits(*y));
+                    if fx == 0.0 && fy == 0.0 {
+                        Ordering::Equal
+                    } else {
+                        fx.total_cmp(&fy)
+                    }
+                }
+                (StoredCell::Float64(x), StoredCell::Float64(y)) => {
+                    let (fx, fy) = (f64::from_bits(*x), f64::from_bits(*y));
+                    if fx == 0.0 && fy == 0.0 {
+                        Ordering::Equal
+                    } else {
+                        fx.total_cmp(&fy)
+                    }
+                }
+                (StoredCell::Decimal(x), StoredCell::Decimal(y)) => x.cmp(y),
+                (StoredCell::Text(x), StoredCell::Text(y)) => x.cmp(y),
+                _ => Ordering::Equal,
+            };
+            if descending {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
+    }
+}
+
+fn scalar_literal_to_stored_cell(
+    lit: &velorix_core::view_plan::ScalarLiteralV1,
+    target_type: &DataType,
+) -> Result<StoredCell, String> {
+    use velorix_core::view_plan::ScalarLiteralV1 as L;
+    Ok(match lit {
+        L::Null { .. } => StoredCell::Null,
+        L::Boolean(v) => StoredCell::Bool(*v),
+        L::Int8(v) => match target_type {
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+                StoredCell::Signed(i64::from(*v))
+            }
+            _ => return Err("analytic window default literal type mismatch".into()),
+        },
+        L::Int16(v) => StoredCell::Signed(i64::from(*v)),
+        L::Int32(v) => StoredCell::Signed(i64::from(*v)),
+        L::Int64(v) => match target_type {
+            DataType::Float64 => StoredCell::Float64((*v as f64).to_bits()),
+            DataType::Float32 => StoredCell::Float32((*v as f32).to_bits()),
+            DataType::UInt64 if *v >= 0 => StoredCell::Unsigned(*v as u64),
+            DataType::UInt32 if *v >= 0 => StoredCell::Unsigned(*v as u64),
+            DataType::UInt16 if *v >= 0 => StoredCell::Unsigned(*v as u64),
+            DataType::UInt8 if *v >= 0 => StoredCell::Unsigned(*v as u64),
+            _ => StoredCell::Signed(*v),
+        },
+        L::UInt8(v) => StoredCell::Unsigned(u64::from(*v)),
+        L::UInt16(v) => StoredCell::Unsigned(u64::from(*v)),
+        L::UInt32(v) => StoredCell::Unsigned(u64::from(*v)),
+        L::UInt64(v) => StoredCell::Unsigned(*v),
+        L::Float32 { canonical_bits } => StoredCell::Float32(*canonical_bits),
+        L::Float64 { canonical_bits } => StoredCell::Float64(*canonical_bits),
+        L::Decimal128 { unscaled, .. } => StoredCell::Decimal(unscaled.value()),
+        L::Utf8 { value } => StoredCell::Text(value.clone()),
+        L::Date32(v) => StoredCell::Signed(i64::from(*v)),
+        L::TimestampNanosecond(v) => StoredCell::Signed(*v),
+    })
+}
+
+fn stored_cell_as_i128(cell: &StoredCell) -> Option<i128> {
+    match cell {
+        StoredCell::Signed(v) => Some(i128::from(*v)),
+        StoredCell::Unsigned(v) => Some(i128::from(*v)),
+        StoredCell::Decimal(v) => Some(*v),
+        _ => None,
+    }
+}
+
+fn stored_cell_as_f64(cell: &StoredCell) -> Option<f64> {
+    match cell {
+        StoredCell::Signed(v) => Some(*v as f64),
+        StoredCell::Unsigned(v) => Some(*v as f64),
+        StoredCell::Float32(bits) => Some(f64::from(f32::from_bits(*bits))),
+        StoredCell::Float64(bits) => Some(f64::from_bits(*bits)),
+        _ => None,
+    }
+}
+
+fn coerce_rank_cell(rank: u64, target_type: &DataType) -> Result<StoredCell, String> {
+    Ok(match target_type {
+        DataType::UInt64 => StoredCell::Unsigned(rank),
+        DataType::Int64 => StoredCell::Signed(i64::try_from(rank).map_err(|_| "rank overflow")?),
+        DataType::Int32 => {
+            StoredCell::Signed(i64::from(i32::try_from(rank).map_err(|_| "rank overflow")?))
+        }
+        DataType::UInt32 => {
+            StoredCell::Unsigned(u64::from(u32::try_from(rank).map_err(|_| "rank overflow")?))
+        }
+        _ => return Err("unsupported analytic rank output type".into()),
+    })
+}
+
+fn window_frame_slice(
+    idx: usize,
+    n: usize,
+    frame: &velorix_core::view_plan::generic_dag::GenericDagWindowFrameV1,
+    peer_starts: &[usize],
+    peer_ends: &[usize],
+) -> Option<(usize, usize)> {
+    use velorix_core::view_plan::generic_dag::{
+        GenericDagWindowBoundV1 as B, GenericDagWindowFrameUnitsV1 as U,
+    };
+    if n == 0 {
+        return None;
+    }
+    let last = n - 1;
+    let (start_i, end_i): (i128, i128) = match frame.units {
+        U::Rows => {
+            let s = match frame.start {
+                B::UnboundedPreceding => 0,
+                B::Preceding { offset } => (idx as i128) - (offset as i128),
+                B::CurrentRow => idx as i128,
+                B::Following { offset } => (idx as i128) + (offset as i128),
+                B::UnboundedFollowing => last as i128,
+            };
+            let e = match frame.end {
+                B::UnboundedPreceding => 0,
+                B::Preceding { offset } => (idx as i128) - (offset as i128),
+                B::CurrentRow => idx as i128,
+                B::Following { offset } => (idx as i128) + (offset as i128),
+                B::UnboundedFollowing => last as i128,
+            };
+            (s, e)
+        }
+        U::Range => {
+            let s = match frame.start {
+                B::UnboundedPreceding => 0,
+                B::CurrentRow => peer_starts[idx] as i128,
+                B::UnboundedFollowing => last as i128,
+                B::Preceding { .. } | B::Following { .. } => {
+                    return None;
+                }
+            };
+            let e = match frame.end {
+                B::UnboundedPreceding => 0,
+                B::CurrentRow => peer_ends[idx] as i128,
+                B::UnboundedFollowing => last as i128,
+                B::Preceding { .. } | B::Following { .. } => {
+                    return None;
+                }
+            };
+            (s, e)
+        }
+    };
+    let clamped_s = start_i.max(0);
+    let clamped_e = end_i.min(last as i128);
+    if clamped_s > clamped_e {
+        None
+    } else {
+        Some((clamped_s as usize, clamped_e as usize))
+    }
+}
+
+fn eval_window_agg_slice(
+    func: &velorix_core::view_plan::generic_dag::GenericDagAnalyticFuncV1,
+    rows: &[(&Vec<u8>, &Vec<StoredCell>)],
+    slice: Option<(usize, usize)>,
+    output_type: &DataType,
+) -> Result<StoredCell, String> {
+    use arrow::datatypes::i256;
+    use velorix_core::view_plan::generic_dag::GenericDagAnalyticFuncV1 as F;
+    let Some((start, end)) = slice else {
+        return Ok(match func {
+            F::Count { .. } => coerce_rank_cell(0, output_type)?,
+            _ => StoredCell::Null,
+        });
+    };
+    let range = &rows[start..=end];
+    match func {
+        F::FirstValue { input } => Ok(range
+            .first()
+            .map_or(StoredCell::Null, |(_, cells)| cells[*input].clone())),
+        F::LastValue { input } => Ok(range
+            .last()
+            .map_or(StoredCell::Null, |(_, cells)| cells[*input].clone())),
+        F::NthValue { input, n } => {
+            let offset = usize::try_from(n.saturating_sub(1)).unwrap_or(usize::MAX);
+            Ok(range
+                .get(offset)
+                .map_or(StoredCell::Null, |(_, cells)| cells[*input].clone()))
+        }
+        F::Count { input } => {
+            let count = match input {
+                None => range.len() as u64,
+                Some(ord) => range
+                    .iter()
+                    .filter(|(_, cells)| !matches!(cells[*ord], StoredCell::Null))
+                    .count() as u64,
+            };
+            coerce_rank_cell(count, output_type)
+        }
+        F::Min { input } => {
+            let mut best: Option<&StoredCell> = None;
+            for (_, cells) in range {
+                let c = &cells[*input];
+                if matches!(c, StoredCell::Null) {
+                    continue;
+                }
+                if best.is_none_or(|b| {
+                    cmp_stored_cell_order(c, b, false, false) == std::cmp::Ordering::Less
+                }) {
+                    best = Some(c);
+                }
+            }
+            Ok(best.cloned().unwrap_or(StoredCell::Null))
+        }
+        F::Max { input } => {
+            let mut best: Option<&StoredCell> = None;
+            for (_, cells) in range {
+                let c = &cells[*input];
+                if matches!(c, StoredCell::Null) {
+                    continue;
+                }
+                if best.is_none_or(|b| {
+                    cmp_stored_cell_order(c, b, false, false) == std::cmp::Ordering::Greater
+                }) {
+                    best = Some(c);
+                }
+            }
+            Ok(best.cloned().unwrap_or(StoredCell::Null))
+        }
+        F::Sum { input } => {
+            let mut saw = false;
+            match output_type {
+                DataType::Float64 => {
+                    let mut sum = 0.0_f64;
+                    for (_, cells) in range {
+                        let c = &cells[*input];
+                        if matches!(c, StoredCell::Null) {
+                            continue;
+                        }
+                        sum +=
+                            stored_cell_as_f64(c).ok_or("invalid float input for analytic SUM")?;
+                        saw = true;
+                    }
+                    Ok(if saw {
+                        StoredCell::Float64(sum.to_bits())
+                    } else {
+                        StoredCell::Null
+                    })
+                }
+                DataType::Float32 => {
+                    let mut sum = 0.0_f32;
+                    for (_, cells) in range {
+                        let c = &cells[*input];
+                        if matches!(c, StoredCell::Null) {
+                            continue;
+                        }
+                        sum += stored_cell_as_f64(c)
+                            .ok_or("invalid float input for analytic SUM")?
+                            as f32;
+                        saw = true;
+                    }
+                    Ok(if saw {
+                        StoredCell::Float32(sum.to_bits())
+                    } else {
+                        StoredCell::Null
+                    })
+                }
+                DataType::Decimal128(_, _) => {
+                    let mut sum = 0_i128;
+                    for (_, cells) in range {
+                        let c = &cells[*input];
+                        if matches!(c, StoredCell::Null) {
+                            continue;
+                        }
+                        let v = stored_cell_as_i128(c)
+                            .ok_or("invalid decimal input for analytic SUM")?;
+                        sum = sum.checked_add(v).ok_or("analytic decimal SUM overflow")?;
+                        saw = true;
+                    }
+                    Ok(if saw {
+                        StoredCell::Decimal(sum)
+                    } else {
+                        StoredCell::Null
+                    })
+                }
+                DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+                    let mut sum = 0_u128;
+                    for (_, cells) in range {
+                        let c = &cells[*input];
+                        if matches!(c, StoredCell::Null) {
+                            continue;
+                        }
+                        let v =
+                            stored_cell_as_i128(c).ok_or("invalid uint input for analytic SUM")?;
+                        sum = sum
+                            .checked_add(u128::try_from(v).map_err(|_| "analytic uint overflow")?)
+                            .ok_or("analytic uint SUM overflow")?;
+                        saw = true;
+                    }
+                    Ok(if saw {
+                        StoredCell::Unsigned(
+                            u64::try_from(sum).map_err(|_| "analytic uint64 SUM overflow")?,
+                        )
+                    } else {
+                        StoredCell::Null
+                    })
+                }
+                _ => {
+                    let mut sum = 0_i128;
+                    for (_, cells) in range {
+                        let c = &cells[*input];
+                        if matches!(c, StoredCell::Null) {
+                            continue;
+                        }
+                        let v =
+                            stored_cell_as_i128(c).ok_or("invalid int input for analytic SUM")?;
+                        sum = sum.checked_add(v).ok_or("analytic int SUM overflow")?;
+                        saw = true;
+                    }
+                    Ok(if saw {
+                        StoredCell::Signed(
+                            i64::try_from(sum).map_err(|_| "analytic int64 SUM overflow")?,
+                        )
+                    } else {
+                        StoredCell::Null
+                    })
+                }
+            }
+        }
+        F::Avg { input } => {
+            let mut count = 0_i128;
+            match output_type {
+                DataType::Decimal128(_, out_scale) => {
+                    let mut sum = i256::ZERO;
+                    for (_, cells) in range {
+                        let c = &cells[*input];
+                        if matches!(c, StoredCell::Null) {
+                            continue;
+                        }
+                        let v = stored_cell_as_i128(c)
+                            .ok_or("invalid decimal input for analytic AVG")?;
+                        sum = sum
+                            .checked_add(i256::from_i128(v))
+                            .ok_or("analytic decimal AVG overflow")?;
+                        count += 1;
+                    }
+                    if count == 0 {
+                        return Ok(StoredCell::Null);
+                    }
+                    // Preserve scale if input is already scaled; DataFusion widens scale by 4 on AVG(Decimal).
+                    let _ = out_scale;
+                    let avg = sum
+                        .checked_div(i256::from_i128(count))
+                        .and_then(|v| v.to_i128())
+                        .ok_or("analytic decimal AVG overflow")?;
+                    Ok(StoredCell::Decimal(avg))
+                }
+                _ => {
+                    let mut sum = 0.0_f64;
+                    for (_, cells) in range {
+                        let c = &cells[*input];
+                        if matches!(c, StoredCell::Null) {
+                            continue;
+                        }
+                        sum += stored_cell_as_f64(c)
+                            .ok_or("invalid numeric input for analytic AVG")?;
+                        count += 1;
+                    }
+                    if count == 0 {
+                        Ok(StoredCell::Null)
+                    } else {
+                        Ok(StoredCell::Float64((sum / (count as f64)).to_bits()))
+                    }
+                }
+            }
+        }
+        F::RowNumber | F::Rank | F::DenseRank | F::Lag { .. } | F::Lead { .. } => {
+            Err("non-frame analytic function passed to slice evaluator".into())
+        }
+    }
+}
+
+fn eval_analytic_window_bag(
+    input_bag: &RowBag,
+    dirty_partitions: Option<&BTreeSet<Vec<u8>>>,
+    windows: &[velorix_core::view_plan::generic_dag::GenericDagWindowExprV1],
+    input_schema: &SchemaRef,
+    output_schema: &SchemaRef,
+    limits: super::RuntimeResourceLimits,
+) -> Result<ChangeBatch, String> {
+    use velorix_core::view_plan::generic_dag::GenericDagAnalyticFuncV1 as F;
+    let in_len = input_schema.fields().len();
+    let total_expanded: u128 = input_bag.values().try_fold(0_u128, |acc, row| {
+        acc.checked_add(u128::try_from(row.count).map_err(|_| "negative bag multiplicity")?)
+            .ok_or("analytic window expansion overflow")
+    })?;
+    if total_expanded > limits.max_expansion_rows as u128 {
+        return Err("analytic window expansion row limit".into());
+    }
+    let total_n = total_expanded as usize;
+    let mut expanded: Vec<(&Vec<u8>, &Vec<StoredCell>)> = Vec::with_capacity(total_n);
+    for (rk, row) in input_bag {
+        for _ in 0..row.count {
+            expanded.push((rk, &row.cells));
+        }
+    }
+    // Filter to dirty partitions only when all windows share identical partition_by.
+    let shared_pb = windows
+        .first()
+        .filter(|first| windows.iter().all(|w| w.partition_by == first.partition_by))
+        .map(|w| w.partition_by.as_slice());
+    if let (Some(pb), Some(dirty)) = (shared_pb, dirty_partitions) {
+        expanded.retain(|(_, cells)| dirty.contains(&encode_partition_key_cells(cells, pb)));
+    }
+    if expanded.is_empty() {
+        return ChangeBatch::new(
+            RecordBatch::new_empty(output_schema.clone()),
+            Int64Array::from(Vec::<i64>::new()),
+        );
+    }
+
+    // Assign stable row instance indices for combining multiple window specs.
+    let n = expanded.len();
+    let mut win_outputs: Vec<Vec<StoredCell>> = vec![Vec::with_capacity(n); windows.len()];
+    for (w_idx, window) in windows.iter().enumerate() {
+        let mut results = vec![StoredCell::Null; n];
+        let mut partitions: BTreeMap<Vec<u8>, Vec<usize>> = BTreeMap::new();
+        for (inst_idx, (_, cells)) in expanded.iter().enumerate() {
+            let pk = encode_partition_key_cells(cells, &window.partition_by);
+            partitions.entry(pk).or_default().push(inst_idx);
+        }
+        let out_field = output_schema.field(in_len + w_idx);
+        for indices in partitions.into_values() {
+            let mut order = indices;
+            order.sort_by(|&a, &b| {
+                let (ka, ca) = expanded[a];
+                let (kb, cb) = expanded[b];
+                for spec in &window.order_by {
+                    let ord = cmp_stored_cell_order(
+                        &ca[spec.ordinal],
+                        &cb[spec.ordinal],
+                        spec.descending,
+                        spec.nulls_first,
+                    );
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                ka.cmp(kb)
+            });
+            let p_len = order.len();
+            let p_rows: Vec<(&Vec<u8>, &Vec<StoredCell>)> =
+                order.iter().map(|&i| expanded[i]).collect();
+            let mut peer_starts = vec![0usize; p_len];
+            let mut peer_ends = vec![0usize; p_len];
+            let mut peer_groups = vec![0usize; p_len];
+            let is_peer = |i: usize, j: usize| -> bool {
+                window.order_by.iter().all(|spec| {
+                    eq_stored_cell_sql(&p_rows[i].1[spec.ordinal], &p_rows[j].1[spec.ordinal])
+                })
+            };
+            let mut g_start = 0usize;
+            let mut g_idx = 0usize;
+            while g_start < p_len {
+                let mut g_end = g_start;
+                while g_end + 1 < p_len && is_peer(g_start, g_end + 1) {
+                    g_end += 1;
+                }
+                for pos in g_start..=g_end {
+                    peer_starts[pos] = g_start;
+                    peer_ends[pos] = g_end;
+                    peer_groups[pos] = g_idx;
+                }
+                g_start = g_end + 1;
+                g_idx += 1;
+            }
+            for pos in 0..p_len {
+                let val = match &window.func {
+                    F::RowNumber => coerce_rank_cell((pos + 1) as u64, out_field.data_type())?,
+                    F::Rank => {
+                        coerce_rank_cell((peer_starts[pos] + 1) as u64, out_field.data_type())?
+                    }
+                    F::DenseRank => {
+                        coerce_rank_cell((peer_groups[pos] + 1) as u64, out_field.data_type())?
+                    }
+                    F::Lag {
+                        input,
+                        offset,
+                        default_value,
+                    } => {
+                        let target = usize::try_from(*offset)
+                            .ok()
+                            .and_then(|o| pos.checked_sub(o));
+                        match target {
+                            Some(t) => p_rows[t].1[*input].clone(),
+                            None => match default_value {
+                                Some(lit) => {
+                                    scalar_literal_to_stored_cell(lit, out_field.data_type())?
+                                }
+                                None => StoredCell::Null,
+                            },
+                        }
+                    }
+                    F::Lead {
+                        input,
+                        offset,
+                        default_value,
+                    } => {
+                        let target = usize::try_from(*offset)
+                            .ok()
+                            .and_then(|o| pos.checked_add(o))
+                            .filter(|&t| t < p_len);
+                        match target {
+                            Some(t) => p_rows[t].1[*input].clone(),
+                            None => match default_value {
+                                Some(lit) => {
+                                    scalar_literal_to_stored_cell(lit, out_field.data_type())?
+                                }
+                                None => StoredCell::Null,
+                            },
+                        }
+                    }
+                    _ => {
+                        let slice =
+                            window_frame_slice(pos, p_len, &window.frame, &peer_starts, &peer_ends);
+                        eval_window_agg_slice(&window.func, &p_rows, slice, out_field.data_type())?
+                    }
+                };
+                results[order[pos]] = val;
+            }
+        }
+        win_outputs[w_idx] = results;
+    }
+
+    let mut folded: BTreeMap<Vec<u8>, (Vec<StoredCell>, i64)> = BTreeMap::new();
+    for (inst_idx, (_, base_cells)) in expanded.iter().enumerate() {
+        let mut cells = Vec::with_capacity(in_len + windows.len());
+        cells.extend(base_cells.iter().cloned());
+        for w_out in &win_outputs {
+            cells.push(w_out[inst_idx].clone());
+        }
+        let key = encode_cells_key(&cells, &(0..cells.len()).collect::<Vec<_>>(), false);
+        let entry = folded.entry(key).or_insert((cells, 0));
+        entry.1 = entry
+            .1
+            .checked_add(1)
+            .ok_or("analytic window output weight overflow")?;
+    }
+    let out_rows: Vec<(Vec<StoredCell>, i64)> = folded.into_values().collect();
+    let mut columns = Vec::with_capacity(output_schema.fields().len());
+    for (col_idx, field) in output_schema.fields().iter().enumerate() {
+        let mut scalars = Vec::with_capacity(out_rows.len());
+        for (cells, _) in &out_rows {
+            scalars.push(load_cell(&cells[col_idx], field)?);
+        }
+        columns.push(scalar_array(&scalars, field)?);
+    }
+    let weights: Vec<i64> = out_rows.iter().map(|(_, w)| *w).collect();
+    let batch = RecordBatch::try_new(output_schema.clone(), columns).map_err(|e| e.to_string())?;
+    ChangeBatch::new(batch, Int64Array::from(weights))
+}
+
+fn diff_change_batches(
+    before: &ChangeBatch,
+    after: &ChangeBatch,
+    output_schema: &SchemaRef,
+) -> Result<ChangeBatch, String> {
+    let mut net: BTreeMap<Vec<u8>, (Vec<StoredCell>, i128)> = BTreeMap::new();
+    let add_batch = |batch: &ChangeBatch,
+                     sign: i128,
+                     net: &mut BTreeMap<Vec<u8>, (Vec<StoredCell>, i128)>|
+     -> Result<(), String> {
+        for r in 0..batch.rows.num_rows() {
+            let key = row_key(&batch.rows, r)?;
+            let cells = batch
+                .rows
+                .columns()
+                .iter()
+                .map(|a| arrow_scalar(a.as_ref(), r).map(store_cell))
+                .collect::<Result<Vec<_>, _>>()?;
+            let entry = net.entry(key).or_insert((cells, 0));
+            let delta = sign
+                .checked_mul(i128::from(batch.weights.value(r)))
+                .ok_or("analytic window diff overflow")?;
+            entry.1 = entry
+                .1
+                .checked_add(delta)
+                .ok_or("analytic window diff overflow")?;
+        }
+        Ok(())
+    };
+    add_batch(before, -1, &mut net)?;
+    add_batch(after, 1, &mut net)?;
+    let out_rows: Vec<(Vec<StoredCell>, i64)> = net
+        .into_values()
+        .filter(|(_, w)| *w != 0)
+        .map(|(cells, w)| {
+            Ok((
+                cells,
+                i64::try_from(w).map_err(|_| "analytic window diff weight overflow")?,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if out_rows.is_empty() {
+        return ChangeBatch::new(
+            RecordBatch::new_empty(output_schema.clone()),
+            Int64Array::from(Vec::<i64>::new()),
+        );
+    }
+    let mut columns = Vec::with_capacity(output_schema.fields().len());
+    for (col_idx, field) in output_schema.fields().iter().enumerate() {
+        let mut scalars = Vec::with_capacity(out_rows.len());
+        for (cells, _) in &out_rows {
+            scalars.push(load_cell(&cells[col_idx], field)?);
+        }
+        columns.push(scalar_array(&scalars, field)?);
+    }
+    let weights: Vec<i64> = out_rows.iter().map(|(_, w)| *w).collect();
+    let batch = RecordBatch::try_new(output_schema.clone(), columns).map_err(|e| e.to_string())?;
+    ChangeBatch::new(batch, Int64Array::from(weights))
+}
+
+fn stage_analytic_window_node(
+    incoming: &[ChangeBatch],
+    windows: &[velorix_core::view_plan::generic_dag::GenericDagWindowExprV1],
+    input_schema: &SchemaRef,
+    output_schema: &SchemaRef,
+    input_bag: &mut RowBag,
+    limits: super::RuntimeResourceLimits,
+) -> Result<ChangeBatch, String> {
+    if incoming.is_empty() {
+        return ChangeBatch::new(
+            RecordBatch::new_empty(output_schema.clone()),
+            Int64Array::from(Vec::<i64>::new()),
+        );
+    }
+    let shared_pb = windows
+        .first()
+        .filter(|first| windows.iter().all(|w| w.partition_by == first.partition_by))
+        .map(|w| w.partition_by.as_slice());
+    let dirty_partitions = if let Some(pb) = shared_pb {
+        let mut dirty = BTreeSet::new();
+        for batch in incoming {
+            for r in 0..batch.rows.num_rows() {
+                let cells = batch
+                    .rows
+                    .columns()
+                    .iter()
+                    .map(|a| arrow_scalar(a.as_ref(), r).map(store_cell))
+                    .collect::<Result<Vec<_>, _>>()?;
+                dirty.insert(encode_partition_key_cells(&cells, pb));
+            }
+        }
+        Some(dirty)
+    } else {
+        None
+    };
+    let before = eval_analytic_window_bag(
+        input_bag,
+        dirty_partitions.as_ref(),
+        windows,
+        input_schema,
+        output_schema,
+        limits,
+    )?;
+    apply_bag(input_bag, incoming, limits)?;
+    let after = eval_analytic_window_bag(
+        input_bag,
+        dirty_partitions.as_ref(),
+        windows,
+        input_schema,
+        output_schema,
+        limits,
+    )?;
+    diff_change_batches(&before, &after, output_schema)
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct WatermarkGateState {
+    held_by_end: BTreeMap<i64, RowBag>,
+    released_by_end: BTreeMap<i64, RowBag>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredWatermarkGateState {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    held_by_end: BTreeMap<i64, Vec<StoredRow>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    released_by_end: BTreeMap<i64, Vec<StoredRow>>,
+}
+
+fn effective_gate_watermark(
+    event_frontiers: &[InputEventTimeFrontier],
+    watermark_sources: &[String],
+    lateness_allowance_ns: i64,
+) -> Option<i64> {
+    let mut overall_min: Option<i64> = None;
+    for src in watermark_sources {
+        let src_min = event_frontiers
+            .iter()
+            .filter(|f| &f.relation_id == src)
+            .map(|f| f.watermark_ns)
+            .min()?;
+        overall_min = Some(match overall_min {
+            Some(prev) => prev.min(src_min),
+            None => src_min,
+        });
+    }
+    overall_min.map(|wm| wm.saturating_sub(lateness_allowance_ns.max(0)))
+}
+
+fn eval_event_time_window_assign(
+    input: &ChangeBatch,
+    time_ordinal: usize,
+    kind: velorix_core::view_plan::generic_dag::GenericDagWindowKindV1,
+    output_schema: &SchemaRef,
+    limits: super::RuntimeResourceLimits,
+) -> Result<ChangeBatch, String> {
+    use velorix_core::view_plan::generic_dag::GenericDagWindowKindV1 as K;
+    let mut out_rows: Vec<(Vec<StoredCell>, i64)> = Vec::new();
+    let in_cols = input.rows.num_columns();
+    for r in 0..input.rows.num_rows() {
+        let ts_cell = store_cell(arrow_scalar(input.rows.column(time_ordinal).as_ref(), r)?);
+        let ts = match ts_cell {
+            StoredCell::Null => continue,
+            StoredCell::Signed(v) => i128::from(v),
+            _ => return Err("event-time column must be TimestampNanosecond or Int64".into()),
+        };
+        let weight = input.weights.value(r);
+        let base_cells: Vec<StoredCell> = (0..in_cols)
+            .map(|c| arrow_scalar(input.rows.column(c).as_ref(), r).map(store_cell))
+            .collect::<Result<Vec<_>, _>>()?;
+        let windows: Vec<(i64, i64)> = match kind {
+            K::Tumble { size_ns } => {
+                let size = i128::from(size_ns);
+                if size <= 0 {
+                    return Err("TUMBLE size must be positive".into());
+                }
+                let start = ts
+                    .div_euclid(size)
+                    .checked_mul(size)
+                    .ok_or("TUMBLE window start overflow")?;
+                let end = start
+                    .checked_add(size)
+                    .ok_or("TUMBLE window end overflow")?;
+                vec![(
+                    i64::try_from(start).map_err(|_| "TUMBLE window start out of i64 range")?,
+                    i64::try_from(end).map_err(|_| "TUMBLE window end out of i64 range")?,
+                )]
+            }
+            K::Hop { slide_ns, size_ns } => {
+                let slide = i128::from(slide_ns);
+                let size = i128::from(size_ns);
+                if slide <= 0 || size <= 0 {
+                    return Err("HOP slide and size must be positive".into());
+                }
+                let last_start = ts
+                    .div_euclid(slide)
+                    .checked_mul(slide)
+                    .ok_or("HOP window start overflow")?;
+                let mut ws = Vec::new();
+                let mut cur = last_start;
+                loop {
+                    let end = cur.checked_add(size).ok_or("HOP window end overflow")?;
+                    if end <= ts {
+                        break;
+                    }
+                    ws.push((
+                        i64::try_from(cur).map_err(|_| "HOP window start out of i64 range")?,
+                        i64::try_from(end).map_err(|_| "HOP window end out of i64 range")?,
+                    ));
+                    if ws.len() as i128
+                        > velorix_core::view_plan::generic_dag::NATIVE_DAG_MAX_HOP_FANOUT
+                    {
+                        return Err("HOP fanout exceeds maximum of 1024 windows per row".into());
+                    }
+                    cur = cur.checked_sub(slide).ok_or("HOP window step underflow")?;
+                }
+                ws.reverse();
+                ws
+            }
+        };
+        if out_rows.len().saturating_add(windows.len()) > limits.max_expansion_rows {
+            return Err("event-time window expansion row limit".into());
+        }
+        for (start, end) in windows {
+            let mut cells = Vec::with_capacity(in_cols + 2);
+            cells.extend(base_cells.iter().cloned());
+            cells.push(StoredCell::Signed(start));
+            cells.push(StoredCell::Signed(end));
+            out_rows.push((cells, weight));
+        }
+    }
+    if out_rows.is_empty() {
+        return ChangeBatch::new(
+            RecordBatch::new_empty(output_schema.clone()),
+            Int64Array::from(Vec::<i64>::new()),
+        );
+    }
+    let mut columns = Vec::with_capacity(output_schema.fields().len());
+    for (col_idx, field) in output_schema.fields().iter().enumerate() {
+        let mut scalars = Vec::with_capacity(out_rows.len());
+        for (cells, _) in &out_rows {
+            scalars.push(load_cell(&cells[col_idx], field)?);
+        }
+        columns.push(scalar_array(&scalars, field)?);
+    }
+    let weights: Vec<i64> = out_rows.iter().map(|(_, w)| *w).collect();
+    let batch = RecordBatch::try_new(output_schema.clone(), columns).map_err(|e| e.to_string())?;
+    ChangeBatch::new(batch, Int64Array::from(weights))
+}
+
+fn apply_row_to_bag(
+    bag: &mut RowBag,
+    key: Vec<u8>,
+    cells: Vec<StoredCell>,
+    delta: i64,
+) -> Result<(), String> {
+    let next = i128::from(bag.get(&key).map_or(0, |r| r.count))
+        .checked_add(i128::from(delta))
+        .ok_or("watermark gate weight overflow")?;
+    if next < 0 {
+        return Err("watermark gate retraction underflow".into());
+    }
+    if next == 0 {
+        bag.remove(&key);
+    } else {
+        bag.insert(
+            key,
+            StoredRow {
+                cells,
+                count: i64::try_from(next).map_err(|_| "watermark gate weight overflow")?,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn stage_watermark_gate_insert(
+    incoming: &[ChangeBatch],
+    window_end_ordinal: usize,
+    effective_wm: Option<i64>,
+    state: &mut WatermarkGateState,
+    _limits: super::RuntimeResourceLimits,
+) -> Result<Vec<(Vec<StoredCell>, i64)>, String> {
+    let mut emitted = Vec::new();
+    for batch in incoming {
+        for r in 0..batch.rows.num_rows() {
+            let key = row_key(&batch.rows, r)?;
+            let cells: Vec<StoredCell> = batch
+                .rows
+                .columns()
+                .iter()
+                .map(|a| arrow_scalar(a.as_ref(), r).map(store_cell))
+                .collect::<Result<Vec<_>, _>>()?;
+            let end = match cells[window_end_ordinal] {
+                StoredCell::Signed(v) => v,
+                _ => {
+                    return Err(
+                        "watermark gate window_end must be TimestampNanosecond or Int64".into(),
+                    )
+                }
+            };
+            let weight = batch.weights.value(r);
+            if effective_wm.is_some_and(|wm| end <= wm) {
+                let bag = state.released_by_end.entry(end).or_default();
+                apply_row_to_bag(bag, key, cells.clone(), weight)?;
+                if bag.is_empty() {
+                    state.released_by_end.remove(&end);
+                }
+                emitted.push((cells, weight));
+            } else {
+                let bag = state.held_by_end.entry(end).or_default();
+                apply_row_to_bag(bag, key, cells, weight)?;
+                if bag.is_empty() {
+                    state.held_by_end.remove(&end);
+                }
+            }
+        }
+    }
+    Ok(emitted)
+}
+
+fn release_watermark_gate_windows(
+    state: &mut WatermarkGateState,
+    effective_wm: Option<i64>,
+    output_schema: &SchemaRef,
+) -> Result<ChangeBatch, String> {
+    let Some(wm) = effective_wm else {
+        return ChangeBatch::new(
+            RecordBatch::new_empty(output_schema.clone()),
+            Int64Array::from(Vec::<i64>::new()),
+        );
+    };
+    let ready: Vec<i64> = state
+        .held_by_end
+        .range(..=wm)
+        .map(|(&end, _)| end)
+        .collect();
+    let mut emitted = Vec::new();
+    for end in ready {
+        if let Some(bag) = state.held_by_end.remove(&end) {
+            let released = state.released_by_end.entry(end).or_default();
+            for (k, row) in bag {
+                apply_row_to_bag(released, k, row.cells.clone(), row.count)?;
+                emitted.push((row.cells, row.count));
+            }
+            if released.is_empty() {
+                state.released_by_end.remove(&end);
+            }
+        }
+    }
+    if emitted.is_empty() {
+        return ChangeBatch::new(
+            RecordBatch::new_empty(output_schema.clone()),
+            Int64Array::from(Vec::<i64>::new()),
+        );
+    }
+    let mut columns = Vec::with_capacity(output_schema.fields().len());
+    for (col_idx, field) in output_schema.fields().iter().enumerate() {
+        let mut scalars = Vec::with_capacity(emitted.len());
+        for (cells, _) in &emitted {
+            scalars.push(load_cell(&cells[col_idx], field)?);
+        }
+        columns.push(scalar_array(&scalars, field)?);
+    }
+    let weights: Vec<i64> = emitted.iter().map(|(_, w)| *w).collect();
+    let batch = RecordBatch::try_new(output_schema.clone(), columns).map_err(|e| e.to_string())?;
+    ChangeBatch::new(batch, Int64Array::from(weights))
+}
+
+fn stage_watermark_gate_node(
+    incoming: &[ChangeBatch],
+    window_end_ordinal: usize,
+    effective_wm: Option<i64>,
+    output_schema: &SchemaRef,
+    state: &mut WatermarkGateState,
+    limits: super::RuntimeResourceLimits,
+) -> Result<ChangeBatch, String> {
+    let mut emitted =
+        stage_watermark_gate_insert(incoming, window_end_ordinal, effective_wm, state, limits)?;
+    if let Some(wm) = effective_wm {
+        let ready: Vec<i64> = state
+            .held_by_end
+            .range(..=wm)
+            .map(|(&end, _)| end)
+            .collect();
+        for end in ready {
+            if let Some(bag) = state.held_by_end.remove(&end) {
+                let released = state.released_by_end.entry(end).or_default();
+                for (k, row) in bag {
+                    apply_row_to_bag(released, k, row.cells.clone(), row.count)?;
+                    emitted.push((row.cells, row.count));
+                }
+                if released.is_empty() {
+                    state.released_by_end.remove(&end);
+                }
+            }
+        }
+    }
+    if emitted.is_empty() {
+        return ChangeBatch::new(
+            RecordBatch::new_empty(output_schema.clone()),
+            Int64Array::from(Vec::<i64>::new()),
+        );
+    }
+    let mut columns = Vec::with_capacity(output_schema.fields().len());
+    for (col_idx, field) in output_schema.fields().iter().enumerate() {
+        let mut scalars = Vec::with_capacity(emitted.len());
+        for (cells, _) in &emitted {
+            scalars.push(load_cell(&cells[col_idx], field)?);
+        }
+        columns.push(scalar_array(&scalars, field)?);
+    }
+    let weights: Vec<i64> = emitted.iter().map(|(_, w)| *w).collect();
+    let batch = RecordBatch::try_new(output_schema.clone(), columns).map_err(|e| e.to_string())?;
+    ChangeBatch::new(batch, Int64Array::from(weights))
 }

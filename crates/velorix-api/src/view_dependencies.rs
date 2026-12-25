@@ -205,6 +205,8 @@ pub(super) struct ValidatedProducerCommitV1 {
     pub(super) logical_epoch: u64,
     pub(super) commit_digest: String,
     pub(super) output_delta: DeltaBatch,
+    pub(super) output_event_time_watermarks:
+        Vec<velorix_core::standing_program::InputEventTimeWatermark>,
 }
 
 /// Validated active-view registry state pinned for one root API operation.
@@ -1561,6 +1563,27 @@ fn published_rows_to_record_batch(
                             binding.relation.relation_id, column.name
                         ))
                     })?
+                } else if let Some(items) = key.as_array() {
+                    if items.len() != binding.relation.primary_key.len() {
+                        return Err(ApiError::bad_request(format!(
+                            "published delta key array for `{}` has {} items, expected {}",
+                            binding.relation.relation_id,
+                            items.len(),
+                            binding.relation.primary_key.len()
+                        )));
+                    }
+                    let pos = binding
+                        .relation
+                        .primary_key
+                        .iter()
+                        .position(|pk| pk == &column.name)
+                        .ok_or_else(|| {
+                            ApiError::bad_request(format!(
+                                "published delta key for `{}` is missing primary key field `{}`",
+                                binding.relation.relation_id, column.name
+                            ))
+                        })?;
+                    items[pos].clone()
                 } else if primary_key.len() == 1 {
                     key.clone()
                 } else {
@@ -1894,6 +1917,9 @@ async fn bootstrap_legacy_view_checkpoint_inner(
                 .with_owner_renewal(Arc::clone(&lease.failure))
                 .with_event_time_state(applied.staged_event_time_state)
                 .with_published_relation(published)
+                .with_producer_logical_plan(
+                    active.runtime.as_ref().and_then(|r| r.logical_plan.clone()),
+                )
                 .with_direct_view_inputs(direct_inputs);
         context.published_input_bootstrap = bootstrap;
         for proof in proofs {
@@ -2174,6 +2200,7 @@ async fn read_producer_commits_after_cursor_inner(
             logical_epoch: record.checkpoint.logical_epoch,
             commit_digest: commit.producer_commit_digest.clone(),
             output_delta,
+            output_event_time_watermarks: delta_record.output_event_time_watermarks.clone(),
         });
         previous_epoch = record.checkpoint.logical_epoch;
     }
@@ -2300,7 +2327,11 @@ pub(super) fn relation_input_from_validated_producer_commit(
         schema_fingerprint: binding.relation.schema_fingerprint.clone(),
         start_offset_inclusive: commit.previous_epoch,
         end_offset_exclusive: commit.logical_epoch,
-        event_time_watermark: None,
+        event_time_watermark: commit
+            .output_event_time_watermarks
+            .iter()
+            .find(|wm| wm.stream_id == binding.output_stream_id && wm.partition_id == 0)
+            .cloned(),
         encoding: RelationInputEncodingV1::PublishedRelationDeltaV1 {
             delta_codec_identity: binding.delta_codec_identity.clone(),
             output_schema_hash: binding.output_schema_hash.clone(),
@@ -2494,6 +2525,9 @@ async fn apply_validated_producer_commit_to_consumer_locked(
             .with_owner_renewal(Arc::clone(&lease.failure))
             .with_event_time_state(apply_result.staged_event_time_state.clone())
             .with_published_relation(published_relation)
+            .with_producer_logical_plan(
+                active.runtime.as_ref().and_then(|r| r.logical_plan.clone()),
+            )
             .with_direct_view_inputs(direct_inputs);
     for proof in cursor_proofs {
         persist_context = persist_context.with_validated_cursor_proof(proof);

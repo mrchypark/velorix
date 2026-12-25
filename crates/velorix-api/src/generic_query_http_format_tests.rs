@@ -1007,3 +1007,214 @@ async fn generic_no_meta_discovery_is_bounded_and_detects_concurrent_new_head() 
     let (result, ()) = tokio::join!(reader, producer);
     assert_eq!(result.unwrap_err().status, StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn advanced_single_view_and_multi_view_query_endpoint_matrix() {
+    let state = tests::with_initialized_active_view_meta_store(
+        test_api_state_with_store(Arc::new(InMemory::new()), "multi-view-query-owner", false).await,
+        Arc::new(InMemoryMetaStore::default()),
+    )
+    .await;
+    let router = app(state);
+
+    let orders = test_relation_catalog_for_e2e(
+        "mv_orders",
+        &[
+            ("order_id", VelorixLogicalTypeV1::Utf8, false),
+            ("customer_id", VelorixLogicalTypeV1::Utf8, false),
+            ("amount", VelorixLogicalTypeV1::Int64, false),
+        ],
+    );
+    let customers = test_relation_catalog_for_e2e(
+        "mv_customers",
+        &[
+            ("customer_id", VelorixLogicalTypeV1::Utf8, false),
+            ("region", VelorixLogicalTypeV1::Utf8, false),
+        ],
+    );
+    for cat in [&orders, &customers] {
+        let res = call_json(
+            &router,
+            Method::POST,
+            "/v1/relations",
+            public_relation_registration(cat),
+        )
+        .await;
+        assert_eq!(res.0, StatusCode::CREATED, "{}", res.1);
+    }
+
+    let res = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id": "v_orders",
+            "input_relation_id": "mv_orders",
+            "input_relation_version": "2026-08-14.v1",
+            "sql": "SELECT order_id, customer_id, amount FROM mv_orders WHERE amount > 0"
+        }),
+    )
+    .await;
+    assert_eq!(res.0, StatusCode::CREATED, "{}", res.1);
+    let res = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id": "v_customers",
+            "input_relation_id": "mv_customers",
+            "input_relation_version": "2026-08-14.v1",
+            "sql": "SELECT customer_id, region FROM mv_customers"
+        }),
+    )
+    .await;
+    assert_eq!(res.0, StatusCode::CREATED, "{}", res.1);
+
+    let res = call_json(
+        &router,
+        Method::POST,
+        "/v1/ingest",
+        json!({
+            "relation_id": "mv_orders",
+            "relation_version": "2026-08-14.v1",
+            "stream_id": "s-orders",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "rows": [
+                { "order_id": "o1", "customer_id": "c1", "amount": 10 },
+                { "order_id": "o2", "customer_id": "c1", "amount": 30 },
+                { "order_id": "o3", "customer_id": "c2", "amount": 20 }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(res.0, StatusCode::CREATED, "{}", res.1);
+    let res = call_json(
+        &router,
+        Method::POST,
+        "/v1/ingest",
+        json!({
+            "relation_id": "mv_customers",
+            "relation_version": "2026-08-14.v1",
+            "stream_id": "s-customers",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "rows": [
+                { "customer_id": "c1", "region": "east" },
+                { "customer_id": "c2", "region": "west" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(res.0, StatusCode::CREATED, "{}", res.1);
+
+    activate_fixture_view(&router, "v_orders").await;
+    activate_fixture_view(&router, "v_customers").await;
+
+    // 1. Single-view constant-folded WHERE false (previously broke on optimized TableScan check)
+    let empty = wire_query(
+        &router,
+        Method::POST,
+        "/v1/views/v_orders/query",
+        json!({"sql": "SELECT * FROM v_orders WHERE false"}),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(empty.0, StatusCode::OK);
+    assert!(wire_rows(&empty).is_empty());
+
+    // 2. Plain SELECT * fast path
+    let all = wire_query(
+        &router,
+        Method::POST,
+        "/v1/views/v_orders/query",
+        json!({"sql": "SELECT * FROM v_orders"}),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(wire_rows(&all).len(), 3);
+
+    // 3. Single-view advanced analytical SQL (ROLLUP, WINDOW + QUALIFY, INTERSECT/EXCEPT, scalar subquery)
+    let rollup = wire_query(
+        &router,
+        Method::POST,
+        "/v1/views/v_orders/query",
+        json!({"sql": "SELECT customer_id, SUM(amount) AS total FROM v_orders GROUP BY ROLLUP(customer_id) ORDER BY customer_id NULLS LAST"}),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(
+        wire_rows(&rollup),
+        vec![
+            json!({"customer_id": "c1", "total": 40}),
+            json!({"customer_id": "c2", "total": 20}),
+            json!({"customer_id": null, "total": 60}),
+        ]
+    );
+
+    let qualify = wire_query(
+        &router,
+        Method::POST,
+        "/v1/views/v_orders/query",
+        json!({"sql": "SELECT order_id, customer_id, amount FROM v_orders QUALIFY ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY amount DESC) = 1 ORDER BY customer_id"}),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(
+        wire_rows(&qualify),
+        vec![
+            json!({"order_id": "o2", "customer_id": "c1", "amount": 30}),
+            json!({"order_id": "o3", "customer_id": "c2", "amount": 20}),
+        ]
+    );
+
+    let subq = wire_query(
+        &router,
+        Method::POST,
+        "/v1/views/v_orders/query",
+        json!({"sql": "SELECT order_id FROM v_orders WHERE amount > (SELECT AVG(amount) FROM v_orders) ORDER BY order_id"}),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(wire_rows(&subq), vec![json!({"order_id": "o2"})]);
+
+    let except_q = wire_query(
+        &router,
+        Method::POST,
+        "/v1/views/v_orders/query",
+        json!({"sql": "SELECT customer_id FROM v_orders EXCEPT SELECT customer_id FROM v_orders WHERE amount = 20"}),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(wire_rows(&except_q), vec![json!({"customer_id": "c1"})]);
+
+    // 4. Multi-view POST /v1/query JOIN + CTE + Arrow IPC
+    let joined = wire_query(
+        &router,
+        Method::POST,
+        "/v1/query",
+        json!({
+            "sql": "WITH regional AS (SELECT c.region, o.amount FROM v_orders o JOIN v_customers c ON o.customer_id = c.customer_id) SELECT region, SUM(amount) AS total FROM regional GROUP BY region ORDER BY region"
+        }),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(joined.0, StatusCode::OK);
+    assert_eq!(
+        wire_rows(&joined),
+        vec![
+            json!({"region": "east", "total": 40}),
+            json!({"region": "west", "total": 20}),
+        ]
+    );
+
+    // 5. Multi-view POST /v1/query fails closed on raw source relation
+    let denied = call_json(
+        &router,
+        Method::POST,
+        "/v1/query",
+        json!({"sql": "SELECT * FROM mv_orders"}),
+    )
+    .await;
+    assert_eq!(denied.0, StatusCode::BAD_REQUEST, "{}", denied.1);
+}

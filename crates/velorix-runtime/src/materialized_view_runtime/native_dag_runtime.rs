@@ -278,14 +278,23 @@ impl NativeDagRuntime {
         if expected != inputs || (catalogs.is_empty() && !values_only(logical)) {
             return Err(invalid());
         }
+        let has_published = catalogs.iter().any(|c| {
+            matches!(
+                c.relation_source,
+                velorix_core::relation::VelorixRelationSourceV1::PublishedViewOutput { .. }
+            )
+        });
         let catalog_hash = if catalogs.len() == 1 {
             catalogs[0].schema_fingerprint.to_string()
         } else {
             metadata_hash(inputs)?
         };
-        if identity.input_catalog_hash != catalog_hash
-            || identity.output_schema_hash != metadata_hash(&[output])?
-        {
+        let valid_catalog_hash = if has_published {
+            !identity.input_catalog_hash.trim().is_empty()
+        } else {
+            identity.input_catalog_hash == catalog_hash
+        };
+        if !valid_catalog_hash || identity.output_schema_hash != metadata_hash(&[output])? {
             return Err(invalid());
         }
         Ok(())
@@ -457,19 +466,46 @@ impl NativeDagRuntime {
         catalogs: &[VelorixRelationCatalogV1],
         logical: &VelorixLogicalViewPlanV1,
     ) -> Result<(), StandingProgramRuntimeError> {
-        let mut expected = BTreeMap::new();
+        let mut expected_sources = BTreeMap::new();
+        let mut expected_views = BTreeMap::new();
         for frontier in &checkpoint.input_frontiers {
-            let key = (
-                &frontier.relation_id,
-                &frontier.relation_version,
-                &frontier.stream_id,
-                frontier.partition_id,
-            );
-            if expected
-                .insert(key, frontier.committed_offset_exclusive)
-                .is_some()
-            {
-                return Err(invalid());
+            let matching_cat = catalogs.iter().find(|c| {
+                c.relation_schema.relation_id == frontier.relation_id
+                    && c.relation_schema.relation_version == frontier.relation_version
+            });
+            match matching_cat.map(|c| &c.relation_source) {
+                Some(velorix_core::relation::VelorixRelationSourceV1::PublishedViewOutput {
+                    output_stream_id,
+                    producer_view_generation,
+                    ..
+                }) => {
+                    if frontier.stream_id != *output_stream_id || frontier.partition_id != 0 {
+                        return Err(invalid());
+                    }
+                    if expected_views
+                        .insert(
+                            (output_stream_id.as_str(), *producer_view_generation),
+                            frontier.committed_offset_exclusive,
+                        )
+                        .is_some()
+                    {
+                        return Err(invalid());
+                    }
+                }
+                _ => {
+                    let key = (
+                        &frontier.relation_id,
+                        &frontier.relation_version,
+                        &frontier.stream_id,
+                        frontier.partition_id,
+                    );
+                    if expected_sources
+                        .insert(key, frontier.committed_offset_exclusive)
+                        .is_some()
+                    {
+                        return Err(invalid());
+                    }
+                }
             }
         }
         let validate = |relations: &[velorix_core::standing_program::RuntimeCheckpointRelationCoverageV1]| {
@@ -481,7 +517,7 @@ impl NativeDagRuntime {
                     if partition.covered_from_offset_inclusive > partition.processed_offset_exclusive || actual.insert(key, partition.processed_offset_exclusive).is_some() { return Err(invalid()); }
                 }
             }
-            if actual != expected { return Err(invalid()); }
+            if actual != expected_sources { return Err(invalid()); }
             Ok(())
         };
         if let Some(coverage) = &checkpoint.input_coverage {
@@ -490,6 +526,12 @@ impl NativeDagRuntime {
             }
             validate(&coverage.relations)?;
         }
+        let has_published = catalogs.iter().any(|c| {
+            matches!(
+                c.relation_source,
+                velorix_core::relation::VelorixRelationSourceV1::PublishedViewOutput { .. }
+            )
+        });
         if let Some(cut) = &checkpoint.causal_cut {
             if let Some(proof) = &cut.no_input {
                 if !catalogs.is_empty()
@@ -502,10 +544,18 @@ impl NativeDagRuntime {
                 {
                     return Err(invalid());
                 }
-            } else if !cut.direct_view_cursors.is_empty() {
+            } else if !cut.direct_view_cursors.is_empty() && !has_published {
                 return Err(invalid());
             }
             validate(&cut.direct_source_frontiers)?;
+            for cursor in &cut.direct_view_cursors {
+                let key = (cursor.output_stream.as_str(), cursor.producer_generation);
+                if let Some(&committed) = expected_views.get(&key) {
+                    if cursor.output_epoch > 0 && committed != cursor.output_epoch {
+                        return Err(invalid());
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -790,6 +840,32 @@ impl StandingProgramRuntime for NativeDagRuntime {
     ) -> Result<EpochCommit, StandingProgramRuntimeError> {
         self.apply(epoch, key, inputs, false)
     }
+    fn apply_demand_changes_delta_only(
+        &mut self,
+        epoch: LogicalEpoch,
+        key: EpochIdempotencyKey,
+        inputs: Vec<RelationInputBatch>,
+        mode: velorix_core::standing_program::DemandFrontierMode,
+    ) -> Result<EpochCommit, StandingProgramRuntimeError> {
+        // P0-9: During DemandFrontierMode::Install, callers may pass an empty
+        // input batch solely to commit the final epoch/frontier state cleanly.
+        if inputs.is_empty()
+            && matches!(
+                mode,
+                velorix_core::standing_program::DemandFrontierMode::Install { .. }
+            )
+        {
+            return Ok(EpochCommit {
+                logical_epoch: self.state.logical_epoch(),
+                idempotency_key: key,
+                input_frontiers: self.state.input_frontiers().to_vec(),
+                input_event_time_frontiers: self.state.input_event_time_frontiers().to_vec(),
+                output_deltas: Vec::new(),
+                output_batches: Vec::new(),
+            });
+        }
+        self.apply(epoch, key, inputs, false)
+    }
     fn materialized_view_page(
         &self,
         view: ScopedViewId,
@@ -833,6 +909,9 @@ fn arrow_type(ty: &SqlDataType) -> Result<DataType, StandingProgramRuntimeError>
         SqlDataType::UInt64 => DataType::UInt64,
         SqlDataType::Float32 => DataType::Float32,
         SqlDataType::Float64 => DataType::Float64,
+        SqlDataType::Decimal { precision, scale } => {
+            DataType::Decimal128(*precision, i8::try_from(*scale).map_err(|_| invalid())?)
+        }
         SqlDataType::Utf8 => DataType::Utf8,
         SqlDataType::Date => DataType::Date32,
         SqlDataType::Timestamp { timezone: None } => {
@@ -939,6 +1018,16 @@ fn array_value(array: &dyn Array, row: usize) -> Result<Value, StandingProgramRu
                 .ok_or_else(invalid)?
                 .value(row),
         ))?,
+        DataType::Decimal128(_, scale) => {
+            let unscaled = array
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .ok_or_else(invalid)?
+                .value(row);
+            Value::String(super::datafusion_scalar_expr::format_decimal128(
+                unscaled, *scale,
+            ))
+        }
         DataType::Utf8 => Value::String(
             array
                 .as_any()

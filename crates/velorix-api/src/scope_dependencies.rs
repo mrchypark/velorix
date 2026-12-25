@@ -1222,6 +1222,7 @@ mod tests {
             output_stream_id: "stream".to_string(),
             delta_codec_identity: "codec".to_string(),
             frontier_kind: "frontier".to_string(),
+            event_time_column_id: None,
         }
     }
 

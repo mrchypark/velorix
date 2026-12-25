@@ -2532,6 +2532,432 @@ mod checkpoint_row_cost_tests {
 /// Adds the outer-join portion to the inner delta retained by the prepared
 /// join.  The sparse token lets this inspect only keys touched by the epoch;
 /// no side snapshot or reconstructed join is required.
+pub(super) fn can_use_factorized_inner_join_aggregate(
+    plan: &SupportedJoinViewPlan,
+    catalogs: &[VelorixRelationCatalogV1],
+) -> bool {
+    if plan.join_kind != SupportedJoinKind::Inner
+        || !plan.aggregate_filter_exprs.is_empty()
+        || join_group_key_is_payload(plan)
+        || supported_join_view_plan_is_singleton(plan)
+        || plan.top_k.is_some()
+    {
+        return false;
+    }
+    if join_needs_group_row_count(plan, catalogs).unwrap_or(true) {
+        return false;
+    }
+    // Single-side predicates are already prefiltered before prepare_overlays_only.
+    if let Some(pred) = &plan.predicate_expr {
+        fn has_cross_side(expr: &JoinPredicateExpr) -> bool {
+            match expr {
+                JoinPredicateExpr::Atom { .. }
+                | JoinPredicateExpr::ScalarInt64Comparison { .. } => false,
+                JoinPredicateExpr::ScalarInt64ExpressionComparison { .. } => true,
+                JoinPredicateExpr::And { left, right } | JoinPredicateExpr::Or { left, right } => {
+                    has_cross_side(left) || has_cross_side(right)
+                }
+            }
+        }
+        if has_cross_side(pred) || pred.contains_or() {
+            return false;
+        }
+    }
+    let outputs = supported_join_view_plan_aggregate_outputs(plan);
+    if outputs.is_empty() {
+        return false;
+    }
+    outputs.iter().all(|agg| {
+        if agg.input_expression.is_some() {
+            return false;
+        }
+        match agg.function {
+            LogicalPlanAggregateFunctionV1::Count => true,
+            LogicalPlanAggregateFunctionV1::Sum => {
+                let Some(col_id) = agg.input_column_id.as_deref() else {
+                    return false;
+                };
+                let cat = match agg.input_relation_side {
+                    Some(SupportedAggregateInputRelationSide::Right) => {
+                        join_right_catalog(plan, catalogs)
+                    }
+                    _ => join_left_catalog(plan, catalogs),
+                };
+                let Ok(cat) = cat else {
+                    return false;
+                };
+                matches!(
+                    catalog_column(cat, col_id).map(|c| &c.physical_arrow_type),
+                    Ok(ArrowPhysicalTypeV1::Int64)
+                )
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Computes exact per-key inner join `(sum_delta, count_delta)` pairs in
+/// `O(|L_k| + |R_k|)` using `arrow::datatypes::i256` for overflow-free products.
+/// Used by the non-runtime-state `KeyedAggregateKernel` fast path.
+pub(super) fn compute_factorized_inner_join_sum_count_deltas(
+    join: &JoinOperator,
+    prepared: &velorix_core::operator::PreparedKeyedEquiJoinEpoch,
+) -> Result<Vec<(DeltaKey, i128, i128)>, StandingProgramRuntimeError> {
+    use arrow::datatypes::i256;
+    let mut keys = BTreeMap::<String, DeltaKey>::new();
+    for side in [JoinInputSide::Left, JoinInputSide::Right] {
+        for key in prepared.touched_keys(side) {
+            if !key.as_json().is_null() {
+                keys.insert(sql_equality_key(key.as_json()), key);
+            }
+        }
+    }
+    let mut deltas = Vec::with_capacity(keys.len());
+    for (_key_str, join_key) in keys {
+        let mut w_l0 = i128::from(0);
+        let mut w_l1 = i128::from(0);
+        let mut l_sum0 = i128::from(0);
+        let mut l_sum1 = i128::from(0);
+        let mut w_r0 = i128::from(0);
+        let mut w_r1 = i128::from(0);
+        let accum_left = |val: &DeltaValue,
+                          weight: i64,
+                          w_tot: &mut i128,
+                          sum_tot: &mut i128|
+         -> Result<(), velorix_core::operator::OperatorError> {
+            let w = i128::from(weight);
+            *w_tot = w_tot
+                .checked_add(w)
+                .ok_or(velorix_core::operator::OperatorError::WeightOverflow)?;
+            let raw = match val.as_json() {
+                Value::Object(map) => map.get("value").unwrap_or(&Value::Null),
+                other => other,
+            };
+            let v = raw
+                .as_i64()
+                .map(i128::from)
+                .ok_or(velorix_core::operator::OperatorError::InvalidAggregateStateValue)?;
+            let prod = v
+                .checked_mul(w)
+                .ok_or(velorix_core::operator::OperatorError::WeightOverflow)?;
+            *sum_tot = sum_tot
+                .checked_add(prod)
+                .ok_or(velorix_core::operator::OperatorError::WeightOverflow)?;
+            Ok(())
+        };
+        join.for_each_prepared_side_record(
+            prepared,
+            JoinInputSide::Left,
+            &join_key,
+            false,
+            |_k, v, w| accum_left(v, w, &mut w_l0, &mut l_sum0),
+        )
+        .map_err(|_| invalid_runtime_state())?;
+        join.for_each_prepared_side_record(
+            prepared,
+            JoinInputSide::Left,
+            &join_key,
+            true,
+            |_k, v, w| accum_left(v, w, &mut w_l1, &mut l_sum1),
+        )
+        .map_err(|_| invalid_runtime_state())?;
+        join.for_each_prepared_side_record(
+            prepared,
+            JoinInputSide::Right,
+            &join_key,
+            false,
+            |_k, _v, w| {
+                w_r0 = w_r0
+                    .checked_add(i128::from(w))
+                    .ok_or(velorix_core::operator::OperatorError::WeightOverflow)?;
+                Ok(())
+            },
+        )
+        .map_err(|_| invalid_runtime_state())?;
+        join.for_each_prepared_side_record(
+            prepared,
+            JoinInputSide::Right,
+            &join_key,
+            true,
+            |_k, _v, w| {
+                w_r1 = w_r1
+                    .checked_add(i128::from(w))
+                    .ok_or(velorix_core::operator::OperatorError::WeightOverflow)?;
+                Ok(())
+            },
+        )
+        .map_err(|_| invalid_runtime_state())?;
+        let count_delta = i256::from_i128(w_l1)
+            .checked_mul(i256::from_i128(w_r1))
+            .and_then(|after| {
+                i256::from_i128(w_l0)
+                    .checked_mul(i256::from_i128(w_r0))
+                    .and_then(|before| after.checked_sub(before))
+            })
+            .and_then(|d| d.to_i128())
+            .ok_or_else(invalid_runtime_state)?;
+        let sum_delta = i256::from_i128(l_sum1)
+            .checked_mul(i256::from_i128(w_r1))
+            .and_then(|after| {
+                i256::from_i128(l_sum0)
+                    .checked_mul(i256::from_i128(w_r0))
+                    .and_then(|before| after.checked_sub(before))
+            })
+            .and_then(|d| d.to_i128())
+            .ok_or_else(invalid_runtime_state)?;
+        if sum_delta != 0 || count_delta != 0 {
+            deltas.push((join_key, sum_delta, count_delta));
+        }
+    }
+    Ok(deltas)
+}
+
+/// Computes exact per-key inner join aggregate deltas in O(|L_k| + |R_k|)
+/// using `arrow::datatypes::i256` for overflow-free intermediate products.
+fn apply_factorized_inner_join_aggregate_delta(
+    join: &JoinOperator,
+    prepared: &velorix_core::operator::PreparedKeyedEquiJoinEpoch,
+    rows: &mut BTreeMap<String, DeltaRecord>,
+    plan: &SupportedJoinViewPlan,
+) -> Result<IncrementalJoinAggregatePatch, StandingProgramRuntimeError> {
+    use arrow::datatypes::i256;
+    let aggregate_outputs = supported_join_view_plan_aggregate_outputs(plan);
+    let mut keys = BTreeMap::<String, DeltaKey>::new();
+    for side in [JoinInputSide::Left, JoinInputSide::Right] {
+        for key in prepared.touched_keys(side) {
+            if !key.as_json().is_null() {
+                keys.insert(sql_equality_key(key.as_json()), key);
+            }
+        }
+    }
+    let mut before_rows: BTreeMap<String, Option<DeltaRecord>> = BTreeMap::new();
+    let result = (|| -> Result<DeltaBatch, StandingProgramRuntimeError> {
+        let mut output_delta = Vec::new();
+        for (key_str, join_key) in keys {
+            let mut w_l0 = i128::from(0);
+            let mut w_l1 = i128::from(0);
+            let mut w_r0 = i128::from(0);
+            let mut w_r1 = i128::from(0);
+            // Per-aggregate (before_acc, after_acc) on its own input side.
+            let mut l_acc0 = vec![0i128; aggregate_outputs.len()];
+            let mut l_acc1 = vec![0i128; aggregate_outputs.len()];
+            let mut r_acc0 = vec![0i128; aggregate_outputs.len()];
+            let mut r_acc1 = vec![0i128; aggregate_outputs.len()];
+            let accum = |side_is_right: bool,
+                         after: bool,
+                         val: &DeltaValue,
+                         weight: i64,
+                         w_tot: &mut i128,
+                         acc: &mut [i128]|
+             -> Result<(), velorix_core::operator::OperatorError> {
+                let w = i128::from(weight);
+                *w_tot = w_tot
+                    .checked_add(w)
+                    .ok_or(velorix_core::operator::OperatorError::WeightOverflow)?;
+                for (idx, agg) in aggregate_outputs.iter().enumerate() {
+                    let agg_right =
+                        agg.input_relation_side == Some(SupportedAggregateInputRelationSide::Right);
+                    if agg_right != side_is_right
+                        && !(agg.function == LogicalPlanAggregateFunctionV1::Count
+                            && agg.input_column_id.is_none())
+                    {
+                        continue;
+                    }
+                    let col_val = if let Some(col_id) = agg.input_column_id.as_deref() {
+                        match val.as_json() {
+                            Value::Object(map) => {
+                                if let Some(v) = map.get(col_id) {
+                                    v
+                                } else if !agg_right {
+                                    // Single-value left side wrapped in {value: ...}
+                                    map.get("value").unwrap_or(&Value::Null)
+                                } else {
+                                    &Value::Null
+                                }
+                            }
+                            other => other,
+                        }
+                    } else {
+                        val.as_json()
+                    };
+                    match agg.function {
+                        LogicalPlanAggregateFunctionV1::Count if agg.input_column_id.is_none() => {}
+                        LogicalPlanAggregateFunctionV1::Count => {
+                            if !col_val.is_null() {
+                                acc[idx] = acc[idx]
+                                    .checked_add(w)
+                                    .ok_or(velorix_core::operator::OperatorError::WeightOverflow)?;
+                            }
+                        }
+                        LogicalPlanAggregateFunctionV1::Sum => {
+                            if col_val.is_null() {
+                                continue;
+                            }
+                            let v = col_val
+                                .as_i64()
+                                .map(i128::from)
+                                .ok_or(velorix_core::operator::OperatorError::WeightOverflow)?;
+                            let prod = v
+                                .checked_mul(w)
+                                .ok_or(velorix_core::operator::OperatorError::WeightOverflow)?;
+                            acc[idx] = acc[idx]
+                                .checked_add(prod)
+                                .ok_or(velorix_core::operator::OperatorError::WeightOverflow)?;
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = after;
+                Ok(())
+            };
+            join.for_each_prepared_side_record(
+                prepared,
+                JoinInputSide::Left,
+                &join_key,
+                false,
+                |_k, v, w| accum(false, false, v, w, &mut w_l0, &mut l_acc0),
+            )
+            .map_err(|_| invalid_runtime_state())?;
+            join.for_each_prepared_side_record(
+                prepared,
+                JoinInputSide::Left,
+                &join_key,
+                true,
+                |_k, v, w| accum(false, true, v, w, &mut w_l1, &mut l_acc1),
+            )
+            .map_err(|_| invalid_runtime_state())?;
+            join.for_each_prepared_side_record(
+                prepared,
+                JoinInputSide::Right,
+                &join_key,
+                false,
+                |_k, v, w| accum(true, false, v, w, &mut w_r0, &mut r_acc0),
+            )
+            .map_err(|_| invalid_runtime_state())?;
+            join.for_each_prepared_side_record(
+                prepared,
+                JoinInputSide::Right,
+                &join_key,
+                true,
+                |_k, v, w| accum(true, true, v, w, &mut w_r1, &mut r_acc1),
+            )
+            .map_err(|_| invalid_runtime_state())?;
+
+            let w_l0_256 = i256::from_i128(w_l0);
+            let w_l1_256 = i256::from_i128(w_l1);
+            let w_r0_256 = i256::from_i128(w_r0);
+            let w_r1_256 = i256::from_i128(w_r1);
+            let pair_after = w_l1_256
+                .checked_mul(w_r1_256)
+                .ok_or_else(invalid_runtime_state)?;
+            let pair_before = w_l0_256
+                .checked_mul(w_r0_256)
+                .ok_or_else(invalid_runtime_state)?;
+            if pair_after == i256::ZERO && pair_before == i256::ZERO {
+                continue;
+            }
+            let pair_delta = pair_after
+                .checked_sub(pair_before)
+                .ok_or_else(invalid_runtime_state)?;
+
+            before_rows
+                .entry(key_str.clone())
+                .or_insert_with(|| rows.get(&key_str).cloned());
+            let mut value_map = match rows.get(&key_str) {
+                Some(existing) => existing
+                    .value
+                    .as_json()
+                    .as_object()
+                    .cloned()
+                    .ok_or_else(invalid_runtime_state)?,
+                None => {
+                    let mut m = Map::new();
+                    for agg in &aggregate_outputs {
+                        m.insert(
+                            agg.output_column_id.clone(),
+                            Value::Number(JsonNumber::from(0)),
+                        );
+                    }
+                    m
+                }
+            };
+            let mut live = false;
+            for (idx, agg) in aggregate_outputs.iter().enumerate() {
+                let agg_right =
+                    agg.input_relation_side == Some(SupportedAggregateInputRelationSide::Right);
+                let delta_256 = match agg.function {
+                    LogicalPlanAggregateFunctionV1::Count if agg.input_column_id.is_none() => {
+                        pair_delta
+                    }
+                    _ if agg_right => {
+                        let a1 = i256::from_i128(r_acc1[idx])
+                            .checked_mul(w_l1_256)
+                            .ok_or_else(invalid_runtime_state)?;
+                        let a0 = i256::from_i128(r_acc0[idx])
+                            .checked_mul(w_l0_256)
+                            .ok_or_else(invalid_runtime_state)?;
+                        a1.checked_sub(a0).ok_or_else(invalid_runtime_state)?
+                    }
+                    _ => {
+                        let a1 = i256::from_i128(l_acc1[idx])
+                            .checked_mul(w_r1_256)
+                            .ok_or_else(invalid_runtime_state)?;
+                        let a0 = i256::from_i128(l_acc0[idx])
+                            .checked_mul(w_r0_256)
+                            .ok_or_else(invalid_runtime_state)?;
+                        a1.checked_sub(a0).ok_or_else(invalid_runtime_state)?
+                    }
+                };
+                let delta_i128 = delta_256.to_i128().ok_or_else(invalid_runtime_state)?;
+                let current = value_map
+                    .get(&agg.output_column_id)
+                    .map(json_i64_value)
+                    .transpose()?
+                    .unwrap_or(0);
+                let next = i64::try_from(
+                    i128::from(current)
+                        .checked_add(delta_i128)
+                        .ok_or_else(invalid_runtime_state)?,
+                )
+                .map_err(|_| invalid_runtime_state())?;
+                if next != 0 {
+                    live = true;
+                }
+                value_map.insert(
+                    agg.output_column_id.clone(),
+                    Value::Number(JsonNumber::from(next)),
+                );
+            }
+            let before = before_rows.get(&key_str).and_then(|o| o.as_ref()).cloned();
+            let after = if live || pair_after > i256::ZERO {
+                let rec =
+                    DeltaRecord::new(join_key, DeltaValue::from_json(Value::Object(value_map)), 1);
+                rows.insert(key_str, rec.clone());
+                Some(rec)
+            } else {
+                rows.remove(&key_str);
+                None
+            };
+            if before.as_ref() != after.as_ref() {
+                if let Some(b) = before {
+                    output_delta.push(b.inverse().map_err(|_| invalid_runtime_state())?);
+                }
+                if let Some(a) = after {
+                    output_delta.push(a);
+                }
+            }
+        }
+        Ok(DeltaBatch::from_records(output_delta))
+    })();
+    match result {
+        Ok(delta) => Ok((before_rows.into_iter().collect(), delta)),
+        Err(err) => {
+            rollback_keyed_map(rows, before_rows.into_iter().collect());
+            Err(err)
+        }
+    }
+}
+
 fn prepared_join_output_for_plan(
     join: &JoinOperator,
     prepared: &velorix_core::operator::PreparedKeyedEquiJoinEpoch,
@@ -3115,7 +3541,7 @@ impl TwoInputJoinRuntime {
     }
 
     fn materialized_batch(&self) -> Result<RecordBatch, StandingProgramRuntimeError> {
-        materialized_delta_refs_to_record_batch(
+        materialized_presorted_delta_refs_to_record_batch(
             &self.output_schema,
             self.published_output_map.values(),
             Some(&supported_join_view_plan_aggregate_outputs(&self.plan)),
@@ -3722,23 +4148,51 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
                 .iter()
                 .map(|(side, delta)| (*side, delta))
                 .collect::<Vec<_>>();
-            let prepared_join = self
-                .join
-                .prepare_epoch(logical_epoch, &prepared_inputs)
-                .map_err(|_| invalid_runtime_state())?;
-            let joined_changes =
-                prepared_join_output_for_plan(&self.join, &prepared_join, self.plan.join_kind)?;
-            let joined_changes = filter_joined_delta_batch_for_join_plan(
-                &joined_changes,
-                &self.plan,
-                &self.catalogs,
-            )?;
-            let (touched_agg_before, agg_delta) = apply_filtered_join_aggregate_delta_incremental(
-                &mut self.filtered_aggregate_state_map,
-                &joined_changes,
-                &self.plan,
-                &self.catalogs,
-            )?;
+            let (prepared_join, (touched_agg_before, agg_delta)) =
+                if can_use_factorized_inner_join_aggregate(&self.plan, &self.catalogs) {
+                    let prepared_join = self
+                        .join
+                        .prepare_overlays_only(logical_epoch, &prepared_inputs)
+                        .map_err(|_| invalid_runtime_state())?;
+                    let patch = apply_factorized_inner_join_aggregate_delta(
+                        &self.join,
+                        &prepared_join,
+                        &mut self.filtered_aggregate_state_map,
+                        &self.plan,
+                    )?;
+                    (prepared_join, patch)
+                } else {
+                    let prepared_join = self
+                        .join
+                        .prepare_epoch(logical_epoch, &prepared_inputs)
+                        .map_err(|_| invalid_runtime_state())?;
+                    // Inner-join aggregate maintenance is strictly additive by weight, so
+                    // avoid sorting, re-encoding, and cloning all matched pairs via net_rows().
+                    let joined_owned;
+                    let joined_ref: &DeltaBatch = if self.plan.join_kind == SupportedJoinKind::Inner
+                    {
+                        prepared_join.output_changes()
+                    } else {
+                        joined_owned = prepared_join_output_for_plan(
+                            &self.join,
+                            &prepared_join,
+                            self.plan.join_kind,
+                        )?;
+                        &joined_owned
+                    };
+                    let joined_changes = filter_joined_delta_batch_for_join_plan_cow(
+                        joined_ref,
+                        &self.plan,
+                        &self.catalogs,
+                    )?;
+                    let patch = apply_filtered_join_aggregate_delta_incremental(
+                        &mut self.filtered_aggregate_state_map,
+                        joined_changes.as_ref(),
+                        &self.plan,
+                        &self.catalogs,
+                    )?;
+                    (prepared_join, patch)
+                };
             let aggregate_outputs = supported_join_view_plan_aggregate_outputs(&self.plan);
             let project = |batch: &DeltaBatch| -> Result<DeltaBatch, StandingProgramRuntimeError> {
                 batch
