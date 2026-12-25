@@ -648,6 +648,15 @@ pub(crate) enum NodeOp {
         input: String,
         projection: Arc<super::datafusion_scalar_expr::CompiledStatelessProjection>,
     },
+    Join {
+        left: String,
+        right: String,
+        join_kind: velorix_core::view_plan::generic_dag::GenericDagJoinKindV1,
+        left_keys: Vec<usize>,
+        right_keys: Vec<usize>,
+        left_schema: SchemaRef,
+        right_schema: SchemaRef,
+    },
     UnionAll {
         left: String,
         right: String,
@@ -677,7 +686,7 @@ impl NodeOp {
             | Self::DataFusionProject { input, .. }
             | Self::GroupAggregate { input, .. }
             | Self::GlobalCount { input, .. } => vec![input],
-            Self::UnionAll { left, right } => vec![left, right],
+            Self::UnionAll { left, right } | Self::Join { left, right, .. } => vec![left, right],
         }
     }
 }
@@ -941,6 +950,35 @@ impl ArrowSchedule {
                         projection: Arc::new(projection),
                     }
                 }
+                GenericDagNodeKindV1::Join {
+                    left,
+                    right,
+                    join_kind,
+                    left_keys,
+                    right_keys,
+                } => {
+                    let left_schema = nodes
+                        .iter()
+                        .find(|n| n.id == *left)
+                        .ok_or_else(|| format!("missing join left node `{left}`"))?
+                        .schema
+                        .clone();
+                    let right_schema = nodes
+                        .iter()
+                        .find(|n| n.id == *right)
+                        .ok_or_else(|| format!("missing join right node `{right}`"))?
+                        .schema
+                        .clone();
+                    NodeOp::Join {
+                        left: left.clone(),
+                        right: right.clone(),
+                        join_kind: *join_kind,
+                        left_keys: left_keys.clone(),
+                        right_keys: right_keys.clone(),
+                        left_schema,
+                        right_schema,
+                    }
+                }
                 GenericDagNodeKindV1::UnionAll { inputs } => {
                     let [left, right] = inputs.as_slice() else {
                         return Err("UNION ALL must have two inputs".into());
@@ -1198,6 +1236,79 @@ impl ArrowSchedule {
                         return Err("DataFusion projection output schema mismatch".into());
                     }
                 }
+                NodeOp::Join {
+                    left_keys,
+                    right_keys,
+                    left_schema,
+                    right_schema,
+                    join_kind,
+                    ..
+                } => {
+                    use velorix_core::view_plan::generic_dag::GenericDagJoinKindV1;
+                    if left_keys.is_empty() || left_keys.len() != right_keys.len() {
+                        return Err("join keys must be non-empty and equal length".into());
+                    }
+                    for (&lk, &rk) in left_keys.iter().zip(right_keys) {
+                        let lf = left_schema
+                            .fields()
+                            .get(lk)
+                            .ok_or("left join key out of bounds")?;
+                        let rf = right_schema
+                            .fields()
+                            .get(rk)
+                            .ok_or("right join key out of bounds")?;
+                        if lf.data_type() != rf.data_type() {
+                            return Err("join key Arrow types must match".into());
+                        }
+                    }
+                    let expected_fields: Vec<(&DataType, bool)> = match join_kind {
+                        GenericDagJoinKindV1::Inner => left_schema
+                            .fields()
+                            .iter()
+                            .chain(right_schema.fields().iter())
+                            .map(|f| (f.data_type(), f.is_nullable()))
+                            .collect(),
+                        GenericDagJoinKindV1::Left => left_schema
+                            .fields()
+                            .iter()
+                            .map(|f| (f.data_type(), f.is_nullable()))
+                            .chain(right_schema.fields().iter().map(|f| (f.data_type(), true)))
+                            .collect(),
+                        GenericDagJoinKindV1::Right => left_schema
+                            .fields()
+                            .iter()
+                            .map(|f| (f.data_type(), true))
+                            .chain(
+                                right_schema
+                                    .fields()
+                                    .iter()
+                                    .map(|f| (f.data_type(), f.is_nullable())),
+                            )
+                            .collect(),
+                        GenericDagJoinKindV1::Full => left_schema
+                            .fields()
+                            .iter()
+                            .chain(right_schema.fields().iter())
+                            .map(|f| (f.data_type(), true))
+                            .collect(),
+                        GenericDagJoinKindV1::LeftSemi | GenericDagJoinKindV1::LeftAnti => {
+                            left_schema
+                                .fields()
+                                .iter()
+                                .map(|f| (f.data_type(), f.is_nullable()))
+                                .collect()
+                        }
+                    };
+                    if node.schema.fields().len() != expected_fields.len()
+                        || node.schema.fields().iter().zip(expected_fields).any(
+                            |(actual, (dt, nullable))| {
+                                actual.data_type() != dt || (nullable && !actual.is_nullable())
+                            },
+                        )
+                    {
+                        return Err("join output schema mismatch".into());
+                    }
+                }
                 NodeOp::UnionAll { left, right } => {
                     let left_schema = &by_id[left].schema;
                     let right_schema = &by_id[right].schema;
@@ -1314,7 +1425,13 @@ impl ArrowSchedule {
         previous_counts: &BTreeMap<String, i64>,
         limits: super::RuntimeResourceLimits,
     ) -> Result<(Vec<ChangeBatch>, BTreeMap<String, i64>), String> {
-        self.stage_counts_with_groups(inputs, previous_counts, &mut BTreeMap::new(), limits)
+        self.stage_counts_with_groups(
+            inputs,
+            previous_counts,
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+            limits,
+        )
     }
 
     fn stage_counts_with_groups(
@@ -1322,9 +1439,17 @@ impl ArrowSchedule {
         inputs: &BTreeMap<SourceId, Vec<ChangeBatch>>,
         previous_counts: &BTreeMap<String, i64>,
         group_states: &mut BTreeMap<String, GroupState>,
+        join_states: &mut BTreeMap<String, JoinState>,
         limits: super::RuntimeResourceLimits,
     ) -> Result<(Vec<ChangeBatch>, BTreeMap<String, i64>), String> {
-        self.stage_counts_with_values(inputs, previous_counts, group_states, limits, false)
+        self.stage_counts_with_values(
+            inputs,
+            previous_counts,
+            group_states,
+            join_states,
+            limits,
+            false,
+        )
     }
 
     fn stage_counts_with_values(
@@ -1332,6 +1457,7 @@ impl ArrowSchedule {
         inputs: &BTreeMap<SourceId, Vec<ChangeBatch>>,
         previous_counts: &BTreeMap<String, i64>,
         group_states: &mut BTreeMap<String, GroupState>,
+        join_states: &mut BTreeMap<String, JoinState>,
         limits: super::RuntimeResourceLimits,
         emit_values: bool,
     ) -> Result<(Vec<ChangeBatch>, BTreeMap<String, i64>), String> {
@@ -1406,6 +1532,39 @@ impl ArrowSchedule {
                         )
                     })
                     .collect::<Result<Vec<_>, String>>()?,
+                NodeOp::Join {
+                    left,
+                    right,
+                    join_kind,
+                    left_keys,
+                    right_keys,
+                    left_schema,
+                    right_schema,
+                } => {
+                    let join_state = join_states.entry(id.clone()).or_default();
+                    let batch = stage_join_node(
+                        &staged[left],
+                        &staged[right],
+                        *join_kind,
+                        left_keys,
+                        right_keys,
+                        left_schema,
+                        right_schema,
+                        &node.schema,
+                        join_state,
+                        &mut GroupBudget {
+                            total_rows: &mut total_rows,
+                            remaining_bytes: &mut remaining_bytes,
+                            limits,
+                            snapshot: false,
+                        },
+                    )?;
+                    if batch.rows.num_rows() == 0 {
+                        Vec::new()
+                    } else {
+                        vec![batch]
+                    }
+                }
                 NodeOp::UnionAll { left, right } => staged[left]
                     .iter()
                     .chain(&staged[right])
@@ -3096,6 +3255,21 @@ fn apply_bag(
     Ok(())
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct JoinState {
+    left_by_key: BTreeMap<Vec<u8>, RowBag>,
+    right_by_key: BTreeMap<Vec<u8>, RowBag>,
+    null_left: RowBag,
+    null_right: RowBag,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredJoinState {
+    left: Vec<StoredRow>,
+    right: Vec<StoredRow>,
+}
+
 #[derive(Clone)]
 pub(super) struct EngineState {
     epoch: u64,
@@ -3103,6 +3277,8 @@ pub(super) struct EngineState {
     sources: BTreeMap<SourceId, RowBag>,
     counts: BTreeMap<String, i64>,
     groups: BTreeMap<String, GroupState>,
+    #[allow(dead_code)]
+    joins: BTreeMap<String, JoinState>,
     output: RowBag,
     frontiers: Vec<RelationFrontier>,
     event_frontiers: Vec<InputEventTimeFrontier>,
@@ -3129,6 +3305,7 @@ impl EngineCandidate {
         (self.state, self.output)
     }
 }
+#[allow(clippy::large_enum_variant)]
 pub(super) enum PreparedEpoch {
     Replay,
     Candidate(EngineCandidate),
@@ -3145,6 +3322,8 @@ struct StoredState {
     sources: Vec<(SourceId, Vec<StoredRow>)>,
     counts: BTreeMap<String, i64>,
     groups: BTreeMap<String, GroupState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    joins: BTreeMap<String, StoredJoinState>,
     output: Vec<StoredRow>,
     frontiers: Vec<RelationFrontier>,
     event_frontiers: Vec<InputEventTimeFrontier>,
@@ -3216,9 +3395,16 @@ impl ArrowDag {
         &self,
     ) -> Result<EngineState, velorix_core::standing_program::StandingProgramRuntimeError> {
         let mut groups = BTreeMap::new();
+        let mut joins = BTreeMap::new();
         let (delta, counts) = self
             .schedule
-            .stage_counts_with_groups(&BTreeMap::new(), &BTreeMap::new(), &mut groups, self.limits)
+            .stage_counts_with_groups(
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &mut groups,
+                &mut joins,
+                self.limits,
+            )
             .map_err(engine_error)?;
         let mut output = RowBag::new();
         apply_bag(&mut output, &delta, self.limits).map_err(engine_error)?;
@@ -3228,6 +3414,7 @@ impl ArrowDag {
             sources: BTreeMap::new(),
             counts,
             groups,
+            joins,
             output,
             frontiers: Vec::new(),
             event_frontiers: Vec::new(),
@@ -3291,7 +3478,7 @@ impl ArrowDag {
                 | NodeOp::TypedProject { input, .. }
                 | NodeOp::DataFusionFilter { input, .. }
                 | NodeOp::DataFusionProject { input, .. } => work[input],
-                NodeOp::UnionAll { left, right } => work[left]
+                NodeOp::UnionAll { left, right } | NodeOp::Join { left, right, .. } => work[left]
                     .checked_add(work[right])
                     .ok_or_else(|| engine_error("work overflow"))?,
                 NodeOp::GlobalCount { .. } => 2,
@@ -3328,6 +3515,7 @@ impl ArrowDag {
                 &roots.inputs,
                 &state.counts,
                 &mut next.groups,
+                &mut next.joins,
                 self.limits,
                 state.epoch == 0,
             )
@@ -3460,6 +3648,25 @@ impl ArrowDag {
                 .collect(),
             counts: state.counts.clone(),
             groups: state.groups.clone(),
+            joins: state
+                .joins
+                .iter()
+                .map(|(id, js)| {
+                    let left = js
+                        .left_by_key
+                        .values()
+                        .flat_map(|bag| bag.values().cloned())
+                        .chain(js.null_left.values().cloned())
+                        .collect();
+                    let right = js
+                        .right_by_key
+                        .values()
+                        .flat_map(|bag| bag.values().cloned())
+                        .chain(js.null_right.values().cloned())
+                        .collect();
+                    (id.clone(), StoredJoinState { left, right })
+                })
+                .collect(),
             output: state.output.values().cloned().collect(),
             frontiers: state.frontiers.clone(),
             event_frontiers: state.event_frontiers.clone(),
@@ -3594,6 +3801,58 @@ impl ArrowDag {
                 return Err(engine_error("checkpoint source has no frontier"));
             }
         }
+        let mut joins = BTreeMap::new();
+        for (id, stored_join) in body.joins {
+            let Some(node) = self.schedule.nodes.get(&id) else {
+                return Err(engine_error("unknown join node in checkpoint"));
+            };
+            let NodeOp::Join {
+                left_keys,
+                right_keys,
+                left_schema,
+                right_schema,
+                ..
+            } = &node.op
+            else {
+                return Err(engine_error("checkpoint join state node kind mismatch"));
+            };
+            let mut js = JoinState::default();
+            for row in stored_join.left {
+                let batch = row_batch(&row, left_schema).map_err(engine_error)?;
+                let rk = row_key(&batch, 0).map_err(engine_error)?;
+                if let Some(jk) = join_key_from_cells(&row.cells, left_keys) {
+                    if js
+                        .left_by_key
+                        .entry(jk)
+                        .or_default()
+                        .insert(rk, row)
+                        .is_some()
+                    {
+                        return Err(engine_error("duplicate checkpoint join left row"));
+                    }
+                } else if js.null_left.insert(rk, row).is_some() {
+                    return Err(engine_error("duplicate checkpoint join null left row"));
+                }
+            }
+            for row in stored_join.right {
+                let batch = row_batch(&row, right_schema).map_err(engine_error)?;
+                let rk = row_key(&batch, 0).map_err(engine_error)?;
+                if let Some(jk) = join_key_from_cells(&row.cells, right_keys) {
+                    if js
+                        .right_by_key
+                        .entry(jk)
+                        .or_default()
+                        .insert(rk, row)
+                        .is_some()
+                    {
+                        return Err(engine_error("duplicate checkpoint join right row"));
+                    }
+                } else if js.null_right.insert(rk, row).is_some() {
+                    return Err(engine_error("duplicate checkpoint join null right row"));
+                }
+            }
+            joins.insert(id, js);
+        }
         self.validate_restored_bags(
             &sources,
             &body.counts,
@@ -3607,6 +3866,7 @@ impl ArrowDag {
             sources,
             counts: body.counts,
             groups: body.groups,
+            joins,
             output,
             frontiers: body.frontiers,
             event_frontiers: body.event_frontiers,
@@ -6860,6 +7120,7 @@ fn transform_batch(
             reserve_work(rows, bytes, &mut rows_used, &mut remaining, limits)?;
             Ok(out)
         }
+        NodeOp::Join { .. } => unreachable!("join evaluated in stage_join_node"),
         NodeOp::TypedProject {
             programs, bindings, ..
         } => {
@@ -6983,6 +7244,7 @@ struct SnapshotReplay<'a> {
     counts: BTreeMap<String, i64>,
     wide_counts: BTreeMap<String, i128>,
     groups: BTreeMap<String, GroupState>,
+    joins: BTreeMap<String, JoinState>,
     output: RowBag,
 }
 
@@ -7022,6 +7284,7 @@ impl<'a> SnapshotReplay<'a> {
             counts: BTreeMap::new(),
             wide_counts,
             groups,
+            joins: BTreeMap::new(),
             output: RowBag::new(),
         }
     }
@@ -7222,8 +7485,8 @@ impl<'a> SnapshotReplay<'a> {
                                     part,
                                     Int64Array::from(vec![batch.weights.value(row)]),
                                 )?;
-                                if change.weights.value(0) <= 0 {
-                                    return Err("snapshot input weight must be positive".into());
+                                if change.weights.value(0) == 0 {
+                                    continue;
                                 }
                                 let groups = self
                                     .groups
@@ -7253,8 +7516,8 @@ impl<'a> SnapshotReplay<'a> {
                                 .get_mut(&node)
                                 .ok_or("missing snapshot count")?;
                             for row in 0..batch.rows.num_rows() {
-                                if batch.weights.value(row) <= 0 {
-                                    return Err("snapshot input weight must be positive".into());
+                                if batch.weights.value(row) == 0 {
+                                    continue;
                                 }
                                 if count_column
                                     .is_none_or(|column| !batch.rows.column(column).is_null(row))
@@ -7263,6 +7526,44 @@ impl<'a> SnapshotReplay<'a> {
                                         .checked_add(i128::from(batch.weights.value(row)))
                                         .ok_or("snapshot count overflow")?;
                                 }
+                            }
+                        }
+                        NodeOp::Join {
+                            join_kind,
+                            left_keys,
+                            right_keys,
+                            left_schema,
+                            right_schema,
+                            ..
+                        } => {
+                            let join_state = self.joins.entry(node.clone()).or_default();
+                            let mut used = 0usize;
+                            let mut remaining = self.engine.limits.max_expansion_bytes;
+                            let (left_slice, right_slice): (&[ChangeBatch], &[ChangeBatch]) =
+                                if port == 0 {
+                                    (std::slice::from_ref(&batch), &[])
+                                } else {
+                                    (&[], std::slice::from_ref(&batch))
+                                };
+                            let out = stage_join_node(
+                                left_slice,
+                                right_slice,
+                                *join_kind,
+                                left_keys,
+                                right_keys,
+                                left_schema,
+                                right_schema,
+                                &operator.schema,
+                                join_state,
+                                &mut GroupBudget {
+                                    total_rows: &mut used,
+                                    remaining_bytes: &mut remaining,
+                                    limits: self.engine.limits,
+                                    snapshot: true,
+                                },
+                            )?;
+                            if out.rows.num_rows() != 0 {
+                                self.emit(&node, &out)?;
                             }
                         }
                         NodeOp::Scan(_) | NodeOp::Values { .. } => {
@@ -7323,6 +7624,13 @@ impl<'a> SnapshotReplay<'a> {
                             .map_err(|e| e.to_string())?;
                             self.emit(&node, &ChangeBatch::new(rows, Int64Array::from(vec![1]))?)?;
                             self.finish(&node)?;
+                        }
+                        NodeOp::Join { .. } => {
+                            if self.complete.contains(&(node.clone(), 0))
+                                && self.complete.contains(&(node.clone(), 1))
+                            {
+                                self.finish(&node)?;
+                            }
                         }
                         NodeOp::Scan(_) | NodeOp::Values { .. } => {
                             return Err("source completion is external".into())
@@ -7395,4 +7703,374 @@ impl<'a> SnapshotReplay<'a> {
         }
         Ok(())
     }
+}
+
+fn encode_stored_cells(cells: &[StoredCell]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for cell in cells {
+        match cell {
+            StoredCell::Null => out.push(0),
+            StoredCell::Bool(v) => {
+                out.push(1);
+                out.push(u8::from(*v));
+            }
+            StoredCell::Signed(v) => {
+                out.push(2);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            StoredCell::Unsigned(v) => {
+                out.push(3);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            StoredCell::Float32(v) => {
+                out.push(4);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            StoredCell::Float64(v) => {
+                out.push(5);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            StoredCell::Decimal(v) => {
+                out.push(6);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            StoredCell::Text(v) => {
+                out.push(7);
+                out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                out.extend_from_slice(v.as_bytes());
+            }
+        }
+    }
+    out
+}
+
+fn join_key_from_cells(cells: &[StoredCell], key_indices: &[usize]) -> Option<Vec<u8>> {
+    let mut key_cells = Vec::with_capacity(key_indices.len());
+    for &idx in key_indices {
+        let cell = cells.get(idx)?;
+        if matches!(cell, StoredCell::Null) {
+            return None;
+        }
+        key_cells.push(cell.clone());
+    }
+    Some(encode_stored_cells(&key_cells))
+}
+
+fn bag_total_weight(bag: &RowBag) -> Result<i64, String> {
+    bag.values()
+        .try_fold(0i64, |acc, r| acc.checked_add(r.count))
+        .ok_or_else(|| "join key weight overflow".to_string())
+}
+
+type ConsolidatedJoinRows = Vec<(Vec<u8>, Vec<StoredCell>, i64)>;
+
+fn consolidate_join_inputs(
+    batches: &[ChangeBatch],
+    schema: &SchemaRef,
+) -> Result<ConsolidatedJoinRows, String> {
+    let mut net: BTreeMap<Vec<u8>, (Vec<StoredCell>, i64)> = BTreeMap::new();
+    for batch in batches {
+        if batch.rows.schema().fields().len() != schema.fields().len() {
+            return Err("join input schema mismatch".into());
+        }
+        for row_idx in 0..batch.rows.num_rows() {
+            let rk = row_key(&batch.rows, row_idx)?;
+            let w = batch.weights.value(row_idx);
+            if w == 0 {
+                continue;
+            }
+            if let Some(existing) = net.get_mut(&rk) {
+                existing.1 = existing
+                    .1
+                    .checked_add(w)
+                    .ok_or_else(|| "join input weight overflow".to_string())?;
+            } else {
+                let cells = batch
+                    .rows
+                    .columns()
+                    .iter()
+                    .map(|col| Ok(store_cell(arrow_scalar(col.as_ref(), row_idx)?)))
+                    .collect::<Result<Vec<_>, String>>()?;
+                net.insert(rk, (cells, w));
+            }
+        }
+    }
+    Ok(net
+        .into_iter()
+        .filter_map(|(rk, (cells, w))| (w != 0).then_some((rk, cells, w)))
+        .collect())
+}
+
+fn update_join_bag(
+    bag: &mut RowBag,
+    rk: Vec<u8>,
+    cells: &[StoredCell],
+    delta: i64,
+) -> Result<(), String> {
+    let before = bag.get(&rk).map_or(0, |r| r.count);
+    let after = before
+        .checked_add(delta)
+        .ok_or_else(|| "join state weight overflow".to_string())?;
+    if after < 0 {
+        return Err("join state weight underflow".into());
+    }
+    if after == 0 {
+        bag.remove(&rk);
+    } else if let Some(existing) = bag.get_mut(&rk) {
+        existing.count = after;
+    } else {
+        bag.insert(
+            rk,
+            StoredRow {
+                cells: cells.to_vec(),
+                count: after,
+            },
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_join_node(
+    left_deltas: &[ChangeBatch],
+    right_deltas: &[ChangeBatch],
+    join_kind: velorix_core::view_plan::generic_dag::GenericDagJoinKindV1,
+    left_keys: &[usize],
+    right_keys: &[usize],
+    left_schema: &SchemaRef,
+    right_schema: &SchemaRef,
+    output_schema: &SchemaRef,
+    state: &mut JoinState,
+    budget: &mut GroupBudget<'_>,
+) -> Result<ChangeBatch, String> {
+    use velorix_core::view_plan::generic_dag::GenericDagJoinKindV1;
+    let left_net = consolidate_join_inputs(left_deltas, left_schema)?;
+    let right_net = consolidate_join_inputs(right_deltas, right_schema)?;
+    let left_len = left_schema.fields().len();
+    let right_len = right_schema.fields().len();
+    let mut emitted: BTreeMap<Vec<u8>, (Vec<StoredCell>, i64)> = BTreeMap::new();
+
+    let mut push_out = |cells: Vec<StoredCell>, weight: i64| -> Result<(), String> {
+        if weight == 0 {
+            return Ok(());
+        }
+        let rk = encode_stored_cells(&cells);
+        if let Some(existing) = emitted.get_mut(&rk) {
+            existing.1 = existing
+                .1
+                .checked_add(weight)
+                .ok_or_else(|| "join output weight overflow".to_string())?;
+        } else {
+            emitted.insert(rk, (cells, weight));
+        }
+        Ok(())
+    };
+
+    for (l_rk, l_cells, dw_l) in &left_net {
+        if let Some(jk) = join_key_from_cells(l_cells, left_keys) {
+            let bag = state.left_by_key.entry(jk.clone()).or_default();
+            update_join_bag(bag, l_rk.clone(), l_cells, *dw_l)?;
+            if bag.is_empty() {
+                state.left_by_key.remove(&jk);
+            }
+            let r_bag = state.right_by_key.get(&jk);
+            let r_total = r_bag.map_or(Ok(0), bag_total_weight)?;
+            match join_kind {
+                GenericDagJoinKindV1::Inner
+                | GenericDagJoinKindV1::Left
+                | GenericDagJoinKindV1::Right
+                | GenericDagJoinKindV1::Full => {
+                    if let Some(rb) = r_bag {
+                        for r_row in rb.values() {
+                            let w = dw_l
+                                .checked_mul(r_row.count)
+                                .ok_or_else(|| "join pair weight overflow".to_string())?;
+                            let mut combined = Vec::with_capacity(left_len + right_len);
+                            combined.extend_from_slice(l_cells);
+                            combined.extend_from_slice(&r_row.cells);
+                            push_out(combined, w)?;
+                        }
+                    } else if matches!(
+                        join_kind,
+                        GenericDagJoinKindV1::Left | GenericDagJoinKindV1::Full
+                    ) {
+                        let mut combined = Vec::with_capacity(left_len + right_len);
+                        combined.extend_from_slice(l_cells);
+                        combined.resize(left_len + right_len, StoredCell::Null);
+                        push_out(combined, *dw_l)?;
+                    }
+                }
+                GenericDagJoinKindV1::LeftSemi => {
+                    if r_total > 0 {
+                        push_out(l_cells.clone(), *dw_l)?;
+                    }
+                }
+                GenericDagJoinKindV1::LeftAnti => {
+                    if r_total == 0 {
+                        push_out(l_cells.clone(), *dw_l)?;
+                    }
+                }
+            }
+        } else {
+            update_join_bag(&mut state.null_left, l_rk.clone(), l_cells, *dw_l)?;
+            match join_kind {
+                GenericDagJoinKindV1::Left | GenericDagJoinKindV1::Full => {
+                    let mut combined = Vec::with_capacity(left_len + right_len);
+                    combined.extend_from_slice(l_cells);
+                    combined.resize(left_len + right_len, StoredCell::Null);
+                    push_out(combined, *dw_l)?;
+                }
+                GenericDagJoinKindV1::LeftAnti => {
+                    push_out(l_cells.clone(), *dw_l)?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (r_rk, r_cells, dw_r) in &right_net {
+        if let Some(jk) = join_key_from_cells(r_cells, right_keys) {
+            let r_old_total = state
+                .right_by_key
+                .get(&jk)
+                .map_or(Ok(0), bag_total_weight)?;
+            let bag = state.right_by_key.entry(jk.clone()).or_default();
+            update_join_bag(bag, r_rk.clone(), r_cells, *dw_r)?;
+            if bag.is_empty() {
+                state.right_by_key.remove(&jk);
+            }
+            let r_new_total = state
+                .right_by_key
+                .get(&jk)
+                .map_or(Ok(0), bag_total_weight)?;
+            let l_bag = state.left_by_key.get(&jk);
+            let l_total = l_bag.map_or(Ok(0), bag_total_weight)?;
+            match join_kind {
+                GenericDagJoinKindV1::Inner
+                | GenericDagJoinKindV1::Left
+                | GenericDagJoinKindV1::Right
+                | GenericDagJoinKindV1::Full => {
+                    if let Some(lb) = l_bag {
+                        for l_row in lb.values() {
+                            let w = l_row
+                                .count
+                                .checked_mul(*dw_r)
+                                .ok_or_else(|| "join pair weight overflow".to_string())?;
+                            let mut combined = Vec::with_capacity(left_len + right_len);
+                            combined.extend_from_slice(&l_row.cells);
+                            combined.extend_from_slice(r_cells);
+                            push_out(combined, w)?;
+                        }
+                    } else if matches!(
+                        join_kind,
+                        GenericDagJoinKindV1::Right | GenericDagJoinKindV1::Full
+                    ) {
+                        let mut combined = vec![StoredCell::Null; left_len + right_len];
+                        combined[left_len..].clone_from_slice(r_cells);
+                        push_out(combined, *dw_r)?;
+                    }
+                    if matches!(
+                        join_kind,
+                        GenericDagJoinKindV1::Left | GenericDagJoinKindV1::Full
+                    ) {
+                        if let Some(lb) = l_bag {
+                            if r_old_total == 0 && r_new_total > 0 {
+                                for l_row in lb.values() {
+                                    let w = l_row
+                                        .count
+                                        .checked_neg()
+                                        .ok_or_else(|| "join weight overflow".to_string())?;
+                                    let mut combined = Vec::with_capacity(left_len + right_len);
+                                    combined.extend_from_slice(&l_row.cells);
+                                    combined.resize(left_len + right_len, StoredCell::Null);
+                                    push_out(combined, w)?;
+                                }
+                            } else if r_old_total > 0 && r_new_total == 0 {
+                                for l_row in lb.values() {
+                                    let mut combined = Vec::with_capacity(left_len + right_len);
+                                    combined.extend_from_slice(&l_row.cells);
+                                    combined.resize(left_len + right_len, StoredCell::Null);
+                                    push_out(combined, l_row.count)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                GenericDagJoinKindV1::LeftSemi => {
+                    if let Some(lb) = l_bag {
+                        if r_old_total == 0 && r_new_total > 0 {
+                            for l_row in lb.values() {
+                                push_out(l_row.cells.clone(), l_row.count)?;
+                            }
+                        } else if r_old_total > 0 && r_new_total == 0 {
+                            for l_row in lb.values() {
+                                let w = l_row
+                                    .count
+                                    .checked_neg()
+                                    .ok_or_else(|| "join weight overflow".to_string())?;
+                                push_out(l_row.cells.clone(), w)?;
+                            }
+                        }
+                    }
+                }
+                GenericDagJoinKindV1::LeftAnti => {
+                    if let Some(lb) = l_bag {
+                        if r_old_total == 0 && r_new_total > 0 {
+                            for l_row in lb.values() {
+                                let w = l_row
+                                    .count
+                                    .checked_neg()
+                                    .ok_or_else(|| "join weight overflow".to_string())?;
+                                push_out(l_row.cells.clone(), w)?;
+                            }
+                        } else if r_old_total > 0 && r_new_total == 0 {
+                            for l_row in lb.values() {
+                                push_out(l_row.cells.clone(), l_row.count)?;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = l_total;
+        } else {
+            update_join_bag(&mut state.null_right, r_rk.clone(), r_cells, *dw_r)?;
+            if matches!(
+                join_kind,
+                GenericDagJoinKindV1::Right | GenericDagJoinKindV1::Full
+            ) {
+                let mut combined = vec![StoredCell::Null; left_len + right_len];
+                combined[left_len..].clone_from_slice(r_cells);
+                push_out(combined, *dw_r)?;
+            }
+        }
+    }
+
+    let out_rows: Vec<(Vec<StoredCell>, i64)> =
+        emitted.into_values().filter(|(_, w)| *w != 0).collect();
+    if out_rows.is_empty() {
+        return ChangeBatch::new(
+            RecordBatch::new_empty(output_schema.clone()),
+            Int64Array::from(Vec::<i64>::new()),
+        );
+    }
+    let mut columns = Vec::with_capacity(output_schema.fields().len());
+    for (col_idx, field) in output_schema.fields().iter().enumerate() {
+        let mut scalars = Vec::with_capacity(out_rows.len());
+        for (cells, _) in &out_rows {
+            scalars.push(load_cell(&cells[col_idx], field)?);
+        }
+        columns.push(scalar_array(&scalars, field)?);
+    }
+    let weights: Vec<i64> = out_rows.iter().map(|(_, w)| *w).collect();
+    let batch = RecordBatch::try_new(output_schema.clone(), columns).map_err(|e| e.to_string())?;
+    let change = ChangeBatch::new(batch, Int64Array::from(weights))?;
+    let (rows, bytes) = batch_work(&change, None, None)?;
+    reserve_work(
+        rows,
+        bytes,
+        budget.total_rows,
+        budget.remaining_bytes,
+        budget.limits,
+    )?;
+    Ok(change)
 }

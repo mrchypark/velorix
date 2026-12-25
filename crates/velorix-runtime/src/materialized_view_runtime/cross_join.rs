@@ -26,7 +26,7 @@ pub struct CrossJoinRuntime {
     logical_plan: VelorixLogicalViewPlanV1,
     left_rows: BTreeMap<String, CrossJoinRow>,
     right_rows: BTreeMap<String, CrossJoinRow>,
-    published_output: DeltaBatch,
+    published_batch: RecordBatch,
     input_frontiers: Vec<RelationFrontier>,
     input_event_time_frontiers: Vec<InputEventTimeFrontier>,
     applied_epochs: BTreeMap<String, LogicalEpoch>,
@@ -39,6 +39,11 @@ struct CrossJoinRow {
     values: BTreeMap<String, Value>,
     weight: i64,
 }
+
+type CrossJoinSidePatch = (
+    Vec<(String, Option<CrossJoinRow>)>,
+    Vec<(CrossJoinRow, i64)>,
+);
 
 impl CrossJoinRuntime {
     pub fn new_with_logical_plan(
@@ -86,6 +91,8 @@ impl CrossJoinRuntime {
                 })
             }
         };
+        let published_batch =
+            materialized_delta_refs_to_record_batch(&output_schema, std::iter::empty(), Some(&[]))?;
         Ok(Self {
             identity,
             left_catalog,
@@ -98,7 +105,7 @@ impl CrossJoinRuntime {
             logical_plan,
             left_rows: BTreeMap::new(),
             right_rows: BTreeMap::new(),
-            published_output: DeltaBatch::default(),
+            published_batch,
             input_frontiers: Vec::new(),
             input_event_time_frontiers: Vec::new(),
             applied_epochs: BTreeMap::new(),
@@ -106,75 +113,18 @@ impl CrossJoinRuntime {
         })
     }
 
-    fn output_schema_fingerprint(&self) -> String {
-        self.output_schema.schema_fingerprint.clone()
-    }
-
-    fn materialized_batch(&self) -> Result<RecordBatch, StandingProgramRuntimeError> {
-        materialized_delta_to_record_batch(&self.output_schema, &self.published_output, Some(&[]))
-    }
-
-    fn materialized_page_batch(
-        &self,
-        page: SnapshotPageRequest,
-    ) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
-        materialized_delta_page_batch(
-            &self.output_schema,
-            &self.published_output,
-            self.logical_epoch,
-            page,
-            Some(&[]),
-        )
-    }
-
-    fn apply_side(
-        rows: &mut BTreeMap<String, CrossJoinRow>,
-        record: &DeltaRecord,
-    ) -> Result<(), StandingProgramRuntimeError> {
-        let key = canonical_json(record.key.as_json());
-        let entry = rows.entry(key.clone()).or_insert_with(|| CrossJoinRow {
-            values: BTreeMap::new(),
-            weight: 0,
-        });
-        entry.weight = entry
-            .weight
-            .checked_add(record.weight)
-            .ok_or_else(invalid_runtime_state)?;
-        if entry.weight < 0 {
-            return Err(invalid_runtime_state());
-        }
-        if entry.weight == 0 {
-            rows.remove(&key);
-            return Ok(());
-        }
-        entry.values = record
-            .value
-            .as_json()
-            .as_object()
-            .ok_or_else(invalid_runtime_state)?
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        Ok(())
-    }
-
-    fn recompute_all_pairs(
-        &self,
-        left: &BTreeMap<String, CrossJoinRow>,
-        right: &BTreeMap<String, CrossJoinRow>,
-    ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
-        if u64::try_from(left.len()).unwrap_or(u64::MAX)
-            > self.plan.resource_contract.max_rows_per_side
-            || u64::try_from(right.len()).unwrap_or(u64::MAX)
-                > self.plan.resource_contract.max_rows_per_side
-        {
-            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                field: "cross_join_resource_contract",
-            });
-        }
-        let mut records = Vec::new();
-        for left_row in left.values() {
-            for right_row in right.values() {
+    fn published_output_batch(&self) -> Result<DeltaBatch, StandingProgramRuntimeError> {
+        let total = self.left_rows.len().saturating_mul(self.right_rows.len());
+        let mut records = Vec::with_capacity(total);
+        for left_row in self.left_rows.values() {
+            for right_row in self.right_rows.values() {
+                let weight = left_row
+                    .weight
+                    .checked_mul(right_row.weight)
+                    .ok_or_else(invalid_runtime_state)?;
+                if weight == 0 {
+                    continue;
+                }
                 let mut output = serde_json::Map::new();
                 for item in &self.plan.projection {
                     let value = match item.side {
@@ -192,19 +142,236 @@ impl CrossJoinRuntime {
                 records.push(DeltaRecord::new(
                     DeltaKey::from_json(Value::Object(output)),
                     DeltaValue::from_json(Value::Object(serde_json::Map::new())),
-                    left_row
-                        .weight
-                        .checked_mul(right_row.weight)
-                        .ok_or_else(invalid_runtime_state)?,
+                    weight,
                 ));
-                if records.len() as u64 > self.plan.resource_contract.max_pairs_per_epoch {
-                    return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                        field: "cross_join_resource_contract",
+            }
+        }
+        let net = DeltaBatch::from_records(records)
+            .net_rows()
+            .map_err(|_| invalid_runtime_state())?;
+        Ok(DeltaBatch::from_records(net))
+    }
+
+    fn build_published_batch(&self) -> Result<RecordBatch, StandingProgramRuntimeError> {
+        let total = self.left_rows.len().saturating_mul(self.right_rows.len());
+        let mut col_sources = Vec::with_capacity(self.output_schema.columns.len());
+        for col in &self.output_schema.columns {
+            let item = self
+                .plan
+                .projection
+                .iter()
+                .find(|p| p.output_name == col.name)
+                .ok_or_else(invalid_runtime_state)?;
+            col_sources.push((col, item));
+        }
+        let mut fields = Vec::with_capacity(col_sources.len());
+        for (col, _) in &col_sources {
+            fields.push(arrow::datatypes::Field::new(
+                col.name.as_str(),
+                arrow_data_type(&col.data_type)?,
+                col.nullable,
+            ));
+        }
+        let mut col_values: Vec<Vec<Value>> = (0..col_sources.len())
+            .map(|_| Vec::with_capacity(total))
+            .collect();
+        for left_row in self.left_rows.values() {
+            for right_row in self.right_rows.values() {
+                let weight = left_row
+                    .weight
+                    .checked_mul(right_row.weight)
+                    .ok_or_else(invalid_runtime_state)?;
+                if weight != 1 {
+                    return Err(StandingProgramRuntimeError::InvalidProgramIdentityDynamic {
+                        field: std::borrow::Cow::Owned(format!("generic_page_weight:{weight}")),
                     });
+                }
+                for (col_idx, (_, item)) in col_sources.iter().enumerate() {
+                    let value = match item.side {
+                        CrossJoinSideV1::Left => left_row
+                            .values
+                            .get(&item.column_id)
+                            .ok_or_else(invalid_runtime_state)?,
+                        CrossJoinSideV1::Right => right_row
+                            .values
+                            .get(&item.column_id)
+                            .ok_or_else(invalid_runtime_state)?,
+                    };
+                    col_values[col_idx].push(value.clone());
                 }
             }
         }
-        Ok(DeltaBatch::from_records(records))
+        let mut arrays = Vec::with_capacity(col_sources.len());
+        for ((col, _), values) in col_sources.iter().zip(col_values.iter()) {
+            arrays.push(output_column_value_array(col, values)?);
+        }
+        RecordBatch::try_new(
+            std::sync::Arc::new(arrow::datatypes::Schema::new(fields)),
+            arrays,
+        )
+        .map_err(|_| invalid_runtime_state())
+    }
+
+    fn output_schema_fingerprint(&self) -> String {
+        self.output_schema.schema_fingerprint.clone()
+    }
+
+    fn materialized_batch(&self) -> Result<RecordBatch, StandingProgramRuntimeError> {
+        Ok(self.published_batch.clone())
+    }
+
+    fn materialized_page_batch(
+        &self,
+        page: SnapshotPageRequest,
+    ) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
+        let published_output = self.published_output_batch()?;
+        materialized_delta_page_batch(
+            &self.output_schema,
+            &published_output,
+            self.logical_epoch,
+            page,
+            Some(&[]),
+        )
+    }
+
+    fn apply_side_incremental(
+        rows: &mut BTreeMap<String, CrossJoinRow>,
+        records: &[DeltaRecord],
+    ) -> Result<CrossJoinSidePatch, StandingProgramRuntimeError> {
+        let mut before_map: BTreeMap<String, Option<CrossJoinRow>> = BTreeMap::new();
+        for record in records {
+            let key = canonical_json(record.key.as_json());
+            before_map
+                .entry(key.clone())
+                .or_insert_with(|| rows.get(&key).cloned());
+            let entry = rows.entry(key.clone()).or_insert_with(|| CrossJoinRow {
+                values: BTreeMap::new(),
+                weight: 0,
+            });
+            entry.weight = entry
+                .weight
+                .checked_add(record.weight)
+                .ok_or_else(invalid_runtime_state)?;
+            if entry.weight < 0 {
+                for (k, before) in before_map {
+                    match before {
+                        Some(r) => {
+                            rows.insert(k, r);
+                        }
+                        None => {
+                            rows.remove(&k);
+                        }
+                    }
+                }
+                return Err(invalid_runtime_state());
+            }
+            if entry.weight == 0 {
+                rows.remove(&key);
+                continue;
+            }
+            let obj = match record.value.as_json().as_object() {
+                Some(obj) => obj,
+                None => {
+                    for (k, before) in before_map {
+                        match before {
+                            Some(r) => {
+                                rows.insert(k, r);
+                            }
+                            None => {
+                                rows.remove(&k);
+                            }
+                        }
+                    }
+                    return Err(invalid_runtime_state());
+                }
+            };
+            entry.values = obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        }
+        let mut deltas = Vec::with_capacity(before_map.len() * 2);
+        let mut rollback = Vec::with_capacity(before_map.len());
+        for (key, before) in before_map {
+            let after = rows.get(&key).cloned();
+            if let Some(ref b) = before {
+                let neg = b.weight.checked_neg().ok_or_else(invalid_runtime_state)?;
+                deltas.push((b.clone(), neg));
+            }
+            if let Some(a) = after {
+                let w = a.weight;
+                deltas.push((a, w));
+            }
+            rollback.push((key, before));
+        }
+        Ok((rollback, deltas))
+    }
+
+    fn rollback_side(
+        rows: &mut BTreeMap<String, CrossJoinRow>,
+        rollback: Vec<(String, Option<CrossJoinRow>)>,
+    ) {
+        for (key, before) in rollback {
+            match before {
+                Some(r) => {
+                    rows.insert(key, r);
+                }
+                None => {
+                    rows.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn emit_cross_pair(
+        &self,
+        left_row: &CrossJoinRow,
+        right_row: &CrossJoinRow,
+        weight: i64,
+        touched: &mut BTreeMap<String, DeltaRecord>,
+        op_count: &mut u64,
+    ) -> Result<(), StandingProgramRuntimeError> {
+        if weight == 0 {
+            return Ok(());
+        }
+        *op_count = op_count.saturating_add(1);
+        if *op_count > self.plan.resource_contract.max_pairs_per_epoch {
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "cross_join_resource_contract",
+            });
+        }
+        let mut output = serde_json::Map::new();
+        for item in &self.plan.projection {
+            let value = match item.side {
+                CrossJoinSideV1::Left => left_row
+                    .values
+                    .get(&item.column_id)
+                    .ok_or_else(invalid_runtime_state)?,
+                CrossJoinSideV1::Right => right_row
+                    .values
+                    .get(&item.column_id)
+                    .ok_or_else(invalid_runtime_state)?,
+            };
+            output.insert(item.output_name.clone(), value.clone());
+        }
+        let key_json = Value::Object(output);
+        let key_str = canonical_json(&key_json);
+        match touched.get_mut(&key_str) {
+            Some(existing) => {
+                existing.weight = existing
+                    .weight
+                    .checked_add(weight)
+                    .ok_or_else(invalid_runtime_state)?;
+            }
+            None => {
+                touched.insert(
+                    key_str,
+                    DeltaRecord::new(
+                        DeltaKey::from_json(key_json),
+                        DeltaValue::from_json(Value::Object(serde_json::Map::new())),
+                        weight,
+                    ),
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -265,25 +432,23 @@ impl StandingProgramRuntime for CrossJoinRuntime {
 
         let mut next_frontiers = self.input_frontiers.clone();
         let mut next_event_time_frontiers = self.input_event_time_frontiers.clone();
-        // Stage both sides in clones so a failed epoch leaves the runtime
-        // state untouched and the same epoch can be retried exactly once.
-        let mut next_left = self.left_rows.clone();
-        let mut next_right = self.right_rows.clone();
+        let mut left_records = Vec::new();
+        let mut right_records = Vec::new();
         for input in &input_changes {
-            let (side, schema, catalog, rows) =
+            let (side, schema, catalog, target) =
                 if input.relation_id == self.plan.left_input_relation_id {
                     (
-                        "left",
+                        CrossJoinSideV1::Left,
                         &self.left_input_schema,
                         &self.left_catalog,
-                        &mut next_left,
+                        &mut left_records,
                     )
                 } else if input.relation_id == self.plan.right_input_relation_id {
                     (
-                        "right",
+                        CrossJoinSideV1::Right,
                         &self.right_input_schema,
                         &self.right_catalog,
-                        &mut next_right,
+                        &mut right_records,
                     )
                 } else {
                     return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
@@ -299,14 +464,7 @@ impl StandingProgramRuntime for CrossJoinRuntime {
                     self.plan
                         .projection
                         .iter()
-                        .filter(|item| {
-                            item.side
-                                == if side == "left" {
-                                    CrossJoinSideV1::Left
-                                } else {
-                                    CrossJoinSideV1::Right
-                                }
-                        })
+                        .filter(|item| item.side == side)
                         .map(|item| item.column_id.clone()),
                 );
                 arrow_record_batches_to_key_multi_value_delta_batch(
@@ -324,31 +482,188 @@ impl StandingProgramRuntime for CrossJoinRuntime {
                     }
                 })?
             };
-            for record in delta.net_rows().map_err(|_| invalid_runtime_state())? {
-                Self::apply_side(rows, &record)?;
-            }
+            target.extend(delta.net_rows().map_err(|_| invalid_runtime_state())?);
             advance_input_frontier(&mut next_frontiers, input)?;
             advance_input_event_time_frontier(&mut next_event_time_frontiers, input)?;
         }
-        let next_output = self.recompute_all_pairs(&next_left, &next_right)?;
-        let output_delta = self
-            .published_output
-            .diff(&next_output)
-            .map_err(|_| invalid_runtime_state())?;
-        // Validate output before commit
+
+        let (left_rollback, left_deltas) =
+            Self::apply_side_incremental(&mut self.left_rows, &left_records)?;
+        if u64::try_from(self.left_rows.len()).unwrap_or(u64::MAX)
+            > self.plan.resource_contract.max_rows_per_side
+        {
+            Self::rollback_side(&mut self.left_rows, left_rollback);
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "cross_join_resource_contract",
+            });
+        }
+        let has_retraction = left_deltas.iter().any(|(_, w)| *w < 0);
+        let mut touched_pairs = BTreeMap::new();
+        let mut direct_records = Vec::new();
+        let mut op_count = 0u64;
+        for (left_row, dw_left) in &left_deltas {
+            for right_row in self.right_rows.values() {
+                let weight = match dw_left.checked_mul(right_row.weight) {
+                    Some(w) => w,
+                    None => {
+                        Self::rollback_side(&mut self.left_rows, left_rollback);
+                        return Err(invalid_runtime_state());
+                    }
+                };
+                if has_retraction {
+                    if let Err(err) = self.emit_cross_pair(
+                        left_row,
+                        right_row,
+                        weight,
+                        &mut touched_pairs,
+                        &mut op_count,
+                    ) {
+                        Self::rollback_side(&mut self.left_rows, left_rollback);
+                        return Err(err);
+                    }
+                } else if weight != 0 {
+                    op_count = op_count.saturating_add(1);
+                    if op_count > self.plan.resource_contract.max_pairs_per_epoch {
+                        Self::rollback_side(&mut self.left_rows, left_rollback);
+                        return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                            field: "cross_join_resource_contract",
+                        });
+                    }
+                    let mut output = serde_json::Map::new();
+                    for item in &self.plan.projection {
+                        let value = match item.side {
+                            CrossJoinSideV1::Left => left_row
+                                .values
+                                .get(&item.column_id)
+                                .ok_or_else(invalid_runtime_state)?,
+                            CrossJoinSideV1::Right => right_row
+                                .values
+                                .get(&item.column_id)
+                                .ok_or_else(invalid_runtime_state)?,
+                        };
+                        output.insert(item.output_name.clone(), value.clone());
+                    }
+                    direct_records.push(DeltaRecord::new(
+                        DeltaKey::from_json(Value::Object(output)),
+                        DeltaValue::from_json(Value::Object(serde_json::Map::new())),
+                        weight,
+                    ));
+                }
+            }
+        }
+        let (right_rollback, right_deltas) =
+            match Self::apply_side_incremental(&mut self.right_rows, &right_records) {
+                Ok(res) => res,
+                Err(err) => {
+                    Self::rollback_side(&mut self.left_rows, left_rollback);
+                    return Err(err);
+                }
+            };
+        if u64::try_from(self.right_rows.len()).unwrap_or(u64::MAX)
+            > self.plan.resource_contract.max_rows_per_side
+            || (self.left_rows.len() as u128) * (self.right_rows.len() as u128)
+                > u128::from(self.plan.resource_contract.max_pairs_per_epoch)
+        {
+            Self::rollback_side(&mut self.right_rows, right_rollback);
+            Self::rollback_side(&mut self.left_rows, left_rollback);
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "cross_join_resource_contract",
+            });
+        }
+        let right_has_retraction = has_retraction || right_deltas.iter().any(|(_, w)| *w < 0);
+        if right_has_retraction && !direct_records.is_empty() {
+            for r in direct_records.drain(..) {
+                let key_str = canonical_json(r.key.as_json());
+                match touched_pairs.get_mut(&key_str) {
+                    Some(existing) => {
+                        existing.weight = existing
+                            .weight
+                            .checked_add(r.weight)
+                            .ok_or_else(invalid_runtime_state)?;
+                    }
+                    None => {
+                        touched_pairs.insert(key_str, r);
+                    }
+                }
+            }
+        }
+        for (right_row, dw_right) in &right_deltas {
+            for left_row in self.left_rows.values() {
+                let weight = match left_row.weight.checked_mul(*dw_right) {
+                    Some(w) => w,
+                    None => {
+                        Self::rollback_side(&mut self.right_rows, right_rollback);
+                        Self::rollback_side(&mut self.left_rows, left_rollback);
+                        return Err(invalid_runtime_state());
+                    }
+                };
+                if right_has_retraction {
+                    if let Err(err) = self.emit_cross_pair(
+                        left_row,
+                        right_row,
+                        weight,
+                        &mut touched_pairs,
+                        &mut op_count,
+                    ) {
+                        Self::rollback_side(&mut self.right_rows, right_rollback);
+                        Self::rollback_side(&mut self.left_rows, left_rollback);
+                        return Err(err);
+                    }
+                } else if weight != 0 {
+                    op_count = op_count.saturating_add(1);
+                    if op_count > self.plan.resource_contract.max_pairs_per_epoch {
+                        Self::rollback_side(&mut self.right_rows, right_rollback);
+                        Self::rollback_side(&mut self.left_rows, left_rollback);
+                        return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                            field: "cross_join_resource_contract",
+                        });
+                    }
+                    let mut output = serde_json::Map::new();
+                    for item in &self.plan.projection {
+                        let value = match item.side {
+                            CrossJoinSideV1::Left => left_row
+                                .values
+                                .get(&item.column_id)
+                                .ok_or_else(invalid_runtime_state)?,
+                            CrossJoinSideV1::Right => right_row
+                                .values
+                                .get(&item.column_id)
+                                .ok_or_else(invalid_runtime_state)?,
+                        };
+                        output.insert(item.output_name.clone(), value.clone());
+                    }
+                    direct_records.push(DeltaRecord::new(
+                        DeltaKey::from_json(Value::Object(output)),
+                        DeltaValue::from_json(Value::Object(serde_json::Map::new())),
+                        weight,
+                    ));
+                }
+            }
+        }
+        let next_batch = match self.build_published_batch() {
+            Ok(batch) => batch,
+            Err(err) => {
+                Self::rollback_side(&mut self.right_rows, right_rollback);
+                Self::rollback_side(&mut self.left_rows, left_rollback);
+                return Err(err);
+            }
+        };
+        let output_delta = if right_has_retraction {
+            DeltaBatch::from_records(
+                touched_pairs
+                    .into_values()
+                    .filter(|record| record.weight != 0),
+            )
+        } else {
+            DeltaBatch::from_records(direct_records)
+        };
         let output_batches = vec![ViewOutputBatch {
             view_id: self.identity.view_ids[0].clone(),
             schema_fingerprint: self.output_schema_fingerprint(),
-            batches: vec![materialized_delta_to_record_batch(
-                &self.output_schema,
-                &next_output,
-                Some(&[]),
-            )?],
+            batches: vec![next_batch.clone()],
         }];
+        self.published_batch = next_batch;
         // Commit staged state
-        self.left_rows = next_left;
-        self.right_rows = next_right;
-        self.published_output = next_output;
         self.input_frontiers = next_frontiers.clone();
         self.input_event_time_frontiers = next_event_time_frontiers.clone();
         self.applied_epochs
@@ -413,7 +728,7 @@ impl StandingProgramRuntime for CrossJoinRuntime {
             input_event_time_frontiers: self.input_event_time_frontiers.clone(),
             left_rows: self.left_rows.clone(),
             right_rows: self.right_rows.clone(),
-            published_output: self.published_output.clone(),
+            published_output: self.published_output_batch()?,
             applied_epochs: self
                 .applied_epochs
                 .iter()
@@ -509,6 +824,11 @@ impl StandingProgramRuntime for CrossJoinRuntime {
             .map(|entry| (entry.idempotency_key, entry.logical_epoch))
             .collect();
         retain_recent_applied_epochs(&mut applied_epochs);
+        let published_batch = materialized_delta_to_record_batch(
+            &payload.output_schema,
+            &payload.published_output,
+            Some(&[]),
+        )?;
         Ok(Self {
             identity: checkpoint.identity,
             left_catalog: payload.left_catalog,
@@ -521,7 +841,7 @@ impl StandingProgramRuntime for CrossJoinRuntime {
             logical_plan: payload.logical_plan,
             left_rows: payload.left_rows,
             right_rows: payload.right_rows,
-            published_output: payload.published_output,
+            published_batch,
             input_frontiers: checkpoint.input_frontiers,
             input_event_time_frontiers: checkpoint.input_event_time_frontiers,
             applied_epochs,

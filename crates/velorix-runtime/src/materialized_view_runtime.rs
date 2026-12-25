@@ -133,10 +133,11 @@ pub use two_input_join::TwoInputJoinRuntime;
 
 use checkpoint_common::*;
 use output::{
-    materialized_delta_page_batch, materialized_delta_to_record_batch,
-    materialized_generic_delta_page_batch, materialized_generic_delta_to_record_batch,
+    arrow_data_type, materialized_delta_page_batch, materialized_delta_refs_to_record_batch,
+    materialized_delta_to_record_batch, materialized_generic_delta_page_batch,
+    materialized_generic_delta_refs_to_record_batch, materialized_generic_delta_to_record_batch,
     materialized_tumbling_delta_page_batch, materialized_tumbling_delta_to_record_batch,
-    parse_decimal128,
+    output_column_value_array, parse_decimal128,
 };
 
 const CHECKPOINT_PAYLOAD_SCHEMA_VERSION: u32 = 1;
@@ -3949,21 +3950,6 @@ fn validate_tumbling_supported_schemas(
             field: "input_schema",
         });
     }
-    let [key, window_start, remaining_columns @ ..] = output.columns.as_slice() else {
-        return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-            field: "output_schema.columns",
-        });
-    };
-    let (window_end, aggregate_columns) = if plan.window_end_output_column_id.is_empty() {
-        (None, remaining_columns)
-    } else {
-        let Some((window_end, aggregates)) = remaining_columns.split_first() else {
-            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                field: "output_schema.columns",
-            });
-        };
-        (Some(window_end), aggregates)
-    };
     let key_column = catalog_column_by_id(catalog, &plan.group_key_column_id)?;
     let event_time_column = catalog_column_by_id(catalog, &plan.event_time_column_id)?;
     let value_column = catalog_column_by_id(catalog, &plan.sum_value_column_id)?;
@@ -3990,7 +3976,7 @@ fn validate_tumbling_supported_schemas(
                 });
             }
         }
-        SupportedEventTimeWindowKind::Hopping => {
+        SupportedEventTimeWindowKind::Hopping | SupportedEventTimeWindowKind::Cumulate => {
             let Some(slide_ns) = plan.hop_slide_ns else {
                 return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
                     field: "tumbling_window_plan.hop_slide_ns",
@@ -4112,33 +4098,31 @@ fn validate_tumbling_supported_schemas(
     } else {
         plan.output_key_column_id.clone()
     };
-    let mut expected_primary_key = vec![key.name.clone(), window_start.name.clone()];
-    if let Some(window_end) = window_end {
-        expected_primary_key.push(window_end.name.clone());
-    }
-    if output.primary_key != expected_primary_key
-        || key.name != expected_key_name
-        || key.data_type != expected_key_type
-        || key.nullable
-        || window_start.name != plan.window_start_output_column_id
-        || window_start.data_type != SqlDataType::Int64
-        || window_start.nullable
-        || window_end.is_some_and(|window_end| {
-            window_end.name != plan.window_end_output_column_id
-                || window_end.data_type != SqlDataType::Int64
-                || window_end.nullable
-        })
-    {
-        return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-            field: "output_schema",
+    let mut expected_primary_key = Vec::new();
+    let mut canonical_columns = Vec::new();
+    if !plan.global_window {
+        expected_primary_key.push(expected_key_name.clone());
+        canonical_columns.push(velorix_core::view_contract::ColumnSchema {
+            name: expected_key_name,
+            data_type: expected_key_type,
+            nullable: false,
         });
     }
-    if aggregate_columns.len() != plan.aggregate_outputs.len() {
-        return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-            field: "output_schema.columns",
+    expected_primary_key.push(plan.window_start_output_column_id.clone());
+    canonical_columns.push(velorix_core::view_contract::ColumnSchema {
+        name: plan.window_start_output_column_id.clone(),
+        data_type: SqlDataType::Int64,
+        nullable: false,
+    });
+    if !plan.window_end_output_column_id.is_empty() {
+        expected_primary_key.push(plan.window_end_output_column_id.clone());
+        canonical_columns.push(velorix_core::view_contract::ColumnSchema {
+            name: plan.window_end_output_column_id.clone(),
+            data_type: SqlDataType::Int64,
+            nullable: false,
         });
     }
-    for (column, aggregate) in aggregate_columns.iter().zip(plan.aggregate_outputs.iter()) {
+    for aggregate in &plan.aggregate_outputs {
         if let Some(input_column_id) = &aggregate.input_column_id {
             if input_column_id != &plan.sum_value_column_id {
                 return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
@@ -4146,14 +4130,30 @@ fn validate_tumbling_supported_schemas(
                 });
             }
         }
-        if column.name != aggregate.output_column_id
-            || column.data_type != aggregate_output_sql_type(catalog, aggregate)?
-            || column.nullable != window_aggregate_output_is_nullable(plan, aggregate, catalog)
-        {
-            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                field: "output_schema",
-            });
+        canonical_columns.push(velorix_core::view_contract::ColumnSchema {
+            name: aggregate.output_column_id.clone(),
+            data_type: aggregate_output_sql_type(catalog, aggregate)?,
+            nullable: window_aggregate_output_is_nullable(plan, aggregate, catalog),
+        });
+    }
+    let expected_columns = if plan.output_column_order.is_empty() {
+        canonical_columns
+    } else {
+        let mut ordered = Vec::with_capacity(canonical_columns.len());
+        for name in &plan.output_column_order {
+            let Some(col) = canonical_columns.iter().find(|c| &c.name == name).cloned() else {
+                return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                    field: "output_schema.columns",
+                });
+            };
+            ordered.push(col);
         }
+        ordered
+    };
+    if output.primary_key != expected_primary_key || output.columns != expected_columns {
+        return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+            field: "output_schema",
+        });
     }
     validate_having_predicates_for_outputs(
         None,
@@ -5419,26 +5419,162 @@ enum FilteredAggregateUpdate {
     },
 }
 
+fn delta_batch_to_keyed_map(
+    batch: &DeltaBatch,
+) -> Result<BTreeMap<String, DeltaRecord>, StandingProgramRuntimeError> {
+    let mut map = BTreeMap::new();
+    for row in batch.net_rows().map_err(|_| invalid_runtime_state())? {
+        if row.weight != 1 {
+            return Err(invalid_runtime_state());
+        }
+        map.insert(sql_equality_key(row.key.as_json()), row);
+    }
+    Ok(map)
+}
+
+fn apply_delta_to_keyed_map(
+    rows: &mut BTreeMap<String, DeltaRecord>,
+    delta: &DeltaBatch,
+) -> Result<Vec<(String, Option<DeltaRecord>)>, StandingProgramRuntimeError> {
+    let mut touched_before = BTreeMap::<String, Option<DeltaRecord>>::new();
+    for record in delta.records() {
+        let key = sql_equality_key(record.key.as_json());
+        touched_before
+            .entry(key.clone())
+            .or_insert_with(|| rows.get(&key).cloned());
+        match rows.get_mut(&key) {
+            Some(existing) => {
+                if existing.value == record.value {
+                    let next_weight = existing
+                        .weight
+                        .checked_add(record.weight)
+                        .ok_or_else(invalid_runtime_state)?;
+                    if next_weight == 0 {
+                        rows.remove(&key);
+                    } else if next_weight < 0 {
+                        return Err(invalid_runtime_state());
+                    } else {
+                        existing.weight = next_weight;
+                    }
+                } else {
+                    let next_weight = existing
+                        .weight
+                        .checked_add(record.weight)
+                        .ok_or_else(invalid_runtime_state)?;
+                    if next_weight == 0 {
+                        rows.remove(&key);
+                    } else if next_weight > 0 {
+                        if record.weight > 0 {
+                            *existing = DeltaRecord::new(
+                                record.key.clone(),
+                                record.value.clone(),
+                                next_weight,
+                            );
+                        } else {
+                            existing.weight = next_weight;
+                        }
+                    } else {
+                        return Err(invalid_runtime_state());
+                    }
+                }
+            }
+            None => {
+                if record.weight < 0 {
+                    return Err(invalid_runtime_state());
+                }
+                if record.weight > 0 {
+                    rows.insert(key, record.clone());
+                }
+            }
+        }
+    }
+    for key in touched_before.keys() {
+        if let Some(row) = rows.get(key) {
+            if row.weight != 1 {
+                for (k, before) in touched_before {
+                    match before {
+                        Some(r) => {
+                            rows.insert(k, r);
+                        }
+                        None => {
+                            rows.remove(&k);
+                        }
+                    }
+                }
+                return Err(invalid_runtime_state());
+            }
+        }
+    }
+    Ok(touched_before.into_iter().collect())
+}
+
+fn rollback_keyed_map(
+    rows: &mut BTreeMap<String, DeltaRecord>,
+    before_rows: Vec<(String, Option<DeltaRecord>)>,
+) {
+    for (key, before) in before_rows {
+        match before {
+            Some(row) => {
+                rows.insert(key, row);
+            }
+            None => {
+                rows.remove(&key);
+            }
+        }
+    }
+}
+
 fn apply_filtered_join_aggregate_delta(
     current: &DeltaBatch,
     input: &DeltaBatch,
     plan: &SupportedJoinViewPlan,
     catalogs: &[VelorixRelationCatalogV1],
 ) -> Result<(DeltaBatch, DeltaBatch), StandingProgramRuntimeError> {
+    let mut rows = delta_batch_to_keyed_map(current)?;
+    let (_, delta) =
+        apply_filtered_join_aggregate_delta_incremental(&mut rows, input, plan, catalogs)?;
+    let next = DeltaBatch::from_records(rows.into_values());
+    validate_published_output(&next)?;
+    Ok((next, delta))
+}
+
+type IncrementalJoinAggregatePatch = (Vec<(String, Option<DeltaRecord>)>, DeltaBatch);
+
+fn apply_filtered_join_aggregate_delta_incremental(
+    rows: &mut BTreeMap<String, DeltaRecord>,
+    input: &DeltaBatch,
+    plan: &SupportedJoinViewPlan,
+    catalogs: &[VelorixRelationCatalogV1],
+) -> Result<IncrementalJoinAggregatePatch, StandingProgramRuntimeError> {
+    let mut before_rows: BTreeMap<String, Option<DeltaRecord>> = BTreeMap::new();
+    let result = apply_filtered_join_aggregate_delta_incremental_inner(
+        rows,
+        &mut before_rows,
+        input,
+        plan,
+        catalogs,
+    );
+    match result {
+        Ok(delta) => Ok((before_rows.into_iter().collect(), delta)),
+        Err(err) => {
+            rollback_keyed_map(rows, before_rows.into_iter().collect());
+            Err(err)
+        }
+    }
+}
+
+fn apply_filtered_join_aggregate_delta_incremental_inner(
+    rows: &mut BTreeMap<String, DeltaRecord>,
+    before_rows: &mut BTreeMap<String, Option<DeltaRecord>>,
+    input: &DeltaBatch,
+    plan: &SupportedJoinViewPlan,
+    catalogs: &[VelorixRelationCatalogV1],
+) -> Result<DeltaBatch, StandingProgramRuntimeError> {
     let aggregate_outputs = supported_join_view_plan_aggregate_outputs(plan);
     let mut sum_deltas = BTreeMap::<(String, String), i128>::new();
     type DecimalUpdates = BTreeMap<(String, String), (u8, u8, Vec<(Value, i64)>)>;
     let mut decimal_updates = DecimalUpdates::new();
-    let mut rows = BTreeMap::new();
-    for row in current.net_rows().map_err(|_| invalid_runtime_state())? {
-        if row.weight != 1 {
-            return Err(invalid_runtime_state());
-        }
-        rows.insert(sql_equality_key(row.key.as_json()), row);
-    }
-
     let track_group_rows = join_needs_group_row_count(plan, catalogs)?;
-    let mut before_rows: BTreeMap<String, Option<DeltaRecord>> = BTreeMap::new();
     for record in input.records() {
         let extended_left_state = track_group_rows;
         let mut updates = Vec::new();
@@ -5766,9 +5902,9 @@ fn apply_filtered_join_aggregate_delta(
     }
 
     let mut output = Vec::new();
-    for (key, before) in before_rows {
-        let after = rows.get(&key).cloned();
-        if before == after {
+    for (key, before) in before_rows.iter() {
+        let after = rows.get(key).cloned();
+        if before.as_ref() == after.as_ref() {
             continue;
         }
         if let Some(before) = before {
@@ -5778,9 +5914,7 @@ fn apply_filtered_join_aggregate_delta(
             output.push(after);
         }
     }
-    let next = DeltaBatch::from_records(rows.into_values());
-    validate_published_output(&next)?;
-    Ok((next, DeltaBatch::from_records(output)))
+    Ok(DeltaBatch::from_records(output))
 }
 
 fn joined_aggregate_group_key(
@@ -8916,9 +9050,9 @@ fn window_row_is_closed(
     watermark: i64,
 ) -> bool {
     match plan.window_kind {
-        SupportedEventTimeWindowKind::Tumbling | SupportedEventTimeWindowKind::Hopping => {
-            row.window_end_ns <= watermark
-        }
+        SupportedEventTimeWindowKind::Tumbling
+        | SupportedEventTimeWindowKind::Hopping
+        | SupportedEventTimeWindowKind::Cumulate => row.window_end_ns <= watermark,
         SupportedEventTimeWindowKind::Session => row
             .window_end_ns
             .checked_add(plan.session_gap_ns.unwrap_or_default())
@@ -9196,8 +9330,11 @@ fn apply_tumbling_input(
                     None | Some(LateRowPolicy::CorrectWithinHorizon { .. }) => {}
                 }
             }
-            let group_key =
-                batch_key_value(batch, key_index, &key_column.physical_arrow_type, row_index)?;
+            let group_key = if plan.global_window {
+                Value::Null
+            } else {
+                batch_key_value(batch, key_index, &key_column.physical_arrow_type, row_index)?
+            };
             let amount = batch_nullable_int64_value(batch, value_index, row_index)?;
             let weight = batch_int64_value(batch, weight_index, row_index)?;
             if weight == 0 {
@@ -9238,7 +9375,9 @@ fn apply_tumbling_input(
                 continue;
             }
             match plan.window_kind {
-                SupportedEventTimeWindowKind::Tumbling | SupportedEventTimeWindowKind::Hopping => {
+                SupportedEventTimeWindowKind::Tumbling
+                | SupportedEventTimeWindowKind::Hopping
+                | SupportedEventTimeWindowKind::Cumulate => {
                     for (window_start_ns, window_end_ns) in
                         fixed_window_assignments(plan, event_time_ns)?
                     {
@@ -9354,6 +9493,27 @@ fn fixed_window_assignments(
             windows.sort_unstable();
             Ok(windows)
         }
+        SupportedEventTimeWindowKind::Cumulate => {
+            let step_ns = plan.hop_slide_ns.ok_or_else(invalid_runtime_state)?;
+            if step_ns <= 0 || plan.window_size_ns < step_ns || plan.window_size_ns % step_ns != 0 {
+                return Err(invalid_runtime_state());
+            }
+            let frame_start = event_time_ns
+                .div_euclid(plan.window_size_ns)
+                .checked_mul(plan.window_size_ns)
+                .ok_or_else(invalid_runtime_state)?;
+            let step_count = plan.window_size_ns / step_ns;
+            let mut windows = Vec::with_capacity(step_count as usize);
+            for k in 1..=step_count {
+                let window_end_ns = frame_start
+                    .checked_add(k.checked_mul(step_ns).ok_or_else(invalid_runtime_state)?)
+                    .ok_or_else(invalid_runtime_state)?;
+                if event_time_ns >= frame_start && event_time_ns < window_end_ns {
+                    windows.push((frame_start, window_end_ns));
+                }
+            }
+            Ok(windows)
+        }
         SupportedEventTimeWindowKind::Session => Err(invalid_runtime_state()),
     }
 }
@@ -9395,10 +9555,12 @@ fn tumbling_output_key(
     window_end_ns: i64,
     plan: &SupportedTumblingWindowPlan,
 ) -> Value {
-    let mut key = vec![
-        group_key.clone(),
-        Value::Number(JsonNumber::from(window_start_ns)),
-    ];
+    let mut key = if plan.global_window {
+        Vec::new()
+    } else {
+        vec![group_key.clone()]
+    };
+    key.push(Value::Number(JsonNumber::from(window_start_ns)));
     if !plan.window_end_output_column_id.is_empty() {
         key.push(Value::Number(JsonNumber::from(window_end_ns)));
     }
@@ -9414,25 +9576,35 @@ fn tumbling_output_record_state_key(
         .as_json()
         .as_array()
         .ok_or_else(invalid_checkpoint)?;
-    let Some((group_key, rest)) = key.split_first() else {
-        return Err(invalid_checkpoint());
+    let (group_key, rest) = if plan.global_window {
+        (&Value::Null, key.as_slice())
+    } else {
+        key.split_first().ok_or_else(invalid_checkpoint)?
     };
     let start = rest
         .first()
         .and_then(Value::as_i64)
         .ok_or_else(invalid_checkpoint)?;
+    let expected_rest_len = if plan.window_end_output_column_id.is_empty() {
+        1
+    } else {
+        2
+    };
+    if rest.len() != expected_rest_len {
+        return Err(invalid_checkpoint());
+    }
     let end = if plan.window_end_output_column_id.is_empty() {
-        if plan.window_kind != SupportedEventTimeWindowKind::Tumbling || key.len() != 2 {
+        if !matches!(
+            plan.window_kind,
+            SupportedEventTimeWindowKind::Tumbling | SupportedEventTimeWindowKind::Hopping
+        ) {
             return Err(invalid_checkpoint());
         }
         start
             .checked_add(plan.window_size_ns)
             .ok_or_else(invalid_checkpoint)?
     } else {
-        if key.len() != 3 {
-            return Err(invalid_checkpoint());
-        }
-        key[2].as_i64().ok_or_else(invalid_checkpoint)?
+        rest[1].as_i64().ok_or_else(invalid_checkpoint)?
     };
     Ok((window_state_key(group_key, start, end), end))
 }

@@ -30408,3 +30408,306 @@ async fn api_aggregate_df_join_filtered_count_distinct() {
     )
     .await;
 }
+
+#[test]
+fn ordered_window_full_sql_functions_frames_multi_spec_qualify_and_restart() {
+    let catalog = scores_catalog();
+    let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+    // Covers: RANK, DENSE_RANK, NTILE, PERCENT_RANK, CUME_DIST, LAG+default, LEAD,
+    // FIRST_VALUE, LAST_VALUE, NTH_VALUE IGNORE NULLS, SUM/COUNT/AVG/MIN/MAX over ROWS & RANGE,
+    // multi-column ORDER BY, multi-spec OVER (same & different PARTITION BY), WHERE, QUALIFY, WINDOW.
+    let sql = "select user_id, \
+        rank() over w as rnk, \
+        dense_rank() over w as drnk, \
+        ntile(2) over w as tile, \
+        percent_rank() over w as prnk, \
+        cume_dist() over w as cdist, \
+        lag(score, 1, -99) over w as prev_s, \
+        lead(score, 1, -1) over w as next_s, \
+        first_value(score) over (partition by score order by score asc, user_id asc rows between 1 preceding and 1 following) as fv, \
+        last_value(score) over (partition by score order by score asc, user_id asc rows between 1 preceding and 1 following) as lv, \
+        nth_value(score, 2) ignore nulls over (partition by score order by score asc, user_id asc rows between unbounded preceding and unbounded following) as nthv, \
+        sum(score) over (order by score asc, user_id asc rows between 1 preceding and current row) as rsum, \
+        count(*) over (order by score asc, user_id asc range between unbounded preceding and current row) as rcnt, \
+        avg(score) over (order by score asc, user_id asc rows between current row and unbounded following) as ravg, \
+        min(score) over (order by score asc, user_id asc rows between 1 preceding and 1 following) as rmin, \
+        max(score) over (order by score asc, user_id asc rows between 1 preceding and 1 following) as rmax \
+        from scores where score >= 0 window w as (order by score asc, user_id asc) qualify rnk <= 3";
+    let plan =
+        velorix_core::view_plan::validate_supported_ordered_window_sql(sql, &catalog).unwrap();
+    let cols =
+        velorix_core::view_plan::supported_ordered_window_output_columns(sql, &catalog, &plan)
+            .unwrap();
+    let pk = velorix_core::view_plan::supported_ordered_window_output_primary_key(&catalog, &plan)
+        .unwrap();
+    let output_schema = RelationSchema {
+        relation_id: "ordered_full_view".to_string(),
+        relation_name: "ordered_full_view".to_string(),
+        relation_version: "v1".to_string(),
+        schema_fingerprint: format!("sha256:{}", "3".repeat(64)),
+        columns: cols,
+        primary_key: pk,
+    };
+    let identity = standing_identity_with_view(sql, "ordered_full_view");
+    let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+        &identity,
+        std::slice::from_ref(&catalog),
+        sql,
+        &[input_schema],
+        std::slice::from_ref(&output_schema),
+    )
+    .unwrap();
+
+    // Epoch 1: insert alice(10), bob(10), carol(20), dave(-5 filtered by WHERE), eve(30 filtered by QUALIFY rnk <= 3? rank=4)
+    runtime
+        .apply_changes(
+            1,
+            EpochIdempotencyKey::new("ow-e1").unwrap(),
+            vec![RelationInputBatch {
+                encoding: RelationInputEncodingV1::SourceRelationV1,
+                relation_id: catalog.relation_schema.relation_id.clone(),
+                relation_version: catalog.relation_schema.relation_version.clone(),
+                stream_id: "scores-stream".to_string(),
+                partition_id: 0,
+                schema_fingerprint: catalog.schema_fingerprint.to_string(),
+                start_offset_inclusive: 0,
+                end_offset_exclusive: 5,
+                event_time_watermark: None,
+                batches: vec![scores_rows_batch(&[
+                    ("alice", 10, 1),
+                    ("bob", 10, 1),
+                    ("carol", 20, 1),
+                    ("dave", -5, 1),
+                    ("eve", 30, 1),
+                ])],
+            }],
+        )
+        .unwrap();
+
+    let page1 = runtime
+        .materialized_view_page(
+            ScopedViewId {
+                tenant_id: "tenant-a".to_string(),
+                program_id: "program-purchases".to_string(),
+                view_id: "ordered_full_view".to_string(),
+            },
+            SnapshotPageRequest::default(),
+        )
+        .unwrap();
+    let b1 = &page1.batches[0];
+    // alice(rnk=1), bob(rnk=1), carol(rnk=3); dave filtered by WHERE, eve(rnk=4) filtered by QUALIFY.
+    assert_eq!(b1.num_rows(), 3);
+
+    // Checkpoint & restore, then retract bob(10) so carol becomes rnk=2 and eve becomes rnk=3!
+    let cp = runtime.checkpoint().unwrap();
+    let mut restored = restore_standing_runtime(cp).unwrap();
+    restored
+        .apply_changes(
+            2,
+            EpochIdempotencyKey::new("ow-e2").unwrap(),
+            vec![RelationInputBatch {
+                encoding: RelationInputEncodingV1::SourceRelationV1,
+                relation_id: catalog.relation_schema.relation_id.clone(),
+                relation_version: catalog.relation_schema.relation_version.clone(),
+                stream_id: "scores-stream".to_string(),
+                partition_id: 0,
+                schema_fingerprint: catalog.schema_fingerprint.to_string(),
+                start_offset_inclusive: 5,
+                end_offset_exclusive: 6,
+                event_time_watermark: None,
+                batches: vec![scores_rows_batch(&[("bob", 10, -1)])],
+            }],
+        )
+        .unwrap();
+    let page2 = restored
+        .materialized_view_page(
+            ScopedViewId {
+                tenant_id: "tenant-a".to_string(),
+                program_id: "program-purchases".to_string(),
+                view_id: "ordered_full_view".to_string(),
+            },
+            SnapshotPageRequest::default(),
+        )
+        .unwrap();
+    let b2 = &page2.batches[0];
+    // Now remaining >= 0 are alice(10, rnk=1), carol(20, rnk=2), eve(30, rnk=3) -> all 3 qualify!
+    assert_eq!(b2.num_rows(), 3);
+    let uids = b2.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    let mut out_users: Vec<String> = (0..b2.num_rows())
+        .map(|i| uids.value(i).to_string())
+        .collect();
+    out_users.sort();
+    assert_eq!(out_users, vec!["alice", "carol", "eve"]);
+}
+
+#[test]
+fn streaming_event_time_cumulate_global_and_reordered_windows_lifecycle() {
+    let catalog = purchases_event_time_catalog();
+    let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+    // Global 0-key CUMULATE window with reordered SELECT (sum first, window_start, window_end)
+    let sql = "select sum(amount) as total_amount, window_start, window_end from cumulate(purchases, descriptor(event_time), interval '30 seconds', interval '60 seconds') group by window_end, window_start";
+    let cols = vec![
+        ColumnSchema {
+            name: "total_amount".to_string(),
+            data_type: SqlDataType::Int64,
+            nullable: false,
+        },
+        ColumnSchema {
+            name: "window_start".to_string(),
+            data_type: SqlDataType::Int64,
+            nullable: false,
+        },
+        ColumnSchema {
+            name: "window_end".to_string(),
+            data_type: SqlDataType::Int64,
+            nullable: false,
+        },
+    ];
+    let pk = vec!["window_start".to_string(), "window_end".to_string()];
+    let output_schema = RelationSchema {
+        relation_id: "cumulate_global_view".to_string(),
+        relation_name: "cumulate_global_view".to_string(),
+        relation_version: "v1".to_string(),
+        schema_fingerprint: format!("sha256:{}", "3".repeat(64)),
+        columns: cols,
+        primary_key: pk,
+    };
+    let identity = standing_identity_with_view(sql, "cumulate_global_view");
+    let logical_plan = lower_supported_tumbling_window_sql_to_logical_plan_with_policy(
+        sql,
+        &catalog,
+        &output_schema,
+        Some(LateRowPolicy::Reject),
+    )
+    .unwrap();
+    let mut runtime = create_standing_runtime_with_logical_plan_and_catalogs(
+        &identity,
+        std::slice::from_ref(&catalog),
+        logical_plan,
+        &[input_schema],
+        std::slice::from_ref(&output_schema),
+    )
+    .unwrap();
+
+    // Row 1 at t=10s (amount=100) belongs to [0,30s) AND [0,60s).
+    // Row 2 at t=40s (amount=50) belongs ONLY to [0,60s).
+    let batch1 = purchases_event_time_batch(&[
+        ("alice", 100, 10_000_000_000, 1),
+        ("bob", 50, 40_000_000_000, 1),
+    ]);
+    runtime
+        .apply_changes(
+            1,
+            EpochIdempotencyKey::new("cum-e1").unwrap(),
+            vec![RelationInputBatch {
+                encoding: RelationInputEncodingV1::SourceRelationV1,
+                relation_id: catalog.relation_schema.relation_id.clone(),
+                relation_version: catalog.relation_schema.relation_version.clone(),
+                stream_id: "purchases-stream".to_string(),
+                partition_id: 0,
+                schema_fingerprint: catalog.schema_fingerprint.to_string(),
+                start_offset_inclusive: 0,
+                end_offset_exclusive: 2,
+                event_time_watermark: Some(InputEventTimeWatermark {
+                    stream_id: "purchases-stream".to_string(),
+                    partition_id: 0,
+                    event_time_column_id: "event_time".to_string(),
+                    max_observed_event_time_ns: 40_000_000_000,
+                    watermark_ns: 5_000_000_000,
+                }),
+                batches: vec![batch1],
+            }],
+        )
+        .unwrap();
+
+    // Checkpoint & restore, then retract row 1 (t=10s, amount=100) before watermark closes!
+    let cp = runtime.checkpoint().unwrap();
+    let mut restored = restore_standing_runtime(cp).unwrap();
+    let batch2 = purchases_event_time_batch(&[("alice", 100, 10_000_000_000, -1)]);
+    restored
+        .apply_changes(
+            2,
+            EpochIdempotencyKey::new("cum-e2").unwrap(),
+            vec![RelationInputBatch {
+                encoding: RelationInputEncodingV1::SourceRelationV1,
+                relation_id: catalog.relation_schema.relation_id.clone(),
+                relation_version: catalog.relation_schema.relation_version.clone(),
+                stream_id: "purchases-stream".to_string(),
+                partition_id: 0,
+                schema_fingerprint: catalog.schema_fingerprint.to_string(),
+                start_offset_inclusive: 2,
+                end_offset_exclusive: 3,
+                event_time_watermark: Some(InputEventTimeWatermark {
+                    stream_id: "purchases-stream".to_string(),
+                    partition_id: 0,
+                    event_time_column_id: "event_time".to_string(),
+                    max_observed_event_time_ns: 40_000_000_000,
+                    watermark_ns: 5_000_000_000,
+                }),
+                batches: vec![batch2],
+            }],
+        )
+        .unwrap();
+    // Epoch 3: advance watermark past 60s to finalize the CUMULATE windows
+    restored
+        .apply_changes(
+            3,
+            EpochIdempotencyKey::new("cum-e3").unwrap(),
+            vec![RelationInputBatch {
+                encoding: RelationInputEncodingV1::SourceRelationV1,
+                relation_id: catalog.relation_schema.relation_id.clone(),
+                relation_version: catalog.relation_schema.relation_version.clone(),
+                stream_id: "purchases-stream".to_string(),
+                partition_id: 0,
+                schema_fingerprint: catalog.schema_fingerprint.to_string(),
+                start_offset_inclusive: 3,
+                end_offset_exclusive: 3,
+                event_time_watermark: Some(InputEventTimeWatermark {
+                    stream_id: "purchases-stream".to_string(),
+                    partition_id: 0,
+                    event_time_column_id: "event_time".to_string(),
+                    max_observed_event_time_ns: 65_000_000_000,
+                    watermark_ns: 65_000_000_000,
+                }),
+                batches: vec![purchases_event_time_batch(&[])],
+            }],
+        )
+        .unwrap();
+    let page = restored
+        .materialized_view_page(
+            ScopedViewId {
+                tenant_id: "tenant-a".to_string(),
+                program_id: "program-purchases".to_string(),
+                view_id: "cumulate_global_view".to_string(),
+            },
+            SnapshotPageRequest::default(),
+        )
+        .unwrap();
+    let b = &page.batches[0];
+    // Only [0, 60s) remains with total_amount = 50!
+    assert_eq!(b.num_rows(), 1);
+    assert_eq!(
+        b.column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        50
+    );
+    assert_eq!(
+        b.column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        0
+    );
+    assert_eq!(
+        b.column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        60_000_000_000
+    );
+}

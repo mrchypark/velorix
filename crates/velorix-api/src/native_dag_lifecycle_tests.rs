@@ -11,7 +11,7 @@ struct CountRow {
     count: i64,
 }
 
-async fn demand_rows(router: &Router, view: &str, phase: &str) -> Value {
+pub(super) async fn demand_rows(router: &Router, view: &str, phase: &str) -> Value {
     let path = format!("/v1/views/{view}/query");
     let mut last_pending = None;
     for _ in 0..64 {

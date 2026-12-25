@@ -72,6 +72,26 @@ mod baseline {
                         &workload.expected_final,
                     )
                     .await
+                } else if case.family == "fixed_window" && case.label.contains("_window_first_") {
+                    let mut schema = output_schema("fixed_window").unwrap();
+                    schema.columns.swap(0, 1);
+                    set_schema_identity(&mut schema, "fixed_window");
+                    let stage = DagStage {
+                        name: "fixed_window".into(),
+                        sql: case.sql[0].clone(),
+                        oracle_sql: "SELECT date_bin(INTERVAL '2' MINUTE, event_time, TIMESTAMP '1970-01-01 00:00:00') AS window_start, customer_id, SUM(amount) AS total FROM orders GROUP BY window_start, customer_id".into(),
+                        inputs: vec!["orders".into()],
+                        output: schema,
+                        late_policy: None,
+                    };
+                    run_explicit_dag(
+                        &[stage],
+                        "fixed_window",
+                        &corpus.phases,
+                        &catalogs,
+                        &workload.expected_final,
+                    )
+                    .await
                 } else {
                     run_workload(&workload, &corpus.phases, &catalogs).await
                 };
@@ -894,13 +914,7 @@ mod baseline {
                             sql: vec![format!(
                                 "SELECT {projection}, SUM(amount) AS total FROM TUMBLE(orders, {event_arg}, INTERVAL '2' MINUTE) GROUP BY {grouping}"
                             )],
-                            expected: if projection_label == "key_first"
-                                && grouping_label == "group_key_first"
-                            {
-                                Expected::Supported
-                            } else {
-                                Expected::Rejected
-                            },
+                            expected: Expected::Supported,
                         });
                     }
                 }
@@ -923,14 +937,7 @@ mod baseline {
                             sql: vec![format!(
                                 "SELECT customer_id, order_id, ROW_NUMBER() OVER ({partition} ORDER BY amount {direction}, order_id ASC) AS rank FROM orders WHERE {predicate}"
                             )],
-                            expected: if predicate_label == "amount_at_least_50"
-                                || (partition_label == "product_partitioned"
-                                    && predicate_label == "product_p1")
-                            {
-                                Expected::Supported
-                            } else {
-                                Expected::Rejected
-                            },
+                            expected: Expected::Supported,
                         });
                     }
                 }
@@ -992,7 +999,7 @@ mod baseline {
                 dag: None,
                 label: "named_window_frame".to_string(),
                 sql: vec!["SELECT customer_id, order_id, ROW_NUMBER() OVER ranked AS rank FROM orders WINDOW ranked AS (PARTITION BY customer_id ORDER BY amount DESC, order_id ASC)".to_string()],
-                expected: Expected::Rejected,
+                expected: Expected::Supported,
             });
             cases.push(Case {
                 family: "chained_view",
@@ -1044,13 +1051,23 @@ mod baseline {
         ) -> Result<Vec<Map<String, Value>>, DynError> {
             let rows = match case.family {
                 "fixed_window" => {
-                    return Ok(corpus
-                        .workloads
-                        .iter()
-                        .find(|workload| workload.id == "fixed_window")
-                        .ok_or("corpus has no fixed_window final fixture")?
-                        .expected_final
-                        .clone());
+                    if case.label.contains("_window_first_") {
+                        let inputs = corpus_input_catalogs(case.family, catalogs)?;
+                        oracle_snapshot(
+                            "SELECT date_bin(INTERVAL '2' MINUTE, event_time, TIMESTAMP '1970-01-01 00:00:00') AS window_start, customer_id, SUM(amount) AS total FROM orders GROUP BY window_start, customer_id",
+                            &inputs,
+                            source,
+                        )
+                        .await?
+                    } else {
+                        return Ok(corpus
+                            .workloads
+                            .iter()
+                            .find(|workload| workload.id == "fixed_window")
+                            .ok_or("corpus has no fixed_window final fixture")?
+                            .expected_final
+                            .clone());
+                    }
                 }
                 "ranking" => {
                     let inputs = corpus_input_catalogs(case.family, catalogs)?;

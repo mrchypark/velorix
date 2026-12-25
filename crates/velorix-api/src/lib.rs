@@ -7392,19 +7392,22 @@ fn tumbling_window_output_schema(
     } else {
         plan.output_key_column_id.clone()
     };
-    let mut columns = vec![
-        ColumnSchema {
+    let mut columns = Vec::new();
+    let mut primary_key = Vec::new();
+    if !plan.global_window {
+        columns.push(ColumnSchema {
             name: output_key_name.clone(),
             data_type: sql_type_from_catalog_column(key_column)?,
             nullable: false,
-        },
-        ColumnSchema {
-            name: plan.window_start_output_column_id.clone(),
-            data_type: SqlDataType::Int64,
-            nullable: false,
-        },
-    ];
-    let mut primary_key = vec![output_key_name, plan.window_start_output_column_id.clone()];
+        });
+        primary_key.push(output_key_name);
+    }
+    columns.push(ColumnSchema {
+        name: plan.window_start_output_column_id.clone(),
+        data_type: SqlDataType::Int64,
+        nullable: false,
+    });
+    primary_key.push(plan.window_start_output_column_id.clone());
     if !plan.window_end_output_column_id.is_empty() {
         columns.push(ColumnSchema {
             name: plan.window_end_output_column_id.clone(),
@@ -7422,6 +7425,18 @@ fn tumbling_window_output_schema(
                     plan, aggregate, catalog,
                 ),
         });
+    }
+    if !plan.output_column_order.is_empty() {
+        let mut ordered = Vec::with_capacity(columns.len());
+        for name in &plan.output_column_order {
+            let col = columns
+                .iter()
+                .find(|c| c.name == *name)
+                .cloned()
+                .ok_or_else(|| ApiError::bad_request("missing column in output_column_order"))?;
+            ordered.push(col);
+        }
+        columns = ordered;
     }
     let schema_fingerprint =
         materialized_output_schema_fingerprint(view_id, "v1", &columns, &primary_key)?;

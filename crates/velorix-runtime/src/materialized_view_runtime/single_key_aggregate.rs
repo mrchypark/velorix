@@ -314,7 +314,7 @@ pub struct SingleKeySumCountRuntime {
     plan: SupportedViewPlan,
     logical_plan: VelorixLogicalViewPlanV1,
     engine: KeyedAggregateKernel,
-    published_output: DeltaBatch,
+    published_output_map: BTreeMap<String, DeltaRecord>,
     filtered_aggregate_state: DeltaBatch,
     group_input_counts: DeltaBatch,
     input_frontiers: Vec<RelationFrontier>,
@@ -428,7 +428,7 @@ impl SingleKeySumCountRuntime {
                 value_mode,
                 track_extrema,
             ),
-            published_output,
+            published_output_map: delta_batch_to_keyed_map(&published_output)?,
             filtered_aggregate_state,
             group_input_counts: DeltaBatch::default(),
             input_frontiers: Vec::new(),
@@ -439,16 +439,28 @@ impl SingleKeySumCountRuntime {
         })
     }
 
+    fn published_output_batch(&self) -> DeltaBatch {
+        DeltaBatch::from_records(self.published_output_map.values().cloned())
+    }
+
     fn output_schema_fingerprint(&self) -> String {
         self.output_schema.schema_fingerprint.clone()
     }
 
     fn materialized_batch(&self) -> Result<RecordBatch, StandingProgramRuntimeError> {
-        materialized_delta_to_record_batch(
+        materialized_delta_refs_to_record_batch(
             &self.output_schema,
-            &self.published_output,
+            self.published_output_map.values(),
             Some(&supported_view_plan_aggregate_outputs(&self.plan)),
         )
+    }
+
+    fn check_fail_next_output_encoding(&mut self) -> Result<(), StandingProgramRuntimeError> {
+        #[cfg(test)]
+        if std::mem::replace(&mut self.fail_next_output_encoding, false) {
+            return Err(invalid_runtime_state());
+        }
+        Ok(())
     }
 
     fn encode_output_batch(
@@ -456,10 +468,7 @@ impl SingleKeySumCountRuntime {
         output: &DeltaBatch,
         aggregate_outputs: &[SupportedAggregateOutput],
     ) -> Result<RecordBatch, StandingProgramRuntimeError> {
-        #[cfg(test)]
-        if std::mem::replace(&mut self.fail_next_output_encoding, false) {
-            return Err(invalid_runtime_state());
-        }
+        self.check_fail_next_output_encoding()?;
         materialized_delta_to_record_batch(&self.output_schema, output, Some(aggregate_outputs))
     }
 
@@ -472,9 +481,10 @@ impl SingleKeySumCountRuntime {
         &self,
         page: SnapshotPageRequest,
     ) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
+        let published_output = self.published_output_batch();
         materialized_delta_page_batch(
             &self.output_schema,
-            &self.published_output,
+            &published_output,
             self.engine.logical_epoch(),
             page,
             Some(&supported_view_plan_aggregate_outputs(&self.plan)),
@@ -500,7 +510,7 @@ impl SingleKeySumCountRuntime {
             input_frontiers: self.input_frontiers.clone(),
             input_event_time_frontiers: self.input_event_time_frontiers.clone(),
             engine: self.engine.checkpoint_state().to_payload(),
-            published_output: self.published_output.clone(),
+            published_output: self.published_output_batch(),
             filtered_aggregate_state: self.filtered_aggregate_state.clone(),
             group_input_counts: single_key_plan_uses_runtime_aggregate_state(
                 &self.plan,
@@ -523,36 +533,72 @@ impl SingleKeySumCountRuntime {
         &self,
         prepared: &PreparedKeyedAggregateEpoch,
         epoch: LogicalEpoch,
-        output: &DeltaBatch,
+        output_records: Vec<&DeltaRecord>,
         filtered: &DeltaBatch,
         groups: &DeltaBatch,
         frontiers: &[RelationFrontier],
         event_frontiers: &[InputEventTimeFrontier],
         key: &str,
     ) -> Result<(), StandingProgramRuntimeError> {
-        let mut payload = self.checkpoint_data();
+        #[derive(Serialize)]
+        struct DeltaBatchRef<'r> {
+            records: Vec<&'r DeltaRecord>,
+        }
+        #[derive(Serialize)]
+        struct GenericCheckpointPayloadRef<'r> {
+            schema_version: u32,
+            runtime_kind: &'r str,
+            catalog: &'r VelorixRelationCatalogV1,
+            input_schema: &'r RelationSchema,
+            output_schema: &'r RelationSchema,
+            view_sql: &'r str,
+            plan: &'r SupportedViewPlan,
+            logical_plan: &'r VelorixLogicalViewPlanV1,
+            input_frontiers: &'r [RelationFrontier],
+            input_event_time_frontiers: &'r [InputEventTimeFrontier],
+            engine: &'r velorix_core::engine::EngineCheckpointPayload,
+            published_output: DeltaBatchRef<'r>,
+            filtered_aggregate_state: &'r DeltaBatch,
+            group_input_counts: Option<&'r DeltaBatch>,
+            applied_epochs: Vec<GenericAppliedEpoch>,
+        }
         let state = apply_published_output_delta(
             &self.engine.materialized_state(),
             prepared.output_changes(),
         )?;
-        payload.engine = velorix_core::engine::EngineCheckpoint::new(epoch, state).to_payload();
-        payload.published_output = output.clone();
-        payload.filtered_aggregate_state = filtered.clone();
-        if payload.group_input_counts.is_some() {
-            payload.group_input_counts = Some(groups.clone());
-        }
-        payload.input_frontiers = frontiers.to_vec();
-        payload.input_event_time_frontiers = event_frontiers.to_vec();
+        let engine = velorix_core::engine::EngineCheckpoint::new(epoch, state).to_payload();
         let mut applied = self.applied_epochs.clone();
         applied.insert(key.to_owned(), epoch);
         retain_recent_applied_epochs(&mut applied);
-        payload.applied_epochs = applied
+        let applied_epochs = applied
             .into_iter()
             .map(|(idempotency_key, logical_epoch)| GenericAppliedEpoch {
                 idempotency_key,
                 logical_epoch,
             })
             .collect();
+        let group_input_counts =
+            single_key_plan_uses_runtime_aggregate_state(&self.plan, &self.catalog)
+                .then_some(groups);
+        let payload = GenericCheckpointPayloadRef {
+            schema_version: CHECKPOINT_PAYLOAD_SCHEMA_VERSION,
+            runtime_kind: SINGLE_KEY_SUM_COUNT_RUNTIME_KIND,
+            catalog: &self.catalog,
+            input_schema: &self.input_schema,
+            output_schema: &self.output_schema,
+            view_sql: &self.view_sql,
+            plan: &self.plan,
+            logical_plan: &self.logical_plan,
+            input_frontiers: frontiers,
+            input_event_time_frontiers: event_frontiers,
+            engine: &engine,
+            published_output: DeltaBatchRef {
+                records: output_records,
+            },
+            filtered_aggregate_state: filtered,
+            group_input_counts,
+            applied_epochs,
+        };
         self.limits.validate_checkpoint_value(&payload)?;
         Ok(())
     }
@@ -687,7 +733,7 @@ impl StandingProgramRuntime for SingleKeySumCountRuntime {
                 &aggregate_outputs,
             )?;
             let output_delta = self
-                .published_output
+                .published_output_batch()
                 .diff(&visible_output)
                 .map_err(|_| invalid_runtime_state())?;
             let prepared_epoch = self
@@ -702,7 +748,7 @@ impl StandingProgramRuntime for SingleKeySumCountRuntime {
             self.validate_candidate_checkpoint(
                 &prepared_epoch,
                 logical_epoch,
-                &visible_output,
+                visible_output.records().iter().collect(),
                 &next_state,
                 &next_group_input_counts,
                 &input_frontiers,
@@ -714,7 +760,7 @@ impl StandingProgramRuntime for SingleKeySumCountRuntime {
                 .map_err(|_| invalid_runtime_state())?;
             self.filtered_aggregate_state = next_state;
             self.group_input_counts = next_group_input_counts;
-            self.published_output = visible_output;
+            self.published_output_map = delta_batch_to_keyed_map(&visible_output)?;
             self.input_frontiers = input_frontiers.clone();
             self.input_event_time_frontiers = input_event_time_frontiers.clone();
             self.applied_epochs
@@ -785,7 +831,7 @@ impl StandingProgramRuntime for SingleKeySumCountRuntime {
                 &aggregate_outputs,
             )?;
             let output_delta = self
-                .published_output
+                .published_output_batch()
                 .diff(&staged_output)
                 .map_err(|_| invalid_runtime_state())?;
             let output_batches = vec![ViewOutputBatch {
@@ -796,7 +842,7 @@ impl StandingProgramRuntime for SingleKeySumCountRuntime {
             self.validate_candidate_checkpoint(
                 &prepared_epoch,
                 logical_epoch,
-                &staged_output,
+                staged_output.records().iter().collect(),
                 &self.filtered_aggregate_state,
                 &self.group_input_counts,
                 &input_frontiers,
@@ -806,7 +852,7 @@ impl StandingProgramRuntime for SingleKeySumCountRuntime {
             self.engine
                 .commit_prepared_epoch(prepared_epoch)
                 .map_err(|_| invalid_runtime_state())?;
-            self.published_output = staged_output;
+            self.published_output_map = delta_batch_to_keyed_map(&staged_output)?;
             self.input_frontiers = input_frontiers.clone();
             self.input_event_time_frontiers = input_event_time_frontiers.clone();
             self.applied_epochs
@@ -825,27 +871,42 @@ impl StandingProgramRuntime for SingleKeySumCountRuntime {
                 output_batches,
             })
         } else {
-            let staged_output =
-                apply_published_output_delta(&self.published_output, &output_delta)?;
+            let touched_output_before =
+                apply_delta_to_keyed_map(&mut self.published_output_map, &output_delta)?;
+            let batch = match self.check_fail_next_output_encoding().and_then(|()| {
+                materialized_delta_refs_to_record_batch(
+                    &self.output_schema,
+                    self.published_output_map.values(),
+                    Some(&aggregate_outputs),
+                )
+            }) {
+                Ok(batch) => batch,
+                Err(err) => {
+                    rollback_keyed_map(&mut self.published_output_map, touched_output_before);
+                    return Err(err);
+                }
+            };
             let output_batches = vec![ViewOutputBatch {
                 view_id: self.identity.view_ids[0].clone(),
                 schema_fingerprint: self.output_schema_fingerprint(),
-                batches: vec![self.encode_output_batch(&staged_output, &aggregate_outputs)?],
+                batches: vec![batch],
             }];
-            self.validate_candidate_checkpoint(
+            if let Err(err) = self.validate_candidate_checkpoint(
                 &prepared_epoch,
                 logical_epoch,
-                &staged_output,
+                self.published_output_map.values().collect(),
                 &self.filtered_aggregate_state,
                 &self.group_input_counts,
                 &input_frontiers,
                 &input_event_time_frontiers,
                 &idempotency_key_text,
-            )?;
+            ) {
+                rollback_keyed_map(&mut self.published_output_map, touched_output_before);
+                return Err(err);
+            }
             self.engine
                 .commit_prepared_epoch(prepared_epoch)
                 .map_err(|_| invalid_runtime_state())?;
-            self.published_output = staged_output;
             self.input_frontiers = input_frontiers.clone();
             self.input_event_time_frontiers = input_event_time_frontiers.clone();
             self.applied_epochs
@@ -1036,7 +1097,7 @@ impl SingleKeySumCountRuntime {
             plan,
             logical_plan,
             engine,
-            published_output,
+            published_output_map: delta_batch_to_keyed_map(&published_output)?,
             filtered_aggregate_state,
             group_input_counts,
             input_frontiers: checkpoint.input_frontiers,
@@ -1331,7 +1392,9 @@ mod tests {
                     vec![input],
                 )
                 .unwrap();
-            let rows = runtime.published_output.net_rows().unwrap();
+            let rows = DeltaBatch::from_records(runtime.published_output_map.values().cloned())
+                .net_rows()
+                .unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].value.as_json()["mean"].as_f64(), mean);
             let checkpoint = runtime.checkpoint().unwrap();
@@ -1773,7 +1836,9 @@ mod tests {
                     vec![input],
                 )
                 .unwrap();
-            let rows = runtime.published_output.net_rows().unwrap();
+            let rows = DeltaBatch::from_records(runtime.published_output_map.values().cloned())
+                .net_rows()
+                .unwrap();
             assert_eq!(
                 rows[0].value.as_json()["mean"].as_f64(),
                 Some(18_446_744_073_709_551_616.0)
@@ -1943,13 +2008,18 @@ mod tests {
                 vec![input],
             )
             .unwrap();
-        let before = runtime.published_output.clone();
+        let before = runtime.published_output_map.clone();
         assert_eq!(
-            before.net_rows().unwrap()[0].value.as_json()["mean"].as_f64(),
+            DeltaBatch::from_records(before.values().cloned())
+                .net_rows()
+                .unwrap()[0]
+                .value
+                .as_json()["mean"]
+                .as_f64(),
             Some(5.0)
         );
         let restored = SingleKeySumCountRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
-        assert_eq!(restored.published_output, before);
+        assert_eq!(restored.published_output_map, before);
     }
 
     #[test]
@@ -2030,7 +2100,9 @@ mod tests {
                     vec![input],
                 )
                 .unwrap();
-            let rows = runtime.published_output.net_rows().unwrap();
+            let rows = DeltaBatch::from_records(runtime.published_output_map.values().cloned())
+                .net_rows()
+                .unwrap();
             assert_eq!(rows.len(), 1);
             let actual = rows[0].value.as_json();
             for (index, name) in ["total", "mean", "low", "high", "n", "rows"]
@@ -2192,7 +2264,7 @@ mod tests {
             )
             .unwrap();
         let checkpoint_before = runtime.checkpoint().unwrap();
-        let output_before = runtime.published_output.clone();
+        let output_before = runtime.published_output_map.clone();
         let frontiers_before = runtime.input_frontiers.clone();
         let event_time_frontiers_before = runtime.input_event_time_frontiers.clone();
         let idempotency_before = runtime.applied_epochs.clone();
@@ -2208,7 +2280,7 @@ mod tests {
             "forced output encoding failure must fail closed: {error}"
         );
         assert_eq!(runtime.checkpoint().unwrap(), checkpoint_before);
-        assert_eq!(runtime.published_output, output_before);
+        assert_eq!(runtime.published_output_map, output_before);
         assert_eq!(runtime.input_frontiers, frontiers_before);
         assert_eq!(
             runtime.input_event_time_frontiers,

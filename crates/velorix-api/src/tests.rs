@@ -8335,16 +8335,6 @@ async fn rest_sql_admission_corpus_fails_closed_without_metadata_or_runtime_bind
             scores.clone(),
         ),
         (
-            "corpus_window_row_number",
-            "select user_id, row_number() over (partition by user_id order by score) as row_number from scores",
-            scores.clone(),
-        ),
-        (
-            "corpus_window_aggregate_over",
-            "select user_id, sum(score) over (partition by user_id) as sum from scores",
-            scores.clone(),
-        ),
-        (
             "corpus_tumble_window",
             "select window_start, user_id, sum(amount) as sum from tumble(purchases, ts, interval '1 minute') group by window_start, user_id",
             scores.clone(),
@@ -30772,6 +30762,7 @@ async fn public_values_aggregate_is_demand_materialized_and_recovers() {
         .unwrap()
         .unwrap();
     assert!(consumer.no_input_cut.is_none());
+
     drop(router);
     drop(state);
     let restored =
@@ -31002,4 +30993,198 @@ async fn public_values_native_program_boundary_preserves_json_text() {
         .unwrap()
         .unwrap();
     assert!(pointer.no_input_cut.is_some());
+}
+
+#[tokio::test]
+async fn public_api_creates_ingests_queries_and_recovers_datafusion_generic_dag_join_view() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let meta: Arc<dyn MetaStore> =
+        Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let state = test_authoritative_api_state_with_store(
+        Arc::clone(&store),
+        "api-df-dag-join-owner",
+        meta.clone(),
+    )
+    .await;
+    let router = app(state.clone());
+
+    for catalog in [test_accounts_catalog(), test_scores_catalog()] {
+        let response = call_json(
+            &router,
+            Method::POST,
+            "/v1/relations",
+            json!({"catalog": public_catalog_fixture(&catalog)}),
+        )
+        .await;
+        assert_eq!(response.0, StatusCode::CREATED, "{response:?}");
+    }
+
+    let sql = "WITH high_scores AS (SELECT user_id, score FROM scores WHERE score >= 10) \
+               SELECT UPPER(a.tier) AS tier, SUM(s.score) AS total \
+               FROM accounts a LEFT JOIN high_scores s ON a.account_id = s.user_id \
+               GROUP BY UPPER(a.tier)";
+    let view = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id": "df_join_cte_view",
+            "input_relation_refs": [
+                {"relation_id": "accounts", "relation_version": "2026-05-24.v1"},
+                {"relation_id": "scores", "relation_version": "2026-05-24.v1"}
+            ],
+            "sql": sql,
+            "source_kind": "standing_view"
+        }),
+    )
+    .await;
+    assert_eq!(view.0, StatusCode::CREATED, "{view:?}");
+
+    let active = read_test_active_view(&state, "df_join_cte_view")
+        .await
+        .unwrap();
+    assert!(matches!(
+        &active
+            .runtime
+            .as_ref()
+            .unwrap()
+            .logical_plan
+            .as_ref()
+            .unwrap()
+            .execution,
+        VelorixLogicalViewExecutionV1::NativeDag { .. }
+    ));
+
+    let ingest_accounts = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/ingest",
+        json!({
+            "batches": [{
+                "relation_id": "accounts",
+                "relation_version": "2026-05-24.v1",
+                "stream_id": "accounts-df-dag",
+                "partition_id": 0,
+                "start_offset_inclusive": 0,
+                "rows": [
+                    {"account_id": "alice", "limit": 100, "tier": "gold"},
+                    {"account_id": "bob", "limit": 50, "tier": "silver"}
+                ]
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(
+        ingest_accounts.0,
+        StatusCode::CREATED,
+        "{ingest_accounts:?}"
+    );
+
+    let ingest_scores = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/ingest",
+        json!({
+            "batches": [{
+                "relation_id": "scores",
+                "relation_version": "2026-05-24.v1",
+                "stream_id": "scores-df-dag",
+                "partition_id": 0,
+                "start_offset_inclusive": 0,
+                "rows": [
+                    {"user_id": "alice", "score": 25},
+                    {"user_id": "bob", "score": 5}
+                ]
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(ingest_scores.0, StatusCode::CREATED, "{ingest_scores:?}");
+
+    let query_rows =
+        native_dag_lifecycle_tests::demand_rows(&router, "df_join_cte_view", "initial").await;
+    let mut rows = query_rows.as_array().unwrap().clone();
+    rows.sort_by(|a, b| a["tier"].as_str().cmp(&b["tier"].as_str()));
+    assert_eq!(
+        rows,
+        vec![
+            json!({"tier": "GOLD", "total": 25}),
+            json!({"tier": "SILVER", "total": null}),
+        ]
+    );
+
+    let identity = active_standing_runtime_identity(&active).unwrap().clone();
+    let predecessor = meta
+        .read_standing_runtime_owner(
+            &identity.tenant_id,
+            &identity.program_id,
+            "df_join_cte_view",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let old_token = standing_runtime_owner_token_from_claim(&predecessor);
+    meta.renew_standing_runtime_owner(old_token, 50)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while meta
+            .read_standing_runtime_owner(
+                &identity.tenant_id,
+                &identity.program_id,
+                "df_join_cte_view",
+            )
+            .await
+            .unwrap()
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("short predecessor lease did not expire");
+
+    drop(router);
+    drop(state);
+    let restarted =
+        test_authoritative_api_state_with_store(Arc::clone(&store), "api-df-dag-join-owner", meta)
+            .await;
+    let router = app(restarted);
+    let restored_val =
+        native_dag_lifecycle_tests::demand_rows(&router, "df_join_cte_view", "restored").await;
+    let mut restored_rows = restored_val.as_array().unwrap().clone();
+    restored_rows.sort_by(|a, b| a["tier"].as_str().cmp(&b["tier"].as_str()));
+    assert_eq!(restored_rows, rows);
+
+    let late_scores = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/ingest",
+        json!({
+            "batches": [{
+                "relation_id": "scores",
+                "relation_version": "2026-05-24.v1",
+                "stream_id": "scores-df-dag",
+                "partition_id": 0,
+                "start_offset_inclusive": 2,
+                "rows": [
+                    {"user_id": "bob", "score": 15}
+                ]
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(late_scores.0, StatusCode::CREATED, "{late_scores:?}");
+
+    let after_late =
+        native_dag_lifecycle_tests::demand_rows(&router, "df_join_cte_view", "after_late").await;
+    let mut after_rows = after_late.as_array().unwrap().clone();
+    after_rows.sort_by(|a, b| a["tier"].as_str().cmp(&b["tier"].as_str()));
+    assert_eq!(
+        after_rows,
+        vec![
+            json!({"tier": "GOLD", "total": 25}),
+            json!({"tier": "SILVER", "total": 15}),
+        ]
+    );
 }
