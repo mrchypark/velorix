@@ -23668,11 +23668,15 @@ pub fn validate_supported_ordered_window_sql(
                 }
             }
             "lag" | "lead" => {
+                if ignore_nulls {
+                    return unsupported(
+                        "ordered LAG/LEAD does not support IGNORE NULLS NULL treatment modifier",
+                    );
+                }
                 if args.args.is_empty()
                     || args.args.len() > 3
                     || window.window_frame.is_some()
                     || !has_order
-                    || ignore_nulls
                 {
                     return unsupported(
                         "ordered LAG/LEAD requires ORDER BY, 1..3 args, and no frame",
