@@ -460,6 +460,7 @@ mod tests {
             source_kind: "standing_runtime_epoch_output_delta".into(),
             output_delta,
             producer_commit: None,
+            output_event_time_watermarks: Vec::new(),
         };
         let bytes = output_delta_record::encode(&record, 1024 * 1024).unwrap();
         let mut restored = output_delta_record::decode(&bytes, 1024 * 1024).unwrap();

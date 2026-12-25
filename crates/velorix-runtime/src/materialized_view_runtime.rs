@@ -136,8 +136,8 @@ use output::{
     arrow_data_type, materialized_delta_page_batch, materialized_delta_refs_to_record_batch,
     materialized_delta_to_record_batch, materialized_generic_delta_page_batch,
     materialized_generic_delta_refs_to_record_batch, materialized_generic_delta_to_record_batch,
-    materialized_tumbling_delta_page_batch, materialized_tumbling_delta_to_record_batch,
-    output_column_value_array, parse_decimal128,
+    materialized_presorted_delta_refs_to_record_batch, materialized_tumbling_delta_page_batch,
+    materialized_tumbling_delta_to_record_batch, parse_decimal128,
 };
 
 const CHECKPOINT_PAYLOAD_SCHEMA_VERSION: u32 = 1;
@@ -1388,16 +1388,37 @@ impl LogicalPlanExecutor<'_> {
                     .iter()
                     .map(|(side, delta)| (*side, delta))
                     .collect::<Vec<_>>();
-                let prepared_join = join
-                    .prepare_epoch(logical_epoch, &prepared_inputs)
-                    .map_err(|_| invalid_runtime_state())?;
-                let joined_changes = prepared_join.output_changes().clone();
-                let joined_changes =
-                    filter_joined_delta_batch_for_join_plan(&joined_changes, plan, catalogs)?;
-                let joined_changes = project_joined_delta_batch_to_left_values(&joined_changes)?;
-                let prepared_engine = engine
-                    .prepare_epoch(logical_epoch, &joined_changes)
-                    .map_err(|_| invalid_runtime_state())?;
+                let (prepared_join, prepared_engine) =
+                    if two_input_join::can_use_factorized_inner_join_aggregate(plan, catalogs) {
+                        let prepared_join = join
+                            .prepare_overlays_only(logical_epoch, &prepared_inputs)
+                            .map_err(|_| invalid_runtime_state())?;
+                        let deltas =
+                            two_input_join::compute_factorized_inner_join_sum_count_deltas(
+                                join,
+                                &prepared_join,
+                            )?;
+                        let prepared_engine = engine
+                            .prepare_factorized_sum_count_epoch(logical_epoch, &deltas)
+                            .map_err(|_| invalid_runtime_state())?;
+                        (prepared_join, prepared_engine)
+                    } else {
+                        let prepared_join = join
+                            .prepare_epoch(logical_epoch, &prepared_inputs)
+                            .map_err(|_| invalid_runtime_state())?;
+                        let joined_changes = prepared_join.output_changes().clone();
+                        let joined_changes = filter_joined_delta_batch_for_join_plan(
+                            &joined_changes,
+                            plan,
+                            catalogs,
+                        )?;
+                        let joined_changes =
+                            project_joined_delta_batch_to_left_values(&joined_changes)?;
+                        let prepared_engine = engine
+                            .prepare_epoch(logical_epoch, &joined_changes)
+                            .map_err(|_| invalid_runtime_state())?;
+                        (prepared_join, prepared_engine)
+                    };
                 let output_delta = prepared_engine.output_changes().clone();
                 Ok(LogicalPlanExecutorCommit {
                     input_frontiers,
@@ -4747,14 +4768,13 @@ fn filter_delta_batch_for_plan(
     Ok(DeltaBatch::from_records(records))
 }
 
+#[cfg(test)]
 fn apply_filtered_single_key_aggregate_delta(
     current: &DeltaBatch,
     input: &DeltaBatch,
     plan: &SupportedViewPlan,
     catalog: &VelorixRelationCatalogV1,
 ) -> Result<(DeltaBatch, DeltaBatch), StandingProgramRuntimeError> {
-    let aggregate_outputs = supported_view_plan_aggregate_outputs(plan);
-    let mut sum_deltas = BTreeMap::<(String, String), i128>::new();
     let mut rows = BTreeMap::new();
     for row in current.net_rows().map_err(|_| invalid_runtime_state())? {
         if row.weight != 1 {
@@ -4762,127 +4782,104 @@ fn apply_filtered_single_key_aggregate_delta(
         }
         rows.insert(sql_equality_key(row.key.as_json()), row);
     }
+    let (_, delta) =
+        apply_filtered_single_key_aggregate_delta_incremental(&mut rows, input, plan, catalog)?;
+    let next = DeltaBatch::from_records(rows.into_values());
+    validate_published_output(&next)?;
+    Ok((next, delta))
+}
 
+/// Applies filtered single-key aggregate deltas incrementally in O(|dG|) by
+/// mutating only touched keys in `rows` and returning an undo patch + delta.
+fn apply_filtered_single_key_aggregate_delta_incremental(
+    rows: &mut BTreeMap<String, DeltaRecord>,
+    input: &DeltaBatch,
+    plan: &SupportedViewPlan,
+    catalog: &VelorixRelationCatalogV1,
+) -> Result<IncrementalJoinAggregatePatch, StandingProgramRuntimeError> {
+    let aggregate_outputs = supported_view_plan_aggregate_outputs(plan);
+    let mut sum_deltas = BTreeMap::<(String, String), i128>::new();
     let mut before_rows: BTreeMap<String, Option<DeltaRecord>> = BTreeMap::new();
-    for record in input.records() {
-        let mut updates = Vec::new();
-        for aggregate in &aggregate_outputs {
-            // The singleton planner only admits strict column-plus-literal SUM
-            // expressions; a NULL source therefore contributes no value.
-            if supported_view_plan_is_singleton(plan)
-                && aggregate.function == LogicalPlanAggregateFunctionV1::Sum
-                && matches!(&aggregate.input_expression, Some(SupportedProjectionExpr::BinaryInt64 { op: SupportedProjectionBinaryOp::Add, left, right }) if matches!((left.as_ref(), right.as_ref()), (SupportedProjectionExpr::Column { .. }, SupportedProjectionExpr::LiteralInt64 { .. }) | (SupportedProjectionExpr::LiteralInt64 { .. }, SupportedProjectionExpr::Column { .. })))
-                && aggregate_input_record_value(aggregate, &plan.sum_value_column_id, record)
-                    .is_null()
-            {
-                continue;
-            }
-            let include = match plan
-                .aggregate_filter_exprs
-                .get(aggregate.output_column_id.as_str())
-            {
-                Some(predicate_expr) => {
-                    predicate_expr_matches_record(predicate_expr, catalog, plan, record)?
-                }
-                None => true,
-            };
-            if !include {
-                continue;
-            }
-            // SQL value aggregates ignore NULL contributions. COUNT(*) still
-            // counts the source row, while COUNT(column) ignores its NULL
-            // argument. Expressions are evaluated separately and may turn a
-            // NULL input into a concrete value (for example COALESCE).
-            let raw_input_is_null = aggregate.input_expression.is_none()
-                && aggregate.input_column_id.is_some()
-                && aggregate_input_record_value(
-                    aggregate,
-                    plan.sum_value_column_id.as_str(),
-                    record,
-                )
-                .is_null();
-            if raw_input_is_null
-                && (matches!(
-                    aggregate.function,
-                    LogicalPlanAggregateFunctionV1::Sum
-                        | LogicalPlanAggregateFunctionV1::Avg
-                        | LogicalPlanAggregateFunctionV1::Min
-                        | LogicalPlanAggregateFunctionV1::Max
-                        | LogicalPlanAggregateFunctionV1::PercentileDisc { .. }
-                        | LogicalPlanAggregateFunctionV1::PercentileCont { .. }
-                        | LogicalPlanAggregateFunctionV1::ApproxQuantile { .. }
-                ) || (aggregate.function == LogicalPlanAggregateFunctionV1::Count
-                    && aggregate.input_column_id.is_some()))
-            {
-                continue;
-            }
-            let update = match aggregate.function {
-                LogicalPlanAggregateFunctionV1::ArgMax {
-                    ordering_column_ordinal,
-                } => {
-                    let Some(value) = single_key_aggregate::arg_max_input(
-                        aggregate,
-                        ordering_column_ordinal,
-                        plan,
-                        catalog,
-                        record,
-                    )?
-                    else {
-                        continue;
-                    };
-                    FilteredAggregateUpdate::Multiset {
-                        aggregate: aggregate.clone(),
-                        value,
-                    }
-                }
-                LogicalPlanAggregateFunctionV1::Sum
-                    if aggregate.input_column_id.as_ref().is_some_and(|id| {
-                        catalog.relation_schema.columns.iter().any(|column| {
-                            column.column_id == *id
-                                && column.physical_arrow_type == ArrowPhysicalTypeV1::Float64
-                        })
-                    }) =>
+    let result = (|| -> Result<DeltaBatch, StandingProgramRuntimeError> {
+        for record in input.records() {
+            let mut updates = Vec::new();
+            for aggregate in &aggregate_outputs {
+                // The singleton planner only admits strict column-plus-literal SUM
+                // expressions; a NULL source therefore contributes no value.
+                if supported_view_plan_is_singleton(plan)
+                    && aggregate.function == LogicalPlanAggregateFunctionV1::Sum
+                    && matches!(&aggregate.input_expression, Some(SupportedProjectionExpr::BinaryInt64 { op: SupportedProjectionBinaryOp::Add, left, right }) if matches!((left.as_ref(), right.as_ref()), (SupportedProjectionExpr::Column { .. }, SupportedProjectionExpr::LiteralInt64 { .. }) | (SupportedProjectionExpr::LiteralInt64 { .. }, SupportedProjectionExpr::Column { .. })))
+                    && aggregate_input_record_value(aggregate, &plan.sum_value_column_id, record)
+                        .is_null()
                 {
-                    FilteredAggregateUpdate::Avg {
-                        aggregate: aggregate.clone(),
-                        amount: aggregate_input_f64_value(
-                            aggregate,
-                            plan.sum_value_column_id.as_str(),
-                            record,
-                            catalog,
-                        )?,
-                    }
+                    continue;
                 }
-                LogicalPlanAggregateFunctionV1::Sum => FilteredAggregateUpdate::AddI64 {
-                    aggregate: aggregate.clone(),
-                    delta: i128::from(aggregate_input_i64_value(
+                let include = match plan
+                    .aggregate_filter_exprs
+                    .get(aggregate.output_column_id.as_str())
+                {
+                    Some(predicate_expr) => {
+                        predicate_expr_matches_record(predicate_expr, catalog, plan, record)?
+                    }
+                    None => true,
+                };
+                if !include {
+                    continue;
+                }
+                // SQL value aggregates ignore NULL contributions. COUNT(*) still
+                // counts the source row, while COUNT(column) ignores its NULL
+                // argument. Expressions are evaluated separately and may turn a
+                // NULL input into a concrete value (for example COALESCE).
+                let raw_input_is_null = aggregate.input_expression.is_none()
+                    && aggregate.input_column_id.is_some()
+                    && aggregate_input_record_value(
                         aggregate,
                         plan.sum_value_column_id.as_str(),
                         record,
-                        catalog,
-                    )?) * i128::from(record.weight),
-                    qualifying_count_delta: Some(record.weight),
-                },
-                LogicalPlanAggregateFunctionV1::Avg => {
-                    if filtered_avg_input_is_integer(
-                        aggregate,
-                        plan.sum_value_column_id.as_str(),
-                        catalog,
-                    )? {
-                        let input = filtered_single_avg_input(
+                    )
+                    .is_null();
+                if raw_input_is_null
+                    && (matches!(
+                        aggregate.function,
+                        LogicalPlanAggregateFunctionV1::Sum
+                            | LogicalPlanAggregateFunctionV1::Avg
+                            | LogicalPlanAggregateFunctionV1::Min
+                            | LogicalPlanAggregateFunctionV1::Max
+                            | LogicalPlanAggregateFunctionV1::PercentileDisc { .. }
+                            | LogicalPlanAggregateFunctionV1::PercentileCont { .. }
+                            | LogicalPlanAggregateFunctionV1::ApproxQuantile { .. }
+                    ) || (aggregate.function == LogicalPlanAggregateFunctionV1::Count
+                        && aggregate.input_column_id.is_some()))
+                {
+                    continue;
+                }
+                let update = match aggregate.function {
+                    LogicalPlanAggregateFunctionV1::ArgMax {
+                        ordering_column_ordinal,
+                    } => {
+                        let Some(value) = single_key_aggregate::arg_max_input(
                             aggregate,
-                            plan.sum_value_column_id.as_str(),
-                            record,
+                            ordering_column_ordinal,
+                            plan,
                             catalog,
-                        )?;
-                        if input.is_null() {
+                            record,
+                        )?
+                        else {
                             continue;
-                        }
-                        FilteredAggregateUpdate::IntegerAvg {
+                        };
+                        FilteredAggregateUpdate::Multiset {
                             aggregate: aggregate.clone(),
-                            amount: json_i128_integer(&input)?,
+                            value,
                         }
-                    } else {
+                    }
+                    LogicalPlanAggregateFunctionV1::Sum
+                        if aggregate.input_column_id.as_ref().is_some_and(|id| {
+                            catalog.relation_schema.columns.iter().any(|column| {
+                                column.column_id == *id
+                                    && column.physical_arrow_type == ArrowPhysicalTypeV1::Float64
+                            })
+                        }) =>
+                    {
                         FilteredAggregateUpdate::Avg {
                             aggregate: aggregate.clone(),
                             amount: aggregate_input_f64_value(
@@ -4893,292 +4890,267 @@ fn apply_filtered_single_key_aggregate_delta(
                             )?,
                         }
                     }
-                }
-                LogicalPlanAggregateFunctionV1::Count => FilteredAggregateUpdate::AddI64 {
-                    aggregate: aggregate.clone(),
-                    delta: i128::from(record.weight),
-                    qualifying_count_delta: None,
-                },
-                LogicalPlanAggregateFunctionV1::CountDistinct => {
-                    let input_value = aggregate_input_value(
-                        aggregate,
-                        plan.sum_value_column_id.as_str(),
-                        record,
-                        catalog,
-                    )?;
-                    if input_value.is_null() {
-                        continue;
-                    }
-                    FilteredAggregateUpdate::Multiset {
+                    LogicalPlanAggregateFunctionV1::Sum => FilteredAggregateUpdate::AddI64 {
                         aggregate: aggregate.clone(),
-                        value: input_value,
-                    }
-                }
-                LogicalPlanAggregateFunctionV1::Min
-                | LogicalPlanAggregateFunctionV1::Max
-                | LogicalPlanAggregateFunctionV1::PercentileDisc { .. }
-                | LogicalPlanAggregateFunctionV1::PercentileCont { .. }
-                | LogicalPlanAggregateFunctionV1::ApproxQuantile { .. } => {
-                    FilteredAggregateUpdate::Multiset {
-                        aggregate: aggregate.clone(),
-                        value: aggregate_input_value(
+                        delta: i128::from(aggregate_input_i64_value(
                             aggregate,
                             plan.sum_value_column_id.as_str(),
                             record,
                             catalog,
-                        )?,
+                        )?) * i128::from(record.weight),
+                        qualifying_count_delta: Some(record.weight),
+                    },
+                    LogicalPlanAggregateFunctionV1::Avg => {
+                        if filtered_avg_input_is_integer(
+                            aggregate,
+                            plan.sum_value_column_id.as_str(),
+                            catalog,
+                        )? {
+                            let input = filtered_single_avg_input(
+                                aggregate,
+                                plan.sum_value_column_id.as_str(),
+                                record,
+                                catalog,
+                            )?;
+                            if input.is_null() {
+                                continue;
+                            }
+                            FilteredAggregateUpdate::IntegerAvg {
+                                aggregate: aggregate.clone(),
+                                amount: json_i128_integer(&input)?,
+                            }
+                        } else {
+                            FilteredAggregateUpdate::Avg {
+                                aggregate: aggregate.clone(),
+                                amount: aggregate_input_f64_value(
+                                    aggregate,
+                                    plan.sum_value_column_id.as_str(),
+                                    record,
+                                    catalog,
+                                )?,
+                            }
+                        }
                     }
-                }
-            };
-            updates.push(update);
-        }
-        if updates.is_empty() {
-            continue;
-        }
+                    LogicalPlanAggregateFunctionV1::Count => FilteredAggregateUpdate::AddI64 {
+                        aggregate: aggregate.clone(),
+                        delta: i128::from(record.weight),
+                        qualifying_count_delta: None,
+                    },
+                    LogicalPlanAggregateFunctionV1::CountDistinct => {
+                        let input_value = aggregate_input_value(
+                            aggregate,
+                            plan.sum_value_column_id.as_str(),
+                            record,
+                            catalog,
+                        )?;
+                        if input_value.is_null() {
+                            continue;
+                        }
+                        FilteredAggregateUpdate::Multiset {
+                            aggregate: aggregate.clone(),
+                            value: input_value,
+                        }
+                    }
+                    LogicalPlanAggregateFunctionV1::Min
+                    | LogicalPlanAggregateFunctionV1::Max
+                    | LogicalPlanAggregateFunctionV1::PercentileDisc { .. }
+                    | LogicalPlanAggregateFunctionV1::PercentileCont { .. }
+                    | LogicalPlanAggregateFunctionV1::ApproxQuantile { .. } => {
+                        FilteredAggregateUpdate::Multiset {
+                            aggregate: aggregate.clone(),
+                            value: aggregate_input_value(
+                                aggregate,
+                                plan.sum_value_column_id.as_str(),
+                                record,
+                                catalog,
+                            )?,
+                        }
+                    }
+                };
+                updates.push(update);
+            }
+            if updates.is_empty() {
+                continue;
+            }
 
-        let key = sql_equality_key(record.key.as_json());
-        before_rows
-            .entry(key.clone())
-            .or_insert_with(|| rows.get(&key).cloned());
-        let row = rows
-            .entry(key.clone())
-            .or_insert_with(|| zeroed_filtered_aggregate_record(record, &aggregate_outputs, true));
-        let row_value = row
-            .value
-            .as_json()
-            .as_object()
-            .cloned()
-            .ok_or_else(invalid_runtime_state)?;
-        let mut row_value = row_value;
-        ensure_single_key_integer_avg_states(
-            &mut row_value,
-            &aggregate_outputs,
-            plan.sum_value_column_id.as_str(),
-            catalog,
-        )?;
-        for update in updates {
-            match update {
-                FilteredAggregateUpdate::Multiset {
-                    aggregate,
-                    value: multiset_value,
-                } => {
-                    if matches!(
-                        aggregate.function,
-                        LogicalPlanAggregateFunctionV1::ApproxQuantile { .. }
-                    ) {
-                        single_key_aggregate::update_approx_quantile_values(
+            let key = sql_equality_key(record.key.as_json());
+            before_rows
+                .entry(key.clone())
+                .or_insert_with(|| rows.get(&key).cloned());
+            let row = rows.entry(key.clone()).or_insert_with(|| {
+                zeroed_filtered_aggregate_record(record, &aggregate_outputs, true)
+            });
+            let row_value = row
+                .value
+                .as_json()
+                .as_object()
+                .cloned()
+                .ok_or_else(invalid_runtime_state)?;
+            let mut row_value = row_value;
+            ensure_single_key_integer_avg_states(
+                &mut row_value,
+                &aggregate_outputs,
+                plan.sum_value_column_id.as_str(),
+                catalog,
+            )?;
+            for update in updates {
+                match update {
+                    FilteredAggregateUpdate::Multiset {
+                        aggregate,
+                        value: multiset_value,
+                    } => {
+                        if matches!(
+                            aggregate.function,
+                            LogicalPlanAggregateFunctionV1::ApproxQuantile { .. }
+                        ) {
+                            single_key_aggregate::update_approx_quantile_values(
+                                &mut row_value,
+                                &aggregate.output_column_id,
+                                &multiset_value,
+                                record.weight,
+                            )?;
+                            continue;
+                        }
+                        update_filtered_multiset_value(
                             &mut row_value,
                             &aggregate.output_column_id,
                             &multiset_value,
                             record.weight,
                         )?;
-                        continue;
                     }
-                    update_filtered_multiset_value(
-                        &mut row_value,
-                        &aggregate.output_column_id,
-                        &multiset_value,
-                        record.weight,
-                    )?;
-                }
-                FilteredAggregateUpdate::AddI64 {
-                    aggregate,
-                    delta,
-                    qualifying_count_delta,
-                } => {
-                    if let Some(count_delta) = qualifying_count_delta {
-                        let state = row_value
-                            .get_mut(&aggregate.output_column_id)
-                            .and_then(Value::as_object_mut)
-                            .ok_or_else(invalid_runtime_state)?;
-                        let entry = sum_deltas
-                            .entry((key.clone(), aggregate.output_column_id.clone()))
-                            .or_default();
-                        *entry = entry.checked_add(delta).ok_or_else(invalid_runtime_state)?;
-                        update_hidden_count(state, "count", count_delta)?;
-                        continue;
-                    }
-                    let current = row_value
-                        .get(&aggregate.output_column_id)
-                        .map(json_i64_value)
-                        .transpose()?
-                        .unwrap_or_default();
-                    let next = i64::try_from(i128::from(current) + delta)
-                        .map_err(|_| invalid_runtime_state())?;
-                    row_value.insert(
-                        aggregate.output_column_id.clone(),
-                        Value::Number(JsonNumber::from(next)),
-                    );
-                }
-                FilteredAggregateUpdate::Avg { aggregate, amount } => {
-                    if aggregate.function == LogicalPlanAggregateFunctionV1::Sum
-                        && !row_value
+                    FilteredAggregateUpdate::AddI64 {
+                        aggregate,
+                        delta,
+                        qualifying_count_delta,
+                    } => {
+                        if let Some(count_delta) = qualifying_count_delta {
+                            let state = row_value
+                                .get_mut(&aggregate.output_column_id)
+                                .and_then(Value::as_object_mut)
+                                .ok_or_else(invalid_runtime_state)?;
+                            let entry = sum_deltas
+                                .entry((key.clone(), aggregate.output_column_id.clone()))
+                                .or_default();
+                            *entry = entry.checked_add(delta).ok_or_else(invalid_runtime_state)?;
+                            update_hidden_count(state, "count", count_delta)?;
+                            continue;
+                        }
+                        let current = row_value
                             .get(&aggregate.output_column_id)
-                            .is_some_and(Value::is_object)
-                    {
+                            .map(json_i64_value)
+                            .transpose()?
+                            .unwrap_or_default();
+                        let next = i64::try_from(i128::from(current) + delta)
+                            .map_err(|_| invalid_runtime_state())?;
                         row_value.insert(
                             aggregate.output_column_id.clone(),
-                            zeroed_filtered_avg_value(),
+                            Value::Number(JsonNumber::from(next)),
                         );
                     }
-                    update_filtered_avg_value(
-                        &mut row_value,
-                        &aggregate.output_column_id,
-                        amount,
-                        record.weight,
-                    )?;
+                    FilteredAggregateUpdate::Avg { aggregate, amount } => {
+                        if aggregate.function == LogicalPlanAggregateFunctionV1::Sum
+                            && !row_value
+                                .get(&aggregate.output_column_id)
+                                .is_some_and(Value::is_object)
+                        {
+                            row_value.insert(
+                                aggregate.output_column_id.clone(),
+                                zeroed_filtered_avg_value(),
+                            );
+                        }
+                        update_filtered_avg_value(
+                            &mut row_value,
+                            &aggregate.output_column_id,
+                            amount,
+                            record.weight,
+                        )?;
+                    }
+                    FilteredAggregateUpdate::IntegerAvg { aggregate, amount } => {
+                        ensure_filtered_integer_avg_state(
+                            &mut row_value,
+                            &aggregate.output_column_id,
+                        )?;
+                        update_filtered_integer_avg_value(
+                            &mut row_value,
+                            &aggregate.output_column_id,
+                            amount,
+                            record.weight,
+                        )?;
+                    }
+                    FilteredAggregateUpdate::Decimal { .. } => return Err(invalid_runtime_state()),
                 }
-                FilteredAggregateUpdate::IntegerAvg { aggregate, amount } => {
-                    ensure_filtered_integer_avg_state(&mut row_value, &aggregate.output_column_id)?;
-                    update_filtered_integer_avg_value(
-                        &mut row_value,
-                        &aggregate.output_column_id,
-                        amount,
-                        record.weight,
-                    )?;
-                }
-                FilteredAggregateUpdate::Decimal { .. } => return Err(invalid_runtime_state()),
             }
+            row.value = DeltaValue::from_json(Value::Object(row_value));
         }
-        row.value = DeltaValue::from_json(Value::Object(row_value));
-    }
 
-    for ((key, output), delta) in sum_deltas {
-        let row = rows.get_mut(&key).ok_or_else(invalid_runtime_state)?;
-        let mut value = row
-            .value
-            .as_json()
-            .as_object()
-            .cloned()
-            .ok_or_else(invalid_runtime_state)?;
-        let state = value
-            .get_mut(&output)
-            .and_then(Value::as_object_mut)
-            .ok_or_else(invalid_runtime_state)?;
-        let sum = state
-            .get("sum")
-            .and_then(Value::as_i64)
-            .ok_or_else(invalid_runtime_state)?;
-        let next = i64::try_from(
-            i128::from(sum)
-                .checked_add(delta)
-                .ok_or_else(invalid_runtime_state)?,
-        )
-        .map_err(|_| invalid_runtime_state())?;
-        state.insert("sum".into(), Value::Number(JsonNumber::from(next)));
-        row.value = DeltaValue::from_json(Value::Object(value));
-    }
-    for key in before_rows.keys() {
-        if let Some(row) = rows.get_mut(key) {
+        for ((key, output), delta) in sum_deltas {
+            let row = rows.get_mut(&key).ok_or_else(invalid_runtime_state)?;
             let mut value = row
                 .value
                 .as_json()
                 .as_object()
                 .cloned()
                 .ok_or_else(invalid_runtime_state)?;
-            for aggregate in &aggregate_outputs {
-                if let LogicalPlanAggregateFunctionV1::ApproxQuantile { percentile } =
-                    aggregate.function
-                {
-                    let state = value
-                        .get_mut(&aggregate.output_column_id)
-                        .ok_or_else(invalid_runtime_state)?;
-                    single_key_aggregate::rebuild_approx_quantile(state, percentile)?;
-                }
-            }
+            let state = value
+                .get_mut(&output)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(invalid_runtime_state)?;
+            let sum = state
+                .get("sum")
+                .and_then(Value::as_i64)
+                .ok_or_else(invalid_runtime_state)?;
+            let next = i64::try_from(
+                i128::from(sum)
+                    .checked_add(delta)
+                    .ok_or_else(invalid_runtime_state)?,
+            )
+            .map_err(|_| invalid_runtime_state())?;
+            state.insert("sum".into(), Value::Number(JsonNumber::from(next)));
             row.value = DeltaValue::from_json(Value::Object(value));
         }
-    }
-    let mut output = Vec::new();
-    for (key, before) in before_rows {
-        let after = rows.get(&key).cloned();
-        if before == after {
-            continue;
+        for key in before_rows.keys() {
+            if let Some(row) = rows.get_mut(key) {
+                let mut value = row
+                    .value
+                    .as_json()
+                    .as_object()
+                    .cloned()
+                    .ok_or_else(invalid_runtime_state)?;
+                for aggregate in &aggregate_outputs {
+                    if let LogicalPlanAggregateFunctionV1::ApproxQuantile { percentile } =
+                        aggregate.function
+                    {
+                        let state = value
+                            .get_mut(&aggregate.output_column_id)
+                            .ok_or_else(invalid_runtime_state)?;
+                        single_key_aggregate::rebuild_approx_quantile(state, percentile)?;
+                    }
+                }
+                row.value = DeltaValue::from_json(Value::Object(value));
+            }
         }
-        if let Some(before) = before {
-            output.push(before.inverse().map_err(|_| invalid_runtime_state())?);
+        let mut output = Vec::new();
+        for (key, before) in &before_rows {
+            let after = rows.get(key).cloned();
+            if before == &after {
+                continue;
+            }
+            if let Some(before) = before {
+                output.push(before.inverse().map_err(|_| invalid_runtime_state())?);
+            }
+            if let Some(after) = after {
+                output.push(after);
+            }
         }
-        if let Some(after) = after {
-            output.push(after);
-        }
-    }
-    let next = DeltaBatch::from_records(rows.into_values());
-    validate_published_output(&next)?;
-    Ok((next, DeltaBatch::from_records(output)))
-}
-
-/// Applies unfiltered input multiplicity independently of aggregate filters.
-/// A group's existence is a property of source rows, not of any aggregate's
-/// current value (which may legitimately be zero or NULL).
-fn apply_group_input_count_delta(
-    current: &DeltaBatch,
-    input: &DeltaBatch,
-) -> Result<DeltaBatch, StandingProgramRuntimeError> {
-    let mut counts = BTreeMap::new();
-    let mut keys = BTreeMap::new();
-    for row in current.net_rows().map_err(|_| invalid_runtime_state())? {
-        if row.weight != 1 {
-            return Err(invalid_runtime_state());
-        }
-        let count = row
-            .value
-            .as_json()
-            .as_object()
-            .and_then(|value| value.get("count"))
-            .and_then(Value::as_i64)
-            .ok_or_else(invalid_runtime_state)?;
-        if count <= 0 {
-            return Err(invalid_runtime_state());
-        }
-        let key = sql_equality_key(row.key.as_json());
-        if keys.insert(key.clone(), row.key.clone()).is_some() {
-            return Err(invalid_runtime_state());
-        }
-        counts.insert(key, count);
-    }
-    let mut input_deltas: BTreeMap<String, (DeltaKey, i64)> = BTreeMap::new();
-    for record in input.records() {
-        let key = sql_equality_key(record.key.as_json());
-        let entry = input_deltas
-            .entry(key)
-            .or_insert_with(|| (record.key.clone(), 0));
-        entry.1 = entry
-            .1
-            .checked_add(record.weight)
-            .ok_or_else(invalid_runtime_state)?;
-    }
-    for (key, (record_key, delta)) in input_deltas {
-        let next = counts
-            .get(&key)
-            .copied()
-            .unwrap_or_default()
-            .checked_add(delta)
-            .ok_or_else(invalid_runtime_state)?;
-        if next < 0 {
-            return Err(invalid_runtime_state());
-        }
-        if next == 0 {
-            counts.remove(&key);
-            keys.remove(&key);
-        } else {
-            counts.insert(key.clone(), next);
-            keys.insert(key, record_key);
+        Ok(DeltaBatch::from_records(output))
+    })();
+    match result {
+        Ok(delta) => Ok((before_rows.into_iter().collect(), delta)),
+        Err(err) => {
+            rollback_keyed_map(rows, before_rows.into_iter().collect());
+            Err(err)
         }
     }
-    let rows = counts.into_iter().map(|(key, count)| {
-        let mut value = Map::new();
-        value.insert("count".to_string(), Value::Number(JsonNumber::from(count)));
-        let row_key = keys.remove(&key).ok_or_else(invalid_runtime_state)?;
-        Ok(DeltaRecord::new(
-            row_key,
-            DeltaValue::from_json(Value::Object(value)),
-            1,
-        ))
-    });
-    let rows = rows.collect::<Result<Vec<_>, StandingProgramRuntimeError>>()?;
-    let next = DeltaBatch::from_records(rows);
-    validate_published_output(&next)?;
-    Ok(next)
 }
 
 fn validate_group_input_count_state(
@@ -5330,6 +5302,7 @@ fn validate_group_key_value_type(
 
 /// Restores zero-contribution rows for live groups and drops rows only after
 /// the source multiplicity reaches zero.
+#[cfg(test)]
 fn synchronize_filtered_aggregate_groups(
     state: &DeltaBatch,
     group_input_counts: &DeltaBatch,
@@ -8413,8 +8386,17 @@ fn filter_joined_delta_batch_for_join_plan(
     plan: &SupportedJoinViewPlan,
     catalogs: &[VelorixRelationCatalogV1],
 ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
+    filter_joined_delta_batch_for_join_plan_cow(delta, plan, catalogs)
+        .map(std::borrow::Cow::into_owned)
+}
+
+fn filter_joined_delta_batch_for_join_plan_cow<'a>(
+    delta: &'a DeltaBatch,
+    plan: &SupportedJoinViewPlan,
+    catalogs: &[VelorixRelationCatalogV1],
+) -> Result<std::borrow::Cow<'a, DeltaBatch>, StandingProgramRuntimeError> {
     let Some(predicate_expr) = &plan.predicate_expr else {
-        return Ok(delta.clone());
+        return Ok(std::borrow::Cow::Borrowed(delta));
     };
     let mut records = Vec::new();
     for record in delta.records() {
@@ -8422,7 +8404,7 @@ fn filter_joined_delta_batch_for_join_plan(
             records.push(record.clone());
         }
     }
-    Ok(DeltaBatch::from_records(records))
+    Ok(std::borrow::Cow::Owned(DeltaBatch::from_records(records)))
 }
 
 fn project_joined_delta_batch_to_left_values(

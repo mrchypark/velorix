@@ -562,6 +562,8 @@ struct StandingRuntimeCheckpointRecord {
     previous_checkpoint: Option<StandingRuntimeCheckpointPointer>,
     checkpoint: RuntimeCheckpoint,
     replay_checkpoints: Vec<ReplayCheckpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    output_event_time_watermarks: Vec<velorix_core::standing_program::InputEventTimeWatermark>,
     #[serde(skip)]
     manifest_hash: String,
 }
@@ -652,6 +654,8 @@ struct StandingRuntimeOutputDeltaRecord {
     output_delta: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     producer_commit: Option<StandingRuntimeProducerCommitV1>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    output_event_time_watermarks: Vec<velorix_core::standing_program::InputEventTimeWatermark>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -669,6 +673,8 @@ struct StandingRuntimeProducerCommitV1 {
     checkpoint_content_hash: String,
     causal_cut_digest: String,
     producer_commit_digest: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    output_event_time_watermarks: Vec<velorix_core::standing_program::InputEventTimeWatermark>,
 }
 
 #[derive(Clone, Debug)]
@@ -2168,6 +2174,7 @@ pub fn app(state: ApiState) -> Router {
             "/v1/query-policies/{query_policy_id}",
             get(get_query_policy),
         )
+        .route("/v1/query", post(query_multi_view_post))
         .route("/v1/views", get(list_views).post(create_view))
         .route(
             "/internal/v1/views/{view_id}/demand-step",

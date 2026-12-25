@@ -50,6 +50,7 @@ pub(super) struct StandingRuntimeCheckpointPersistContext {
     pub(super) owner: Option<StandingRuntimeOwnerToken>,
     pub(super) owner_renewal_failure: Option<Arc<Mutex<Option<String>>>>,
     pub(super) published_relation: Option<PublishedRelationBindingV1>,
+    pub(super) producer_logical_plan: Option<velorix_core::view_plan::VelorixLogicalViewPlanV1>,
     pub(super) direct_view_inputs: Vec<StandingRuntimeDirectViewInputV1>,
     pub(super) validated_cursor_proofs: Vec<checkpoint_publication::ValidatedCursorProof>,
     pub(super) input_coverage: Option<RuntimeCheckpointInputCoverageV1>,
@@ -79,6 +80,7 @@ impl StandingRuntimeCheckpointPersistContext {
             owner,
             owner_renewal_failure: None,
             published_relation: None,
+            producer_logical_plan: None,
             direct_view_inputs: Vec::new(),
             validated_cursor_proofs: Vec::new(),
             input_coverage: None,
@@ -94,6 +96,14 @@ impl StandingRuntimeCheckpointPersistContext {
         published_relation: Option<PublishedRelationBindingV1>,
     ) -> Self {
         self.published_relation = published_relation;
+        self
+    }
+
+    pub(super) fn with_producer_logical_plan(
+        mut self,
+        producer_logical_plan: Option<velorix_core::view_plan::VelorixLogicalViewPlanV1>,
+    ) -> Self {
+        self.producer_logical_plan = producer_logical_plan;
         self
     }
 
@@ -2379,7 +2389,10 @@ async fn apply_standing_runtime_prepared_ingests_with_snapshot(
                 owner,
             )
             .with_event_time_state(apply_result.staged_event_time_state.clone())
-            .with_published_relation(published_relation_binding_for_active_view(active)?),
+            .with_published_relation(published_relation_binding_for_active_view(active)?)
+            .with_producer_logical_plan(
+                active.runtime.as_ref().and_then(|r| r.logical_plan.clone()),
+            ),
             timer.as_deref_mut(),
         )
         .await

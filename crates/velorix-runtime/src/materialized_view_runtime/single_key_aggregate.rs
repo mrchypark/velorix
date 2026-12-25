@@ -315,11 +315,12 @@ pub struct SingleKeySumCountRuntime {
     logical_plan: VelorixLogicalViewPlanV1,
     engine: KeyedAggregateKernel,
     published_output_map: BTreeMap<String, DeltaRecord>,
-    filtered_aggregate_state: DeltaBatch,
-    group_input_counts: DeltaBatch,
+    filtered_aggregate_state_map: BTreeMap<String, DeltaRecord>,
+    group_input_counts_map: BTreeMap<String, (DeltaKey, i64)>,
     input_frontiers: Vec<RelationFrontier>,
     input_event_time_frontiers: Vec<InputEventTimeFrontier>,
     applied_epochs: BTreeMap<String, LogicalEpoch>,
+    estimated_checkpoint_bytes: usize,
     #[cfg(test)]
     fail_next_output_encoding: bool,
 }
@@ -347,7 +348,10 @@ impl SingleKeySumCountRuntime {
             logical_plan,
         )?;
         runtime.limits = limits;
-        runtime.checkpoint_payload()?;
+        let initial_bytes = runtime
+            .limits
+            .measure_checkpoint_value(&runtime.checkpoint_data())?;
+        runtime.estimated_checkpoint_bytes = initial_bytes;
         Ok(runtime)
     }
 
@@ -415,7 +419,7 @@ impl SingleKeySumCountRuntime {
         let track_extrema = plan_tracks_extrema(&plan);
         let filtered_aggregate_state = DeltaBatch::default();
         let published_output = publish_aggregate_state(&filtered_aggregate_state, &plan)?;
-        Ok(Self {
+        let mut runtime = Self {
             limits: RuntimeResourceLimits::default(),
             identity,
             catalog,
@@ -429,14 +433,22 @@ impl SingleKeySumCountRuntime {
                 track_extrema,
             ),
             published_output_map: delta_batch_to_keyed_map(&published_output)?,
-            filtered_aggregate_state,
-            group_input_counts: DeltaBatch::default(),
+            filtered_aggregate_state_map: BTreeMap::new(),
+            group_input_counts_map: BTreeMap::new(),
             input_frontiers: Vec::new(),
             input_event_time_frontiers: Vec::new(),
             applied_epochs: BTreeMap::new(),
+            estimated_checkpoint_bytes: 0,
             #[cfg(test)]
             fail_next_output_encoding: false,
-        })
+        };
+        if let Ok(initial_bytes) = runtime
+            .limits
+            .measure_checkpoint_value(&runtime.checkpoint_data())
+        {
+            runtime.estimated_checkpoint_bytes = initial_bytes;
+        }
+        Ok(runtime)
     }
 
     fn published_output_batch(&self) -> DeltaBatch {
@@ -448,7 +460,7 @@ impl SingleKeySumCountRuntime {
     }
 
     fn materialized_batch(&self) -> Result<RecordBatch, StandingProgramRuntimeError> {
-        materialized_delta_refs_to_record_batch(
+        materialized_presorted_delta_refs_to_record_batch(
             &self.output_schema,
             self.published_output_map.values(),
             Some(&supported_view_plan_aggregate_outputs(&self.plan)),
@@ -497,6 +509,18 @@ impl SingleKeySumCountRuntime {
         self.limits.checkpoint_arrow(&self.checkpoint_data())
     }
 
+    fn filtered_aggregate_state_batch(&self) -> DeltaBatch {
+        DeltaBatch::from_records(self.filtered_aggregate_state_map.values().cloned())
+    }
+
+    fn group_input_counts_batch(&self) -> DeltaBatch {
+        DeltaBatch::from_records(self.group_input_counts_map.values().map(|(key, count)| {
+            let mut value = Map::new();
+            value.insert("count".into(), Value::Number(JsonNumber::from(*count)));
+            DeltaRecord::new(key.clone(), DeltaValue::from_json(Value::Object(value)), 1)
+        }))
+    }
+
     fn checkpoint_data(&self) -> GenericCheckpointPayload {
         GenericCheckpointPayload {
             schema_version: CHECKPOINT_PAYLOAD_SCHEMA_VERSION,
@@ -511,12 +535,12 @@ impl SingleKeySumCountRuntime {
             input_event_time_frontiers: self.input_event_time_frontiers.clone(),
             engine: self.engine.checkpoint_state().to_payload(),
             published_output: self.published_output_batch(),
-            filtered_aggregate_state: self.filtered_aggregate_state.clone(),
+            filtered_aggregate_state: self.filtered_aggregate_state_batch(),
             group_input_counts: single_key_plan_uses_runtime_aggregate_state(
                 &self.plan,
                 &self.catalog,
             )
-            .then(|| self.group_input_counts.clone()),
+            .then(|| self.group_input_counts_batch()),
             applied_epochs: self
                 .applied_epochs
                 .iter()
@@ -525,6 +549,30 @@ impl SingleKeySumCountRuntime {
                     logical_epoch: *logical_epoch,
                 })
                 .collect(),
+        }
+    }
+
+    fn json_value_byte_len(v: &Value) -> usize {
+        match v {
+            Value::Null => 4,
+            Value::Bool(b) => {
+                if *b {
+                    4
+                } else {
+                    5
+                }
+            }
+            Value::Number(_) => 16,
+            Value::String(s) => s.len() + 2,
+            Value::Array(items) => {
+                items.iter().map(Self::json_value_byte_len).sum::<usize>() + items.len() + 2
+            }
+            Value::Object(map) => {
+                map.iter()
+                    .map(|(k, val)| k.len() + 4 + Self::json_value_byte_len(val))
+                    .sum::<usize>()
+                    + 2
+            }
         }
     }
 
@@ -539,7 +587,7 @@ impl SingleKeySumCountRuntime {
         frontiers: &[RelationFrontier],
         event_frontiers: &[InputEventTimeFrontier],
         key: &str,
-    ) -> Result<(), StandingProgramRuntimeError> {
+    ) -> Result<usize, StandingProgramRuntimeError> {
         #[derive(Serialize)]
         struct DeltaBatchRef<'r> {
             records: Vec<&'r DeltaRecord>,
@@ -599,8 +647,7 @@ impl SingleKeySumCountRuntime {
             group_input_counts,
             applied_epochs,
         };
-        self.limits.validate_checkpoint_value(&payload)?;
-        Ok(())
+        self.limits.measure_checkpoint_value(&payload)
     }
 
     fn restore_payload(
@@ -702,65 +749,326 @@ impl StandingProgramRuntime for SingleKeySumCountRuntime {
                 advance_input_frontier(&mut input_frontiers, &input)?;
                 advance_input_event_time_frontier(&mut input_event_time_frontiers, &input)?;
             }
-            let next_group_input_counts =
-                apply_group_input_count_delta(&self.group_input_counts, &combined_group_inputs)?;
-            let (next_state, _) = apply_filtered_single_key_aggregate_delta(
-                &self.filtered_aggregate_state,
+            let mut touched_keys = BTreeSet::<String>::new();
+            let mut input_deltas = BTreeMap::<String, (DeltaKey, i64)>::new();
+            for record in combined_group_inputs.records() {
+                let key = sql_equality_key(record.key.as_json());
+                touched_keys.insert(key.clone());
+                let entry = input_deltas
+                    .entry(key)
+                    .or_insert_with(|| (record.key.clone(), 0));
+                entry.1 = entry
+                    .1
+                    .checked_add(record.weight)
+                    .ok_or_else(invalid_runtime_state)?;
+            }
+            for record in combined.records() {
+                touched_keys.insert(sql_equality_key(record.key.as_json()));
+            }
+            let mut group_counts_before =
+                Vec::<(String, Option<(DeltaKey, i64)>)>::with_capacity(input_deltas.len());
+            for (key, (record_key, delta)) in input_deltas {
+                let before = self.group_input_counts_map.get(&key).cloned();
+                let next = before
+                    .as_ref()
+                    .map_or(0, |(_, count)| *count)
+                    .checked_add(delta)
+                    .ok_or_else(|| {
+                        for (rk, prev) in group_counts_before.drain(..) {
+                            match prev {
+                                Some(v) => {
+                                    self.group_input_counts_map.insert(rk, v);
+                                }
+                                None => {
+                                    self.group_input_counts_map.remove(&rk);
+                                }
+                            }
+                        }
+                        invalid_runtime_state()
+                    })?;
+                if next < 0 {
+                    for (rk, prev) in group_counts_before {
+                        match prev {
+                            Some(v) => {
+                                self.group_input_counts_map.insert(rk, v);
+                            }
+                            None => {
+                                self.group_input_counts_map.remove(&rk);
+                            }
+                        }
+                    }
+                    return Err(invalid_runtime_state());
+                }
+                group_counts_before.push((key.clone(), before));
+                if next == 0 {
+                    self.group_input_counts_map.remove(&key);
+                } else {
+                    self.group_input_counts_map.insert(key, (record_key, next));
+                }
+            }
+            let rollback_group_counts =
+                |map: &mut BTreeMap<String, (DeltaKey, i64)>,
+                 before: Vec<(String, Option<(DeltaKey, i64)>)>| {
+                    for (rk, prev) in before {
+                        match prev {
+                            Some(v) => {
+                                map.insert(rk, v);
+                            }
+                            None => {
+                                map.remove(&rk);
+                            }
+                        }
+                    }
+                };
+            let (mut agg_before, _) = match apply_filtered_single_key_aggregate_delta_incremental(
+                &mut self.filtered_aggregate_state_map,
                 &combined,
                 &self.plan,
                 &self.catalog,
-            )?;
-            let next_state = synchronize_filtered_aggregate_groups(
-                &next_state,
-                &next_group_input_counts,
-                &self.plan,
-                &self.catalog,
-            )?;
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    rollback_group_counts(&mut self.group_input_counts_map, group_counts_before);
+                    return Err(err);
+                }
+            };
             let aggregate_outputs = supported_view_plan_aggregate_outputs(&self.plan);
-            let published_state = publish_aggregate_state(&next_state, &self.plan)?;
-            let published_state =
-                project_aggregate_delta_outputs(published_state, &aggregate_outputs)?;
-            let visible_output = filter_output_delta_for_having(
-                &published_state,
-                self.plan.having.as_ref(),
-                self.plan.having_expr.as_ref(),
-                &self.output_schema,
-                Some(&aggregate_outputs),
-            )?;
-            let visible_output = apply_top_k_to_published_output(
-                visible_output,
-                self.plan.top_k.as_ref(),
-                &aggregate_outputs,
-            )?;
-            let output_delta = self
-                .published_output_batch()
-                .diff(&visible_output)
-                .map_err(|_| invalid_runtime_state())?;
-            let prepared_epoch = self
+            let mut agg_before_map: BTreeMap<String, Option<DeltaRecord>> =
+                agg_before.drain(..).collect();
+            let mut sync_err = None;
+            for key in &touched_keys {
+                let count = self.group_input_counts_map.get(key).map_or(0, |(_, c)| *c);
+                let live_entry = self.filtered_aggregate_state_map.get(key);
+                if count == 0 {
+                    if live_entry.is_some() {
+                        agg_before_map
+                            .entry(key.clone())
+                            .or_insert_with(|| live_entry.cloned());
+                        self.filtered_aggregate_state_map.remove(key);
+                    }
+                } else {
+                    if live_entry.is_none() {
+                        if let Some((group_key, _)) = self.group_input_counts_map.get(key) {
+                            let zero_probe = DeltaRecord::new(
+                                group_key.clone(),
+                                DeltaValue::from_json(Value::Null),
+                                1,
+                            );
+                            let zero = zeroed_filtered_aggregate_record(
+                                &zero_probe,
+                                &aggregate_outputs,
+                                true,
+                            );
+                            agg_before_map.entry(key.clone()).or_insert(None);
+                            self.filtered_aggregate_state_map.insert(key.clone(), zero);
+                        }
+                    }
+                    if let Some(row) = self.filtered_aggregate_state_map.get(key).cloned() {
+                        if let Some(mut value) = row.value.as_json().as_object().cloned() {
+                            if let Err(err) = ensure_single_key_integer_avg_states(
+                                &mut value,
+                                &aggregate_outputs,
+                                self.plan.sum_value_column_id.as_str(),
+                                &self.catalog,
+                            ) {
+                                sync_err = Some(err);
+                                break;
+                            }
+                            let next_val = Value::Object(value);
+                            if &next_val != row.value.as_json() {
+                                agg_before_map
+                                    .entry(key.clone())
+                                    .or_insert_with(|| Some(row.clone()));
+                                self.filtered_aggregate_state_map.insert(
+                                    key.clone(),
+                                    DeltaRecord::new(
+                                        row.key,
+                                        DeltaValue::from_json(next_val),
+                                        row.weight,
+                                    ),
+                                );
+                            }
+                        } else {
+                            sync_err = Some(invalid_runtime_state());
+                            break;
+                        }
+                    }
+                }
+            }
+            let agg_before_vec: Vec<(String, Option<DeltaRecord>)> =
+                agg_before_map.into_iter().collect();
+            if let Some(err) = sync_err {
+                rollback_keyed_map(&mut self.filtered_aggregate_state_map, agg_before_vec);
+                rollback_group_counts(&mut self.group_input_counts_map, group_counts_before);
+                return Err(err);
+            }
+            let prepared_epoch = match self
                 .engine
                 .prepare_epoch(logical_epoch, &DeltaBatch::default())
-                .map_err(|_| invalid_runtime_state())?;
+            {
+                Ok(p) => p,
+                Err(_) => {
+                    rollback_keyed_map(&mut self.filtered_aggregate_state_map, agg_before_vec);
+                    rollback_group_counts(&mut self.group_input_counts_map, group_counts_before);
+                    return Err(invalid_runtime_state());
+                }
+            };
+            let (output_delta, output_batch, touched_output_before) = if self.plan.top_k.is_none()
+                && !supported_view_plan_is_singleton(&self.plan)
+            {
+                let mut delta_records = Vec::with_capacity(touched_keys.len() * 2);
+                let mut out_before = Vec::with_capacity(touched_keys.len());
+                let res = (|| -> Result<(), StandingProgramRuntimeError> {
+                    for key in &touched_keys {
+                        let prev_out = self.published_output_map.get(key).cloned();
+                        let next_out = match self.filtered_aggregate_state_map.get(key) {
+                            None => None,
+                            Some(raw_row) => {
+                                let pub_b = publish_aggregate_state(
+                                    &DeltaBatch::from_records([raw_row.clone()]),
+                                    &self.plan,
+                                )?;
+                                let proj_b =
+                                    project_aggregate_delta_outputs(pub_b, &aggregate_outputs)?;
+                                let filt_b = filter_output_delta_for_having(
+                                    &proj_b,
+                                    self.plan.having.as_ref(),
+                                    self.plan.having_expr.as_ref(),
+                                    &self.output_schema,
+                                    Some(&aggregate_outputs),
+                                )?;
+                                filt_b.records().first().cloned()
+                            }
+                        };
+                        if prev_out == next_out {
+                            continue;
+                        }
+                        if let Some(ref p) = prev_out {
+                            delta_records.push(p.inverse().map_err(|_| invalid_runtime_state())?);
+                        }
+                        if let Some(ref n) = next_out {
+                            delta_records.push(n.clone());
+                        }
+                        out_before.push((key.clone(), prev_out));
+                        match next_out {
+                            Some(n) => {
+                                self.published_output_map.insert(key.clone(), n);
+                            }
+                            None => {
+                                self.published_output_map.remove(key);
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = res {
+                    rollback_keyed_map(&mut self.published_output_map, out_before);
+                    rollback_keyed_map(&mut self.filtered_aggregate_state_map, agg_before_vec);
+                    rollback_group_counts(&mut self.group_input_counts_map, group_counts_before);
+                    return Err(err);
+                }
+                let batch = match self.check_fail_next_output_encoding().and_then(|()| {
+                    materialized_presorted_delta_refs_to_record_batch(
+                        &self.output_schema,
+                        self.published_output_map.values(),
+                        Some(&aggregate_outputs),
+                    )
+                }) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        rollback_keyed_map(&mut self.published_output_map, out_before);
+                        rollback_keyed_map(&mut self.filtered_aggregate_state_map, agg_before_vec);
+                        rollback_group_counts(
+                            &mut self.group_input_counts_map,
+                            group_counts_before,
+                        );
+                        return Err(err);
+                    }
+                };
+                (DeltaBatch::from_records(delta_records), batch, out_before)
+            } else {
+                let next_state = self.filtered_aggregate_state_batch();
+                let published_state = publish_aggregate_state(&next_state, &self.plan)?;
+                let published_state =
+                    project_aggregate_delta_outputs(published_state, &aggregate_outputs)?;
+                let visible_output = filter_output_delta_for_having(
+                    &published_state,
+                    self.plan.having.as_ref(),
+                    self.plan.having_expr.as_ref(),
+                    &self.output_schema,
+                    Some(&aggregate_outputs),
+                )?;
+                let visible_output = apply_top_k_to_published_output(
+                    visible_output,
+                    self.plan.top_k.as_ref(),
+                    &aggregate_outputs,
+                )?;
+                let output_delta = self
+                    .published_output_batch()
+                    .diff(&visible_output)
+                    .map_err(|_| invalid_runtime_state())?;
+                let batch = self.encode_output_batch(&visible_output, &aggregate_outputs)?;
+                let out_before: Vec<(String, Option<DeltaRecord>)> =
+                    std::mem::take(&mut self.published_output_map)
+                        .into_iter()
+                        .map(|(k, v)| (k, Some(v)))
+                        .collect();
+                self.published_output_map = delta_batch_to_keyed_map(&visible_output)?;
+                (output_delta, batch, out_before)
+            };
             let output_batches = vec![ViewOutputBatch {
                 view_id: self.identity.view_ids[0].clone(),
                 schema_fingerprint: self.output_schema_fingerprint(),
-                batches: vec![self.encode_output_batch(&visible_output, &aggregate_outputs)?],
+                batches: vec![output_batch],
             }];
-            self.validate_candidate_checkpoint(
-                &prepared_epoch,
-                logical_epoch,
-                visible_output.records().iter().collect(),
-                &next_state,
-                &next_group_input_counts,
-                &input_frontiers,
-                &input_event_time_frontiers,
-                &idempotency_key_text,
-            )?;
+            let delta_row_bytes: usize = output_delta
+                .records()
+                .iter()
+                .chain(combined.records().iter())
+                .chain(combined_group_inputs.records().iter())
+                .map(|r| {
+                    Self::json_value_byte_len(r.key.as_json())
+                        + Self::json_value_byte_len(r.value.as_json())
+                        + 32
+                })
+                .sum();
+            let mut candidate_bytes = self
+                .estimated_checkpoint_bytes
+                .saturating_add(delta_row_bytes.saturating_mul(2));
+            let needs_exact_check = self.limits.max_checkpoint_bytes <= 1_048_576
+                || candidate_bytes.saturating_mul(4)
+                    >= self.limits.max_checkpoint_bytes.saturating_mul(3);
+            if needs_exact_check {
+                let next_state = self.filtered_aggregate_state_batch();
+                let next_group_input_counts = self.group_input_counts_batch();
+                match self.validate_candidate_checkpoint(
+                    &prepared_epoch,
+                    logical_epoch,
+                    self.published_output_map.values().collect(),
+                    &next_state,
+                    &next_group_input_counts,
+                    &input_frontiers,
+                    &input_event_time_frontiers,
+                    &idempotency_key_text,
+                ) {
+                    Ok(exact_bytes) => {
+                        candidate_bytes = exact_bytes;
+                    }
+                    Err(err) => {
+                        rollback_keyed_map(&mut self.published_output_map, touched_output_before);
+                        rollback_keyed_map(&mut self.filtered_aggregate_state_map, agg_before_vec);
+                        rollback_group_counts(
+                            &mut self.group_input_counts_map,
+                            group_counts_before,
+                        );
+                        return Err(err);
+                    }
+                }
+            }
+            self.estimated_checkpoint_bytes = candidate_bytes;
             self.engine
                 .commit_prepared_epoch(prepared_epoch)
                 .map_err(|_| invalid_runtime_state())?;
-            self.filtered_aggregate_state = next_state;
-            self.group_input_counts = next_group_input_counts;
-            self.published_output_map = delta_batch_to_keyed_map(&visible_output)?;
             self.input_frontiers = input_frontiers.clone();
             self.input_event_time_frontiers = input_event_time_frontiers.clone();
             self.applied_epochs
@@ -839,16 +1147,17 @@ impl StandingProgramRuntime for SingleKeySumCountRuntime {
                 schema_fingerprint: self.output_schema_fingerprint(),
                 batches: vec![self.encode_output_batch(&staged_output, &aggregate_outputs)?],
             }];
-            self.validate_candidate_checkpoint(
+            let exact_bytes = self.validate_candidate_checkpoint(
                 &prepared_epoch,
                 logical_epoch,
                 staged_output.records().iter().collect(),
-                &self.filtered_aggregate_state,
-                &self.group_input_counts,
+                &self.filtered_aggregate_state_batch(),
+                &self.group_input_counts_batch(),
                 &input_frontiers,
                 &input_event_time_frontiers,
                 &idempotency_key_text,
             )?;
+            self.estimated_checkpoint_bytes = exact_bytes;
             self.engine
                 .commit_prepared_epoch(prepared_epoch)
                 .map_err(|_| invalid_runtime_state())?;
@@ -874,7 +1183,7 @@ impl StandingProgramRuntime for SingleKeySumCountRuntime {
             let touched_output_before =
                 apply_delta_to_keyed_map(&mut self.published_output_map, &output_delta)?;
             let batch = match self.check_fail_next_output_encoding().and_then(|()| {
-                materialized_delta_refs_to_record_batch(
+                materialized_presorted_delta_refs_to_record_batch(
                     &self.output_schema,
                     self.published_output_map.values(),
                     Some(&aggregate_outputs),
@@ -891,19 +1200,42 @@ impl StandingProgramRuntime for SingleKeySumCountRuntime {
                 schema_fingerprint: self.output_schema_fingerprint(),
                 batches: vec![batch],
             }];
-            if let Err(err) = self.validate_candidate_checkpoint(
-                &prepared_epoch,
-                logical_epoch,
-                self.published_output_map.values().collect(),
-                &self.filtered_aggregate_state,
-                &self.group_input_counts,
-                &input_frontiers,
-                &input_event_time_frontiers,
-                &idempotency_key_text,
-            ) {
-                rollback_keyed_map(&mut self.published_output_map, touched_output_before);
-                return Err(err);
+            let delta_row_bytes: usize = output_delta
+                .records()
+                .iter()
+                .map(|r| {
+                    Self::json_value_byte_len(r.key.as_json())
+                        + Self::json_value_byte_len(r.value.as_json())
+                        + 32
+                })
+                .sum();
+            let mut candidate_bytes = self
+                .estimated_checkpoint_bytes
+                .saturating_add(delta_row_bytes.saturating_mul(2));
+            let needs_exact_check = self.limits.max_checkpoint_bytes <= 1_048_576
+                || candidate_bytes.saturating_mul(4)
+                    >= self.limits.max_checkpoint_bytes.saturating_mul(3);
+            if needs_exact_check {
+                match self.validate_candidate_checkpoint(
+                    &prepared_epoch,
+                    logical_epoch,
+                    self.published_output_map.values().collect(),
+                    &self.filtered_aggregate_state_batch(),
+                    &self.group_input_counts_batch(),
+                    &input_frontiers,
+                    &input_event_time_frontiers,
+                    &idempotency_key_text,
+                ) {
+                    Ok(exact_bytes) => {
+                        candidate_bytes = exact_bytes;
+                    }
+                    Err(err) => {
+                        rollback_keyed_map(&mut self.published_output_map, touched_output_before);
+                        return Err(err);
+                    }
+                }
             }
+            self.estimated_checkpoint_bytes = candidate_bytes;
             self.engine
                 .commit_prepared_epoch(prepared_epoch)
                 .map_err(|_| invalid_runtime_state())?;
@@ -1098,11 +1430,34 @@ impl SingleKeySumCountRuntime {
             logical_plan,
             engine,
             published_output_map: delta_batch_to_keyed_map(&published_output)?,
-            filtered_aggregate_state,
-            group_input_counts,
+            filtered_aggregate_state_map: filtered_aggregate_state
+                .net_rows()
+                .map_err(|_| invalid_checkpoint())?
+                .into_iter()
+                .map(|r| (sql_equality_key(r.key.as_json()), r))
+                .collect(),
+            group_input_counts_map: group_input_counts
+                .net_rows()
+                .map_err(|_| invalid_checkpoint())?
+                .into_iter()
+                .map(|r| {
+                    let count = r
+                        .value
+                        .as_json()
+                        .as_object()
+                        .and_then(|o| o.get("count"))
+                        .and_then(Value::as_i64)
+                        .ok_or_else(invalid_checkpoint)?;
+                    Ok((sql_equality_key(r.key.as_json()), (r.key, count)))
+                })
+                .collect::<Result<BTreeMap<_, _>, StandingProgramRuntimeError>>()?,
             input_frontiers: checkpoint.input_frontiers,
             input_event_time_frontiers: checkpoint.input_event_time_frontiers,
             applied_epochs,
+            estimated_checkpoint_bytes: checkpoint
+                .state_payload
+                .as_ref()
+                .map_or(0, |p| p.payload.len()),
             #[cfg(test)]
             fail_next_output_encoding: false,
         })

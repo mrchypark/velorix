@@ -1070,15 +1070,21 @@ pub(super) async fn materialize_published_demand(
         let mut proofs = Vec::new();
         for input in &inputs {
             let cursor = heads[&input.edge.edge_id].clone();
-            let (_, proof) = checkpoint_publication::read_authoritative_cursor_checkpoint_header(
-                state,
-                &cursor.producer_tenant_id,
-                &input.binding,
-                &cursor,
-            )
-            .await?;
+            let (header, proof) =
+                checkpoint_publication::read_authoritative_cursor_checkpoint_header(
+                    state,
+                    &cursor.producer_tenant_id,
+                    &input.binding,
+                    &cursor,
+                )
+                .await?;
             proofs.push(proof);
             let binding = &input.binding;
+            let event_time_watermark = header
+                .output_event_time_watermarks
+                .iter()
+                .find(|w| w.stream_id == binding.output_stream_id && w.partition_id == 0)
+                .cloned();
             let start = previous
                 .as_ref()
                 .and_then(|record| {
@@ -1096,7 +1102,7 @@ pub(super) async fn materialize_published_demand(
                 partition_id: 0,
                 start_offset_inclusive: start,
                 end_offset_exclusive: cursor.output_epoch,
-                event_time_watermark: None,
+                event_time_watermark,
                 encoding: RelationInputEncodingV1::PublishedRelationDeltaV1 {
                     delta_codec_identity: binding.delta_codec_identity.clone(),
                     output_schema_hash: binding.output_schema_hash.clone(),

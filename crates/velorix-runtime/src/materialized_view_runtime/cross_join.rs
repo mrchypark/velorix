@@ -154,57 +154,76 @@ impl CrossJoinRuntime {
 
     fn build_published_batch(&self) -> Result<RecordBatch, StandingProgramRuntimeError> {
         let total = self.left_rows.len().saturating_mul(self.right_rows.len());
-        let mut col_sources = Vec::with_capacity(self.output_schema.columns.len());
-        for col in &self.output_schema.columns {
+        let mut fields = Vec::with_capacity(self.output_schema.columns.len());
+        let mut builders = Vec::with_capacity(self.output_schema.columns.len());
+        let mut left_col_specs = Vec::new();
+        let mut right_col_specs = Vec::new();
+        for (col_idx, col) in self.output_schema.columns.iter().enumerate() {
             let item = self
                 .plan
                 .projection
                 .iter()
                 .find(|p| p.output_name == col.name)
                 .ok_or_else(invalid_runtime_state)?;
-            col_sources.push((col, item));
-        }
-        let mut fields = Vec::with_capacity(col_sources.len());
-        for (col, _) in &col_sources {
             fields.push(arrow::datatypes::Field::new(
                 col.name.as_str(),
                 arrow_data_type(&col.data_type)?,
                 col.nullable,
             ));
+            builders.push(output::OutputColumnBuilder::new(col, total)?);
+            match item.side {
+                CrossJoinSideV1::Left => left_col_specs.push((col_idx, item.column_id.as_str())),
+                CrossJoinSideV1::Right => right_col_specs.push((col_idx, item.column_id.as_str())),
+            }
         }
-        let mut col_values: Vec<Vec<Value>> = (0..col_sources.len())
-            .map(|_| Vec::with_capacity(total))
-            .collect();
+        // Pre-resolve projection Value references once per side (zero BTreeMap
+        // lookups and zero Value clones inside the L x R Cartesian loop).
+        let mut left_refs: Vec<(i64, Vec<&Value>)> = Vec::with_capacity(self.left_rows.len());
         for left_row in self.left_rows.values() {
-            for right_row in self.right_rows.values() {
-                let weight = left_row
-                    .weight
-                    .checked_mul(right_row.weight)
-                    .ok_or_else(invalid_runtime_state)?;
+            let mut vals = Vec::with_capacity(left_col_specs.len());
+            for &(_, col_id) in &left_col_specs {
+                vals.push(
+                    left_row
+                        .values
+                        .get(col_id)
+                        .ok_or_else(invalid_runtime_state)?,
+                );
+            }
+            left_refs.push((left_row.weight, vals));
+        }
+        let mut right_refs: Vec<(i64, Vec<&Value>)> = Vec::with_capacity(self.right_rows.len());
+        for right_row in self.right_rows.values() {
+            let mut vals = Vec::with_capacity(right_col_specs.len());
+            for &(_, col_id) in &right_col_specs {
+                vals.push(
+                    right_row
+                        .values
+                        .get(col_id)
+                        .ok_or_else(invalid_runtime_state)?,
+                );
+            }
+            right_refs.push((right_row.weight, vals));
+        }
+        for (lw, lvals) in &left_refs {
+            for (rw, rvals) in &right_refs {
+                let weight = lw.checked_mul(*rw).ok_or_else(invalid_runtime_state)?;
                 if weight != 1 {
                     return Err(StandingProgramRuntimeError::InvalidProgramIdentityDynamic {
                         field: std::borrow::Cow::Owned(format!("generic_page_weight:{weight}")),
                     });
                 }
-                for (col_idx, (_, item)) in col_sources.iter().enumerate() {
-                    let value = match item.side {
-                        CrossJoinSideV1::Left => left_row
-                            .values
-                            .get(&item.column_id)
-                            .ok_or_else(invalid_runtime_state)?,
-                        CrossJoinSideV1::Right => right_row
-                            .values
-                            .get(&item.column_id)
-                            .ok_or_else(invalid_runtime_state)?,
-                    };
-                    col_values[col_idx].push(value.clone());
+                for ((col_idx, _), val) in left_col_specs.iter().zip(lvals.iter()) {
+                    builders[*col_idx].push(val)?;
+                }
+                for ((col_idx, _), val) in right_col_specs.iter().zip(rvals.iter()) {
+                    builders[*col_idx].push(val)?;
                 }
             }
         }
-        let mut arrays = Vec::with_capacity(col_sources.len());
-        for ((col, _), values) in col_sources.iter().zip(col_values.iter()) {
-            arrays.push(output_column_value_array(col, values)?);
-        }
+        let arrays = builders
+            .into_iter()
+            .map(output::OutputColumnBuilder::finish)
+            .collect::<Result<Vec<_>, _>>()?;
         RecordBatch::try_new(
             std::sync::Arc::new(arrow::datatypes::Schema::new(fields)),
             arrays,
@@ -224,6 +243,26 @@ impl CrossJoinRuntime {
         &self,
         page: SnapshotPageRequest,
     ) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
+        if let Some(requested) = page.committed_epoch {
+            if requested != self.logical_epoch {
+                return Err(StandingProgramRuntimeError::UnavailableCommittedEpoch {
+                    requested,
+                    current: self.logical_epoch,
+                });
+            }
+        }
+        if page.max_rows == Some(0) {
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "snapshot_page.max_rows",
+            });
+        }
+        if page.page_token.is_none()
+            && page
+                .max_rows
+                .is_none_or(|limit| limit >= self.published_batch.num_rows())
+        {
+            return Ok((self.published_batch.clone(), None));
+        }
         let published_output = self.published_output_batch()?;
         materialized_delta_page_batch(
             &self.output_schema,

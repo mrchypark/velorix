@@ -4149,6 +4149,7 @@ pub(crate) mod tests {
                 stored
             },
             replay_checkpoints: vec![],
+            output_event_time_watermarks: Vec::new(),
             manifest_hash: String::new(),
         };
         let bytes = checkpoint_record::encode(&record, checkpoint_record::MAX_ENCODED_RECORD_BYTES)
@@ -5206,6 +5207,7 @@ pub(crate) mod tests {
             previous_checkpoint: None,
             checkpoint,
             replay_checkpoints: vec![],
+            output_event_time_watermarks: Vec::new(),
             manifest_hash: String::new(),
         };
         assert!(
@@ -5284,6 +5286,7 @@ pub(crate) mod tests {
             previous_checkpoint: None,
             checkpoint,
             replay_checkpoints: vec![],
+            output_event_time_watermarks: Vec::new(),
             manifest_hash: String::new(),
         };
         let error = validate_standing_runtime_checkpoint_output_manifest_records(&state, &record)

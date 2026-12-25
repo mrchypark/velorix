@@ -70,6 +70,7 @@ async fn persist_standing_runtime_checkpoint_inner(
         owner,
         owner_renewal_failure,
         published_relation,
+        producer_logical_plan,
         direct_view_inputs,
         validated_cursor_proofs,
         input_coverage,
@@ -257,8 +258,16 @@ async fn persist_standing_runtime_checkpoint_inner(
         .map(standing_runtime_checkpoint_pointer_from_record);
     let delta_checkpoint = checkpoint.clone();
     let delta_view = view_id.to_string();
-    let delta_output = if let Some(publication) = demand_publication {
-        publication.output_deltas
+    let (delta_output, output_event_time_watermarks) = if let Some(publication) = demand_publication
+    {
+        let watermarks = derive_producer_output_watermarks_for_checkpoint(
+            checkpoint,
+            producer_logical_plan.as_ref(),
+            published_relation.as_ref(),
+            &publication.output_deltas,
+            previous_record.as_ref(),
+        );
+        (publication.output_deltas, watermarks)
     } else if completed_demand {
         // An identical completed checkpoint retry must reuse its authenticated
         // published delta, not consolidate that commit into itself.
@@ -279,17 +288,27 @@ async fn persist_standing_runtime_checkpoint_inner(
         )
         .await?
     } else {
-        output_deltas.to_vec()
+        let delta_output = output_deltas.to_vec();
+        let watermarks = derive_producer_output_watermarks_for_checkpoint(
+            checkpoint,
+            producer_logical_plan.as_ref(),
+            published_relation.as_ref(),
+            &delta_output,
+            previous_record.as_ref(),
+        );
+        (delta_output, watermarks)
     };
     let delta_key = checkpoint_key.clone();
     let delta_binding = published_relation.clone();
+    let delta_watermarks = output_event_time_watermarks.clone();
     let output_delta_publications = tokio::task::spawn_blocking(move || {
-        standing_runtime_output_delta_records_for_checkpoint_with_binding(
+        standing_runtime_output_delta_records_for_checkpoint_with_binding_and_watermarks(
             &delta_checkpoint,
             &delta_view,
             &delta_output,
             &delta_key,
             delta_binding.as_ref(),
+            &delta_watermarks,
         )
     })
     .await
@@ -401,6 +420,7 @@ async fn persist_standing_runtime_checkpoint_inner(
             && previous_record.as_ref().is_some_and(|record| {
                 record.checkpoint.causal_cut == checkpoint_for_record.causal_cut
                     && record.demand_materialization == demand_materialization
+                    && record.output_event_time_watermarks == output_event_time_watermarks
             })
     });
     write_summary.output_refs = checkpoint_for_record.output_manifest_refs.clone();
@@ -442,6 +462,7 @@ async fn persist_standing_runtime_checkpoint_inner(
         previous_checkpoint,
         checkpoint: checkpoint_for_record,
         replay_checkpoints,
+        output_event_time_watermarks,
         manifest_hash: String::new(),
     };
     let bytes = checkpoint_record::encode(&record, checkpoint_record::MAX_ENCODED_RECORD_BYTES)?;
@@ -553,7 +574,13 @@ async fn authenticated_demand_retry_output(
     state: &ApiState,
     previous: &StandingRuntimeCheckpointRecord,
     binding: &PublishedRelationBindingV1,
-) -> Result<Vec<ViewOutputDelta>, ApiError> {
+) -> Result<
+    (
+        Vec<ViewOutputDelta>,
+        Vec<velorix_core::standing_program::InputEventTimeWatermark>,
+    ),
+    ApiError,
+> {
     let pointer = standing_runtime_checkpoint_pointer_from_record(previous);
     let header = read_standing_runtime_checkpoint_header_from_pointer(
         state,
@@ -586,6 +613,7 @@ async fn authenticated_demand_retry_output(
         .as_ref()
         .is_none_or(|commit| commit.producer_commit_digest != digest)
         || record.schema_fingerprint != binding.relation.schema_fingerprint
+        || record.output_event_time_watermarks != header.output_event_time_watermarks
     {
         return Err(ApiError::bad_request(
             "completed demand retry commit identity mismatch",
@@ -598,11 +626,14 @@ async fn authenticated_demand_retry_output(
             "completed demand retry delta exceeds record budget",
         ));
     }
-    Ok(vec![ViewOutputDelta {
-        view_id: pointer.view_id,
-        schema_fingerprint: record.schema_fingerprint,
-        delta,
-    }])
+    Ok((
+        vec![ViewOutputDelta {
+            view_id: pointer.view_id,
+            schema_fingerprint: record.schema_fingerprint,
+            delta,
+        }],
+        record.output_event_time_watermarks,
+    ))
 }
 
 async fn read_validated_legacy_checkpoint_record(
@@ -2010,12 +2041,31 @@ pub(super) fn standing_runtime_output_delta_records_for_checkpoint(
     )
 }
 
+#[cfg(test)]
 pub(super) fn standing_runtime_output_delta_records_for_checkpoint_with_binding(
     checkpoint: &RuntimeCheckpoint,
     view_id: &str,
     output_deltas: &[ViewOutputDelta],
     checkpoint_key: &ObjectKey,
     published_relation: Option<&PublishedRelationBindingV1>,
+) -> Result<Vec<StandingRuntimeDeltaPublication>, ApiError> {
+    standing_runtime_output_delta_records_for_checkpoint_with_binding_and_watermarks(
+        checkpoint,
+        view_id,
+        output_deltas,
+        checkpoint_key,
+        published_relation,
+        &[],
+    )
+}
+
+pub(super) fn standing_runtime_output_delta_records_for_checkpoint_with_binding_and_watermarks(
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    output_deltas: &[ViewOutputDelta],
+    checkpoint_key: &ObjectKey,
+    published_relation: Option<&PublishedRelationBindingV1>,
+    output_event_time_watermarks: &[velorix_core::standing_program::InputEventTimeWatermark],
 ) -> Result<Vec<StandingRuntimeDeltaPublication>, ApiError> {
     if published_relation.is_some() && output_deltas.len() != 1 {
         return Err(ApiError::bad_request(format!(
@@ -2052,6 +2102,7 @@ pub(super) fn standing_runtime_output_delta_records_for_checkpoint_with_binding(
             .net_rows()
             .map_err(|_| ApiError::bad_request("standing runtime output delta is malformed"))?
             .len();
+        let output_event_time_watermarks = output_event_time_watermarks.to_vec();
         let producer_commit = published_relation
             .map(|binding| {
                 standing_runtime_producer_commit_v1(
@@ -2060,6 +2111,7 @@ pub(super) fn standing_runtime_output_delta_records_for_checkpoint_with_binding(
                     output_delta,
                     binding,
                     &delta_content_hash,
+                    &output_event_time_watermarks,
                 )
             })
             .transpose()?;
@@ -2085,6 +2137,7 @@ pub(super) fn standing_runtime_output_delta_records_for_checkpoint_with_binding(
             },
             output_delta: output_delta_value,
             producer_commit,
+            output_event_time_watermarks,
         };
         validate_standing_runtime_output_delta_record(&delta_key, &delta_record)?;
         publications.push(StandingRuntimeDeltaPublication {
@@ -2114,6 +2167,229 @@ struct StandingRuntimeProducerCommitDigestInputV1<'a> {
     checkpoint_key: &'a str,
     checkpoint_content_hash: &'a str,
     causal_cut_digest: &'a str,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    output_event_time_watermarks: &'a [velorix_core::standing_program::InputEventTimeWatermark],
+}
+
+fn slice_is_empty<T>(slice: &&[T]) -> bool {
+    slice.is_empty()
+}
+
+/// Sound output watermark derivation for published producer views (P0-1 / P0-2):
+/// - Subtracts `effective_holdback_ns = correction_horizon_ns + lateness_allowance_ns`
+///   BEFORE deriving the output event-time watermark so late retractions never
+///   cross behind a downstream stage's advertised watermark.
+/// - For `window_start` of `TUMBLE`/`HOP(size, slide)` (including `size % slide != 0`
+///   and negative pre-1970 timestamps), uses checked `i128` Euclidean bucketing:
+///   `((f_safe - size).div_euclid(slide) + 1) * slide`.
+/// - For `SESSION(gap)`, forbids binding `event_time_column_id` to `window_start`
+///   and emits `f_safe - gap` on `window_end`.
+/// - Guarantees `max_observed_event_time_ns >= watermark_ns` so downstream
+///   `NativeDag` restore validation never fails on watermark-only advances.
+fn derive_producer_output_watermarks_for_checkpoint(
+    checkpoint: &RuntimeCheckpoint,
+    plan: Option<&velorix_core::view_plan::VelorixLogicalViewPlanV1>,
+    binding: Option<&PublishedRelationBindingV1>,
+    output_deltas: &[ViewOutputDelta],
+    previous_record: Option<&StandingRuntimeCheckpointRecord>,
+) -> Vec<velorix_core::standing_program::InputEventTimeWatermark> {
+    use velorix_core::view_plan::{
+        generic_dag::GenericDagNodeKindV1, LateRowPolicy, VelorixLogicalViewExecutionV1,
+    };
+    let (Some(plan), Some(binding)) = (plan, binding) else {
+        return Vec::new();
+    };
+    let Some(event_col) = binding.event_time_column_id.as_deref() else {
+        return Vec::new();
+    };
+    let (correction_horizon_ns, lateness_allowance_ns) = match &plan.execution {
+        VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { plan: win } => {
+            match win.late_row_policy {
+                Some(LateRowPolicy::CorrectWithinHorizon { horizon_ns }) => (Some(horizon_ns), 0),
+                Some(LateRowPolicy::AdmitWithinAllowance { allowance_ns }) => (None, allowance_ns),
+                Some(LateRowPolicy::Reject | LateRowPolicy::DropWithEvidence) | None => (None, 0),
+            }
+        }
+        VelorixLogicalViewExecutionV1::NativeDag { plan: dag, .. } => dag
+            .nodes
+            .iter()
+            .rev()
+            .find_map(|node| match &node.kind {
+                GenericDagNodeKindV1::WatermarkGate {
+                    correction_horizon_ns,
+                    lateness_allowance_ns,
+                    ..
+                } => Some((*correction_horizon_ns, *lateness_allowance_ns)),
+                _ => None,
+            })
+            .unwrap_or((None, 0)),
+        _ => (None, 0),
+    };
+    let col_idx = binding
+        .relation
+        .columns
+        .iter()
+        .position(|col| col.name == event_col);
+    let pk_pos = binding
+        .relation
+        .primary_key
+        .iter()
+        .position(|pk| pk == event_col);
+    let pk_len = binding.relation.primary_key.len();
+    let observed_batch_max_event_time_ns = output_deltas
+        .iter()
+        .flat_map(|out| out.delta.records())
+        .filter(|rec| rec.weight > 0)
+        .filter_map(|rec| {
+            let from_key = pk_pos.and_then(|pos| match rec.key.as_json() {
+                Value::Object(map) => map.get(event_col).and_then(Value::as_i64),
+                Value::Array(items) if items.len() == pk_len => {
+                    items.get(pos).and_then(Value::as_i64)
+                }
+                v if pk_len == 1 => v.as_i64(),
+                _ => None,
+            });
+            from_key.or_else(|| match rec.value.as_json() {
+                Value::Array(arr) => col_idx.and_then(|idx| arr.get(idx)).and_then(Value::as_i64),
+                Value::Object(map) => map.get(event_col).and_then(Value::as_i64),
+                _ => None,
+            })
+        })
+        .max();
+    let previous_max_observed_ns = previous_record
+        .filter(|prev| prev.checkpoint.logical_epoch < checkpoint.logical_epoch)
+        .and_then(|prev| {
+            prev.output_event_time_watermarks
+                .iter()
+                .find(|w| w.stream_id == binding.output_stream_id && w.partition_id == 0)
+                .map(|w| w.max_observed_event_time_ns)
+        });
+    derive_published_output_watermarks(
+        checkpoint,
+        plan,
+        binding,
+        observed_batch_max_event_time_ns,
+        previous_max_observed_ns,
+        correction_horizon_ns,
+        lateness_allowance_ns,
+    )
+    .unwrap_or_default()
+}
+
+pub(super) fn derive_published_output_watermarks(
+    checkpoint: &RuntimeCheckpoint,
+    plan: &velorix_core::view_plan::VelorixLogicalViewPlanV1,
+    binding: &PublishedRelationBindingV1,
+    observed_batch_max_event_time_ns: Option<i64>,
+    previous_max_observed_ns: Option<i64>,
+    correction_horizon_ns: Option<i64>,
+    lateness_allowance_ns: i64,
+) -> Option<Vec<velorix_core::standing_program::InputEventTimeWatermark>> {
+    use velorix_core::view_plan::{
+        generic_dag::GenericDagNodeKindV1, SupportedEventTimeWindowKind,
+        VelorixLogicalViewExecutionV1,
+    };
+    let event_col = binding.event_time_column_id.as_deref()?;
+    let min_input_wm = match &plan.execution {
+        VelorixLogicalViewExecutionV1::NativeDag { plan: dag, .. } => {
+            let sources = dag.nodes.iter().rev().find_map(|node| match &node.kind {
+                GenericDagNodeKindV1::WatermarkGate {
+                    watermark_sources, ..
+                } => Some(watermark_sources.as_slice()),
+                _ => None,
+            });
+            if let Some(sources) = sources {
+                let mut overall_min: Option<i64> = None;
+                for src in sources {
+                    let src_min = checkpoint
+                        .input_event_time_frontiers
+                        .iter()
+                        .filter(|f| &f.relation_id == src)
+                        .map(|f| f.watermark_ns)
+                        .min()?;
+                    overall_min = Some(match overall_min {
+                        Some(prev) => prev.min(src_min),
+                        None => src_min,
+                    });
+                }
+                overall_min?
+            } else {
+                checkpoint
+                    .input_event_time_frontiers
+                    .iter()
+                    .map(|f| f.watermark_ns)
+                    .min()?
+            }
+        }
+        _ => checkpoint
+            .input_event_time_frontiers
+            .iter()
+            .map(|f| f.watermark_ns)
+            .min()?,
+    };
+    let effective_holdback_ns = correction_horizon_ns
+        .unwrap_or(0)
+        .max(0)
+        .saturating_add(lateness_allowance_ns.max(0));
+    let f_safe = min_input_wm.saturating_sub(effective_holdback_ns);
+    let w_out = match &plan.execution {
+        VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { plan: win } => {
+            let is_end = event_col == win.window_end_output_column_id;
+            let is_start = event_col == win.window_start_output_column_id;
+            match win.window_kind {
+                SupportedEventTimeWindowKind::Session => {
+                    if is_start {
+                        // P0-1: SESSION window_start cannot be soundly bounded by watermark.
+                        return None;
+                    }
+                    if is_end {
+                        let gap = win.session_gap_ns.unwrap_or(win.window_size_ns);
+                        f_safe.checked_sub(gap)?
+                    } else {
+                        return None;
+                    }
+                }
+                SupportedEventTimeWindowKind::Tumbling
+                | SupportedEventTimeWindowKind::Hopping
+                | SupportedEventTimeWindowKind::Cumulate => {
+                    if is_end {
+                        f_safe
+                    } else if is_start {
+                        let size = i128::from(win.window_size_ns);
+                        let slide = i128::from(win.hop_slide_ns.unwrap_or(win.window_size_ns));
+                        if size <= 0 || slide <= 0 {
+                            return None;
+                        }
+                        let f_i = i128::from(f_safe);
+                        let start = f_i
+                            .checked_sub(size)?
+                            .div_euclid(slide)
+                            .checked_add(1)?
+                            .checked_mul(slide)?;
+                        i64::try_from(start).ok()?
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        }
+        _ => f_safe,
+    };
+    let max_obs = previous_max_observed_ns
+        .into_iter()
+        .chain(observed_batch_max_event_time_ns)
+        .chain(std::iter::once(w_out))
+        .max()
+        .unwrap_or(w_out);
+    Some(vec![
+        velorix_core::standing_program::InputEventTimeWatermark {
+            stream_id: binding.output_stream_id.clone(),
+            partition_id: 0,
+            event_time_column_id: event_col.to_string(),
+            max_observed_event_time_ns: max_obs,
+            watermark_ns: w_out,
+        },
+    ])
 }
 
 pub(super) fn producer_checkpoint_lineage<'a>(
@@ -2152,6 +2428,7 @@ fn standing_runtime_producer_commit_v1(
     output_delta: &ViewOutputDelta,
     binding: &PublishedRelationBindingV1,
     delta_content_hash: &str,
+    output_event_time_watermarks: &[velorix_core::standing_program::InputEventTimeWatermark],
 ) -> Result<StandingRuntimeProducerCommitV1, ApiError> {
     validate_published_relation_binding_v1(binding).map_err(ApiError::bad_request)?;
     let (generation, plan_hash) = producer_checkpoint_lineage(checkpoint, binding)?;
@@ -2202,6 +2479,7 @@ fn standing_runtime_producer_commit_v1(
         checkpoint_key: checkpoint_key.as_str(),
         checkpoint_content_hash: &checkpoint.state_root.content_hash,
         causal_cut_digest: &causal_cut_digest,
+        output_event_time_watermarks,
     };
     let digest_bytes = serde_json::to_vec(&digest_input)
         .map_err(|source| ApiError::internal(source.to_string()))?;
@@ -2218,6 +2496,7 @@ fn standing_runtime_producer_commit_v1(
         checkpoint_content_hash: checkpoint.state_root.content_hash.clone(),
         causal_cut_digest,
         producer_commit_digest: stable_bytes_hash(&digest_bytes),
+        output_event_time_watermarks: output_event_time_watermarks.to_vec(),
     })
 }
 
@@ -2282,6 +2561,7 @@ pub(super) fn producer_cursor_digest_from_header(
         checkpoint_key: &record.checkpoint_key,
         checkpoint_content_hash: &checkpoint.state_root.content_hash,
         causal_cut_digest: &causal_cut_digest,
+        output_event_time_watermarks: &record.output_event_time_watermarks,
     };
     Ok(stable_bytes_hash(
         &serde_json::to_vec(&digest).map_err(ApiError::internal)?,
@@ -4752,6 +5032,7 @@ fn validate_standing_runtime_producer_commit_v1(
         checkpoint_key: &commit.checkpoint_key,
         checkpoint_content_hash: &commit.checkpoint_content_hash,
         causal_cut_digest: &commit.causal_cut_digest,
+        output_event_time_watermarks: &commit.output_event_time_watermarks,
     };
     let digest_bytes = serde_json::to_vec(&digest_input)
         .map_err(|source| ApiError::internal(source.to_string()))?;
@@ -4768,6 +5049,7 @@ fn validate_standing_runtime_producer_commit_v1(
         || checkpoint_parts.logical_epoch != record.logical_epoch
         || checkpoint_parts.content_hash != commit.checkpoint_content_hash
         || commit.producer_commit_digest != actual_commit_digest
+        || commit.output_event_time_watermarks != record.output_event_time_watermarks
         || !is_sha256_identity(&commit.output_schema_hash)
         || !is_sha256_identity(&commit.key_descriptor_hash)
         || !is_sha256_identity(&commit.causal_cut_digest)
@@ -5544,5 +5826,217 @@ mod published_bag_count_tests {
                 stable_bytes_hash(&serde_json::to_vec(&decoded).unwrap())
             );
         }
+    }
+
+    #[test]
+    fn derive_published_output_watermarks_covers_hop_negative_session_and_holdback() {
+        use velorix_core::standing_program::{
+            BuiltinRuntimeIdentity, DurableStateRoot, InputEventTimeFrontier, NativeCodePolicy,
+            RuntimeCheckpoint, StandingProgramIdentity,
+        };
+        use velorix_core::view_contract::{
+            published_relation_binding_v1, ColumnSchema, RelationSchema, SqlDataType,
+        };
+        use velorix_core::view_plan::{
+            LogicalPlanRelationRef, SupportedEventTimeWindowKind, SupportedTumblingWindowPlan,
+            VelorixLogicalViewExecutionV1, VelorixLogicalViewPlanV1,
+        };
+
+        let make_plan = |window_kind: SupportedEventTimeWindowKind,
+                         size_ns: i64,
+                         slide_ns: Option<i64>,
+                         gap_ns: Option<i64>|
+         -> VelorixLogicalViewPlanV1 {
+            let rel_ref = LogicalPlanRelationRef {
+                relation_id: "r".into(),
+                relation_name: "r".into(),
+                relation_version: "v1".into(),
+                schema_fingerprint:
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+            };
+            VelorixLogicalViewPlanV1 {
+                plan_version: 2,
+                plan_hash: None,
+                view_sql: "SELECT 1".into(),
+                capability_version: "v2".into(),
+                key_semantics_version: "v1".into(),
+                bag_semantics_version: "v1".into(),
+                input_relations: vec![rel_ref.clone()],
+                output_relation: rel_ref,
+                nodes: Vec::new(),
+                operator_dag_contract: velorix_core::operator_contract::OperatorDagContractV1 {
+                    contract_version: "1".into(),
+                    operators: Vec::new(),
+                    edges: Vec::new(),
+                },
+                state_requirements: Vec::new(),
+                output_codec_version: "v1".into(),
+                execution_implementation: None,
+                execution: VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate {
+                    plan: SupportedTumblingWindowPlan {
+                        input_relation_id: "r".into(),
+                        group_key_column_id: "k".into(),
+                        output_key_column_id: "k".into(),
+                        event_time_column_id: "ts".into(),
+                        window_kind,
+                        window_size_ns: size_ns,
+                        hop_slide_ns: slide_ns,
+                        session_gap_ns: gap_ns,
+                        sum_value_column_id: "v".into(),
+                        aggregate_outputs: Vec::new(),
+                        predicate_expr: None,
+                        aggregate_filter_exprs: BTreeMap::new(),
+                        having_expr: None,
+                        top_k: None,
+                        window_start_output_column_id: "window_start".into(),
+                        window_end_output_column_id: "window_end".into(),
+                        global_window: false,
+                        output_column_order: Vec::new(),
+                        late_row_policy: None,
+                        retention_contract: None,
+                    },
+                },
+            }
+        };
+        let make_cp = |wm_ns: i64| RuntimeCheckpoint {
+            identity: StandingProgramIdentity {
+                tenant_id: "t".into(),
+                program_id: "p".into(),
+                view_ids: vec!["v".into()],
+                sql_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+                    .into(),
+                input_catalog_hash:
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000002".into(),
+                output_schema_hash:
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000003".into(),
+                planner_identity: "planner".into(),
+                builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+                    name: "rt".into(),
+                    version: "1".into(),
+                }],
+                runtime_capabilities: Vec::new(),
+                runtime_compatibility: "v1".into(),
+                checkpoint_codec_identity: "c1".into(),
+                native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+            },
+            logical_epoch: 1,
+            input_frontiers: Vec::new(),
+            input_event_time_frontiers: vec![InputEventTimeFrontier {
+                relation_id: "r".into(),
+                relation_version: "v1".into(),
+                schema_fingerprint:
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+                stream_id: "s".into(),
+                partition_id: 0,
+                event_time_column_id: "ts".into(),
+                max_observed_event_time_ns: wm_ns,
+                watermark_ns: wm_ns,
+            }],
+            output_frontiers: Vec::new(),
+            checkpoint_codec_identity: "c1".into(),
+            state_root: DurableStateRoot {
+                object_key: "k".into(),
+                content_hash:
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000004".into(),
+            },
+            state_payload: None,
+            output_manifest_refs: Vec::new(),
+            owner_epoch: None,
+            input_coverage: None,
+            causal_cut: None,
+        };
+        let schema = RelationSchema {
+            relation_id: "v".into(),
+            relation_name: "v".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint:
+                "sha256:0000000000000000000000000000000000000000000000000000000000000005".into(),
+            columns: vec![
+                ColumnSchema {
+                    name: "window_start".into(),
+                    data_type: SqlDataType::Timestamp { timezone: None },
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "window_end".into(),
+                    data_type: SqlDataType::Timestamp { timezone: None },
+                    nullable: false,
+                },
+            ],
+            primary_key: vec!["window_start".into()],
+        };
+        let mut binding_start = published_relation_binding_v1("v", 1, "plan", &schema).unwrap();
+        binding_start.event_time_column_id = Some("window_start".into());
+        let mut binding_end = binding_start.clone();
+        binding_end.event_time_column_id = Some("window_end".into());
+
+        // HOP(size=40s, slide=60s): non-divisible size % slide != 0
+        // f_safe = 100s => ((100 - 40).div_euclid(60) + 1) * 60 = 120s
+        let hop_plan = make_plan(SupportedEventTimeWindowKind::Hopping, 40, Some(60), None);
+        let wm = derive_published_output_watermarks(
+            &make_cp(100),
+            &hop_plan,
+            &binding_start,
+            None,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(wm[0].watermark_ns, 120);
+        // max_observed_event_time_ns >= watermark_ns invariant (P0-1)
+        assert!(wm[0].max_observed_event_time_ns >= wm[0].watermark_ns);
+
+        // Holdback subtraction BEFORE window_start formula (P0-2)
+        let wm_hb = derive_published_output_watermarks(
+            &make_cp(150),
+            &hop_plan,
+            &binding_start,
+            None,
+            None,
+            Some(40),
+            10,
+        )
+        .unwrap();
+        assert_eq!(wm_hb[0].watermark_ns, 120);
+
+        // Negative pre-1970 timestamp with div_euclid
+        // f_safe = -50, size = 40, slide = 60 => ((-90).div_euclid(60) + 1) * 60 = (-2 + 1) * 60 = -60
+        let wm_neg = derive_published_output_watermarks(
+            &make_cp(-50),
+            &hop_plan,
+            &binding_start,
+            Some(-100),
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(wm_neg[0].watermark_ns, -60);
+        assert_eq!(wm_neg[0].max_observed_event_time_ns, -60);
+
+        // SESSION(gap=30): window_start forbidden, window_end emits f_safe - gap
+        let sess_plan = make_plan(SupportedEventTimeWindowKind::Session, 30, None, Some(30));
+        assert!(derive_published_output_watermarks(
+            &make_cp(100),
+            &sess_plan,
+            &binding_start,
+            None,
+            None,
+            None,
+            0,
+        )
+        .is_none());
+        let wm_sess = derive_published_output_watermarks(
+            &make_cp(100),
+            &sess_plan,
+            &binding_end,
+            None,
+            None,
+            Some(10),
+            5,
+        )
+        .unwrap();
+        assert_eq!(wm_sess[0].watermark_ns, 55); // 100 - 15 - 30 = 55
     }
 }

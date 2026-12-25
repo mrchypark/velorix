@@ -646,14 +646,115 @@ guarantee or benchmark result is claimed.
 ## Explicit rejection boundary
 
 The table lists bounded admitted families; omission alone does not establish a
-product exclusion. Unsupported view shapes such as arbitrary subqueries,
-general navigation frames, recursive forms outside the validated grammar,
-unsupported join compositions, four-or-more-input views, unsupported distinct
-aggregates, unsupported UNION shapes, `ROLLUP`/`CUBE`/`GROUPING SETS`, DDL/DML, and multiple
-statements fail closed during admission. Query-time SQL is a separate
-read-only DataFusion surface over one published output table; it never expands
-materialization support. EXPLAIN/vendor-plan assertions remain unclassified
-pending the user's scope decision.
+product exclusion. Unsupported view shapes such as correlated non-equi semi-join
+subqueries, multi-distinct aggregates in one `Aggregate`, `FILTER` combined with
+`COUNT(DISTINCT)` in one `Aggregate`, grouping-set expansions above 64
+branches, general navigation frames outside validated window shapes, recursive
+forms outside the validated grammar, DDL/DML, and multiple statements fail
+closed during admission.
+
+## DataFusion 56 View Query and Expanded Materialized View SQL
+
+### View Query Surface (`POST /v1/views/{id}/query` and `POST /v1/query`)
+
+- Read-only analytical SQL over admitted materialized views uses DataFusion 56
+  with cached `SessionState` templates per `(batch_size, target_partitions)` and
+  unoptimized logical-plan table-scan validation (fixing constant-folded
+  `WHERE false` / `WHERE 1 = 0` queries).
+- Plain `SELECT * FROM <view>` with no binds uses a zero-copy passthrough fast
+  path while enforcing `max_output_rows` / `max_output_bytes`.
+- `POST /v1/query` executes arbitrary DataFusion 56 read-only analytical SQL
+  (CTEs, joins, aggregations, window functions, `QUALIFY`, set operations,
+  subqueries) across multiple admitted materialized views, failing closed (`400`)
+  on raw source relations or unknown tables.
+- Verified by `advanced_single_view_and_multi_view_query_endpoint_matrix` in
+  `crates/velorix-api/src/generic_query_http_format_tests.rs`.
+
+### Expanded Materialized View SQL (`NativeDag` via DataFusion 56)
+
+Verified with insert, retraction/update, delete, checkpoint/restore, and
+DataFusion 56 oracle parity in
+`crates/velorix-runtime/tests/native_dag_conformance.rs`
+(`phase2_mv_sql_expansion_matches_datafusion_oracle_and_restore`, 19/19 SQL
+families plus >64-branch `CUBE` fail-closed check) and
+`crates/velorix-api/src/native_dag_lifecycle_tests.rs`
+(`phase2_rollup_filtered_exists_except_distinct_api_and_multiview_query`):
+
+- Subquery decorrelation & set operations: `IN (SELECT ...)`,
+  `NOT IN (SELECT ...)`, equi-correlated `EXISTS` / `NOT EXISTS`, uncorrelated
+  scalar subquery in `WHERE` (`LeftJoin` on constant key + `Filter` +
+  `Project`), `INTERSECT`, `EXCEPT`.
+- Filtered aggregates: `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` with
+  `FILTER (WHERE ...)`.
+- Non-`Int64` aggregate & group-key types: `Int8..64`, `UInt8..64`,
+  `Decimal128`, `Float32`/`Float64` (deterministic sorted retraction-safe
+  accumulation), `Utf8` `MIN`/`MAX`, `Date32`, `TimestampNanosecond`, and
+  canonical float group keys (`-0.0` / `NaN` equality preserved only in group
+  keys; source-bag retractions remain bitwise exact).
+- Single-distinct aggregates (`COUNT`/`SUM`/`AVG(DISTINCT x)`) via DataFusion
+  56 `SingleDistinctToGroupBy`.
+- `GROUP BY ROLLUP(...)`, `CUBE(...)`, and `GROUPING SETS(...)` (including
+  `__grouping_id` bitmask projection, bounded at ≤ 64 branches; > 64 fails
+  closed).
+
+### NativeDag expansion: multi-`DISTINCT`, `AnalyticWindow`, view-on-view, and event-time windows
+
+- **Multi-`DISTINCT` and `FILTER + DISTINCT`**: `GenericDagAggregateV1` carries
+  `distinct: bool` (serde-default `false`) across `COUNT`/`SUM`/`MIN`/`MAX`/`AVG`,
+  unlocking multiple distinct aggregates in one `Aggregate` node,
+  `AGG(DISTINCT x) FILTER (WHERE ...)`, `ROLLUP + DISTINCT`, `COUNT(DISTINCT 1)`,
+  and SQL-standard `-0.0 == +0.0` distinct deduplication. `COUNT(DISTINCT *)` and
+  `MEDIAN(DISTINCT ...)` fail closed. Verified by
+  `phase3_multi_distinct_and_filter_distinct_matches_oracle_and_restore`.
+- **`AnalyticWindow` (`OVER(...)`, experimental gate)**: `LogicalPlan::Window`
+  lowers to `GenericDagNodeKindV1::AnalyticWindow` supporting `ROW_NUMBER`,
+  `RANK`, `DENSE_RANK`, `LAG`/`LEAD` (with literal defaults), `FIRST_VALUE`,
+  `LAST_VALUE`, `NTH_VALUE`, and running `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` with
+  `ROWS` and non-offset `RANGE` frames over joins and aggregates. Bag
+  multiplicities are preflighted against `max_expansion_rows`; ties break
+  deterministically using `f64::total_cmp` and canonical `row_key`. `GROUPS`,
+  `IGNORE NULLS`, `DISTINCT` inside `OVER`, `FILTER` inside `OVER`, and
+  `RANGE` value offsets fail closed. Public 1.0 keeps
+  `VELORIX_EXPERIMENTAL_ADVANCED_VIEW_FEATURES=false` by default;
+  `validate_public_runtime_plan_admission` rejects `NativeDag` plans containing
+  `AnalyticWindow` unless enabled. Verified by
+  `phase3_analytic_windows_match_oracle_and_restore` and
+  `phase3_analytic_window_native_dag_respects_public_1_0_gate`.
+- **`NativeDag` view-on-view and multi-stage watermarks**: `NativeDag` accepts
+  `PublishedViewOutput` inputs under demand materialization, partitions
+  `validate_source_cut` between `direct_source_frontiers` and
+  `direct_view_cursors`, and propagates `PublishedRelationBindingV1.event_time_column_id`.
+  `derive_published_output_watermarks` subtracts
+  `correction_horizon_ns + lateness_allowance_ns` before computing output
+  watermarks, uses checked `i128` Euclidean bucketing (`div_euclid`) for
+  `TUMBLE`/`HOP` `window_start`, forbids `SESSION` `window_start`, enforces
+  `max_observed_event_time_ns >= watermark_ns`, and commits non-empty
+  `output_event_time_watermarks` into `StandingRuntimeCheckpointRecord`,
+  `StandingRuntimeOutputDeltaRecord`, `StandingRuntimeProducerCommitV1`, and
+  `StandingRuntimeProducerCommitDigestInputV1` (verified by
+  `producer_cursor_digest_from_header` and propagated live on demand completion
+  and eager view-on-view commits). Verified by
+  `derive_published_output_watermarks_covers_hop_negative_session_and_holdback`,
+  `phase3_native_dag_view_on_view_demand_and_recovery`, and
+  `phase3_multistage_event_time_watermark_propagation_and_recovery`.
+- **Orthogonal event-time `TUMBLE`/`HOP` in `NativeDag` (experimental gate)**:
+  Stateless `EventTimeWindowAssign` (`Tumble`/`Hop`, checked `i128`
+  `div_euclid`, `HOP` fanout ≤ 1,024) composes with existing `GroupAggregate`,
+  `Join`, `DISTINCT`, `FILTER`, and stateful `WatermarkGate` (`held_by_end` /
+  `released_by_end`, watermark-only empty-row advances, `&body.event_frontiers`
+  restore replay, and `apply_demand_changes_delta_only` `Defer`/`Install`
+  handling). Reserved `__velorix_*` identifiers, calendar intervals
+  (`MONTH`/`YEAR`), non-positive intervals, excessive `HOP` fanout, and
+  window-to-window joins missing equi-join predicates on both `window_start`
+  and `window_end` fail closed. `validate_public_runtime_plan_admission` gates
+  `NativeDag` event-time nodes on `public_view_feature_policy.event_time_windows`
+  (enabled by default in Public 1.0, rejected when set to `Experimental`).
+  Single-table `SESSION` stays on `TumblingEventTimeAggregateRuntime`. Verified by
+  `phase3_event_time_tumble_hop_and_window_join_match_oracle_and_restore` and
+  `phase3_event_time_native_dag_respects_public_1_0_gate`.
+
+EXPLAIN/vendor-plan assertions remain unclassified pending the user's scope
+decision.
 
 The subsequent public API evidence is
 `rest_temporal_asof_join_materializes_retracts_and_restores`. It covers only the

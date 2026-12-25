@@ -3,10 +3,10 @@ use std::sync::Arc;
 
 use arrow::{
     array::{
-        ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
-        Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, StringArray,
-        Time64NanosecondArray, TimestampNanosecondArray, UInt16Array, UInt32Array, UInt64Array,
-        UInt8Array,
+        ArrayRef, BinaryBuilder, BooleanBuilder, Date32Builder, Decimal128Builder, Float32Builder,
+        Float64Builder, Int16Builder, Int32Builder, Int64Builder, Int8Builder, StringArray,
+        StringBuilder, Time64NanosecondBuilder, TimestampNanosecondBuilder, UInt16Builder,
+        UInt32Builder, UInt64Builder, UInt8Builder,
     },
     datatypes::{DataType, Field, Schema, TimeUnit},
     record_batch::RecordBatch,
@@ -42,6 +42,18 @@ pub(super) fn materialized_delta_refs_to_record_batch<'a>(
     rows: impl IntoIterator<Item = &'a DeltaRecord>,
     aggregate_outputs: Option<&[SupportedAggregateOutput]>,
 ) -> Result<RecordBatch, StandingProgramRuntimeError> {
+    let mut rows: Vec<&'a DeltaRecord> = rows.into_iter().collect();
+    rows.sort_by_cached_key(|row| encode_kv_ordered(row.key.as_json(), &Value::Null));
+    materialized_presorted_delta_refs_to_record_batch(output_schema, rows, aggregate_outputs)
+}
+
+/// Encodes rows already ordered by `encode_kv_ordered(row.key, Null)` directly
+/// into Arrow buffers without re-encoding keys or sorting.
+pub(super) fn materialized_presorted_delta_refs_to_record_batch<'a>(
+    output_schema: &RelationSchema,
+    rows: impl IntoIterator<Item = &'a DeltaRecord>,
+    aggregate_outputs: Option<&[SupportedAggregateOutput]>,
+) -> Result<RecordBatch, StandingProgramRuntimeError> {
     let key_count = output_schema.primary_key.len();
     if output_schema.columns.len() < key_count {
         return Err(invalid_runtime_state());
@@ -51,11 +63,17 @@ pub(super) fn materialized_delta_refs_to_record_batch<'a>(
     if aggregate_columns.len() != aggregate_outputs.len() {
         return Err(invalid_runtime_state());
     }
-    let mut rows: Vec<&'a DeltaRecord> = rows.into_iter().collect();
-    rows.sort_by_cached_key(|row| encode_kv_ordered(row.key.as_json(), &Value::Null));
-    let mut key_values = vec![Vec::with_capacity(rows.len()); key_count];
-    let mut aggregate_values = vec![Vec::with_capacity(rows.len()); aggregate_outputs.len()];
-    for row in rows {
+    let rows_iter = rows.into_iter();
+    let (hint, _) = rows_iter.size_hint();
+    let mut key_builders = key_columns
+        .iter()
+        .map(|column| OutputColumnBuilder::new(column, hint))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut agg_builders = aggregate_columns
+        .iter()
+        .map(|column| OutputColumnBuilder::new(column, hint))
+        .collect::<Result<Vec<_>, _>>()?;
+    for row in rows_iter {
         if row.weight != 1 {
             return Err(StandingProgramRuntimeError::InvalidProgramIdentityDynamic {
                 field: Cow::Owned(format!("generic_page_weight:{}", row.weight)),
@@ -67,7 +85,7 @@ pub(super) fn materialized_delta_refs_to_record_batch<'a>(
             .as_object()
             .ok_or_else(invalid_runtime_state)?;
         if key_count == 1 {
-            key_values[0].push(row.key.as_json().clone());
+            key_builders[0].push(row.key.as_json())?;
         } else {
             let key = row
                 .key
@@ -75,39 +93,35 @@ pub(super) fn materialized_delta_refs_to_record_batch<'a>(
                 .as_object()
                 .ok_or_else(invalid_runtime_state)?;
             for (index, column) in key_columns.iter().enumerate() {
-                key_values[index].push(
-                    key.get(column.name.as_str())
-                        .cloned()
-                        .ok_or_else(invalid_runtime_state)?,
-                );
+                let cell = key
+                    .get(column.name.as_str())
+                    .ok_or_else(invalid_runtime_state)?;
+                key_builders[index].push(cell)?;
             }
         }
         for (index, aggregate) in aggregate_outputs.iter().enumerate() {
-            aggregate_values[index].push(project_aggregate_value(value, aggregate)?);
+            let cell = project_aggregate_value(value, aggregate)?;
+            agg_builders[index].push(&cell)?;
         }
     }
 
     let mut fields = Vec::with_capacity(output_schema.columns.len());
-    for column in key_columns {
-        fields.push(Field::new(
-            column.name.as_str(),
-            arrow_data_type(&column.data_type)?,
-            column.nullable,
-        ));
-    }
-    for column in aggregate_columns {
-        fields.push(Field::new(
-            column.name.as_str(),
-            arrow_data_type(&column.data_type)?,
-            column.nullable,
-        ));
-    }
     let mut arrays = Vec::with_capacity(output_schema.columns.len());
-    for (column, values) in key_columns.iter().zip(key_values.iter()) {
-        arrays.push(output_column_value_array(column, values)?);
+    for (column, builder) in key_columns.iter().zip(key_builders) {
+        fields.push(Field::new(
+            column.name.as_str(),
+            arrow_data_type(&column.data_type)?,
+            column.nullable,
+        ));
+        arrays.push(builder.finish()?);
     }
-    for (column, values) in aggregate_columns.iter().zip(aggregate_values.iter()) {
-        arrays.push(output_column_value_array(column, values)?);
+    for (column, builder) in aggregate_columns.iter().zip(agg_builders) {
+        fields.push(Field::new(
+            column.name.as_str(),
+            arrow_data_type(&column.data_type)?,
+            column.nullable,
+        ));
+        arrays.push(builder.finish()?);
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(|_| invalid_runtime_state())
 }
@@ -507,191 +521,478 @@ fn output_value_array(
     )
 }
 
-pub(super) fn output_column_value_array(
-    column: &ColumnSchema,
-    values: &[Value],
-) -> Result<ArrayRef, StandingProgramRuntimeError> {
-    if !column.nullable && values.iter().any(Value::is_null) {
-        return Err(invalid_runtime_state());
+/// Single-pass typed Arrow column builder that encodes `&serde_json::Value`
+/// directly into Arrow buffers without intermediate `Vec<Vec<Value>>` clones.
+pub(super) enum OutputColumnBuilder {
+    Int8 {
+        b: Int8Builder,
+        nullable: bool,
+    },
+    Int16 {
+        b: Int16Builder,
+        nullable: bool,
+    },
+    Int32 {
+        b: Int32Builder,
+        nullable: bool,
+    },
+    Int64 {
+        b: Int64Builder,
+        nullable: bool,
+    },
+    UInt8 {
+        b: UInt8Builder,
+        nullable: bool,
+    },
+    UInt16 {
+        b: UInt16Builder,
+        nullable: bool,
+    },
+    UInt32 {
+        b: UInt32Builder,
+        nullable: bool,
+    },
+    UInt64 {
+        b: UInt64Builder,
+        nullable: bool,
+    },
+    Float32 {
+        b: Float32Builder,
+        nullable: bool,
+    },
+    Float64 {
+        b: Float64Builder,
+        nullable: bool,
+    },
+    Bool {
+        b: BooleanBuilder,
+        nullable: bool,
+    },
+    Utf8 {
+        b: StringBuilder,
+        nullable: bool,
+    },
+    Json {
+        b: StringBuilder,
+        nullable: bool,
+    },
+    Date {
+        b: Date32Builder,
+        nullable: bool,
+    },
+    Time {
+        b: Time64NanosecondBuilder,
+        nullable: bool,
+    },
+    Timestamp {
+        b: TimestampNanosecondBuilder,
+        nullable: bool,
+        timezone: Option<String>,
+    },
+    Decimal {
+        b: Decimal128Builder,
+        nullable: bool,
+        precision: u8,
+        scale: u8,
+    },
+    Binary {
+        b: BinaryBuilder,
+        nullable: bool,
+        fixed_len: Option<usize>,
+    },
+}
+
+impl OutputColumnBuilder {
+    pub(super) fn new(
+        column: &ColumnSchema,
+        capacity: usize,
+    ) -> Result<Self, StandingProgramRuntimeError> {
+        let nullable = column.nullable;
+        Ok(match &column.data_type {
+            SqlDataType::Int8 => Self::Int8 {
+                b: Int8Builder::with_capacity(capacity),
+                nullable,
+            },
+            SqlDataType::Int16 => Self::Int16 {
+                b: Int16Builder::with_capacity(capacity),
+                nullable,
+            },
+            SqlDataType::Int32 => Self::Int32 {
+                b: Int32Builder::with_capacity(capacity),
+                nullable,
+            },
+            SqlDataType::Int64 => Self::Int64 {
+                b: Int64Builder::with_capacity(capacity),
+                nullable,
+            },
+            SqlDataType::UInt8 => Self::UInt8 {
+                b: UInt8Builder::with_capacity(capacity),
+                nullable,
+            },
+            SqlDataType::UInt16 => Self::UInt16 {
+                b: UInt16Builder::with_capacity(capacity),
+                nullable,
+            },
+            SqlDataType::UInt32 => Self::UInt32 {
+                b: UInt32Builder::with_capacity(capacity),
+                nullable,
+            },
+            SqlDataType::UInt64 => Self::UInt64 {
+                b: UInt64Builder::with_capacity(capacity),
+                nullable,
+            },
+            SqlDataType::Float32 => Self::Float32 {
+                b: Float32Builder::with_capacity(capacity),
+                nullable,
+            },
+            SqlDataType::Float64 => Self::Float64 {
+                b: Float64Builder::with_capacity(capacity),
+                nullable,
+            },
+            SqlDataType::Bool => Self::Bool {
+                b: BooleanBuilder::with_capacity(capacity),
+                nullable,
+            },
+            SqlDataType::Utf8 | SqlDataType::Char { .. } | SqlDataType::Uuid => Self::Utf8 {
+                b: StringBuilder::with_capacity(capacity, capacity.saturating_mul(16)),
+                nullable,
+            },
+            SqlDataType::Json => Self::Json {
+                b: StringBuilder::with_capacity(capacity, capacity.saturating_mul(16)),
+                nullable,
+            },
+            SqlDataType::Date => Self::Date {
+                b: Date32Builder::with_capacity(capacity),
+                nullable,
+            },
+            SqlDataType::Time => Self::Time {
+                b: Time64NanosecondBuilder::with_capacity(capacity),
+                nullable,
+            },
+            SqlDataType::Timestamp { timezone } => Self::Timestamp {
+                b: TimestampNanosecondBuilder::with_capacity(capacity),
+                nullable,
+                timezone: timezone.clone(),
+            },
+            SqlDataType::Decimal { precision, scale } => Self::Decimal {
+                b: Decimal128Builder::with_capacity(capacity),
+                nullable,
+                precision: *precision,
+                scale: *scale,
+            },
+            SqlDataType::Binary { length } => Self::Binary {
+                b: BinaryBuilder::with_capacity(
+                    capacity,
+                    capacity.saturating_mul(*length as usize),
+                ),
+                nullable,
+                fixed_len: Some(*length as usize),
+            },
+            SqlDataType::Varbinary => Self::Binary {
+                b: BinaryBuilder::with_capacity(capacity, capacity.saturating_mul(16)),
+                nullable,
+                fixed_len: None,
+            },
+            _ => {
+                return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                    field: "output_schema.sum",
+                })
+            }
+        })
     }
-    macro_rules! primitive_array {
-        ($array:ty, $convert:expr) => {
-            Ok(Arc::new(<$array>::from(
-                values
-                    .iter()
-                    .map(|value| {
-                        if value.is_null() {
-                            Ok(None)
-                        } else {
-                            ($convert)(value)
-                                .map(Some)
-                                .ok_or_else(invalid_runtime_state)
-                        }
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            )))
-        };
-    }
-    match &column.data_type {
-        SqlDataType::Int8 => primitive_array!(Int8Array, |v: &Value| v
-            .as_i64()
-            .and_then(|n| i8::try_from(n).ok())),
-        SqlDataType::Int16 => primitive_array!(Int16Array, |v: &Value| v
-            .as_i64()
-            .and_then(|n| i16::try_from(n).ok())),
-        SqlDataType::Int32 => primitive_array!(Int32Array, |v: &Value| v
-            .as_i64()
-            .and_then(|n| i32::try_from(n).ok())),
-        SqlDataType::UInt8 => primitive_array!(UInt8Array, |v: &Value| v
-            .as_u64()
-            .and_then(|n| u8::try_from(n).ok())),
-        SqlDataType::UInt16 => primitive_array!(UInt16Array, |v: &Value| v
-            .as_u64()
-            .and_then(|n| u16::try_from(n).ok())),
-        SqlDataType::UInt32 => primitive_array!(UInt32Array, |v: &Value| v
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())),
-        SqlDataType::UInt64 => primitive_array!(UInt64Array, Value::as_u64),
-        SqlDataType::Float32 => primitive_array!(Float32Array, output_float32_value),
-        SqlDataType::Time => primitive_array!(Time64NanosecondArray, Value::as_i64),
-        SqlDataType::Json => Ok(Arc::new(StringArray::from(
-            values
-                .iter()
-                .map(|value| (!value.is_null()).then(|| canonical_json(value)))
-                .collect::<Vec<_>>(),
-        ))),
-        SqlDataType::Binary { .. } | SqlDataType::Varbinary => {
-            let bytes = values
-                .iter()
-                .map(|value| {
-                    if value.is_null() {
-                        return Ok(None);
+
+    pub(super) fn push(&mut self, value: &Value) -> Result<(), StandingProgramRuntimeError> {
+        let is_null = value.is_null();
+        match self {
+            Self::Int8 { b, nullable } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
                     }
+                    b.append_null();
+                } else {
+                    b.append_value(
+                        value
+                            .as_i64()
+                            .and_then(|n| i8::try_from(n).ok())
+                            .ok_or_else(invalid_runtime_state)?,
+                    );
+                }
+            }
+            Self::Int16 { b, nullable } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
+                    b.append_value(
+                        value
+                            .as_i64()
+                            .and_then(|n| i16::try_from(n).ok())
+                            .ok_or_else(invalid_runtime_state)?,
+                    );
+                }
+            }
+            Self::Int32 { b, nullable } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
+                    b.append_value(
+                        value
+                            .as_i64()
+                            .and_then(|n| i32::try_from(n).ok())
+                            .ok_or_else(invalid_runtime_state)?,
+                    );
+                }
+            }
+            Self::Int64 { b, nullable } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
+                    b.append_value(value.as_i64().ok_or_else(invalid_runtime_state)?);
+                }
+            }
+            Self::UInt8 { b, nullable } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
+                    b.append_value(
+                        value
+                            .as_u64()
+                            .and_then(|n| u8::try_from(n).ok())
+                            .ok_or_else(invalid_runtime_state)?,
+                    );
+                }
+            }
+            Self::UInt16 { b, nullable } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
+                    b.append_value(
+                        value
+                            .as_u64()
+                            .and_then(|n| u16::try_from(n).ok())
+                            .ok_or_else(invalid_runtime_state)?,
+                    );
+                }
+            }
+            Self::UInt32 { b, nullable } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
+                    b.append_value(
+                        value
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(invalid_runtime_state)?,
+                    );
+                }
+            }
+            Self::UInt64 { b, nullable } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
+                    b.append_value(value.as_u64().ok_or_else(invalid_runtime_state)?);
+                }
+            }
+            Self::Float32 { b, nullable } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
+                    b.append_value(output_float32_value(value).ok_or_else(invalid_runtime_state)?);
+                }
+            }
+            Self::Float64 { b, nullable } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
+                    b.append_value(output_float64_value(value).ok_or_else(invalid_runtime_state)?);
+                }
+            }
+            Self::Bool { b, nullable } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
+                    b.append_value(value.as_bool().ok_or_else(invalid_runtime_state)?);
+                }
+            }
+            Self::Utf8 { b, nullable } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
+                    b.append_value(value.as_str().ok_or_else(invalid_runtime_state)?);
+                }
+            }
+            Self::Json { b, nullable } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
+                    b.append_value(canonical_json(value));
+                }
+            }
+            Self::Date { b, nullable } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
+                    b.append_value(
+                        value
+                            .as_i64()
+                            .and_then(|n| i32::try_from(n).ok())
+                            .ok_or_else(invalid_runtime_state)?,
+                    );
+                }
+            }
+            Self::Time { b, nullable } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
+                    b.append_value(value.as_i64().ok_or_else(invalid_runtime_state)?);
+                }
+            }
+            Self::Timestamp { b, nullable, .. } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
+                    b.append_value(value.as_i64().ok_or_else(invalid_runtime_state)?);
+                }
+            }
+            Self::Decimal {
+                b,
+                nullable,
+                precision,
+                scale,
+            } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
+                    let s = value.as_str().ok_or_else(invalid_runtime_state)?;
+                    b.append_value(
+                        parse_decimal128(s, *precision, *scale)
+                            .ok_or_else(invalid_runtime_state)?,
+                    );
+                }
+            }
+            Self::Binary {
+                b,
+                nullable,
+                fixed_len,
+            } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    b.append_null();
+                } else {
                     let raw = value.as_str().ok_or_else(invalid_runtime_state)?.trim();
                     let raw = raw
                         .strip_prefix("0x")
                         .or_else(|| raw.strip_prefix("0X"))
                         .unwrap_or(raw);
                     let bytes = hex::decode(raw).map_err(|_| invalid_runtime_state())?;
-                    if let SqlDataType::Binary { length } = &column.data_type {
-                        if bytes.len() != *length as usize {
+                    if let Some(len) = fixed_len {
+                        if bytes.len() != *len {
                             return Err(invalid_runtime_state());
                         }
                     }
-                    Ok(Some(bytes))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Arc::new(BinaryArray::from_iter(
-                bytes.iter().map(|bytes| bytes.as_deref()),
-            )))
+                    b.append_value(bytes);
+                }
+            }
         }
-        SqlDataType::Utf8 | SqlDataType::Char { .. } | SqlDataType::Uuid => {
-            Ok(Arc::new(StringArray::from(
-                values
-                    .iter()
-                    .map(|value| {
-                        if value.is_null() {
-                            Ok(None)
-                        } else {
-                            value.as_str().map(Some).ok_or_else(invalid_runtime_state)
-                        }
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            )))
-        }
-        SqlDataType::Int64 => Ok(Arc::new(Int64Array::from(
-            values
-                .iter()
-                .map(|value| {
-                    if value.is_null() {
-                        Ok(None)
-                    } else {
-                        value.as_i64().map(Some).ok_or_else(invalid_runtime_state)
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-        ))),
-        SqlDataType::Bool => Ok(Arc::new(BooleanArray::from(
-            values
-                .iter()
-                .map(|value| {
-                    if value.is_null() {
-                        Ok(None)
-                    } else {
-                        value.as_bool().map(Some).ok_or_else(invalid_runtime_state)
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-        ))),
-        SqlDataType::Float64 => Ok(Arc::new(Float64Array::from(
-            values
-                .iter()
-                .map(|value| {
-                    if value.is_null() {
-                        Ok(None)
-                    } else {
-                        output_float64_value(value)
-                            .map(Some)
-                            .ok_or_else(invalid_runtime_state)
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-        ))),
-        SqlDataType::Date => Ok(Arc::new(Date32Array::from(
-            values
-                .iter()
-                .map(|value| {
-                    if value.is_null() {
-                        return Ok(None);
-                    }
-                    value
-                        .as_i64()
-                        .and_then(|value| i32::try_from(value).ok())
-                        .map(Some)
-                        .ok_or_else(invalid_runtime_state)
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-        ))),
-        SqlDataType::Timestamp { timezone } => Ok(Arc::new(
-            TimestampNanosecondArray::from(
-                values
-                    .iter()
-                    .map(|value| {
-                        if value.is_null() {
-                            return Ok(None);
-                        }
-                        value.as_i64().map(Some).ok_or_else(invalid_runtime_state)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            )
-            .with_timezone_opt(timezone.clone()),
-        )),
-        SqlDataType::Decimal { precision, scale } => Ok(Arc::new(
-            Decimal128Array::from(
-                values
-                    .iter()
-                    .map(|value| {
-                        if value.is_null() {
-                            return Ok(None);
-                        }
-                        value
-                            .as_str()
-                            .and_then(|value| parse_decimal128(value, *precision, *scale))
-                            .map(Some)
-                            .ok_or_else(invalid_runtime_state)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            )
-            .with_precision_and_scale(
-                *precision,
-                i8::try_from(*scale).map_err(|_| invalid_runtime_state())?,
-            )
-            .map_err(|_| invalid_runtime_state())?,
-        )),
-        _ => Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-            field: "output_schema.sum",
-        }),
+        Ok(())
     }
+
+    pub(super) fn finish(self) -> Result<ArrayRef, StandingProgramRuntimeError> {
+        Ok(match self {
+            Self::Int8 { mut b, .. } => Arc::new(b.finish()),
+            Self::Int16 { mut b, .. } => Arc::new(b.finish()),
+            Self::Int32 { mut b, .. } => Arc::new(b.finish()),
+            Self::Int64 { mut b, .. } => Arc::new(b.finish()),
+            Self::UInt8 { mut b, .. } => Arc::new(b.finish()),
+            Self::UInt16 { mut b, .. } => Arc::new(b.finish()),
+            Self::UInt32 { mut b, .. } => Arc::new(b.finish()),
+            Self::UInt64 { mut b, .. } => Arc::new(b.finish()),
+            Self::Float32 { mut b, .. } => Arc::new(b.finish()),
+            Self::Float64 { mut b, .. } => Arc::new(b.finish()),
+            Self::Bool { mut b, .. } => Arc::new(b.finish()),
+            Self::Utf8 { mut b, .. } | Self::Json { mut b, .. } => Arc::new(b.finish()),
+            Self::Date { mut b, .. } => Arc::new(b.finish()),
+            Self::Time { mut b, .. } => Arc::new(b.finish()),
+            Self::Timestamp {
+                mut b, timezone, ..
+            } => Arc::new(b.finish().with_timezone_opt(timezone)),
+            Self::Decimal {
+                mut b,
+                precision,
+                scale,
+                ..
+            } => Arc::new(
+                b.finish()
+                    .with_precision_and_scale(
+                        precision,
+                        i8::try_from(scale).map_err(|_| invalid_runtime_state())?,
+                    )
+                    .map_err(|_| invalid_runtime_state())?,
+            ),
+            Self::Binary { mut b, .. } => Arc::new(b.finish()),
+        })
+    }
+}
+
+pub(super) fn output_column_value_array(
+    column: &ColumnSchema,
+    values: &[Value],
+) -> Result<ArrayRef, StandingProgramRuntimeError> {
+    let mut builder = OutputColumnBuilder::new(column, values.len())?;
+    for value in values {
+        builder.push(value)?;
+    }
+    builder.finish()
 }
 
 fn output_float32_value(value: &Value) -> Option<f32> {
@@ -1048,6 +1349,7 @@ pub(super) fn materialized_canonical_output_batch(
 #[cfg(test)]
 mod bag_page_tests {
     use super::*;
+    use arrow::array::{Float32Array, Float64Array, Int64Array, TimestampNanosecondArray};
     use serde_json::json;
     use velorix_core::delta::{DeltaKey, DeltaValue};
 

@@ -654,13 +654,20 @@ pub(super) async fn load_demand_published_artifact(
     {
         return Err(invalid("published artifact proof/cursor mismatch"));
     }
-    let delta = match &artifact.payload {
+    let (delta, event_time_watermark) = match &artifact.payload {
         ArtifactPayload::CoveredBaseline { .. } => {
             return Err(invalid(
                 "already-applied published baseline was selected for replay",
             ));
         }
-        ArtifactPayload::Empty { .. } => DeltaBatch::from_records([]),
+        ArtifactPayload::Empty { .. } => {
+            let wm = header
+                .output_event_time_watermarks
+                .iter()
+                .find(|w| w.stream_id == artifact.binding.output_stream_id && w.partition_id == 0)
+                .cloned();
+            (DeltaBatch::from_records([]), wm)
+        }
         ArtifactPayload::Page {
             manifest,
             page,
@@ -698,7 +705,18 @@ pub(super) async fn load_demand_published_artifact(
                 };
                 last = Some(key);
             }
-            delta
+            let wm = if page.page_index as usize + 1 == manifest.pages.len() {
+                header
+                    .output_event_time_watermarks
+                    .iter()
+                    .find(|w| {
+                        w.stream_id == artifact.binding.output_stream_id && w.partition_id == 0
+                    })
+                    .cloned()
+            } else {
+                None
+            };
+            (delta, wm)
         }
         ArtifactPayload::Delta { object_key } => {
             let bytes = budget.read(state, object_key).await?;
@@ -718,10 +736,19 @@ pub(super) async fn load_demand_published_artifact(
                 || commit.checkpoint_key != header.checkpoint_key
                 || commit.checkpoint_content_hash != header.checkpoint.state_root.content_hash
                 || commit.producer_commit_digest != artifact.cursor.commit_digest
+                || record.output_event_time_watermarks != header.output_event_time_watermarks
             {
                 return Err(invalid("published commit/header mismatch"));
             }
-            serde_json::from_value(record.output_delta).map_err(ApiError::bad_request)?
+            let wm = record
+                .output_event_time_watermarks
+                .iter()
+                .find(|w| w.stream_id == artifact.binding.output_stream_id && w.partition_id == 0)
+                .cloned();
+            (
+                serde_json::from_value(record.output_delta).map_err(ApiError::bad_request)?,
+                wm,
+            )
         }
     };
     // Convert separately: the existing batch converter consolidates bags, which
@@ -769,7 +796,7 @@ pub(super) async fn load_demand_published_artifact(
                 })
                 .map_or(0, |header| header.checkpoint.logical_epoch),
             end_offset_exclusive: artifact.cursor.output_epoch,
-            event_time_watermark: None,
+            event_time_watermark,
             encoding: RelationInputEncodingV1::PublishedRelationDeltaV1 {
                 delta_codec_identity: binding.delta_codec_identity.clone(),
                 output_schema_hash: binding.output_schema_hash.clone(),
@@ -1151,6 +1178,7 @@ mod tests {
             previous_checkpoint: None,
             checkpoint,
             replay_checkpoints: Vec::new(),
+            output_event_time_watermarks: Vec::new(),
             manifest_hash: String::new(),
         };
         let arrow = checkpoint_record::encode(&record, 16 * 1024 * 1024).unwrap();

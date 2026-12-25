@@ -38,18 +38,28 @@ pub struct GenericDagExprV1 {
 pub enum GenericDagAggregateV1 {
     Count {
         input: Option<GenericDagExprV1>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        distinct: bool,
     },
     Sum {
         input: GenericDagExprV1,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        distinct: bool,
     },
     Min {
         input: GenericDagExprV1,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        distinct: bool,
     },
     Max {
         input: GenericDagExprV1,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        distinct: bool,
     },
     Avg {
         input: GenericDagExprV1,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        distinct: bool,
     },
     Median {
         input: GenericDagExprV1,
@@ -59,6 +69,19 @@ pub enum GenericDagAggregateV1 {
         percentile_bits: u64,
         descending: bool,
     },
+}
+
+impl GenericDagAggregateV1 {
+    pub fn is_distinct(&self) -> bool {
+        match self {
+            Self::Count { distinct, .. }
+            | Self::Sum { distinct, .. }
+            | Self::Min { distinct, .. }
+            | Self::Max { distinct, .. }
+            | Self::Avg { distinct, .. } => *distinct,
+            Self::Median { .. } | Self::PercentileCont { .. } => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -78,6 +101,105 @@ pub enum GenericDagJoinKindV1 {
     LeftSemi,
     LeftAnti,
 }
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericDagOrderSpecV1 {
+    pub ordinal: usize,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenericDagWindowFrameUnitsV1 {
+    Rows,
+    Range,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GenericDagWindowBoundV1 {
+    UnboundedPreceding,
+    Preceding { offset: u64 },
+    CurrentRow,
+    Following { offset: u64 },
+    UnboundedFollowing,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericDagWindowFrameV1 {
+    pub units: GenericDagWindowFrameUnitsV1,
+    pub start: GenericDagWindowBoundV1,
+    pub end: GenericDagWindowBoundV1,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GenericDagAnalyticFuncV1 {
+    RowNumber,
+    Rank,
+    DenseRank,
+    Lag {
+        input: usize,
+        offset: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_value: Option<ScalarLiteralV1>,
+    },
+    Lead {
+        input: usize,
+        offset: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_value: Option<ScalarLiteralV1>,
+    },
+    FirstValue {
+        input: usize,
+    },
+    LastValue {
+        input: usize,
+    },
+    NthValue {
+        input: usize,
+        n: u64,
+    },
+    Sum {
+        input: usize,
+    },
+    Count {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<usize>,
+    },
+    Min {
+        input: usize,
+    },
+    Max {
+        input: usize,
+    },
+    Avg {
+        input: usize,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericDagWindowExprV1 {
+    pub func: GenericDagAnalyticFuncV1,
+    pub partition_by: Vec<usize>,
+    pub order_by: Vec<GenericDagOrderSpecV1>,
+    pub frame: GenericDagWindowFrameV1,
+    pub output_type: SqlDataType,
+    pub nullable: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GenericDagWindowKindV1 {
+    Tumble { size_ns: i64 },
+    Hop { slide_ns: i64, size_ns: i64 },
+}
+
+pub const NATIVE_DAG_MAX_HOP_FANOUT: i128 = 1_024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -122,6 +244,24 @@ pub enum GenericDagNodeKindV1 {
         group_keys: Vec<GenericDagExprV1>,
         aggregates: Vec<GenericDagAggregateV1>,
         output: Vec<GenericDagAggregateOutputV1>,
+    },
+    AnalyticWindow {
+        input: String,
+        windows: Vec<GenericDagWindowExprV1>,
+    },
+    EventTimeWindowAssign {
+        input: String,
+        time_ordinal: usize,
+        window_kind: GenericDagWindowKindV1,
+        lateness_allowance_ns: i64,
+    },
+    WatermarkGate {
+        input: String,
+        window_end_ordinal: usize,
+        watermark_sources: Vec<String>,
+        lateness_allowance_ns: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        correction_horizon_ns: Option<i64>,
     },
     Output {
         input: String,
@@ -230,6 +370,12 @@ fn scalar_type(data_type: &SqlDataType) -> Result<RuntimeScalarTypeV1, ViewPlanE
         SqlDataType::UInt64 => RuntimeScalarTypeV1::UInt64,
         SqlDataType::Float32 => RuntimeScalarTypeV1::Float32,
         SqlDataType::Float64 => RuntimeScalarTypeV1::Float64,
+        SqlDataType::Decimal { precision, scale } => RuntimeScalarTypeV1::Decimal128 {
+            precision: *precision,
+            scale: i8::try_from(*scale).map_err(|_| ViewPlanError::UnsupportedShape {
+                reason: "generic DAG decimal scale exceeds i8".into(),
+            })?,
+        },
         SqlDataType::Utf8 => RuntimeScalarTypeV1::Utf8,
         SqlDataType::Date => RuntimeScalarTypeV1::Date32,
         SqlDataType::Timestamp { timezone: None } => RuntimeScalarTypeV1::TimestampNanosecond,
@@ -752,7 +898,10 @@ impl Planner<'_> {
             };
             let (aggregate, data_type, nullable) = match (upper.as_str(), input) {
                 ("COUNT", input) => (
-                    GenericDagAggregateV1::Count { input },
+                    GenericDagAggregateV1::Count {
+                        input,
+                        distinct: false,
+                    },
                     SqlDataType::Int64,
                     false,
                 ),
@@ -797,10 +946,22 @@ impl Planner<'_> {
                         set_ops::scalar_sql_type(&input_type)?
                     };
                     let aggregate = match name {
-                        "SUM" => GenericDagAggregateV1::Sum { input },
-                        "MIN" => GenericDagAggregateV1::Min { input },
-                        "MAX" => GenericDagAggregateV1::Max { input },
-                        _ => GenericDagAggregateV1::Avg { input },
+                        "SUM" => GenericDagAggregateV1::Sum {
+                            input,
+                            distinct: false,
+                        },
+                        "MIN" => GenericDagAggregateV1::Min {
+                            input,
+                            distinct: false,
+                        },
+                        "MAX" => GenericDagAggregateV1::Max {
+                            input,
+                            distinct: false,
+                        },
+                        _ => GenericDagAggregateV1::Avg {
+                            input,
+                            distinct: false,
+                        },
                     };
                     (aggregate, output_type, true)
                 }
@@ -979,8 +1140,9 @@ fn prepare_generic_dag<'a>(
         if !matches!(
             &catalog.relation_source,
             crate::relation::VelorixRelationSourceV1::SourceRelation
+                | crate::relation::VelorixRelationSourceV1::PublishedViewOutput { .. }
         ) {
-            return unsupported("generic DAG currently requires actual source relation catalogs");
+            return unsupported("generic DAG requires source or published view relation catalogs");
         }
         if !roots.insert(catalog.relation_schema.relation_id.clone()) {
             return unsupported("generic DAG root identities must be unique");
@@ -1092,7 +1254,10 @@ pub(super) fn logical_plan_from_generic(
                 | GenericDagNodeKindV1::Project { input, .. }
                 | GenericDagNodeKindV1::DataFusionFilter { input, .. }
                 | GenericDagNodeKindV1::DataFusionProject { input, .. }
-                | GenericDagNodeKindV1::Aggregate { input, .. } => {
+                | GenericDagNodeKindV1::Aggregate { input, .. }
+                | GenericDagNodeKindV1::AnalyticWindow { input, .. }
+                | GenericDagNodeKindV1::EventTimeWindowAssign { input, .. }
+                | GenericDagNodeKindV1::WatermarkGate { input, .. } => {
                     vec![("input".to_string(), input.clone())]
                 }
                 GenericDagNodeKindV1::UnionAll { inputs } => inputs
@@ -1176,6 +1341,41 @@ pub(super) fn logical_plan_from_generic(
                     codec_version: NATIVE_DAG_STATE_CODEC_V1.to_string(),
                 });
             }
+            if let GenericDagNodeKindV1::AnalyticWindow { input, windows } = &node.kind {
+                let mut key_columns = Vec::new();
+                for window in windows {
+                    for &ordinal in &window.partition_by {
+                        key_columns.push(LogicalPlanColumnRef {
+                            relation_id: input.clone(),
+                            input_instance_id: None,
+                            column_id: ordinal.to_string(),
+                        });
+                    }
+                }
+                state_requirements.push(LogicalPlanStateRequirementV1 {
+                    node_id: node.node_id.clone(),
+                    state_kind: LogicalPlanStateKindV1::RowNumber,
+                    key_columns,
+                    codec_version: NATIVE_DAG_STATE_CODEC_V1.to_string(),
+                });
+            }
+            if let GenericDagNodeKindV1::WatermarkGate {
+                input,
+                window_end_ordinal,
+                ..
+            } = &node.kind
+            {
+                state_requirements.push(LogicalPlanStateRequirementV1 {
+                    node_id: node.node_id.clone(),
+                    state_kind: LogicalPlanStateKindV1::TumblingWindowAggregate,
+                    key_columns: vec![LogicalPlanColumnRef {
+                        relation_id: input.clone(),
+                        input_instance_id: None,
+                        column_id: window_end_ordinal.to_string(),
+                    }],
+                    codec_version: NATIVE_DAG_STATE_CODEC_V1.to_string(),
+                });
+            }
             nodes.push(VelorixLogicalViewPlanNodeV1::GenericOperator {
                 node: Box::new(node.clone()),
                 inputs,
@@ -1232,13 +1432,17 @@ pub fn build_native_dag_logical_plan(
 }
 
 fn generic_dag_uses_runtime_nodes(plan: &GenericDagPlanV1) -> bool {
-    plan.nodes.iter().any(|node| {
-        matches!(
-            &node.kind,
-            GenericDagNodeKindV1::DataFusionFilter { .. }
-                | GenericDagNodeKindV1::DataFusionProject { .. }
-                | GenericDagNodeKindV1::Join { .. }
-        )
+    plan.nodes.iter().any(|node| match &node.kind {
+        GenericDagNodeKindV1::DataFusionFilter { .. }
+        | GenericDagNodeKindV1::DataFusionProject { .. }
+        | GenericDagNodeKindV1::Join { .. }
+        | GenericDagNodeKindV1::AnalyticWindow { .. }
+        | GenericDagNodeKindV1::EventTimeWindowAssign { .. }
+        | GenericDagNodeKindV1::WatermarkGate { .. } => true,
+        GenericDagNodeKindV1::Aggregate { aggregates, .. } => {
+            aggregates.iter().any(GenericDagAggregateV1::is_distinct)
+        }
+        _ => false,
     })
 }
 
@@ -1276,6 +1480,199 @@ fn validate_runtime_generic_dag_structure(
     for (idx, node) in plan.nodes.iter().enumerate() {
         let is_last = idx + 1 == plan.nodes.len();
         match &node.kind {
+            GenericDagNodeKindV1::AnalyticWindow { input, windows } => {
+                let Some(in_fields) = node_fields.get(input) else {
+                    return invalid_logical_plan(
+                        "runtime generic DAG analytic window input missing",
+                    );
+                };
+                if windows.is_empty() {
+                    return invalid_logical_plan("runtime generic DAG analytic windows empty");
+                }
+                if node.fields.len() != in_fields.len() + windows.len() {
+                    return invalid_logical_plan(
+                        "runtime generic DAG analytic window output arity mismatch",
+                    );
+                }
+                for (w_idx, window) in windows.iter().enumerate() {
+                    if window.partition_by.iter().any(|&o| o >= in_fields.len())
+                        || window.order_by.iter().any(|o| o.ordinal >= in_fields.len())
+                    {
+                        return invalid_logical_plan(
+                            "runtime generic DAG analytic window ordinal out of bounds",
+                        );
+                    }
+                    let arg_ordinal = match &window.func {
+                        GenericDagAnalyticFuncV1::RowNumber
+                        | GenericDagAnalyticFuncV1::Rank
+                        | GenericDagAnalyticFuncV1::DenseRank => None,
+                        GenericDagAnalyticFuncV1::Lag { input, .. }
+                        | GenericDagAnalyticFuncV1::Lead { input, .. }
+                        | GenericDagAnalyticFuncV1::FirstValue { input }
+                        | GenericDagAnalyticFuncV1::LastValue { input }
+                        | GenericDagAnalyticFuncV1::Sum { input }
+                        | GenericDagAnalyticFuncV1::Min { input }
+                        | GenericDagAnalyticFuncV1::Max { input }
+                        | GenericDagAnalyticFuncV1::Avg { input } => Some(*input),
+                        GenericDagAnalyticFuncV1::NthValue { input, n } => {
+                            if *n == 0 {
+                                return invalid_logical_plan("NTH_VALUE argument n must be >= 1");
+                            }
+                            Some(*input)
+                        }
+                        GenericDagAnalyticFuncV1::Count { input } => *input,
+                    };
+                    if arg_ordinal.is_some_and(|o| o >= in_fields.len()) {
+                        return invalid_logical_plan(
+                            "runtime generic DAG analytic window function input out of bounds",
+                        );
+                    }
+                    if matches!(window.frame.units, GenericDagWindowFrameUnitsV1::Range)
+                        && (matches!(
+                            window.frame.start,
+                            GenericDagWindowBoundV1::Preceding { .. }
+                                | GenericDagWindowBoundV1::Following { .. }
+                        ) || matches!(
+                            window.frame.end,
+                            GenericDagWindowBoundV1::Preceding { .. }
+                                | GenericDagWindowBoundV1::Following { .. }
+                        ))
+                    {
+                        return invalid_logical_plan("RANGE frame offset bounds are not supported");
+                    }
+                    let frame_valid = match (window.frame.start, window.frame.end) {
+                        (GenericDagWindowBoundV1::UnboundedFollowing, _)
+                        | (_, GenericDagWindowBoundV1::UnboundedPreceding) => false,
+                        (
+                            GenericDagWindowBoundV1::Preceding { offset: s },
+                            GenericDagWindowBoundV1::Preceding { offset: e },
+                        ) => s >= e,
+                        (
+                            GenericDagWindowBoundV1::Following { offset: s },
+                            GenericDagWindowBoundV1::Following { offset: e },
+                        ) => s <= e,
+                        (
+                            GenericDagWindowBoundV1::Following { .. },
+                            GenericDagWindowBoundV1::Preceding { .. }
+                            | GenericDagWindowBoundV1::CurrentRow,
+                        )
+                        | (
+                            GenericDagWindowBoundV1::CurrentRow,
+                            GenericDagWindowBoundV1::Preceding { .. },
+                        ) => false,
+                        _ => true,
+                    };
+                    if !frame_valid {
+                        return invalid_logical_plan("invalid analytic window frame bounds");
+                    }
+                    let out_field = &node.fields[in_fields.len() + w_idx];
+                    if out_field.data_type != window.output_type
+                        || out_field.nullable != window.nullable
+                    {
+                        return invalid_logical_plan(
+                            "runtime generic DAG analytic window output type mismatch",
+                        );
+                    }
+                }
+            }
+            GenericDagNodeKindV1::EventTimeWindowAssign {
+                input,
+                time_ordinal,
+                window_kind: kind,
+                lateness_allowance_ns,
+            } => {
+                let Some(in_fields) = node_fields.get(input) else {
+                    return invalid_logical_plan(
+                        "runtime generic DAG event-time assign input missing",
+                    );
+                };
+                if *time_ordinal >= in_fields.len()
+                    || !matches!(
+                        in_fields[*time_ordinal].data_type,
+                        SqlDataType::Timestamp { timezone: None } | SqlDataType::Int64
+                    )
+                {
+                    return invalid_logical_plan(
+                        "runtime generic DAG event-time column must be timestamp or int64",
+                    );
+                }
+                if *lateness_allowance_ns < 0 {
+                    return invalid_logical_plan("lateness_allowance_ns must be non-negative");
+                }
+                match kind {
+                    GenericDagWindowKindV1::Tumble { size_ns } => {
+                        if *size_ns <= 0 {
+                            return invalid_logical_plan("TUMBLE size must be positive");
+                        }
+                    }
+                    GenericDagWindowKindV1::Hop { slide_ns, size_ns } => {
+                        if *slide_ns <= 0 || *size_ns <= 0 {
+                            return invalid_logical_plan("HOP slide and size must be positive");
+                        }
+                        let fanout = ((i128::from(*size_ns) - 1) / i128::from(*slide_ns)) + 1;
+                        if fanout > NATIVE_DAG_MAX_HOP_FANOUT {
+                            return invalid_logical_plan(
+                                "HOP fanout exceeds maximum of 1024 windows per row",
+                            );
+                        }
+                    }
+                }
+                if node.fields.len() != in_fields.len() + 2 {
+                    return invalid_logical_plan(
+                        "runtime generic DAG event-time assign output arity mismatch",
+                    );
+                }
+                let expected_wt = in_fields[*time_ordinal].data_type.clone();
+                for f in &node.fields[in_fields.len()..] {
+                    if f.data_type != expected_wt {
+                        return invalid_logical_plan(
+                            "runtime generic DAG window bound type mismatch",
+                        );
+                    }
+                }
+            }
+            GenericDagNodeKindV1::WatermarkGate {
+                input,
+                window_end_ordinal,
+                watermark_sources,
+                lateness_allowance_ns,
+                correction_horizon_ns,
+            } => {
+                let Some(in_fields) = node_fields.get(input) else {
+                    return invalid_logical_plan(
+                        "runtime generic DAG watermark gate input missing",
+                    );
+                };
+                if *window_end_ordinal >= in_fields.len()
+                    || !matches!(
+                        in_fields[*window_end_ordinal].data_type,
+                        SqlDataType::Timestamp { timezone: None } | SqlDataType::Int64
+                    )
+                {
+                    return invalid_logical_plan(
+                        "runtime generic DAG watermark gate window_end must be timestamp or int64",
+                    );
+                }
+                if node.fields.len() != in_fields.len() {
+                    return invalid_logical_plan(
+                        "runtime generic DAG watermark gate output arity mismatch",
+                    );
+                }
+                if watermark_sources.is_empty()
+                    || watermark_sources
+                        .iter()
+                        .any(|src| !plan.input_relations.iter().any(|r| &r.relation_id == src))
+                {
+                    return invalid_logical_plan(
+                        "runtime generic DAG watermark_sources must reference declared input relations",
+                    );
+                }
+                if *lateness_allowance_ns < 0 || correction_horizon_ns.is_some_and(|h| h < 0) {
+                    return invalid_logical_plan(
+                        "watermark gate lateness/correction horizon must be non-negative",
+                    );
+                }
+            }
             GenericDagNodeKindV1::Output { input } => {
                 if !is_last || node.node_id != plan.output_node_id {
                     return invalid_logical_plan("runtime generic DAG output must be final node");
@@ -1350,10 +1747,61 @@ fn validate_runtime_generic_dag_structure(
                 }
             }
             GenericDagNodeKindV1::Project { input, .. }
-            | GenericDagNodeKindV1::DataFusionProject { input, .. }
-            | GenericDagNodeKindV1::Aggregate { input, .. } => {
+            | GenericDagNodeKindV1::DataFusionProject { input, .. } => {
                 if !node_fields.contains_key(input) {
                     return invalid_logical_plan("runtime generic DAG unary input missing");
+                }
+            }
+            GenericDagNodeKindV1::Aggregate {
+                input,
+                group_keys,
+                aggregates,
+                ..
+            } => {
+                let Some(in_fields) = node_fields.get(input) else {
+                    return invalid_logical_plan("runtime generic DAG unary input missing");
+                };
+                for key in group_keys {
+                    if key
+                        .bindings
+                        .iter()
+                        .any(|b| b.field.ordinal as usize >= in_fields.len())
+                    {
+                        return invalid_logical_plan(
+                            "runtime generic DAG aggregate group key out of bounds",
+                        );
+                    }
+                }
+                for agg in aggregates {
+                    if matches!(
+                        agg,
+                        GenericDagAggregateV1::Count {
+                            input: None,
+                            distinct: true,
+                        }
+                    ) {
+                        return invalid_logical_plan("COUNT(DISTINCT *) is not supported");
+                    }
+                    let expr = match agg {
+                        GenericDagAggregateV1::Count { input, .. } => input.as_ref(),
+                        GenericDagAggregateV1::Sum { input, .. }
+                        | GenericDagAggregateV1::Min { input, .. }
+                        | GenericDagAggregateV1::Max { input, .. }
+                        | GenericDagAggregateV1::Avg { input, .. }
+                        | GenericDagAggregateV1::Median { input }
+                        | GenericDagAggregateV1::PercentileCont { input, .. } => Some(input),
+                    };
+                    if let Some(expr) = expr {
+                        if expr
+                            .bindings
+                            .iter()
+                            .any(|b| b.field.ordinal as usize >= in_fields.len())
+                        {
+                            return invalid_logical_plan(
+                                "runtime generic DAG aggregate input out of bounds",
+                            );
+                        }
+                    }
                 }
             }
             GenericDagNodeKindV1::UnionAll { inputs } => {
@@ -1646,18 +2094,64 @@ fn aggregates_equal(a: &GenericDagAggregateV1, b: &GenericDagAggregateV1) -> boo
                 descending: bd,
             },
         ) => ap == bp && ad == bd && expressions_equal(a, b),
-        (GenericDagAggregateV1::Count { input: a }, GenericDagAggregateV1::Count { input: b }) => {
-            match (a, b) {
-                (None, None) => true,
-                (Some(a), Some(b)) => expressions_equal(a, b),
-                _ => false,
-            }
+        (
+            GenericDagAggregateV1::Count {
+                input: a,
+                distinct: ad,
+            },
+            GenericDagAggregateV1::Count {
+                input: b,
+                distinct: bd,
+            },
+        ) => {
+            ad == bd
+                && match (a, b) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => expressions_equal(a, b),
+                    _ => false,
+                }
         }
-        (GenericDagAggregateV1::Sum { input: a }, GenericDagAggregateV1::Sum { input: b })
-        | (GenericDagAggregateV1::Min { input: a }, GenericDagAggregateV1::Min { input: b })
-        | (GenericDagAggregateV1::Max { input: a }, GenericDagAggregateV1::Max { input: b })
-        | (GenericDagAggregateV1::Avg { input: a }, GenericDagAggregateV1::Avg { input: b })
+        (
+            GenericDagAggregateV1::Sum {
+                input: a,
+                distinct: ad,
+            },
+            GenericDagAggregateV1::Sum {
+                input: b,
+                distinct: bd,
+            },
+        )
         | (
+            GenericDagAggregateV1::Min {
+                input: a,
+                distinct: ad,
+            },
+            GenericDagAggregateV1::Min {
+                input: b,
+                distinct: bd,
+            },
+        )
+        | (
+            GenericDagAggregateV1::Max {
+                input: a,
+                distinct: ad,
+            },
+            GenericDagAggregateV1::Max {
+                input: b,
+                distinct: bd,
+            },
+        )
+        | (
+            GenericDagAggregateV1::Avg {
+                input: a,
+                distinct: ad,
+            },
+            GenericDagAggregateV1::Avg {
+                input: b,
+                distinct: bd,
+            },
+        ) => ad == bd && expressions_equal(a, b),
+        (
             GenericDagAggregateV1::Median { input: a },
             GenericDagAggregateV1::Median { input: b },
         ) => expressions_equal(a, b),
@@ -1775,6 +2269,46 @@ fn nodes_equal(a: &GenericDagNodeV1, b: &GenericDagNodeV1) -> bool {
                 && ag.iter().zip(bg).all(|(a, b)| expressions_equal(a, b))
                 && aa.iter().zip(ba).all(|(a, b)| aggregates_equal(a, b))
         }
+        (
+            GenericDagNodeKindV1::AnalyticWindow {
+                input: ai,
+                windows: aw,
+            },
+            GenericDagNodeKindV1::AnalyticWindow {
+                input: bi,
+                windows: bw,
+            },
+        ) => ai == bi && aw == bw,
+        (
+            GenericDagNodeKindV1::EventTimeWindowAssign {
+                input: ai,
+                time_ordinal: at,
+                window_kind: ak,
+                lateness_allowance_ns: al,
+            },
+            GenericDagNodeKindV1::EventTimeWindowAssign {
+                input: bi,
+                time_ordinal: bt,
+                window_kind: bk,
+                lateness_allowance_ns: bl,
+            },
+        ) => ai == bi && at == bt && ak == bk && al == bl,
+        (
+            GenericDagNodeKindV1::WatermarkGate {
+                input: ai,
+                window_end_ordinal: aw,
+                watermark_sources: asrc,
+                lateness_allowance_ns: al,
+                correction_horizon_ns: ac,
+            },
+            GenericDagNodeKindV1::WatermarkGate {
+                input: bi,
+                window_end_ordinal: bw,
+                watermark_sources: bsrc,
+                lateness_allowance_ns: bl,
+                correction_horizon_ns: bc,
+            },
+        ) => ai == bi && aw == bw && asrc == bsrc && al == bl && ac == bc,
         (GenericDagNodeKindV1::Output { input: a }, GenericDagNodeKindV1::Output { input: b }) => {
             a == b
         }

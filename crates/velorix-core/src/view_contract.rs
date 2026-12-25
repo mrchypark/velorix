@@ -81,6 +81,8 @@ pub struct PublishedRelationBindingV1 {
     pub output_stream_id: String,
     pub delta_codec_identity: String,
     pub frontier_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_time_column_id: Option<String>,
 }
 /// Durable description of one input edge of a materialized view: either a
 /// direct source relation or the published output of a producer view.
@@ -336,6 +338,7 @@ pub fn published_relation_binding_v1(
         ),
         delta_codec_identity: PUBLISHED_RELATION_DELTA_CODEC_V1.to_string(),
         frontier_kind: PUBLISHED_RELATION_FRONTIER_KIND_V1.to_string(),
+        event_time_column_id: None,
     };
     validate_published_relation_binding_v1(&binding)?;
     Ok(binding)
@@ -388,6 +391,26 @@ pub fn validate_published_relation_binding_v1(
         return Err(ViewContractError::InvalidField {
             field: "published_relation.delta_codec_identity",
         });
+    }
+    if let Some(event_col) = binding.event_time_column_id.as_deref() {
+        let Some(col) = binding
+            .relation
+            .columns
+            .iter()
+            .find(|c| c.name == event_col)
+        else {
+            return Err(ViewContractError::InvalidField {
+                field: "published_relation.event_time_column_id",
+            });
+        };
+        if !matches!(
+            col.data_type,
+            SqlDataType::Int64 | SqlDataType::Date | SqlDataType::Timestamp { .. }
+        ) {
+            return Err(ViewContractError::InvalidField {
+                field: "published_relation.event_time_column_id",
+            });
+        }
     }
     if binding.frontier_kind != PUBLISHED_RELATION_FRONTIER_KIND_V1 {
         return Err(ViewContractError::InvalidField {
@@ -482,7 +505,7 @@ pub fn catalog_from_published_relation_binding(
         primary_key_column_ids: binding.relation.primary_key.clone(),
         weight_column_id: PUBLISHED_DELTA_WEIGHT_FIELD_V1.to_string(),
         allowed_operations: vec![RelationOperationV1::Insert, RelationOperationV1::Delete],
-        event_time_column_id: None,
+        event_time_column_id: binding.event_time_column_id.clone(),
     };
     relation_schema
         .validate()

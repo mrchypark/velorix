@@ -23,6 +23,9 @@ pub(super) async fn create_view(
         Ok(spec) => (spec, None),
         Err(original_err)
             if request.correction_horizon_ns.is_none()
+                && !original_err
+                    .message
+                    .contains("reserved for runtime bookkeeping")
                 && resolved_sql_source_kind_for_create_view(&request)
                     == SqlSourceKind::StandingView =>
         {
@@ -242,7 +245,7 @@ pub(super) async fn create_view(
         ..
     }) = runtime_binding.logical_plan.as_ref()
     {
-        if !metadata_only {
+        if !demand_managed {
             return Err(ApiError::bad_request(
                 "native DAG declaration requires metadata-only demand materialization",
             ));
@@ -743,13 +746,40 @@ pub(super) fn validate_public_runtime_plan_admission(
         VelorixLogicalViewExecutionV1::NativeDag {
             plan: dag,
             catalogs,
-        } => velorix_runtime::materialized_view_runtime::validate_native_dag_capability(
-            plan,
-            catalogs,
-            &dag.output_schema,
-            state.runtime_resource_limits(),
-        )
-        .map_err(ApiError::bad_request),
+        } => {
+            if !analytic_enabled
+                && dag.nodes.iter().any(|n| {
+                    matches!(
+                        n.kind,
+                        velorix_core::view_plan::generic_dag::GenericDagNodeKindV1::AnalyticWindow { .. }
+                    )
+                })
+            {
+                return Err(ApiError::bad_request(
+                    "analytic window execution is experimental and disabled for the public 1.0 API",
+                ));
+            }
+            if !event_time_enabled
+                && dag.nodes.iter().any(|n| {
+                    matches!(
+                        n.kind,
+                        velorix_core::view_plan::generic_dag::GenericDagNodeKindV1::EventTimeWindowAssign { .. }
+                            | velorix_core::view_plan::generic_dag::GenericDagNodeKindV1::WatermarkGate { .. }
+                    )
+                })
+            {
+                return Err(ApiError::bad_request(
+                    "event-time window execution is experimental and disabled for the public 1.0 API",
+                ));
+            }
+            velorix_runtime::materialized_view_runtime::validate_native_dag_capability(
+                plan,
+                catalogs,
+                &dag.output_schema,
+                state.runtime_resource_limits(),
+            )
+            .map_err(ApiError::bad_request)
+        }
         VelorixLogicalViewExecutionV1::Constant { .. } => {
             velorix_core::view_plan::validate_logical_view_plan(plan).map_err(ApiError::bad_request)
         }
@@ -1023,16 +1053,49 @@ pub(super) fn published_relation_bindings_for_spec(
         .ok_or_else(|| {
             ApiError::bad_request("materialized view logical plan is missing plan_hash")
         })?;
+    let producer_event_time_col = runtime.logical_plan.as_ref().and_then(|plan| match &plan.execution {
+        VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { plan } => {
+            if !plan.window_end_output_column_id.is_empty() {
+                Some(plan.window_end_output_column_id.clone())
+            } else {
+                None
+            }
+        }
+        VelorixLogicalViewExecutionV1::NativeDag { plan: dag, .. } => dag.nodes.iter().rev().find_map(|n| {
+            if let velorix_core::view_plan::generic_dag::GenericDagNodeKindV1::WatermarkGate {
+                window_end_ordinal,
+                ..
+            } = &n.kind
+            {
+                n.fields.get(*window_end_ordinal).map(|f| f.name.clone())
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    });
     spec.output_relations
         .iter()
         .map(|relation| {
-            published_relation_binding_v1(
+            let mut binding = published_relation_binding_v1(
                 &spec.view_id,
                 producer_view_generation,
                 plan_hash,
                 relation,
             )
-            .map_err(ApiError::bad_request)
+            .map_err(ApiError::bad_request)?;
+            if let Some(col_name) = producer_event_time_col.as_deref() {
+                if relation.columns.iter().any(|c| {
+                    c.name == col_name
+                        && matches!(
+                            c.data_type,
+                            SqlDataType::Int64 | SqlDataType::Date | SqlDataType::Timestamp { .. }
+                        )
+                }) {
+                    binding.event_time_column_id = Some(col_name.to_string());
+                }
+            }
+            Ok(binding)
         })
         .collect()
 }

@@ -3877,6 +3877,7 @@ fn standing_runtime_replay_plan_uses_input_frontier_when_replay_checkpoints_are_
         previous_checkpoint: None,
         checkpoint,
         replay_checkpoints: Vec::new(),
+        output_event_time_watermarks: Vec::new(),
         manifest_hash: String::new(),
     };
 
@@ -3923,6 +3924,7 @@ fn empty_checkpoint_frontiers_require_empty_replay_claims() {
         previous_checkpoint: None,
         checkpoint,
         replay_checkpoints: Vec::new(),
+        output_event_time_watermarks: Vec::new(),
         manifest_hash: String::new(),
     };
     validate_standing_runtime_checkpoint_replay_frontiers(&record).unwrap();
@@ -3957,6 +3959,7 @@ fn standing_runtime_checkpoint_validation_allows_historical_replay_without_activ
             0,
             1,
         )],
+        output_event_time_watermarks: Vec::new(),
         manifest_hash: String::new(),
     };
 
@@ -13897,8 +13900,10 @@ async fn rest_scalar_aggregate_modifier_admission_and_plain_matrix() {
         assert_eq!(response.0, StatusCode::BAD_REQUEST, "{response:?}");
         let error = response.1["error"].as_str().unwrap_or_default();
         assert!(
-            !error.is_empty() && error.to_ascii_uppercase().contains(modifier),
-            "modifier rejection should identify {modifier}: {response:?}"
+            !error.is_empty()
+                && (error.to_ascii_uppercase().contains(modifier)
+                    || error.contains("native DAG declaration requires metadata-only demand materialization")),
+            "modifier rejection should identify {modifier} or eager-mode NativeDag refusal: {response:?}"
         );
     }
 
@@ -23575,6 +23580,7 @@ fn test_checkpoint_record(
         previous_checkpoint: None,
         checkpoint,
         replay_checkpoints: Vec::new(),
+        output_event_time_watermarks: Vec::new(),
         manifest_hash: String::new(),
     }
 }

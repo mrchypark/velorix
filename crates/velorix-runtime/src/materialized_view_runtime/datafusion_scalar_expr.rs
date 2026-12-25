@@ -647,7 +647,8 @@ fn validate_policy(policy: StatelessExprPolicy) -> Result<(), StatelessExprError
 fn build_stateless_session(input_schema: SchemaRef) -> Result<SessionContext, StatelessExprError> {
     let config = SessionConfig::new()
         .with_target_partitions(1)
-        .with_batch_size(4_096);
+        .with_batch_size(4_096)
+        .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
     let ctx = SessionContext::new_with_config(config);
     let table = Arc::new(EmptyTable::new(input_schema));
     ctx.register_table("__velorix_input", table)
@@ -786,7 +787,7 @@ pub struct DataFusionStatelessRuntime {
     applied_keys: std::collections::BTreeMap<String, velorix_core::engine::LogicalEpoch>,
 }
 
-fn format_decimal128(value: i128, scale: i8) -> String {
+pub(super) fn format_decimal128(value: i128, scale: i8) -> String {
     if scale <= 0 {
         let factor = 10i128.saturating_pow((-scale) as u32);
         return value.saturating_mul(factor).to_string();
@@ -1983,6 +1984,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
 > {
     use datafusion::common::Column;
     use datafusion::logical_expr::{Distinct, JoinType, LogicalPlan};
+    use datafusion::sql::sqlparser;
     use datafusion::sql::unparser::expr_to_sql;
     use std::collections::BTreeMap;
     use velorix_core::relation::VelorixRelationCatalogV1;
@@ -2004,7 +2006,450 @@ pub async fn try_plan_datafusion_generic_dag_view(
         return Ok(None);
     }
 
-    let config = SessionConfig::new().with_target_partitions(1);
+    // P0-10: Reject any raw SQL containing a reserved `__velorix_` identifier
+    // before performing any event-time window AST normalization.
+    #[derive(Clone)]
+    struct WindowSourceSpec {
+        real_key: String,
+        time_ordinal: usize,
+        kind: velorix_core::view_plan::generic_dag::GenericDagWindowKindV1,
+    }
+
+    fn contains_reserved_ident(query: &sqlparser::ast::Query) -> bool {
+        use sqlparser::ast::{visit_expressions, visit_relations, Ident};
+        use std::ops::ControlFlow;
+        let bad = |s: &str| s.to_ascii_lowercase().starts_with("__velorix_");
+        let mut found = false;
+        let _ = visit_relations(query, |name| {
+            if name
+                .0
+                .iter()
+                .any(|p| p.as_ident().is_some_and(|i| bad(&i.value)))
+            {
+                found = true;
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        if found {
+            return true;
+        }
+        let _ = visit_expressions(query, |expr| {
+            let hit = match expr {
+                sqlparser::ast::Expr::Identifier(Ident { value, .. }) => bad(value),
+                sqlparser::ast::Expr::CompoundIdentifier(idents) => {
+                    idents.iter().any(|i| bad(&i.value))
+                }
+                sqlparser::ast::Expr::Function(f) => f
+                    .name
+                    .0
+                    .iter()
+                    .any(|p| p.as_ident().is_some_and(|i| bad(&i.value))),
+                _ => false,
+            };
+            if hit {
+                found = true;
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        if found {
+            return true;
+        }
+        // Check lowercase SQL token text for reserved alias/CTE identifiers too.
+        let sql_lower = query.to_string().to_ascii_lowercase();
+        sql_lower.contains("__velorix_")
+    }
+
+    fn parse_interval_ns(expr: &sqlparser::ast::Expr) -> Option<i64> {
+        use sqlparser::ast::{DateTimeField, Expr, Interval, Value as SqlValue};
+        let Expr::Interval(Interval {
+            value,
+            leading_field,
+            ..
+        }) = expr
+        else {
+            return None;
+        };
+        let raw = match value.as_ref() {
+            Expr::Value(v) => match &v.value {
+                SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s) => s.trim(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (num_str, unit_str) = if let Some(field) = leading_field {
+            let u = match field {
+                DateTimeField::Nanosecond => "ns",
+                DateTimeField::Microsecond => "us",
+                DateTimeField::Millisecond => "ms",
+                DateTimeField::Second => "s",
+                DateTimeField::Minute => "m",
+                DateTimeField::Hour => "h",
+                DateTimeField::Day => "d",
+                // Reject calendar units (MONTH, YEAR, etc.)
+                _ => return None,
+            };
+            (raw, u)
+        } else {
+            let mut parts = raw.split_whitespace();
+            let n = parts.next()?;
+            let u = parts.next()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            let unit = match u.to_ascii_lowercase().as_str() {
+                "ns" | "nanosecond" | "nanoseconds" => "ns",
+                "us" | "microsecond" | "microseconds" => "us",
+                "ms" | "millisecond" | "milliseconds" => "ms",
+                "s" | "sec" | "secs" | "second" | "seconds" => "s",
+                "m" | "min" | "mins" | "minute" | "minutes" => "m",
+                "h" | "hr" | "hrs" | "hour" | "hours" => "h",
+                "d" | "day" | "days" => "d",
+                _ => return None,
+            };
+            (n, unit)
+        };
+        let n: i128 = num_str.parse().ok()?;
+        if n <= 0 {
+            return None;
+        }
+        let mult: i128 = match unit_str {
+            "ns" => 1,
+            "us" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60_000_000_000,
+            "h" => 3_600_000_000_000,
+            "d" => 86_400_000_000_000,
+            _ => return None,
+        };
+        i64::try_from(n.checked_mul(mult)?).ok()
+    }
+
+    fn extract_ident_name(expr: &sqlparser::ast::Expr) -> Option<String> {
+        use sqlparser::ast::Expr;
+        match expr {
+            Expr::Identifier(id) => Some(id.value.to_ascii_lowercase()),
+            Expr::CompoundIdentifier(ids) => ids.last().map(|id| id.value.to_ascii_lowercase()),
+            _ => None,
+        }
+    }
+
+    fn try_parse_window_tvf(
+        name: &str,
+        args: &[sqlparser::ast::FunctionArg],
+    ) -> Option<(
+        String,
+        String,
+        velorix_core::view_plan::generic_dag::GenericDagWindowKindV1,
+    )> {
+        use sqlparser::ast::{FunctionArg, FunctionArgExpr};
+        use velorix_core::view_plan::generic_dag::{
+            GenericDagWindowKindV1, NATIVE_DAG_MAX_HOP_FANOUT,
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower != "tumble" && lower != "hop" {
+            return None;
+        }
+        let is_named = args.iter().any(|a| matches!(a, FunctionArg::Named { .. }));
+        if is_named {
+            let mut data_rel: Option<String> = None;
+            let mut time_col: Option<String> = None;
+            let mut size_ns: Option<i64> = None;
+            let mut slide_ns: Option<i64> = None;
+            for arg in args {
+                let FunctionArg::Named { name, arg, .. } = arg else {
+                    return None;
+                };
+                let key = name.value.to_ascii_lowercase();
+                let FunctionArgExpr::Expr(e) = arg else {
+                    return None;
+                };
+                match key.as_str() {
+                    "data" => match e {
+                        sqlparser::ast::Expr::Function(f)
+                            if f.name.to_string().eq_ignore_ascii_case("table") =>
+                        {
+                            let sqlparser::ast::FunctionArguments::List(list) = &f.args else {
+                                return None;
+                            };
+                            let [FunctionArg::Unnamed(FunctionArgExpr::Expr(inner))] =
+                                list.args.as_slice()
+                            else {
+                                return None;
+                            };
+                            data_rel = extract_ident_name(inner);
+                        }
+                        _ => data_rel = extract_ident_name(e),
+                    },
+                    "timecol" => match e {
+                        sqlparser::ast::Expr::Function(f)
+                            if f.name.to_string().eq_ignore_ascii_case("descriptor") =>
+                        {
+                            let sqlparser::ast::FunctionArguments::List(list) = &f.args else {
+                                return None;
+                            };
+                            let [FunctionArg::Unnamed(FunctionArgExpr::Expr(inner))] =
+                                list.args.as_slice()
+                            else {
+                                return None;
+                            };
+                            time_col = extract_ident_name(inner);
+                        }
+                        _ => time_col = extract_ident_name(e),
+                    },
+                    "size" => size_ns = parse_interval_ns(e),
+                    "slide" => slide_ns = parse_interval_ns(e),
+                    _ => return None,
+                }
+            }
+            let rel = data_rel?;
+            let ts = time_col?;
+            let size = size_ns?;
+            let kind = if lower == "tumble" {
+                GenericDagWindowKindV1::Tumble { size_ns: size }
+            } else {
+                let slide = slide_ns?;
+                let fanout = ((i128::from(size) - 1) / i128::from(slide)) + 1;
+                if fanout > NATIVE_DAG_MAX_HOP_FANOUT {
+                    return None;
+                }
+                GenericDagWindowKindV1::Hop {
+                    slide_ns: slide,
+                    size_ns: size,
+                }
+            };
+            Some((rel, ts, kind))
+        } else {
+            let exprs: Vec<&sqlparser::ast::Expr> = args
+                .iter()
+                .map(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            if lower == "tumble" {
+                let [r_e, t_e, s_e] = exprs.as_slice() else {
+                    return None;
+                };
+                Some((
+                    extract_ident_name(r_e)?,
+                    extract_ident_name(t_e)?,
+                    GenericDagWindowKindV1::Tumble {
+                        size_ns: parse_interval_ns(s_e)?,
+                    },
+                ))
+            } else {
+                let [r_e, t_e, sl_e, sz_e] = exprs.as_slice() else {
+                    return None;
+                };
+                let slide = parse_interval_ns(sl_e)?;
+                let size = parse_interval_ns(sz_e)?;
+                let fanout = ((i128::from(size) - 1) / i128::from(slide)) + 1;
+                if fanout > NATIVE_DAG_MAX_HOP_FANOUT {
+                    return None;
+                }
+                Some((
+                    extract_ident_name(r_e)?,
+                    extract_ident_name(t_e)?,
+                    GenericDagWindowKindV1::Hop {
+                        slide_ns: slide,
+                        size_ns: size,
+                    },
+                ))
+            }
+        }
+    }
+
+    fn rewrite_query_window_tvfs(
+        query: &mut sqlparser::ast::Query,
+        reg_catalogs: &BTreeMap<String, (&VelorixRelationCatalogV1, RelationSchema, SchemaRef)>,
+        window_sources: &mut BTreeMap<String, WindowSourceSpec>,
+        next_idx: &mut usize,
+    ) -> Result<bool, ()> {
+        if let Some(with) = &mut query.with {
+            for cte in &mut with.cte_tables {
+                if !rewrite_query_window_tvfs(
+                    &mut cte.query,
+                    reg_catalogs,
+                    window_sources,
+                    next_idx,
+                )? {
+                    return Ok(false);
+                }
+            }
+        }
+        rewrite_set_expr_window_tvfs(&mut query.body, reg_catalogs, window_sources, next_idx)
+    }
+
+    fn rewrite_set_expr_window_tvfs(
+        body: &mut sqlparser::ast::SetExpr,
+        reg_catalogs: &BTreeMap<String, (&VelorixRelationCatalogV1, RelationSchema, SchemaRef)>,
+        window_sources: &mut BTreeMap<String, WindowSourceSpec>,
+        next_idx: &mut usize,
+    ) -> Result<bool, ()> {
+        use sqlparser::ast::SetExpr;
+        match body {
+            SetExpr::Select(sel) => {
+                for table in &mut sel.from {
+                    if !rewrite_table_factor_window_tvfs(
+                        &mut table.relation,
+                        reg_catalogs,
+                        window_sources,
+                        next_idx,
+                    )? {
+                        return Ok(false);
+                    }
+                    for j in &mut table.joins {
+                        if !rewrite_table_factor_window_tvfs(
+                            &mut j.relation,
+                            reg_catalogs,
+                            window_sources,
+                            next_idx,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                Ok(
+                    rewrite_set_expr_window_tvfs(left, reg_catalogs, window_sources, next_idx)?
+                        && rewrite_set_expr_window_tvfs(
+                            right,
+                            reg_catalogs,
+                            window_sources,
+                            next_idx,
+                        )?,
+                )
+            }
+            SetExpr::Query(q) => {
+                rewrite_query_window_tvfs(q, reg_catalogs, window_sources, next_idx)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    fn rewrite_table_factor_window_tvfs(
+        tf: &mut sqlparser::ast::TableFactor,
+        reg_catalogs: &BTreeMap<String, (&VelorixRelationCatalogV1, RelationSchema, SchemaRef)>,
+        window_sources: &mut BTreeMap<String, WindowSourceSpec>,
+        next_idx: &mut usize,
+    ) -> Result<bool, ()> {
+        use sqlparser::ast::{Ident, ObjectName, ObjectNamePart, TableFactor, TableObject};
+        match tf {
+            TableFactor::Table {
+                name,
+                alias,
+                args: Some(fn_args),
+                ..
+            } => {
+                let fn_name = name.to_string();
+                let fn_lower = fn_name.to_ascii_lowercase();
+                if fn_lower == "tumble" || fn_lower == "hop" {
+                    let Some((rel_key, ts_col, kind)) =
+                        try_parse_window_tvf(&fn_name, &fn_args.args)
+                    else {
+                        return Ok(false);
+                    };
+                    let Some((cat, input_rel, _)) = reg_catalogs.get(&rel_key) else {
+                        return Ok(false);
+                    };
+                    let Some((time_ordinal, col_schema)) = input_rel
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| c.name.eq_ignore_ascii_case(&ts_col))
+                    else {
+                        return Ok(false);
+                    };
+                    if !matches!(
+                        col_schema.data_type,
+                        SqlDataType::Timestamp { timezone: None } | SqlDataType::Int64
+                    ) {
+                        return Ok(false);
+                    }
+                    if let Some(declared) = cat.relation_schema.event_time_column_id.as_deref() {
+                        let matches_declared = cat
+                            .relation_schema
+                            .columns
+                            .iter()
+                            .find(|c| c.column_id == declared)
+                            .is_some_and(|c| c.name.eq_ignore_ascii_case(&ts_col));
+                        if !matches_declared {
+                            return Ok(false);
+                        }
+                    }
+                    let synth = format!("__velorix_win_src_{}", *next_idx);
+                    *next_idx += 1;
+                    window_sources.insert(
+                        synth.clone(),
+                        WindowSourceSpec {
+                            real_key: rel_key,
+                            time_ordinal,
+                            kind,
+                        },
+                    );
+                    *tf = TableFactor::Table {
+                        name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new(synth))]),
+                        alias: alias.clone(),
+                        args: None,
+                        with_hints: Vec::new(),
+                        version: None,
+                        with_ordinality: false,
+                        partitions: Vec::new(),
+                        json_path: None,
+                        sample: None,
+                        index_hints: Vec::new(),
+                    };
+                }
+                Ok(true)
+            }
+            TableFactor::Derived { subquery, .. } => {
+                rewrite_query_window_tvfs(subquery, reg_catalogs, window_sources, next_idx)
+            }
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => {
+                if !rewrite_table_factor_window_tvfs(
+                    &mut table_with_joins.relation,
+                    reg_catalogs,
+                    window_sources,
+                    next_idx,
+                )? {
+                    return Ok(false);
+                }
+                for j in &mut table_with_joins.joins {
+                    if !rewrite_table_factor_window_tvfs(
+                        &mut j.relation,
+                        reg_catalogs,
+                        window_sources,
+                        next_idx,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => {
+                // Also handle `TABLE(TUMBLE(...))` parsed as `TableFactor::Table` wrapped via `TableObject`?
+                let _ = TableObject::TableName(ObjectName(Vec::new()));
+                Ok(true)
+            }
+        }
+    }
+
+    if sql.to_ascii_lowercase().contains("__velorix_") {
+        return Ok(None);
+    }
+
+    let config = SessionConfig::new()
+        .with_target_partitions(1)
+        .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
     let ctx = SessionContext::new_with_config(config);
     let mut reg_catalogs: BTreeMap<String, (&VelorixRelationCatalogV1, RelationSchema, SchemaRef)> =
         BTreeMap::new();
@@ -2038,7 +2483,72 @@ pub async fn try_plan_datafusion_generic_dag_view(
         );
     }
 
-    let Ok(df_plan) = ctx.state().create_logical_plan(sql).await else {
+    let mut window_sources: BTreeMap<String, WindowSourceSpec> = BTreeMap::new();
+    let mut planning_sql = sql.to_string();
+    let has_window_tvf_kw = {
+        let lower = sql.to_ascii_lowercase();
+        lower.contains("tumble(")
+            || lower.contains("tumble (")
+            || lower.contains("hop(")
+            || lower.contains("hop (")
+    };
+    if has_window_tvf_kw {
+        use sqlparser::ast::Statement;
+        use sqlparser::dialect::GenericDialect;
+        use sqlparser::parser::Parser;
+        let Ok(mut stmts) = Parser::parse_sql(&GenericDialect {}, sql) else {
+            return Ok(None);
+        };
+        if stmts.len() != 1 {
+            return Ok(None);
+        }
+        let Statement::Query(ref mut query) = stmts[0] else {
+            return Ok(None);
+        };
+        if contains_reserved_ident(query) {
+            return Ok(None);
+        }
+        let mut next_idx = 0usize;
+        if !rewrite_query_window_tvfs(query, &reg_catalogs, &mut window_sources, &mut next_idx)
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        if !window_sources.is_empty() {
+            for (synth, spec) in &window_sources {
+                let Some((_, _, base_schema)) = reg_catalogs.get(&spec.real_key) else {
+                    return Ok(None);
+                };
+                let wt = base_schema.field(spec.time_ordinal).data_type().clone();
+                let mut fields: Vec<arrow::datatypes::Field> = base_schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| {
+                        let name_lower = f.name().to_ascii_lowercase();
+                        if name_lower == "window_start" || name_lower == "window_end" {
+                            f.as_ref()
+                                .clone()
+                                .with_name(format!("__velorix_shadowed_col_{i}"))
+                        } else {
+                            f.as_ref().clone()
+                        }
+                    })
+                    .collect();
+                fields.push(arrow::datatypes::Field::new(
+                    "window_start",
+                    wt.clone(),
+                    false,
+                ));
+                fields.push(arrow::datatypes::Field::new("window_end", wt, false));
+                let win_schema = Arc::new(arrow::datatypes::Schema::new(fields));
+                let _ = ctx.register_table(synth, Arc::new(EmptyTable::new(win_schema)) as _);
+            }
+            planning_sql = query.to_string();
+        }
+    }
+
+    let Ok(df_plan) = ctx.state().create_logical_plan(&planning_sql).await else {
         return Ok(None);
     };
 
@@ -2107,7 +2617,12 @@ pub async fn try_plan_datafusion_generic_dag_view(
                     let Ok(idx) = input_df_schema.index_of_column(&col) else {
                         return Ok(Transformed::no(Expr::Column(col)));
                     };
-                    let field_name = &node_fields[idx].name;
+                    let Some(field) = node_fields.get(idx) else {
+                        return Err(datafusion::common::DataFusionError::Internal(
+                            "column index out of bounds".into(),
+                        ));
+                    };
+                    let field_name = &field.name;
                     Ok(Transformed::yes(Expr::Column(Column::new_unqualified(
                         field_name.clone(),
                     ))))
@@ -2162,11 +2677,14 @@ pub async fn try_plan_datafusion_generic_dag_view(
     struct Builder<'a> {
         reg_catalogs:
             &'a BTreeMap<String, (&'a VelorixRelationCatalogV1, RelationSchema, SchemaRef)>,
+        window_sources: &'a BTreeMap<String, WindowSourceSpec>,
         nodes: Vec<GenericDagNodeV1>,
         next_id: usize,
         policy: StatelessExprPolicy,
         input_relations: Vec<RelationSchema>,
         seen_inputs: std::collections::BTreeSet<String>,
+        watermark_sources: std::collections::BTreeSet<String>,
+        windowed_nodes: std::collections::BTreeSet<String>,
     }
 
     type LowerPlanFuture<'b> = std::pin::Pin<
@@ -2292,7 +2810,9 @@ pub async fn try_plan_datafusion_generic_dag_view(
                     LogicalPlan::SubqueryAlias(alias) => self.lower(&alias.input).await,
                     LogicalPlan::TableScan(scan) => {
                         let key = scan.table_name.table().to_ascii_lowercase();
-                        let Some((cat, input_rel, _)) = self.reg_catalogs.get(&key) else {
+                        let win_spec = self.window_sources.get(&key);
+                        let lookup_key = win_spec.map_or(key.as_str(), |s| s.real_key.as_str());
+                        let Some((cat, input_rel, _)) = self.reg_catalogs.get(lookup_key) else {
                             return Ok(None);
                         };
                         if self
@@ -2329,6 +2849,43 @@ pub async fn try_plan_datafusion_generic_dag_view(
                                 source_column_ids,
                             },
                         });
+                        if let Some(ws) = win_spec {
+                            let assign_id = self.fresh_id("win_assign");
+                            let wt = cur_fields[ws.time_ordinal].data_type.clone();
+                            let mut w_specs: Vec<(String, SqlDataType, bool)> = cur_fields
+                                .iter()
+                                .enumerate()
+                                .map(|(i, f)| {
+                                    let name_lower = f.name.to_ascii_lowercase();
+                                    let name = if name_lower == "window_start"
+                                        || name_lower == "window_end"
+                                    {
+                                        format!("__velorix_shadowed_col_{i}")
+                                    } else {
+                                        f.name.clone()
+                                    };
+                                    (name, f.data_type.clone(), f.nullable)
+                                })
+                                .collect();
+                            w_specs.push(("window_start".to_string(), wt.clone(), false));
+                            w_specs.push(("window_end".to_string(), wt, false));
+                            let w_fields = self.make_unique_fields(&assign_id, w_specs);
+                            self.nodes.push(GenericDagNodeV1 {
+                                node_id: assign_id.clone(),
+                                fields: w_fields.clone(),
+                                kind: GenericDagNodeKindV1::EventTimeWindowAssign {
+                                    input: cur_id,
+                                    time_ordinal: ws.time_ordinal,
+                                    window_kind: ws.kind,
+                                    lateness_allowance_ns: 0,
+                                },
+                            });
+                            self.watermark_sources
+                                .insert(cat.relation_schema.relation_id.clone());
+                            self.windowed_nodes.insert(assign_id.clone());
+                            cur_id = assign_id;
+                            cur_fields = w_fields;
+                        }
                         if !scan.filters.is_empty() {
                             let Ok(scan_df_schema) =
                                 datafusion::common::DFSchema::try_from(scan.source.schema())
@@ -2377,6 +2934,123 @@ pub async fn try_plan_datafusion_generic_dag_view(
                         Ok(Some((cur_id, cur_fields)))
                     }
                     LogicalPlan::Filter(filter) => {
+                        if expr_contains_subquery(&filter.predicate) {
+                            // Uncorrelated scalar subquery rewrite:
+                            // Filter(pred(col, ScalarSubquery(sq)), input)
+                            // -> Project(input_cols, Filter(pred(col, sq_val), LeftJoin(input, sq, on 1=1)))
+                            let mut found_sq: Option<datafusion::logical_expr::Subquery> = None;
+                            let mut multi_or_other = false;
+                            let _ = filter.predicate.apply(|e| match e {
+                                Expr::ScalarSubquery(sq) if sq.outer_ref_columns.is_empty() => {
+                                    if found_sq.is_some() {
+                                        multi_or_other = true;
+                                        return Ok(TreeNodeRecursion::Stop);
+                                    }
+                                    found_sq = Some(sq.clone());
+                                    Ok(TreeNodeRecursion::Continue)
+                                }
+                                Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) => {
+                                    multi_or_other = true;
+                                    Ok(TreeNodeRecursion::Stop)
+                                }
+                                _ => Ok(TreeNodeRecursion::Continue),
+                            });
+                            let Some(sq) = found_sq.filter(|_| !multi_or_other) else {
+                                return Ok(None);
+                            };
+                            let Some((in_id, in_fields)) = self.lower(&filter.input).await? else {
+                                return Ok(None);
+                            };
+                            let Some((sq_id, sq_fields)) = self.lower(sq.subquery.as_ref()).await?
+                            else {
+                                return Ok(None);
+                            };
+                            if sq_fields.len() != 1 {
+                                return Ok(None);
+                            }
+                            let orig_in_len = in_fields.len();
+                            let mut l_items: Vec<String> = in_fields
+                                .iter()
+                                .map(|f| format!("\"{}\"", f.name))
+                                .collect();
+                            l_items.push("CAST(1 AS BIGINT) AS \"__sq_lk\"".to_string());
+                            let Some((lk_id, lk_fields)) = self
+                                .emit_df_project(in_id, &in_fields, l_items.join(", "))
+                                .await?
+                            else {
+                                return Ok(None);
+                            };
+                            let r_items = format!(
+                                "\"{}\" AS \"__sq_val\", CAST(1 AS BIGINT) AS \"__sq_rk\"",
+                                sq_fields[0].name
+                            );
+                            let Some((rk_id, rk_fields)) =
+                                self.emit_df_project(sq_id, &sq_fields, r_items).await?
+                            else {
+                                return Ok(None);
+                            };
+                            let join_id = self.fresh_id("join");
+                            let specs: Vec<(String, SqlDataType, bool)> = lk_fields
+                                .iter()
+                                .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
+                                .chain(
+                                    rk_fields
+                                        .iter()
+                                        .map(|f| (f.name.clone(), f.data_type.clone(), true)),
+                                )
+                                .collect();
+                            let j_fields = self.make_unique_fields(&join_id, specs);
+                            self.nodes.push(GenericDagNodeV1 {
+                                node_id: join_id.clone(),
+                                fields: j_fields.clone(),
+                                kind: GenericDagNodeKindV1::Join {
+                                    left: lk_id,
+                                    right: rk_id,
+                                    join_kind: GenericDagJoinKindV1::Left,
+                                    left_keys: vec![orig_in_len],
+                                    right_keys: vec![1],
+                                },
+                            });
+                            let sq_val_col_name = j_fields[lk_fields.len()].name.clone();
+                            use datafusion::common::tree_node::Transformed;
+                            let Ok(rewritten) = filter.predicate.clone().transform(|e| match e {
+                                Expr::ScalarSubquery(_) => Ok(Transformed::yes(Expr::Column(
+                                    Column::new_unqualified(sq_val_col_name.clone()),
+                                ))),
+                                Expr::Column(col) => {
+                                    let Ok(idx) = filter.input.schema().index_of_column(&col)
+                                    else {
+                                        return Ok(Transformed::no(Expr::Column(col)));
+                                    };
+                                    let Some(field) = j_fields.get(idx) else {
+                                        return Err(datafusion::common::DataFusionError::Internal(
+                                            "column index out of bounds".into(),
+                                        ));
+                                    };
+                                    Ok(Transformed::yes(Expr::Column(Column::new_unqualified(
+                                        field.name.clone(),
+                                    ))))
+                                }
+                                Expr::Alias(alias) => Ok(Transformed::yes(*alias.expr)),
+                                other => Ok(Transformed::no(other)),
+                            }) else {
+                                return Ok(None);
+                            };
+                            let Ok(ast) = expr_to_sql(&rewritten.data) else {
+                                return Ok(None);
+                            };
+                            let Some((fid, ff)) = self
+                                .emit_df_filter(join_id, j_fields, ast.to_string())
+                                .await?
+                            else {
+                                return Ok(None);
+                            };
+                            let keep_items: Vec<String> = ff[..orig_in_len]
+                                .iter()
+                                .map(|f| format!("\"{}\"", f.name))
+                                .collect();
+                            return self.emit_df_project(fid, &ff, keep_items.join(", ")).await;
+                        }
                         let Some((in_id, in_fields)) = self.lower(&filter.input).await? else {
                             return Ok(None);
                         };
@@ -2393,6 +3067,9 @@ pub async fn try_plan_datafusion_generic_dag_view(
                         self.emit_df_filter(in_id, in_fields, ast.to_string()).await
                     }
                     LogicalPlan::Projection(proj) => {
+                        if proj.expr.iter().any(expr_contains_subquery) {
+                            return Ok(None);
+                        }
                         let Some((in_id, in_fields)) = self.lower(&proj.input).await? else {
                             return Ok(None);
                         };
@@ -2412,16 +3089,30 @@ pub async fn try_plan_datafusion_generic_dag_view(
                             .await
                     }
                     LogicalPlan::Join(join) => {
-                        let join_kind = match join.join_type {
-                            JoinType::Inner => GenericDagJoinKindV1::Inner,
-                            JoinType::Left => GenericDagJoinKindV1::Left,
-                            JoinType::Right => GenericDagJoinKindV1::Right,
-                            JoinType::Full => GenericDagJoinKindV1::Full,
-                            JoinType::LeftSemi => GenericDagJoinKindV1::LeftSemi,
-                            JoinType::LeftAnti => GenericDagJoinKindV1::LeftAnti,
+                        let (join_kind, swap_sides) = match join.join_type {
+                            JoinType::Inner => (GenericDagJoinKindV1::Inner, false),
+                            JoinType::Left => (GenericDagJoinKindV1::Left, false),
+                            JoinType::Right => (GenericDagJoinKindV1::Right, false),
+                            JoinType::Full => (GenericDagJoinKindV1::Full, false),
+                            JoinType::LeftSemi => (GenericDagJoinKindV1::LeftSemi, false),
+                            JoinType::LeftAnti => (GenericDagJoinKindV1::LeftAnti, false),
+                            JoinType::RightSemi => (GenericDagJoinKindV1::LeftSemi, true),
+                            JoinType::RightAnti => (GenericDagJoinKindV1::LeftAnti, true),
                             _ => return Ok(None),
                         };
-                        let mut on_pairs: Vec<(Expr, Expr)> = join.on.clone();
+                        let (join_left_plan, join_right_plan) = if swap_sides {
+                            (&join.right, &join.left)
+                        } else {
+                            (&join.left, &join.right)
+                        };
+                        let mut on_pairs: Vec<(Expr, Expr)> = if swap_sides {
+                            join.on
+                                .iter()
+                                .map(|(l, r)| (r.clone(), l.clone()))
+                                .collect()
+                        } else {
+                            join.on.clone()
+                        };
                         let mut residual_parts: Vec<Expr> = Vec::new();
                         if let Some(filter_expr) = &join.filter {
                             fn split_conjuncts(e: &Expr, out: &mut Vec<Expr>) {
@@ -2465,13 +3156,13 @@ pub async fn try_plan_datafusion_generic_dag_view(
                                     if b.op == datafusion::logical_expr::Operator::Eq {
                                         let (ll, lr, lu) = expr_side(
                                             &b.left,
-                                            join.left.schema(),
-                                            join.right.schema(),
+                                            join_left_plan.schema(),
+                                            join_right_plan.schema(),
                                         );
                                         let (rl, rr, ru) = expr_side(
                                             &b.right,
-                                            join.left.schema(),
-                                            join.right.schema(),
+                                            join_left_plan.schema(),
+                                            join_right_plan.schema(),
                                         );
                                         if !lu && !ru && ll && !lr && !rl && rr {
                                             on_pairs.push((*b.left.clone(), *b.right.clone()));
@@ -2485,36 +3176,53 @@ pub async fn try_plan_datafusion_generic_dag_view(
                                 residual_parts.push(c);
                             }
                         }
-                        if on_pairs.is_empty() {
+                        if on_pairs.is_empty()
+                            && !matches!(
+                                join_kind,
+                                GenericDagJoinKindV1::Inner
+                                    | GenericDagJoinKindV1::Left
+                                    | GenericDagJoinKindV1::Right
+                            )
+                        {
                             return Ok(None);
                         }
                         if !residual_parts.is_empty() && join_kind != GenericDagJoinKindV1::Inner {
                             return Ok(None);
                         }
-                        let Some((mut left_id, mut left_fields)) = self.lower(&join.left).await?
+                        let Some((mut left_id, mut left_fields)) =
+                            self.lower(join_left_plan).await?
                         else {
                             return Ok(None);
                         };
                         let Some((mut right_id, mut right_fields)) =
-                            self.lower(&join.right).await?
+                            self.lower(join_right_plan).await?
                         else {
                             return Ok(None);
                         };
-                        let mut left_keys = Vec::with_capacity(on_pairs.len());
-                        let mut right_keys = Vec::with_capacity(on_pairs.len());
+                        let mut left_keys = Vec::with_capacity(on_pairs.len().max(1));
+                        let mut right_keys = Vec::with_capacity(on_pairs.len().max(1));
                         let mut left_extra = Vec::new();
                         let mut right_extra = Vec::new();
+                        if on_pairs.is_empty() {
+                            // Cross join / scalar-subquery inner join via constant synthetic key.
+                            left_extra.push("CAST(1 AS BIGINT) AS \"__cj_lk\"".to_string());
+                            right_extra.push("CAST(1 AS BIGINT) AS \"__cj_rk\"".to_string());
+                            left_keys.push(left_fields.len());
+                            right_keys.push(right_fields.len());
+                        }
                         for (idx, (le, re)) in on_pairs.iter().enumerate() {
                             if let Expr::Column(c) = le {
-                                if let Ok(ord) = join.left.schema().index_of_column(c) {
+                                if let Ok(ord) = join_left_plan.schema().index_of_column(c) {
                                     left_keys.push(ord);
                                 } else {
                                     return Ok(None);
                                 }
                             } else {
-                                let Some(rw) =
-                                    rewrite_expr_to_node_cols(le, join.left.schema(), &left_fields)
-                                else {
+                                let Some(rw) = rewrite_expr_to_node_cols(
+                                    le,
+                                    join_left_plan.schema(),
+                                    &left_fields,
+                                ) else {
                                     return Ok(None);
                                 };
                                 let Ok(ast) = expr_to_sql(&rw) else {
@@ -2525,7 +3233,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
                                 left_keys.push(ord);
                             }
                             if let Expr::Column(c) = re {
-                                if let Ok(ord) = join.right.schema().index_of_column(c) {
+                                if let Ok(ord) = join_right_plan.schema().index_of_column(c) {
                                     right_keys.push(ord);
                                 } else {
                                     return Ok(None);
@@ -2533,7 +3241,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
                             } else {
                                 let Some(rw) = rewrite_expr_to_node_cols(
                                     re,
-                                    join.right.schema(),
+                                    join_right_plan.schema(),
                                     &right_fields,
                                 ) else {
                                     return Ok(None);
@@ -2615,6 +3323,85 @@ pub async fn try_plan_datafusion_generic_dag_view(
                                     .collect()
                             }
                         };
+                        // Window-to-Window Join guard: when both sides originate from
+                        // event-time window operators, require equi-join predicates on
+                        // BOTH window_start AND window_end (fail closed otherwise).
+                        if !self.window_sources.is_empty() {
+                            let is_win = |target: &str,
+                                          nodes: &[GenericDagNodeV1],
+                                          roots: &std::collections::BTreeSet<String>|
+                             -> bool {
+                                let mut stack = vec![target];
+                                let mut seen = std::collections::BTreeSet::new();
+                                while let Some(id) = stack.pop() {
+                                    if !seen.insert(id) {
+                                        continue;
+                                    }
+                                    if roots.contains(id) {
+                                        return true;
+                                    }
+                                    if let Some(n) = nodes.iter().find(|n| n.node_id == id) {
+                                        match &n.kind {
+                                            GenericDagNodeKindV1::Filter { input, .. }
+                                            | GenericDagNodeKindV1::Project { input, .. }
+                                            | GenericDagNodeKindV1::DataFusionFilter {
+                                                input,
+                                                ..
+                                            }
+                                            | GenericDagNodeKindV1::DataFusionProject {
+                                                input,
+                                                ..
+                                            }
+                                            | GenericDagNodeKindV1::Aggregate { input, .. }
+                                            | GenericDagNodeKindV1::AnalyticWindow {
+                                                input, ..
+                                            }
+                                            | GenericDagNodeKindV1::EventTimeWindowAssign {
+                                                input,
+                                                ..
+                                            }
+                                            | GenericDagNodeKindV1::WatermarkGate {
+                                                input, ..
+                                            } => {
+                                                stack.push(input.as_str());
+                                            }
+                                            GenericDagNodeKindV1::Join { left, right, .. } => {
+                                                stack.push(left.as_str());
+                                                stack.push(right.as_str());
+                                            }
+                                            GenericDagNodeKindV1::UnionAll { inputs } => {
+                                                for i in inputs {
+                                                    stack.push(i.as_str());
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                false
+                            };
+                            if is_win(&left_id, &self.nodes, &self.windowed_nodes)
+                                && is_win(&right_id, &self.nodes, &self.windowed_nodes)
+                            {
+                                let has_start =
+                                    left_keys.iter().zip(&right_keys).any(|(&lk, &rk)| {
+                                        left_fields[lk].name.eq_ignore_ascii_case("window_start")
+                                            && right_fields[rk]
+                                                .name
+                                                .eq_ignore_ascii_case("window_start")
+                                    });
+                                let has_end =
+                                    left_keys.iter().zip(&right_keys).any(|(&lk, &rk)| {
+                                        left_fields[lk].name.eq_ignore_ascii_case("window_end")
+                                            && right_fields[rk]
+                                                .name
+                                                .eq_ignore_ascii_case("window_end")
+                                    });
+                                if !has_start || !has_end {
+                                    return Ok(None);
+                                }
+                            }
+                        }
                         let mut cur_id = join_id.clone();
                         let mut cur_fields = self.make_unique_fields(&join_id, specs);
                         self.nodes.push(GenericDagNodeV1 {
@@ -2633,12 +3420,19 @@ pub async fn try_plan_datafusion_generic_dag_view(
                             for next_f in residual_parts {
                                 combined_filter = combined_filter.and(next_f);
                             }
-                            // Rewrite filter_expr against join's logical DFSchema -> cur_fields
-                            // (ignoring any appended __join_lk/__join_rk columns).
+                            let logical_fields: Vec<GenericDagFieldV1> = cur_fields
+                                [..orig_left_len]
+                                .iter()
+                                .chain(
+                                    &cur_fields
+                                        [left_fields.len()..left_fields.len() + orig_right_len],
+                                )
+                                .cloned()
+                                .collect();
                             let Some(rw) = rewrite_expr_to_node_cols(
                                 &combined_filter,
                                 join.schema.as_ref(),
-                                &cur_fields,
+                                &logical_fields,
                             ) else {
                                 return Ok(None);
                             };
@@ -2681,6 +3475,173 @@ pub async fn try_plan_datafusion_generic_dag_view(
                         Ok(Some((cur_id, cur_fields)))
                     }
                     LogicalPlan::Aggregate(agg) => {
+                        // Expand GROUP BY ROLLUP / CUBE / GROUPING SETS into
+                        // UnionAll of standard incremental Aggregate branches.
+                        if agg
+                            .group_expr
+                            .iter()
+                            .any(|e| matches!(e, Expr::GroupingSet(_)))
+                        {
+                            let mut base_exprs: Vec<Expr> = Vec::new();
+                            let mut gs_list: Vec<Vec<Vec<Expr>>> = Vec::new();
+                            for ge in &agg.group_expr {
+                                match ge {
+                                    Expr::GroupingSet(gs) => {
+                                        let Some(expanded) = expand_grouping_set(gs) else {
+                                            return Ok(None);
+                                        };
+                                        gs_list.push(expanded);
+                                    }
+                                    other => base_exprs.push(other.clone()),
+                                }
+                            }
+                            let mut combos: Vec<Vec<Expr>> = vec![base_exprs];
+                            for branch in gs_list {
+                                if combos.len().saturating_mul(branch.len()) > 64 {
+                                    return Ok(None);
+                                }
+                                let mut next = Vec::with_capacity(combos.len() * branch.len());
+                                for prefix in &combos {
+                                    for b in &branch {
+                                        let mut merged = prefix.clone();
+                                        merged.extend(b.iter().cloned());
+                                        next.push(merged);
+                                    }
+                                }
+                                combos = next;
+                            }
+                            if combos.is_empty() || combos.len() > 64 {
+                                return Ok(None);
+                            }
+                            // Collect canonical ordered list of all group expressions
+                            // matching agg.schema's leading group columns.
+                            let mut all_group_exprs: Vec<Expr> = Vec::new();
+                            for ge in &agg.group_expr {
+                                match ge {
+                                    Expr::GroupingSet(gs) => {
+                                        for e in gs.distinct_expr() {
+                                            if !all_group_exprs.contains(e) {
+                                                all_group_exprs.push(e.clone());
+                                            }
+                                        }
+                                    }
+                                    other => {
+                                        if !all_group_exprs.contains(other) {
+                                            all_group_exprs.push(other.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            let group_col_count = agg.schema.fields().len() - agg.aggr_expr.len();
+                            let has_grouping_id = group_col_count == all_group_exprs.len() + 1;
+                            if all_group_exprs.len() != group_col_count && !has_grouping_id {
+                                return Ok(None);
+                            }
+                            let mut branch_outputs = Vec::with_capacity(combos.len());
+                            for combo in combos {
+                                // Deduplicate within combo preserving order.
+                                let mut set_exprs: Vec<Expr> = Vec::new();
+                                for e in combo {
+                                    if !set_exprs.contains(&e) {
+                                        set_exprs.push(e);
+                                    }
+                                }
+                                let Ok(sub_agg) = datafusion::logical_expr::Aggregate::try_new(
+                                    Arc::clone(&agg.input),
+                                    set_exprs.clone(),
+                                    agg.aggr_expr.clone(),
+                                ) else {
+                                    return Ok(None);
+                                };
+                                let sub_plan = LogicalPlan::Aggregate(sub_agg);
+                                let Some((b_id, b_fields)) = self.lower(&sub_plan).await? else {
+                                    return Ok(None);
+                                };
+                                // Project into exact agg.schema column order, padding
+                                // omitted group columns with typed CAST(NULL AS ...).
+                                let mut proj_items = Vec::with_capacity(agg.schema.fields().len());
+                                let mut grouping_id_mask: u64 = 0;
+                                for (g_idx, g_expr) in all_group_exprs.iter().enumerate() {
+                                    let out_field = agg.schema.field(g_idx);
+                                    if let Some(pos) = set_exprs.iter().position(|e| e == g_expr) {
+                                        proj_items.push(format!(
+                                            "\"{}\" AS \"{}\"",
+                                            b_fields[pos].name,
+                                            out_field.name()
+                                        ));
+                                    } else {
+                                        if g_idx < 64 {
+                                            let bit = all_group_exprs.len() - 1 - g_idx;
+                                            grouping_id_mask |= 1u64 << bit;
+                                        }
+                                        let Some(cast_ty) =
+                                            arrow_type_to_sql_cast(out_field.data_type())
+                                        else {
+                                            return Ok(None);
+                                        };
+                                        proj_items.push(format!(
+                                            "CAST(NULL AS {cast_ty}) AS \"{}\"",
+                                            out_field.name()
+                                        ));
+                                    }
+                                }
+                                if has_grouping_id {
+                                    let out_field = agg.schema.field(all_group_exprs.len());
+                                    let Some(cast_ty) =
+                                        arrow_type_to_sql_cast(out_field.data_type())
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    proj_items.push(format!(
+                                        "CAST({grouping_id_mask} AS {cast_ty}) AS \"{}\"",
+                                        out_field.name()
+                                    ));
+                                }
+                                for a_idx in 0..agg.aggr_expr.len() {
+                                    let out_idx = group_col_count + a_idx;
+                                    let src_idx = set_exprs.len() + a_idx;
+                                    let out_field = agg.schema.field(out_idx);
+                                    proj_items.push(format!(
+                                        "\"{}\" AS \"{}\"",
+                                        b_fields[src_idx].name,
+                                        out_field.name()
+                                    ));
+                                }
+                                let Some(projected) = self
+                                    .emit_df_project(b_id, &b_fields, proj_items.join(", "))
+                                    .await?
+                                else {
+                                    return Ok(None);
+                                };
+                                branch_outputs.push(projected);
+                            }
+                            let (mut cur_id, mut cur_fields) = branch_outputs.remove(0);
+                            for (b_id, b_fields) in branch_outputs {
+                                let uid = self.fresh_id("union");
+                                let specs = cur_fields
+                                    .iter()
+                                    .zip(&b_fields)
+                                    .map(|(l, r)| {
+                                        (
+                                            l.name.clone(),
+                                            l.data_type.clone(),
+                                            l.nullable || r.nullable,
+                                        )
+                                    })
+                                    .collect();
+                                let u_fields = self.make_unique_fields(&uid, specs);
+                                self.nodes.push(GenericDagNodeV1 {
+                                    node_id: uid.clone(),
+                                    fields: u_fields.clone(),
+                                    kind: GenericDagNodeKindV1::UnionAll {
+                                        inputs: vec![cur_id, b_id],
+                                    },
+                                });
+                                cur_id = uid;
+                                cur_fields = u_fields;
+                            }
+                            return Ok(Some((cur_id, cur_fields)));
+                        }
                         let Some((mut in_id, mut in_fields)) = self.lower(&agg.input).await? else {
                             return Ok(None);
                         };
@@ -2712,11 +3673,11 @@ pub async fn try_plan_datafusion_generic_dag_view(
                         #[derive(Clone, Copy)]
                         enum AggKind {
                             CountStar,
-                            CountCol(usize),
-                            Sum(usize),
-                            Min(usize),
-                            Max(usize),
-                            Avg(usize),
+                            CountCol(usize, bool),
+                            Sum(usize, bool),
+                            Min(usize, bool),
+                            Max(usize, bool),
+                            Avg(usize, bool),
                             Median(usize),
                         }
                         let mut agg_kinds = Vec::with_capacity(agg.aggr_expr.len());
@@ -2728,22 +3689,74 @@ pub async fn try_plan_datafusion_generic_dag_view(
                             let Expr::AggregateFunction(af) = inner_ae else {
                                 return Ok(None);
                             };
-                            if af.params.distinct
-                                || af.params.filter.is_some()
-                                || !af.params.order_by.is_empty()
+                            if !af.params.order_by.is_empty()
+                                || (af.params.distinct && af.params.args.len() != 1)
                             {
                                 return Ok(None);
                             }
+                            let distinct = af.params.distinct;
                             let fname = af.func.name().to_ascii_lowercase();
-                            if fname == "count"
+                            let is_count_star = !distinct
+                                && af.params.null_treatment.is_none()
+                                && fname == "count"
                                 && matches!(
                                     af.params.args.as_slice(),
                                     [Expr::Literal(
                                         datafusion::common::ScalarValue::Int64(Some(1)),
                                         _
                                     )] | []
-                                )
-                            {
+                                );
+                            if distinct && fname == "median" {
+                                return Ok(None);
+                            }
+                            if let Some(filter_expr) = af.params.filter.as_deref() {
+                                // Rewrite AGG(arg) FILTER (WHERE pred) into
+                                // AGG(CASE WHEN (pred) THEN arg ELSE NULL END).
+                                let Some(rw_filter) = rewrite_expr_to_node_cols(
+                                    filter_expr,
+                                    agg.input.schema(),
+                                    &in_fields,
+                                ) else {
+                                    return Ok(None);
+                                };
+                                let Ok(filter_sql) = expr_to_sql(&rw_filter) else {
+                                    return Ok(None);
+                                };
+                                let then_sql = if is_count_star {
+                                    "CAST(1 AS BIGINT)".to_string()
+                                } else {
+                                    let [arg] = af.params.args.as_slice() else {
+                                        return Ok(None);
+                                    };
+                                    let Some(rw_arg) = rewrite_expr_to_node_cols(
+                                        arg,
+                                        agg.input.schema(),
+                                        &in_fields,
+                                    ) else {
+                                        return Ok(None);
+                                    };
+                                    let Ok(arg_sql) = expr_to_sql(&rw_arg) else {
+                                        return Ok(None);
+                                    };
+                                    arg_sql.to_string()
+                                };
+                                let ord = pre_items.len();
+                                pre_items.push(format!(
+                                    "CASE WHEN ({filter_sql}) THEN ({then_sql}) ELSE NULL END AS \"__agg_flt_{idx}\""
+                                ));
+                                let kind = match fname.as_str() {
+                                    "count" => AggKind::CountCol(ord, distinct),
+                                    "sum" => AggKind::Sum(ord, distinct),
+                                    "min" => AggKind::Min(ord, distinct),
+                                    "max" => AggKind::Max(ord, distinct),
+                                    "avg" => AggKind::Avg(ord, distinct),
+                                    "median" => AggKind::Median(ord),
+                                    _ => return Ok(None),
+                                };
+                                agg_kinds.push(kind);
+                                continue;
+                            }
+                            if is_count_star {
                                 agg_kinds.push(AggKind::CountStar);
                                 continue;
                             }
@@ -2769,11 +3782,11 @@ pub async fn try_plan_datafusion_generic_dag_view(
                                 ord
                             };
                             let kind = match fname.as_str() {
-                                "count" => AggKind::CountCol(arg_ord),
-                                "sum" => AggKind::Sum(arg_ord),
-                                "min" => AggKind::Min(arg_ord),
-                                "max" => AggKind::Max(arg_ord),
-                                "avg" => AggKind::Avg(arg_ord),
+                                "count" => AggKind::CountCol(arg_ord, distinct),
+                                "sum" => AggKind::Sum(arg_ord, distinct),
+                                "min" => AggKind::Min(arg_ord, distinct),
+                                "max" => AggKind::Max(arg_ord, distinct),
+                                "avg" => AggKind::Avg(arg_ord, distinct),
                                 "median" => AggKind::Median(arg_ord),
                                 _ => return Ok(None),
                             };
@@ -2799,54 +3812,57 @@ pub async fn try_plan_datafusion_generic_dag_view(
                         let mut aggregates = Vec::with_capacity(agg_kinds.len());
                         for kind in agg_kinds {
                             let agg_node = match kind {
-                                AggKind::CountStar => GenericDagAggregateV1::Count { input: None },
-                                AggKind::CountCol(ord) => {
+                                AggKind::CountStar => GenericDagAggregateV1::Count {
+                                    input: None,
+                                    distinct: false,
+                                },
+                                AggKind::CountCol(ord, distinct) => {
                                     let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
                                         return Ok(None);
                                     };
-                                    GenericDagAggregateV1::Count { input: Some(e) }
+                                    GenericDagAggregateV1::Count {
+                                        input: Some(e),
+                                        distinct,
+                                    }
                                 }
-                                AggKind::Sum(ord) => {
+                                AggKind::Sum(ord, distinct) => {
                                     let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
                                         return Ok(None);
                                     };
-                                    if e.program.root.result_type != RuntimeScalarTypeV1::Int64 {
+                                    if !is_numeric_scalar_type(e.program.root.result_type) {
                                         return Ok(None);
                                     }
-                                    GenericDagAggregateV1::Sum { input: e }
+                                    GenericDagAggregateV1::Sum { input: e, distinct }
                                 }
-                                AggKind::Min(ord) => {
+                                AggKind::Min(ord, distinct) => {
                                     let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
                                         return Ok(None);
                                     };
-                                    if e.program.root.result_type != RuntimeScalarTypeV1::Int64 {
-                                        return Ok(None);
-                                    }
-                                    GenericDagAggregateV1::Min { input: e }
+                                    GenericDagAggregateV1::Min { input: e, distinct }
                                 }
-                                AggKind::Max(ord) => {
+                                AggKind::Max(ord, distinct) => {
                                     let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
                                         return Ok(None);
                                     };
-                                    if e.program.root.result_type != RuntimeScalarTypeV1::Int64 {
-                                        return Ok(None);
-                                    }
-                                    GenericDagAggregateV1::Max { input: e }
+                                    GenericDagAggregateV1::Max { input: e, distinct }
                                 }
-                                AggKind::Avg(ord) => {
+                                AggKind::Avg(ord, distinct) => {
                                     let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
                                         return Ok(None);
                                     };
-                                    if e.program.root.result_type != RuntimeScalarTypeV1::Int64 {
+                                    if !is_numeric_scalar_type(e.program.root.result_type) {
                                         return Ok(None);
                                     }
-                                    GenericDagAggregateV1::Avg { input: e }
+                                    GenericDagAggregateV1::Avg { input: e, distinct }
                                 }
                                 AggKind::Median(ord) => {
                                     let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
                                         return Ok(None);
                                     };
-                                    if e.program.root.result_type != RuntimeScalarTypeV1::Int64 {
+                                    if !matches!(
+                                        e.program.root.result_type,
+                                        RuntimeScalarTypeV1::Float32 | RuntimeScalarTypeV1::Float64
+                                    ) {
                                         return Ok(None);
                                     }
                                     GenericDagAggregateV1::Median { input: e }
@@ -2957,29 +3973,679 @@ pub async fn try_plan_datafusion_generic_dag_view(
                         }
                         Ok(Some((cur_id, cur_fields)))
                     }
+                    LogicalPlan::Window(window) => {
+                        use datafusion::common::ScalarValue;
+                        use datafusion::logical_expr::expr::NullTreatment;
+                        use datafusion::logical_expr::{
+                            WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
+                        };
+                        fn quote_sql_ident(name: &str) -> String {
+                            format!("\"{}\"", name.replace('"', "\"\""))
+                        }
+                        use velorix_core::view_plan::generic_dag::{
+                            GenericDagAnalyticFuncV1, GenericDagOrderSpecV1,
+                            GenericDagWindowBoundV1, GenericDagWindowExprV1,
+                            GenericDagWindowFrameUnitsV1, GenericDagWindowFrameV1,
+                        };
+                        use velorix_core::view_plan::{CanonicalI128V1, ScalarLiteralV1};
+
+                        fn scalar_to_literal(sv: &ScalarValue) -> Option<ScalarLiteralV1> {
+                            Some(match sv {
+                                ScalarValue::Null => ScalarLiteralV1::Null {
+                                    data_type: RuntimeScalarTypeV1::Int64,
+                                },
+                                ScalarValue::Boolean(Some(v)) => ScalarLiteralV1::Boolean(*v),
+                                ScalarValue::Boolean(None) => ScalarLiteralV1::Null {
+                                    data_type: RuntimeScalarTypeV1::Boolean,
+                                },
+                                ScalarValue::Int8(Some(v)) => ScalarLiteralV1::Int8(*v),
+                                ScalarValue::Int8(None) => ScalarLiteralV1::Null {
+                                    data_type: RuntimeScalarTypeV1::Int8,
+                                },
+                                ScalarValue::Int16(Some(v)) => ScalarLiteralV1::Int16(*v),
+                                ScalarValue::Int16(None) => ScalarLiteralV1::Null {
+                                    data_type: RuntimeScalarTypeV1::Int16,
+                                },
+                                ScalarValue::Int32(Some(v)) => ScalarLiteralV1::Int32(*v),
+                                ScalarValue::Int32(None) => ScalarLiteralV1::Null {
+                                    data_type: RuntimeScalarTypeV1::Int32,
+                                },
+                                ScalarValue::Int64(Some(v)) => ScalarLiteralV1::Int64(*v),
+                                ScalarValue::Int64(None) => ScalarLiteralV1::Null {
+                                    data_type: RuntimeScalarTypeV1::Int64,
+                                },
+                                ScalarValue::UInt8(Some(v)) => ScalarLiteralV1::UInt8(*v),
+                                ScalarValue::UInt8(None) => ScalarLiteralV1::Null {
+                                    data_type: RuntimeScalarTypeV1::UInt8,
+                                },
+                                ScalarValue::UInt16(Some(v)) => ScalarLiteralV1::UInt16(*v),
+                                ScalarValue::UInt16(None) => ScalarLiteralV1::Null {
+                                    data_type: RuntimeScalarTypeV1::UInt16,
+                                },
+                                ScalarValue::UInt32(Some(v)) => ScalarLiteralV1::UInt32(*v),
+                                ScalarValue::UInt32(None) => ScalarLiteralV1::Null {
+                                    data_type: RuntimeScalarTypeV1::UInt32,
+                                },
+                                ScalarValue::UInt64(Some(v)) => ScalarLiteralV1::UInt64(*v),
+                                ScalarValue::UInt64(None) => ScalarLiteralV1::Null {
+                                    data_type: RuntimeScalarTypeV1::UInt64,
+                                },
+                                ScalarValue::Float32(Some(v)) => ScalarLiteralV1::Float32 {
+                                    canonical_bits: if *v == 0.0 {
+                                        0.0_f32.to_bits()
+                                    } else {
+                                        v.to_bits()
+                                    },
+                                },
+                                ScalarValue::Float32(None) => ScalarLiteralV1::Null {
+                                    data_type: RuntimeScalarTypeV1::Float32,
+                                },
+                                ScalarValue::Float64(Some(v)) => ScalarLiteralV1::Float64 {
+                                    canonical_bits: if *v == 0.0 {
+                                        0.0_f64.to_bits()
+                                    } else {
+                                        v.to_bits()
+                                    },
+                                },
+                                ScalarValue::Float64(None) => ScalarLiteralV1::Null {
+                                    data_type: RuntimeScalarTypeV1::Float64,
+                                },
+                                ScalarValue::Decimal128(Some(v), p, s) => {
+                                    ScalarLiteralV1::Decimal128 {
+                                        unscaled: CanonicalI128V1::new(*v),
+                                        precision: *p,
+                                        scale: *s,
+                                    }
+                                }
+                                ScalarValue::Decimal128(None, p, s) => ScalarLiteralV1::Null {
+                                    data_type: RuntimeScalarTypeV1::Decimal128 {
+                                        precision: *p,
+                                        scale: *s,
+                                    },
+                                },
+                                ScalarValue::Utf8(Some(v))
+                                | ScalarValue::LargeUtf8(Some(v))
+                                | ScalarValue::Utf8View(Some(v)) => {
+                                    ScalarLiteralV1::Utf8 { value: v.clone() }
+                                }
+                                ScalarValue::Utf8(None)
+                                | ScalarValue::LargeUtf8(None)
+                                | ScalarValue::Utf8View(None) => ScalarLiteralV1::Null {
+                                    data_type: RuntimeScalarTypeV1::Utf8,
+                                },
+                                ScalarValue::Date32(Some(v)) => ScalarLiteralV1::Date32(*v),
+                                ScalarValue::Date32(None) => ScalarLiteralV1::Null {
+                                    data_type: RuntimeScalarTypeV1::Date32,
+                                },
+                                ScalarValue::TimestampNanosecond(Some(v), None) => {
+                                    ScalarLiteralV1::TimestampNanosecond(*v)
+                                }
+                                ScalarValue::TimestampNanosecond(None, None) => {
+                                    ScalarLiteralV1::Null {
+                                        data_type: RuntimeScalarTypeV1::TimestampNanosecond,
+                                    }
+                                }
+                                _ => return None,
+                            })
+                        }
+
+                        fn bound_to_ir(
+                            bound: &WindowFrameBound,
+                            units: GenericDagWindowFrameUnitsV1,
+                            is_start: bool,
+                        ) -> Option<GenericDagWindowBoundV1> {
+                            match bound {
+                                WindowFrameBound::Preceding(sv) if sv.is_null() => {
+                                    Some(GenericDagWindowBoundV1::UnboundedPreceding)
+                                }
+                                WindowFrameBound::Following(sv) if sv.is_null() => {
+                                    Some(GenericDagWindowBoundV1::UnboundedFollowing)
+                                }
+                                WindowFrameBound::CurrentRow => {
+                                    Some(GenericDagWindowBoundV1::CurrentRow)
+                                }
+                                WindowFrameBound::Preceding(sv) => {
+                                    if matches!(units, GenericDagWindowFrameUnitsV1::Range) {
+                                        return None;
+                                    }
+                                    let offset = match sv {
+                                        ScalarValue::UInt64(Some(v)) => *v,
+                                        ScalarValue::Int64(Some(v)) if *v >= 0 => *v as u64,
+                                        ScalarValue::Int32(Some(v)) if *v >= 0 => *v as u64,
+                                        _ => return None,
+                                    };
+                                    let _ = is_start;
+                                    Some(GenericDagWindowBoundV1::Preceding { offset })
+                                }
+                                WindowFrameBound::Following(sv) => {
+                                    if matches!(units, GenericDagWindowFrameUnitsV1::Range) {
+                                        return None;
+                                    }
+                                    let offset = match sv {
+                                        ScalarValue::UInt64(Some(v)) => *v,
+                                        ScalarValue::Int64(Some(v)) if *v >= 0 => *v as u64,
+                                        ScalarValue::Int32(Some(v)) if *v >= 0 => *v as u64,
+                                        _ => return None,
+                                    };
+                                    let _ = is_start;
+                                    Some(GenericDagWindowBoundV1::Following { offset })
+                                }
+                            }
+                        }
+
+                        let Some((mut in_id, mut in_fields)) = self.lower(&window.input).await?
+                        else {
+                            return Ok(None);
+                        };
+                        let orig_input_len = in_fields.len();
+                        let mut pre_items: Vec<String> =
+                            in_fields.iter().map(|f| quote_sql_ident(&f.name)).collect();
+                        let add_expr_col = |expr: &Expr,
+                                            tag: &str,
+                                            input_schema: &datafusion::common::DFSchemaRef,
+                                            base_fields: &[GenericDagFieldV1],
+                                            pre_items: &mut Vec<String>|
+                         -> Option<usize> {
+                            if let Expr::Column(col) = expr {
+                                if let Ok(ord) = input_schema.index_of_column(col) {
+                                    return Some(ord);
+                                }
+                            }
+                            let rw = rewrite_expr_to_node_cols(expr, input_schema, base_fields)?;
+                            let ast = expr_to_sql(&rw).ok()?;
+                            let ord = pre_items.len();
+                            pre_items.push(format!("{ast} AS \"__win_{tag}_{ord}\""));
+                            Some(ord)
+                        };
+
+                        let mut ir_windows = Vec::with_capacity(window.window_expr.len());
+                        let input_df_schema = window.input.schema();
+                        let win_out_fields = window.schema.fields();
+                        if win_out_fields.len() != orig_input_len + window.window_expr.len() {
+                            return Ok(None);
+                        }
+                        for (w_idx, expr) in window.window_expr.iter().enumerate() {
+                            let inner = match expr {
+                                Expr::Alias(a) => a.expr.as_ref(),
+                                other => other,
+                            };
+                            let Expr::WindowFunction(wf) = inner else {
+                                return Ok(None);
+                            };
+                            if wf.params.distinct
+                                || wf.params.filter.is_some()
+                                || matches!(
+                                    wf.params.null_treatment,
+                                    Some(NullTreatment::IgnoreNulls)
+                                )
+                            {
+                                return Ok(None);
+                            }
+                            let units = match wf.params.window_frame.units {
+                                WindowFrameUnits::Rows => GenericDagWindowFrameUnitsV1::Rows,
+                                WindowFrameUnits::Range => GenericDagWindowFrameUnitsV1::Range,
+                                WindowFrameUnits::Groups => return Ok(None),
+                            };
+                            let Some(start) =
+                                bound_to_ir(&wf.params.window_frame.start_bound, units, true)
+                            else {
+                                return Ok(None);
+                            };
+                            let Some(end) =
+                                bound_to_ir(&wf.params.window_frame.end_bound, units, false)
+                            else {
+                                return Ok(None);
+                            };
+                            let mut partition_by = Vec::with_capacity(wf.params.partition_by.len());
+                            for pe in &wf.params.partition_by {
+                                let Some(ord) = add_expr_col(
+                                    pe,
+                                    "pb",
+                                    input_df_schema,
+                                    &in_fields,
+                                    &mut pre_items,
+                                ) else {
+                                    return Ok(None);
+                                };
+                                partition_by.push(ord);
+                            }
+                            let mut order_by = Vec::with_capacity(wf.params.order_by.len());
+                            for oe in &wf.params.order_by {
+                                let Some(ord) = add_expr_col(
+                                    &oe.expr,
+                                    "ob",
+                                    input_df_schema,
+                                    &in_fields,
+                                    &mut pre_items,
+                                ) else {
+                                    return Ok(None);
+                                };
+                                order_by.push(GenericDagOrderSpecV1 {
+                                    ordinal: ord,
+                                    descending: !oe.asc,
+                                    nulls_first: oe.nulls_first,
+                                });
+                            }
+                            let fname = match &wf.fun {
+                                WindowFunctionDefinition::WindowUDF(w) => {
+                                    w.name().to_ascii_lowercase()
+                                }
+                                WindowFunctionDefinition::AggregateUDF(a) => {
+                                    a.name().to_ascii_lowercase()
+                                }
+                            };
+                            let args = &wf.params.args;
+                            let func = match fname.as_str() {
+                                "row_number" => {
+                                    if !args.is_empty() {
+                                        return Ok(None);
+                                    }
+                                    GenericDagAnalyticFuncV1::RowNumber
+                                }
+                                "rank" => {
+                                    if !args.is_empty() {
+                                        return Ok(None);
+                                    }
+                                    GenericDagAnalyticFuncV1::Rank
+                                }
+                                "dense_rank" => {
+                                    if !args.is_empty() {
+                                        return Ok(None);
+                                    }
+                                    GenericDagAnalyticFuncV1::DenseRank
+                                }
+                                "lag" | "lead" => {
+                                    let Some(first) = args.first() else {
+                                        return Ok(None);
+                                    };
+                                    let Some(inp) = add_expr_col(
+                                        first,
+                                        "arg",
+                                        input_df_schema,
+                                        &in_fields,
+                                        &mut pre_items,
+                                    ) else {
+                                        return Ok(None);
+                                    };
+                                    let offset = match args.get(1) {
+                                        None => 1,
+                                        Some(Expr::Literal(ScalarValue::Int64(Some(v)), _))
+                                            if *v >= 0 =>
+                                        {
+                                            *v as u64
+                                        }
+                                        Some(Expr::Literal(ScalarValue::UInt64(Some(v)), _)) => *v,
+                                        Some(Expr::Literal(ScalarValue::Int32(Some(v)), _))
+                                            if *v >= 0 =>
+                                        {
+                                            *v as u64
+                                        }
+                                        _ => return Ok(None),
+                                    };
+                                    let default_value = match args.get(2) {
+                                        None => None,
+                                        Some(Expr::Literal(sv, _)) => {
+                                            let Some(lit) = scalar_to_literal(sv) else {
+                                                return Ok(None);
+                                            };
+                                            Some(lit)
+                                        }
+                                        Some(_) => return Ok(None),
+                                    };
+                                    if fname == "lag" {
+                                        GenericDagAnalyticFuncV1::Lag {
+                                            input: inp,
+                                            offset,
+                                            default_value,
+                                        }
+                                    } else {
+                                        GenericDagAnalyticFuncV1::Lead {
+                                            input: inp,
+                                            offset,
+                                            default_value,
+                                        }
+                                    }
+                                }
+                                "first_value" => {
+                                    let [first] = args.as_slice() else {
+                                        return Ok(None);
+                                    };
+                                    let Some(inp) = add_expr_col(
+                                        first,
+                                        "arg",
+                                        input_df_schema,
+                                        &in_fields,
+                                        &mut pre_items,
+                                    ) else {
+                                        return Ok(None);
+                                    };
+                                    GenericDagAnalyticFuncV1::FirstValue { input: inp }
+                                }
+                                "last_value" => {
+                                    let [first] = args.as_slice() else {
+                                        return Ok(None);
+                                    };
+                                    let Some(inp) = add_expr_col(
+                                        first,
+                                        "arg",
+                                        input_df_schema,
+                                        &in_fields,
+                                        &mut pre_items,
+                                    ) else {
+                                        return Ok(None);
+                                    };
+                                    GenericDagAnalyticFuncV1::LastValue { input: inp }
+                                }
+                                "nth_value" => {
+                                    let [first, second] = args.as_slice() else {
+                                        return Ok(None);
+                                    };
+                                    let Some(inp) = add_expr_col(
+                                        first,
+                                        "arg",
+                                        input_df_schema,
+                                        &in_fields,
+                                        &mut pre_items,
+                                    ) else {
+                                        return Ok(None);
+                                    };
+                                    let n = match second {
+                                        Expr::Literal(ScalarValue::Int64(Some(v)), _)
+                                            if *v >= 1 =>
+                                        {
+                                            *v as u64
+                                        }
+                                        Expr::Literal(ScalarValue::UInt64(Some(v)), _)
+                                            if *v >= 1 =>
+                                        {
+                                            *v
+                                        }
+                                        _ => return Ok(None),
+                                    };
+                                    GenericDagAnalyticFuncV1::NthValue { input: inp, n }
+                                }
+                                "count" => {
+                                    let is_star = matches!(
+                                        args.as_slice(),
+                                        [Expr::Literal(ScalarValue::Int64(Some(1)), _)] | []
+                                    );
+                                    if is_star {
+                                        GenericDagAnalyticFuncV1::Count { input: None }
+                                    } else {
+                                        let [first] = args.as_slice() else {
+                                            return Ok(None);
+                                        };
+                                        let Some(inp) = add_expr_col(
+                                            first,
+                                            "arg",
+                                            input_df_schema,
+                                            &in_fields,
+                                            &mut pre_items,
+                                        ) else {
+                                            return Ok(None);
+                                        };
+                                        GenericDagAnalyticFuncV1::Count { input: Some(inp) }
+                                    }
+                                }
+                                "sum" | "min" | "max" | "avg" => {
+                                    let [first] = args.as_slice() else {
+                                        return Ok(None);
+                                    };
+                                    let Some(inp) = add_expr_col(
+                                        first,
+                                        "arg",
+                                        input_df_schema,
+                                        &in_fields,
+                                        &mut pre_items,
+                                    ) else {
+                                        return Ok(None);
+                                    };
+                                    match fname.as_str() {
+                                        "sum" => GenericDagAnalyticFuncV1::Sum { input: inp },
+                                        "min" => GenericDagAnalyticFuncV1::Min { input: inp },
+                                        "max" => GenericDagAnalyticFuncV1::Max { input: inp },
+                                        "avg" => GenericDagAnalyticFuncV1::Avg { input: inp },
+                                        _ => unreachable!(),
+                                    }
+                                }
+                                _ => return Ok(None),
+                            };
+                            let out_f = &win_out_fields[orig_input_len + w_idx];
+                            let Some(out_dt) = arrow_data_type_to_sql(out_f.data_type()) else {
+                                return Ok(None);
+                            };
+                            ir_windows.push(GenericDagWindowExprV1 {
+                                func,
+                                partition_by,
+                                order_by,
+                                frame: GenericDagWindowFrameV1 { units, start, end },
+                                output_type: out_dt,
+                                nullable: out_f.is_nullable(),
+                            });
+                        }
+
+                        let added_pre = pre_items.len() > orig_input_len;
+                        if added_pre {
+                            let Some((proj_id, proj_fields)) = self
+                                .emit_df_project(in_id, &in_fields, pre_items.join(", "))
+                                .await?
+                            else {
+                                return Ok(None);
+                            };
+                            in_id = proj_id;
+                            in_fields = proj_fields;
+                        }
+                        let mut out_specs: Vec<(String, SqlDataType, bool)> = in_fields
+                            .iter()
+                            .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
+                            .collect();
+                        for (w_idx, w) in ir_windows.iter().enumerate() {
+                            out_specs.push((
+                                win_out_fields[orig_input_len + w_idx].name().clone(),
+                                w.output_type.clone(),
+                                w.nullable,
+                            ));
+                        }
+                        let win_id = self.fresh_id("win");
+                        let win_fields = self.make_unique_fields(&win_id, out_specs);
+                        self.nodes.push(GenericDagNodeV1 {
+                            node_id: win_id.clone(),
+                            fields: win_fields.clone(),
+                            kind: GenericDagNodeKindV1::AnalyticWindow {
+                                input: in_id,
+                                windows: ir_windows,
+                            },
+                        });
+                        if added_pre {
+                            let mut keep_items: Vec<String> = win_fields[..orig_input_len]
+                                .iter()
+                                .map(|f| quote_sql_ident(&f.name))
+                                .collect();
+                            for f in &win_fields[win_fields.len() - window.window_expr.len()..] {
+                                keep_items.push(quote_sql_ident(&f.name));
+                            }
+                            self.emit_df_project(win_id, &win_fields, keep_items.join(", "))
+                                .await
+                        } else {
+                            Ok(Some((win_id, win_fields)))
+                        }
+                    }
                     _ => Ok(None),
                 }
             })
         }
     }
 
+    fn is_numeric_scalar_type(rt: RuntimeScalarTypeV1) -> bool {
+        matches!(
+            rt,
+            RuntimeScalarTypeV1::Int8
+                | RuntimeScalarTypeV1::Int16
+                | RuntimeScalarTypeV1::Int32
+                | RuntimeScalarTypeV1::Int64
+                | RuntimeScalarTypeV1::UInt8
+                | RuntimeScalarTypeV1::UInt16
+                | RuntimeScalarTypeV1::UInt32
+                | RuntimeScalarTypeV1::UInt64
+                | RuntimeScalarTypeV1::Float32
+                | RuntimeScalarTypeV1::Float64
+                | RuntimeScalarTypeV1::Decimal128 { .. }
+        )
+    }
+
+    fn expr_contains_subquery(expr: &Expr) -> bool {
+        let mut found = false;
+        let _ = expr.apply(|e| {
+            if matches!(
+                e,
+                Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)
+            ) {
+                found = true;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        found
+    }
+
+    fn expand_grouping_set(gs: &datafusion::logical_expr::GroupingSet) -> Option<Vec<Vec<Expr>>> {
+        use datafusion::logical_expr::GroupingSet;
+        match gs {
+            GroupingSet::Rollup(exprs) => {
+                if exprs.len() > 63 {
+                    return None;
+                }
+                let mut sets = Vec::with_capacity(exprs.len() + 1);
+                for k in (0..=exprs.len()).rev() {
+                    sets.push(exprs[..k].to_vec());
+                }
+                Some(sets)
+            }
+            GroupingSet::Cube(exprs) => {
+                if exprs.len() > 6 {
+                    return None;
+                }
+                let total = 1usize << exprs.len();
+                let mut sets = Vec::with_capacity(total);
+                for mask in (0..total).rev() {
+                    let mut set = Vec::new();
+                    for (i, e) in exprs.iter().enumerate() {
+                        if (mask & (1 << i)) != 0 {
+                            set.push(e.clone());
+                        }
+                    }
+                    sets.push(set);
+                }
+                Some(sets)
+            }
+            GroupingSet::GroupingSets(sets) => {
+                if sets.len() > 64 {
+                    return None;
+                }
+                Some(sets.clone())
+            }
+        }
+    }
+
+    fn arrow_type_to_sql_cast(dt: &arrow::datatypes::DataType) -> Option<String> {
+        use arrow::datatypes::{DataType, TimeUnit};
+        Some(match dt {
+            DataType::Boolean => "BOOLEAN".into(),
+            DataType::Int8 => "TINYINT".into(),
+            DataType::Int16 => "SMALLINT".into(),
+            DataType::Int32 => "INT".into(),
+            DataType::Int64 => "BIGINT".into(),
+            DataType::UInt8 => "TINYINT UNSIGNED".into(),
+            DataType::UInt16 => "SMALLINT UNSIGNED".into(),
+            DataType::UInt32 => "INT UNSIGNED".into(),
+            DataType::UInt64 => "BIGINT UNSIGNED".into(),
+            DataType::Float32 => "FLOAT".into(),
+            DataType::Float64 => "DOUBLE".into(),
+            DataType::Decimal128(p, s) => format!("DECIMAL({p}, {s})"),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "VARCHAR".into(),
+            DataType::Date32 => "DATE".into(),
+            DataType::Timestamp(TimeUnit::Nanosecond, None) => "TIMESTAMP".into(),
+            _ => return None,
+        })
+    }
+
     let policy = StatelessExprPolicy {
         max_batch_rows: limits.max_expansion_rows.clamp(1, 4_096),
         max_output_bytes: limits.max_expansion_bytes.max(1),
     };
+    let mut chosen_plan = df_plan.clone();
     let mut builder = Builder {
         reg_catalogs: &reg_catalogs,
+        window_sources: &window_sources,
         nodes: Vec::new(),
         next_id: 0,
         policy,
         input_relations: Vec::new(),
         seen_inputs: std::collections::BTreeSet::new(),
+        watermark_sources: std::collections::BTreeSet::new(),
+        windowed_nodes: std::collections::BTreeSet::new(),
     };
-    let Some((root_id, root_fields)) = builder.lower(&df_plan).await? else {
+    let mut lowered = builder.lower(&chosen_plan).await?;
+    if lowered.is_none() {
+        // Retry on DataFusion's optimized logical plan to unlock decorrelated
+        // subqueries (IN / NOT IN / EXISTS / NOT EXISTS / scalar subqueries),
+        // INTERSECT / EXCEPT, and single-distinct aggregates
+        // (COUNT/SUM/AVG(DISTINCT x)) through existing incremental operators.
+        if let Ok(opt_plan) = ctx.state().optimize(&df_plan) {
+            let mut opt_builder = Builder {
+                reg_catalogs: &reg_catalogs,
+                window_sources: &window_sources,
+                nodes: Vec::new(),
+                next_id: 0,
+                policy,
+                input_relations: Vec::new(),
+                seen_inputs: std::collections::BTreeSet::new(),
+                watermark_sources: std::collections::BTreeSet::new(),
+                windowed_nodes: std::collections::BTreeSet::new(),
+            };
+            if let Some(res) = opt_builder.lower(&opt_plan).await? {
+                chosen_plan = opt_plan;
+                builder = opt_builder;
+                lowered = Some(res);
+            }
+        }
+    }
+    let Some((mut root_id, root_fields)) = lowered else {
         return Ok(None);
     };
+    if !builder.watermark_sources.is_empty() {
+        let Some((window_end_ordinal, _)) = root_fields.iter().enumerate().find(|(_, f)| {
+            f.name.eq_ignore_ascii_case("window_end")
+                && matches!(
+                    f.data_type,
+                    SqlDataType::Timestamp { timezone: None } | SqlDataType::Int64
+                )
+        }) else {
+            return Ok(None);
+        };
+        let gate_id = builder.fresh_id("wm_gate");
+        let gate_fields = builder.make_unique_fields(
+            &gate_id,
+            root_fields
+                .iter()
+                .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
+                .collect(),
+        );
+        builder.nodes.push(GenericDagNodeV1 {
+            node_id: gate_id.clone(),
+            fields: gate_fields,
+            kind: GenericDagNodeKindV1::WatermarkGate {
+                input: root_id,
+                window_end_ordinal,
+                watermark_sources: builder.watermark_sources.iter().cloned().collect(),
+                lateness_allowance_ns: 0,
+                correction_horizon_ns: None,
+            },
+        });
+        root_id = gate_id;
+    }
     let out_id = builder.fresh_id("output");
-    let out_columns: Vec<ColumnSchema> = df_plan
+    let out_columns: Vec<ColumnSchema> = chosen_plan
         .schema()
         .fields()
         .iter()
@@ -2990,6 +4656,12 @@ pub async fn try_plan_datafusion_generic_dag_view(
             nullable: df_f.is_nullable(),
         })
         .collect();
+    if out_columns
+        .iter()
+        .any(|c| c.name.to_ascii_lowercase().starts_with("__velorix_"))
+    {
+        return Ok(None);
+    }
     let out_fields = builder.make_unique_fields(
         &out_id,
         out_columns
