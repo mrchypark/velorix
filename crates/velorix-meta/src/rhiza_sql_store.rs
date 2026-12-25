@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::rhiza_kv::{RhizaKvError, RhizaKvStore, WriteDurability};
+use crate::rhiza_kv::{RhizaKvError, RhizaKvStore};
 use crate::InMemoryMetaState;
 
 pub const VELORIX_META_CLOCK_TABLE: &str = "velorix_meta_clock";
@@ -39,6 +39,11 @@ pub type ScopedRowMap = BTreeMap<(String, String), ScopedEntry>;
 /// Maximum SQL bind parameters per chunked `load_scoped` query (well under
 /// SQLite's default parameter limit).
 const MAX_SQL_FILTER_PARAMS: usize = 400;
+/// Sentinel `section` name emitted by `load_scoped`'s single-statement
+/// `UNION ALL` query so the clock and matching entries come from one snapshot.
+const CLOCK_SENTINEL_SECTION: &str = "__velorix_clock__";
+/// Maximum retries when a multi-chunk `load_scoped` observes clock drift.
+const MAX_LOAD_CLOCK_RETRIES: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MetaClockRow {
@@ -65,6 +70,7 @@ pub enum SqlStoreError {
 pub struct RhizaSqlStateStore {
     kv: RhizaKvStore,
     schema_ready: Arc<AtomicBool>,
+    schema_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl RhizaSqlStateStore {
@@ -72,6 +78,7 @@ impl RhizaSqlStateStore {
         Self {
             kv,
             schema_ready: Arc::new(AtomicBool::new(false)),
+            schema_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -105,6 +112,10 @@ impl RhizaSqlStateStore {
         if self.schema_ready.load(Ordering::Acquire) {
             return Ok(());
         }
+        let _guard = self.schema_lock.lock().await;
+        if self.schema_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let stmts = vec![
             rhizadb::ManagedSqlStatement::new(
                 "CREATE TABLE IF NOT EXISTS velorix_meta_clock (\
@@ -125,15 +136,11 @@ impl RhizaSqlStateStore {
                 )",
             ),
         ];
-        // DDL is idempotent; stage with Async durability so the immediately
-        // following commit's node-default durability archives both atomically.
+        // Use node-default durability (None) so DDL and migrations are durable
+        // even when triggered on a read path with no immediately following write.
         let committed = self
             .kv
-            .sql_execute_batch(
-                format!("velorix-meta-ddl-{}", Uuid::now_v7()),
-                stmts,
-                Some(WriteDurability::Async),
-            )
+            .sql_execute_batch(format!("velorix-meta-ddl-{}", Uuid::now_v7()), stmts, None)
             .await?;
         if !committed {
             return Err(SqlStoreError::Invalid(
@@ -145,7 +152,7 @@ impl RhizaSqlStateStore {
         // adding `scope_key` and `rev` and backfilling secondary scope keys.
         let cols = self
             .kv
-            .sql_query("PRAGMA table_info(velorix_meta_entries)", json!([]), false)
+            .sql_query("PRAGMA table_info(velorix_meta_entries)", json!([]), true)
             .await?;
         let mut has_scope = false;
         let mut has_rev = false;
@@ -158,81 +165,92 @@ impl RhizaSqlStateStore {
                 }
             }
         }
-        let mut migrate_stmts = Vec::new();
-        if !has_scope {
-            migrate_stmts.push(rhizadb::ManagedSqlStatement::new(
+        for (missing, ddl) in [
+            (
+                !has_scope,
                 "ALTER TABLE velorix_meta_entries ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''",
-            ));
-        }
-        if !has_rev {
-            migrate_stmts.push(rhizadb::ManagedSqlStatement::new(
+            ),
+            (
+                !has_rev,
                 "ALTER TABLE velorix_meta_entries ADD COLUMN rev INTEGER NOT NULL DEFAULT 1",
-            ));
-        }
-        if !migrate_stmts.is_empty() {
-            let migrated = self
+            ),
+        ] {
+            if !missing {
+                continue;
+            }
+            match self
                 .kv
                 .sql_execute_batch(
                     format!("velorix-meta-migrate-{}", Uuid::now_v7()),
-                    migrate_stmts,
-                    Some(WriteDurability::Async),
+                    vec![rhizadb::ManagedSqlStatement::new(ddl)],
+                    None,
                 )
-                .await?;
-            if !migrated {
-                return Err(SqlStoreError::Invalid(
-                    "metadata schema migration was unexpectedly rejected".into(),
-                ));
-            }
-        }
-        if !has_scope {
-            // Backfill scope_key for pre-existing rows in indexed sections.
-            let existing = self
-                .kv
-                .sql_query(
-                    "SELECT section, entry_key, value_json FROM velorix_meta_entries \
-                     WHERE section IN (\
-                         'relation_authoritative_ingest_publications', \
-                         'relation_authority_reservation_keys', \
-                         'relation_reservation_publications', \
-                         'authoritative_ingest_publications', \
-                         'authoritative_ingest_reservation_keys'\
-                     )",
-                    json!([]),
-                    true,
-                )
-                .await?;
-            let mut backfill = Vec::new();
-            for row in existing.rows {
-                if row.len() != 3 {
-                    continue;
-                }
-                let section = parse_str(&row[0], "section")?;
-                let entry_key = parse_str(&row[1], "entry_key")?;
-                let value_json = parse_str(&row[2], "value_json")?;
-                let scope_key = scope_key_for_entry(&section, &entry_key, &value_json)?;
-                if !scope_key.is_empty() {
-                    let mut stmt = rhizadb::ManagedSqlStatement::new(
-                        "UPDATE velorix_meta_entries SET scope_key = ? \
-                         WHERE section = ? AND entry_key = ?",
-                    );
-                    stmt.args = vec![json!(scope_key), json!(section), json!(entry_key)];
-                    backfill.push(stmt);
-                }
-            }
-            if !backfill.is_empty() {
-                let ok = self
-                    .kv
-                    .sql_execute_batch(
-                        format!("velorix-meta-backfill-{}", Uuid::now_v7()),
-                        backfill,
-                        Some(WriteDurability::Async),
-                    )
-                    .await?;
-                if !ok {
+                .await
+            {
+                Ok(true) => {}
+                // Safe across concurrent multi-node migration startups.
+                Err(RhizaKvError::Operation { ref message, .. })
+                    if message.contains("duplicate column name") => {}
+                Ok(false) => {
                     return Err(SqlStoreError::Invalid(
-                        "metadata scope_key backfill was unexpectedly rejected".into(),
+                        "metadata schema migration was unexpectedly rejected".into(),
                     ));
                 }
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        // Always verify backfill for indexed sections so a crash between
+        // ALTER TABLE and backfill self-heals on the next open.
+        let existing = self
+            .kv
+            .sql_query(
+                "SELECT section, entry_key, value_json FROM velorix_meta_entries \
+                 WHERE scope_key = '' AND section IN (\
+                     'relation_authoritative_ingest_publications', \
+                     'relation_authority_reservation_keys', \
+                     'relation_reservation_publications', \
+                     'authoritative_ingest_publications', \
+                     'authoritative_ingest_reservation_keys'\
+                 )",
+                json!([]),
+                true,
+            )
+            .await?;
+        let mut backfill = Vec::new();
+        for row in existing.rows {
+            if row.len() != 3 {
+                return Err(SqlStoreError::Invalid(format!(
+                    "expected 3 backfill columns, got {}",
+                    row.len()
+                )));
+            }
+            let section = parse_str(&row[0], "section")?;
+            let entry_key = parse_str(&row[1], "entry_key")?;
+            let value_json = parse_str(&row[2], "value_json")?;
+            let scope_key = scope_key_for_entry(&section, &entry_key, &value_json)?;
+            if !scope_key.is_empty() {
+                let mut stmt = rhizadb::ManagedSqlStatement::new(
+                    "UPDATE velorix_meta_entries SET scope_key = ? \
+                     WHERE section = ? AND entry_key = ? AND scope_key = ''",
+                );
+                stmt.args = vec![json!(scope_key), json!(section), json!(entry_key)];
+                backfill.push(stmt);
+            }
+        }
+        if !backfill.is_empty() {
+            let ok = self
+                .kv
+                .sql_execute_batch(
+                    format!("velorix-meta-backfill-{}", Uuid::now_v7()),
+                    backfill,
+                    None,
+                )
+                .await?;
+            if !ok {
+                return Err(SqlStoreError::Invalid(
+                    "metadata scope_key backfill was unexpectedly rejected".into(),
+                ));
             }
         }
 
@@ -244,7 +262,7 @@ impl RhizaSqlStateStore {
                     "CREATE INDEX IF NOT EXISTS idx_velorix_meta_entries_scope \
                      ON velorix_meta_entries (section, scope_key)",
                 )],
-                Some(WriteDurability::Async),
+                None,
             )
             .await?;
         if !idx_ok {
@@ -255,6 +273,39 @@ impl RhizaSqlStateStore {
 
         self.schema_ready.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Reads the local materialized logical tick (used only for advisory
+    /// `watch_tables` notifications after local apply).
+    pub async fn clock_local_tick(&self) -> Result<Option<u64>, SqlStoreError> {
+        let result = self
+            .kv
+            .sql_query(
+                "SELECT logical_tick FROM velorix_meta_clock WHERE id = 1",
+                json!([]),
+                false,
+            )
+            .await;
+        match result {
+            Ok(qr) => {
+                let Some(row) = qr.rows.first() else {
+                    return Ok(None);
+                };
+                if row.len() != 1 {
+                    return Err(SqlStoreError::Invalid(format!(
+                        "expected 1 clock tick column, got {}",
+                        row.len()
+                    )));
+                }
+                Ok(Some(parse_u64(&row[0], "logical_tick")?))
+            }
+            Err(RhizaKvError::Operation { ref message, .. })
+                if message.contains("no such table") =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Reads the linearizable metadata clock row (`1` linearizable SQL query).
@@ -284,7 +335,6 @@ impl RhizaSqlStateStore {
                 let generation = parse_u64(&row[0], "generation")?;
                 let logical_tick = parse_u64(&row[1], "logical_tick")?;
                 let ingest_catalog_epoch = parse_u64(&row[2], "ingest_catalog_epoch")?;
-                self.schema_ready.store(true, Ordering::Release);
                 Ok(Some(MetaClockRow {
                     generation,
                     logical_tick,
@@ -338,20 +388,21 @@ impl RhizaSqlStateStore {
     }
 
     /// Loads only the requested exact `(section, entry_key)` pairs,
-    /// `(section, scope_key)` indexed slices, and `full_sections` using one
-    /// linearizable [`Self::clock`] read followed by zero-consensus local SQL
-    /// queries (zero full-table scan).
+    /// `(section, scope_key)` indexed slices, and `full_sections` together with
+    /// `velorix_meta_clock` in linearizable `UNION ALL` SQL queries.
+    ///
+    /// When all predicates fit in one chunk (the common case), this executes
+    /// exactly one linearizable SQL query yielding a single atomic snapshot.
+    /// When multiple chunks are needed, every chunk's sentinel clock is checked
+    /// for equality and retried up to `MAX_LOAD_CLOCK_RETRIES` times on drift.
     pub async fn load_scoped(
         &self,
         exact_keys: &[(String, String)],
         scopes: &[(String, String)],
         full_sections: &[&str],
     ) -> Result<(Option<MetaClockRow>, ScopedRowMap), SqlStoreError> {
-        let Some(clock) = self.clock().await? else {
-            return Ok((None, BTreeMap::new()));
-        };
         if exact_keys.is_empty() && scopes.is_empty() && full_sections.is_empty() {
-            return Ok((Some(clock), BTreeMap::new()));
+            return Ok((self.clock().await?, BTreeMap::new()));
         }
 
         // Build predicate clauses bounded below SQLite's bind parameter limit.
@@ -372,63 +423,112 @@ impl RhizaSqlStateStore {
             clauses.push(("(section = ?)".to_string(), vec![json!(section)]));
         }
 
-        let mut rows = BTreeMap::new();
-        let mut idx = 0;
-        while idx < clauses.len() {
-            let mut sql_parts = Vec::new();
-            let mut args = Vec::new();
-            while idx < clauses.len() && args.len() + clauses[idx].1.len() <= MAX_SQL_FILTER_PARAMS
-            {
-                sql_parts.push(clauses[idx].0.as_str());
-                args.extend(clauses[idx].1.iter().cloned());
-                idx += 1;
-            }
-            let query = format!(
-                "SELECT section, entry_key, value_json, scope_key, rev \
-                 FROM velorix_meta_entries WHERE {}",
-                sql_parts.join(" OR ")
-            );
-            let result = self.kv.sql_query(query, Value::Array(args), false).await;
-            match result {
-                Ok(qr) => {
-                    for row in qr.rows {
-                        if row.len() != 5 {
+        let mut migrated = false;
+        'retry: for _ in 0..MAX_LOAD_CLOCK_RETRIES {
+            let mut rows = BTreeMap::new();
+            let mut snapshot_clock: Option<MetaClockRow> = None;
+            let mut idx = 0;
+            while idx < clauses.len() {
+                let mut sql_parts = Vec::new();
+                let mut args = Vec::new();
+                while idx < clauses.len()
+                    && args.len() + clauses[idx].1.len() <= MAX_SQL_FILTER_PARAMS
+                {
+                    sql_parts.push(clauses[idx].0.as_str());
+                    args.extend(clauses[idx].1.iter().cloned());
+                    idx += 1;
+                }
+                let query = format!(
+                    "SELECT '{CLOCK_SENTINEL_SECTION}', '', CAST(generation AS TEXT), \
+                     CAST(logical_tick AS TEXT), ingest_catalog_epoch \
+                     FROM velorix_meta_clock WHERE id = 1 \
+                     UNION ALL \
+                     SELECT section, entry_key, value_json, scope_key, rev \
+                     FROM velorix_meta_entries WHERE ({})",
+                    sql_parts.join(" OR ")
+                );
+                let result = self.kv.sql_query(query, Value::Array(args), true).await;
+                match result {
+                    Ok(qr) => {
+                        let mut chunk_clock: Option<MetaClockRow> = None;
+                        for row in qr.rows {
+                            if row.len() != 5 {
+                                return Err(SqlStoreError::Invalid(format!(
+                                    "expected 5 entry columns, got {}",
+                                    row.len()
+                                )));
+                            }
+                            let section = parse_str(&row[0], "section")?;
+                            if section == CLOCK_SENTINEL_SECTION {
+                                let gen_s = parse_str(&row[2], "generation")?;
+                                let tick_s = parse_str(&row[3], "logical_tick")?;
+                                let generation = gen_s.parse::<u64>().map_err(|_| {
+                                    SqlStoreError::Invalid(format!("invalid generation: {gen_s}"))
+                                })?;
+                                let logical_tick = tick_s.parse::<u64>().map_err(|_| {
+                                    SqlStoreError::Invalid(format!(
+                                        "invalid logical_tick: {tick_s}"
+                                    ))
+                                })?;
+                                let ingest_catalog_epoch =
+                                    parse_u64(&row[4], "ingest_catalog_epoch")?;
+                                chunk_clock = Some(MetaClockRow {
+                                    generation,
+                                    logical_tick,
+                                    ingest_catalog_epoch,
+                                });
+                                continue;
+                            }
+                            let entry_key = parse_str(&row[1], "entry_key")?;
+                            let value_json = parse_str(&row[2], "value_json")?;
+                            let scope_key = parse_str(&row[3], "scope_key")?;
+                            let rev = parse_u64(&row[4], "rev")?;
+                            rows.insert(
+                                (section, entry_key),
+                                ScopedEntry {
+                                    value_json,
+                                    scope_key,
+                                    rev,
+                                },
+                            );
+                        }
+                        let Some(cc) = chunk_clock else {
+                            return Ok((None, BTreeMap::new()));
+                        };
+                        match snapshot_clock {
+                            None => snapshot_clock = Some(cc),
+                            Some(prev) if prev == cc => {}
+                            Some(_) => continue 'retry,
+                        }
+                    }
+                    Err(RhizaKvError::Operation { ref message, .. })
+                        if message.contains("no such table") =>
+                    {
+                        return Ok((None, BTreeMap::new()));
+                    }
+                    Err(RhizaKvError::Operation { ref message, .. })
+                        if message.contains("no such column") =>
+                    {
+                        if migrated {
                             return Err(SqlStoreError::Invalid(format!(
-                                "expected 5 entry columns, got {}",
-                                row.len()
+                                "metadata schema still missing required column after migration: {message}"
                             )));
                         }
-                        let section = parse_str(&row[0], "section")?;
-                        let entry_key = parse_str(&row[1], "entry_key")?;
-                        let value_json = parse_str(&row[2], "value_json")?;
-                        let scope_key = parse_str(&row[3], "scope_key")?;
-                        let rev = parse_u64(&row[4], "rev")?;
-                        rows.insert(
-                            (section, entry_key),
-                            ScopedEntry {
-                                value_json,
-                                scope_key,
-                                rev,
-                            },
-                        );
-                    }
-                }
-                Err(RhizaKvError::Operation { ref message, .. })
-                    if message.contains("no such table") || message.contains("no such column") =>
-                {
-                    if message.contains("no such column") {
                         // Legacy 3-column table not yet migrated: trigger
                         // schema migration and retry once.
+                        migrated = true;
                         self.schema_ready.store(false, Ordering::Release);
                         self.ensure_schema().await?;
-                        return Box::pin(self.load_scoped(exact_keys, scopes, full_sections)).await;
+                        continue 'retry;
                     }
-                    return Ok((Some(clock), BTreeMap::new()));
+                    Err(err) => return Err(err.into()),
                 }
-                Err(err) => return Err(err.into()),
             }
+            return Ok((snapshot_clock, rows));
         }
-        Ok((Some(clock), rows))
+        Err(SqlStoreError::Invalid(format!(
+            "load_scoped could not observe a consistent clock snapshot after {MAX_LOAD_CLOCK_RETRIES} attempts"
+        )))
     }
 
     /// Atomically commits a scoped row diff using per-row `rev` optimistic CAS
@@ -508,29 +608,50 @@ impl RhizaSqlStateStore {
                 guard.args = vec![json!(epoch_i64), json!(epoch_i64)];
                 guard.expected_rows_affected = Some(1);
                 statements.push(guard);
+                let next_tick = c
+                    .logical_tick
+                    .checked_add(1)
+                    .ok_or_else(|| SqlStoreError::Invalid("logical_tick overflow".into()))?;
                 (
                     next_gen,
-                    c.logical_tick.saturating_add(1),
+                    next_tick,
                     c.ingest_catalog_epoch.max(new_ingest_catalog_epoch),
                 )
             }
         };
 
         // Read-dependency guards ensure rows validated during evaluation (e.g.
-        // active owner lease or bootstrap control) were not mutated concurrently.
+        // active owner lease, bootstrap control, or legacy reservation absence)
+        // were not mutated or phantom-inserted concurrently.
         let guarded_set: BTreeSet<&(String, String)> = guarded_read_keys.iter().collect();
         for key in &guarded_set {
-            if let Some(before) = before_rows.get(*key) {
-                if after_rows.get(*key) == Some(&before.value_json) {
-                    let rev_i64 = i64::try_from(before.rev)
-                        .map_err(|_| SqlStoreError::Invalid("rev exceeds i64".into()))?;
-                    let mut stmt = rhizadb::ManagedSqlStatement::new(
-                        "UPDATE velorix_meta_entries SET rev = rev \
-                         WHERE section = ? AND entry_key = ? AND rev = ?",
-                    );
-                    stmt.args = vec![json!(key.0), json!(key.1), json!(rev_i64)];
-                    stmt.expected_rows_affected = Some(1);
-                    statements.push(stmt);
+            match before_rows.get(*key) {
+                Some(before) => {
+                    if after_rows.get(*key) == Some(&before.value_json) {
+                        let rev_i64 = i64::try_from(before.rev)
+                            .map_err(|_| SqlStoreError::Invalid("rev exceeds i64".into()))?;
+                        let mut stmt = rhizadb::ManagedSqlStatement::new(
+                            "UPDATE velorix_meta_entries SET rev = rev \
+                             WHERE section = ? AND entry_key = ? AND rev = ?",
+                        );
+                        stmt.args = vec![json!(key.0), json!(key.1), json!(rev_i64)];
+                        stmt.expected_rows_affected = Some(1);
+                        statements.push(stmt);
+                    }
+                }
+                None => {
+                    if !after_rows.contains_key(*key) {
+                        let mut stmt = rhizadb::ManagedSqlStatement::new(
+                            "UPDATE velorix_meta_clock SET generation = generation \
+                             WHERE id = 1 AND NOT EXISTS (\
+                                 SELECT 1 FROM velorix_meta_entries \
+                                 WHERE section = ? AND entry_key = ?\
+                             )",
+                        );
+                        stmt.args = vec![json!(key.0), json!(key.1)];
+                        stmt.expected_rows_affected = Some(1);
+                        statements.push(stmt);
+                    }
                 }
             }
         }
@@ -658,8 +779,12 @@ impl RhizaSqlStateStore {
             if before_rows.get(key) != Some(after_val) {
                 let scope_key = scope_key_for_entry(&key.0, &key.1, after_val)?;
                 let mut stmt = rhizadb::ManagedSqlStatement::new(
-                    "INSERT OR REPLACE INTO velorix_meta_entries \
-                     (section, entry_key, value_json, scope_key, rev) VALUES (?, ?, ?, ?, 1)",
+                    "INSERT INTO velorix_meta_entries \
+                     (section, entry_key, value_json, scope_key, rev) VALUES (?, ?, ?, ?, 1) \
+                     ON CONFLICT(section, entry_key) DO UPDATE SET \
+                         value_json = excluded.value_json, \
+                         scope_key = excluded.scope_key, \
+                         rev = velorix_meta_entries.rev + 1",
                 );
                 stmt.args = vec![
                     json!(key.0),

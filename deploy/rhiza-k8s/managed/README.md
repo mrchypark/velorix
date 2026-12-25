@@ -3,13 +3,21 @@
 `velorix-meta` targets **`rhizadb = "=0.54.0"`** (`rhiza-backend`) and leans
 directly on Rhiza's native engines:
 - **Indexed scoped SQL** (`velorix_meta_clock` + `velorix_meta_entries` with
-  `scope_key` secondary index and per-row `rev` optimistic CAS, automatic
-  migration from legacy 3-column v0.7.0/v0.8.0 tables).
+  `scope_key` secondary index, per-row `rev` optimistic CAS, absent-key
+  guards, linearizable `UNION ALL` snapshot reads, and automatic crash-safe
+  migration from legacy 3-column v0.7.0/v0.8.0 tables). Bulk source-cut and
+  bootstrap operations still read their bounded reservation sections.
 - **Dual zero-consensus wakeup** (`db.watch_tables` on `velorix_meta_clock` /
-  `velorix_meta_entries` multiplexed with QUIC `ephemeral_subscribe` on
-  `velorix.meta.root`).
-- **Native Graph view dependency DAG** (`graph_execute` +
-  `graph_reachable_directed`) synced on active view mutations.
+  `velorix_meta_entries` reporting the local metadata `logical_tick`,
+  multiplexed with QUIC `ephemeral_subscribe` on `velorix.meta.root`).
+- **Native Graph view dependency projection** (`graph_execute` +
+  `graph_reachable_directed`) synced best-effort on active view mutations with
+  full outgoing edge reconciliation. Configure
+  `RHIZA_LOCAL_GRAPH_NODE_PROPERTY_INDEXES='[{"label":"VelorixView","property":"view_key"}]'`
+  to use indexed `graph_reachable_directed`; without that index, queries fall
+  back to bounded `RETURN DISTINCT ... LIMIT 4096` Cypher on the same graph
+  engine. SQL remains authoritative if graph sync fails under a non-graph
+  managed policy.
 
 For Operator-managed Kubernetes deployments, pair with the matching upstream
 Helm chart (`-f operator-values.yaml`) in a dedicated namespace. Historical

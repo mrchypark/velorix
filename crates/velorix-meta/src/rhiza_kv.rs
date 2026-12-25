@@ -570,6 +570,44 @@ impl RhizaKvStore {
                         }),
                     },
                     Err(e) if e.code == "precondition_failed" => Ok(false),
+                    Err(e)
+                        if matches!(
+                            e.code.as_str(),
+                            "commit_unknown" | "timeout" | "deadline_exceeded" | "invalid_response"
+                        ) =>
+                    {
+                        let status = mdb
+                            .request_status(rhizadb::MutationKind::Sql, request_id.as_bytes())
+                            .map_err(|x| RhizaKvError::Indeterminate {
+                                request_id: request_id.clone(),
+                                detail: x.to_string(),
+                            })?;
+                        match (status.state.as_str(), status.receipt) {
+                            ("committed", Some(rhizadb::ManagedRequestReceipt::Sql(r)))
+                                if r.status.as_deref() == Some("committed") =>
+                            {
+                                Ok(true)
+                            }
+                            ("rejected", Some(rhizadb::ManagedRequestReceipt::Sql(r)))
+                                if r.status.as_deref() == Some("rejected")
+                                    && r.error_code.as_deref() == Some("precondition_failed") =>
+                            {
+                                Ok(false)
+                            }
+                            ("rejected", Some(rhizadb::ManagedRequestReceipt::Sql(r)))
+                                if r.status.as_deref() == Some("rejected") =>
+                            {
+                                Err(RhizaKvError::Operation {
+                                    code: r.error_code.unwrap_or_else(|| "rejected".into()),
+                                    message: "SQL transaction was rejected".into(),
+                                })
+                            }
+                            _ => Err(RhizaKvError::Indeterminate {
+                                request_id: request_id.clone(),
+                                detail: format!("request status is {}", status.state),
+                            }),
+                        }
+                    }
                     Err(e) => Err(operation(e)),
                 }
             }
