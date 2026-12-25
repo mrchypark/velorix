@@ -27,7 +27,11 @@ pub struct IntervalJoinRuntime {
     logical_plan: VelorixLogicalViewPlanV1,
     left_intervals: BTreeMap<String, IntervalRow>,
     right_intervals: BTreeMap<String, IntervalRow>,
-    published_output: DeltaBatch,
+    left_by_start: BTreeSet<(i64, String)>,
+    right_by_start: BTreeSet<(i64, String)>,
+    left_lengths: BTreeMap<i64, usize>,
+    right_lengths: BTreeMap<i64, usize>,
+    published_output_map: BTreeMap<String, DeltaRecord>,
     input_frontiers: Vec<RelationFrontier>,
     input_event_time_frontiers: Vec<InputEventTimeFrontier>,
     applied_epochs: BTreeMap<String, LogicalEpoch>,
@@ -43,6 +47,8 @@ struct IntervalRow {
     values: BTreeMap<String, Value>,
     weight: i64,
 }
+
+type IntervalSidePatch = (Vec<(String, Option<IntervalRow>)>, Vec<(IntervalRow, i64)>);
 
 impl IntervalJoinRuntime {
     pub fn new_with_logical_plan(
@@ -102,7 +108,11 @@ impl IntervalJoinRuntime {
             logical_plan,
             left_intervals: BTreeMap::new(),
             right_intervals: BTreeMap::new(),
-            published_output: DeltaBatch::default(),
+            left_by_start: BTreeSet::new(),
+            right_by_start: BTreeSet::new(),
+            left_lengths: BTreeMap::new(),
+            right_lengths: BTreeMap::new(),
+            published_output_map: BTreeMap::new(),
             input_frontiers: Vec::new(),
             input_event_time_frontiers: Vec::new(),
             applied_epochs: BTreeMap::new(),
@@ -110,133 +120,224 @@ impl IntervalJoinRuntime {
         })
     }
 
+    fn published_output_batch(&self) -> DeltaBatch {
+        DeltaBatch::from_records(self.published_output_map.values().cloned())
+    }
+
     fn output_schema_fingerprint(&self) -> String {
         self.output_schema.schema_fingerprint.clone()
     }
 
     fn materialized_batch(&self) -> Result<RecordBatch, StandingProgramRuntimeError> {
-        materialized_delta_to_record_batch(&self.output_schema, &self.published_output, Some(&[]))
+        materialized_delta_refs_to_record_batch(
+            &self.output_schema,
+            self.published_output_map.values(),
+            Some(&[]),
+        )
     }
 
     fn materialized_page_batch(
         &self,
         page: SnapshotPageRequest,
     ) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
+        let published_output = self.published_output_batch();
         materialized_delta_page_batch(
             &self.output_schema,
-            &self.published_output,
+            &published_output,
             self.logical_epoch,
             page,
             Some(&[]),
         )
     }
 
-    fn apply_side(
-        intervals: &mut BTreeMap<String, IntervalRow>,
-        start_column: &str,
-        end_column: &str,
-        record: &DeltaRecord,
-    ) -> Result<(), StandingProgramRuntimeError> {
-        let key = canonical_json(record.key.as_json());
-        let entry = intervals.entry(key.clone()).or_insert_with(|| IntervalRow {
-            key: record.key.as_json().clone(),
-            start_ns: 0,
-            end_ns: 0,
-            values: BTreeMap::new(),
-            weight: 0,
-        });
-        entry.weight = entry
-            .weight
-            .checked_add(record.weight)
-            .ok_or_else(invalid_runtime_state)?;
-        if entry.weight < 0 {
-            return Err(invalid_runtime_state());
-        }
-        if entry.weight == 0 {
-            intervals.remove(&key);
-            return Ok(());
-        }
-        let value = record
-            .value
-            .as_json()
-            .as_object()
-            .ok_or_else(invalid_runtime_state)?;
-        let start = value
-            .get(start_column)
-            .and_then(Value::as_i64)
-            .ok_or_else(invalid_runtime_state)?;
-        let end = value
-            .get(end_column)
-            .and_then(Value::as_i64)
-            .ok_or_else(invalid_runtime_state)?;
-        if start >= end {
-            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                field: "interval_join_endpoint_order",
-            });
-        }
-        entry.start_ns = start;
-        entry.end_ns = end;
-        entry.values = value
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        Ok(())
+    fn max_len(lengths: &BTreeMap<i64, usize>) -> i64 {
+        lengths.keys().next_back().copied().unwrap_or(0)
     }
 
-    fn recompute_all_matches(
+    fn inc_len(lengths: &mut BTreeMap<i64, usize>, len: i64) {
+        *lengths.entry(len).or_insert(0) += 1;
+    }
+
+    fn dec_len(lengths: &mut BTreeMap<i64, usize>, len: i64) {
+        if let Some(count) = lengths.get_mut(&len) {
+            if *count <= 1 {
+                lengths.remove(&len);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn apply_side_incremental(
+        intervals: &mut BTreeMap<String, IntervalRow>,
+        by_start: &mut BTreeSet<(i64, String)>,
+        lengths: &mut BTreeMap<i64, usize>,
+        start_column: &str,
+        end_column: &str,
+        records: &[DeltaRecord],
+    ) -> Result<IntervalSidePatch, StandingProgramRuntimeError> {
+        let mut before_map: BTreeMap<String, Option<IntervalRow>> = BTreeMap::new();
+        for record in records {
+            let key = canonical_json(record.key.as_json());
+            before_map
+                .entry(key.clone())
+                .or_insert_with(|| intervals.get(&key).cloned());
+            let old_bounds = intervals.get(&key).map(|r| (r.start_ns, r.end_ns));
+            let entry = intervals.entry(key.clone()).or_insert_with(|| IntervalRow {
+                key: record.key.as_json().clone(),
+                start_ns: 0,
+                end_ns: 0,
+                values: BTreeMap::new(),
+                weight: 0,
+            });
+            entry.weight = entry
+                .weight
+                .checked_add(record.weight)
+                .ok_or_else(invalid_runtime_state)?;
+            if entry.weight < 0 {
+                let rollback: Vec<_> = before_map.into_iter().collect();
+                Self::rollback_side(intervals, by_start, lengths, rollback);
+                return Err(invalid_runtime_state());
+            }
+            if entry.weight == 0 {
+                if let Some((s, e)) = old_bounds {
+                    by_start.remove(&(s, key.clone()));
+                    Self::dec_len(lengths, e.saturating_sub(s));
+                }
+                intervals.remove(&key);
+                continue;
+            }
+            let parse_res =
+                (|| -> Result<(i64, i64, BTreeMap<String, Value>), StandingProgramRuntimeError> {
+                    let value = record
+                        .value
+                        .as_json()
+                        .as_object()
+                        .ok_or_else(invalid_runtime_state)?;
+                    let start = value
+                        .get(start_column)
+                        .and_then(Value::as_i64)
+                        .ok_or_else(invalid_runtime_state)?;
+                    let end = value
+                        .get(end_column)
+                        .and_then(Value::as_i64)
+                        .ok_or_else(invalid_runtime_state)?;
+                    if start >= end {
+                        return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                            field: "interval_join_endpoint_order",
+                        });
+                    }
+                    let values = value.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    Ok((start, end, values))
+                })();
+            match parse_res {
+                Ok((start, end, values)) => {
+                    if old_bounds != Some((start, end)) {
+                        if let Some((s, e)) = old_bounds {
+                            by_start.remove(&(s, key.clone()));
+                            Self::dec_len(lengths, e.saturating_sub(s));
+                        }
+                        by_start.insert((start, key));
+                        Self::inc_len(lengths, end.saturating_sub(start));
+                    }
+                    entry.start_ns = start;
+                    entry.end_ns = end;
+                    entry.values = values;
+                }
+                Err(err) => {
+                    let rollback: Vec<_> = before_map.into_iter().collect();
+                    Self::rollback_side(intervals, by_start, lengths, rollback);
+                    return Err(err);
+                }
+            }
+        }
+        let mut deltas = Vec::with_capacity(before_map.len() * 2);
+        let mut rollback = Vec::with_capacity(before_map.len());
+        for (key, before) in before_map {
+            let after = intervals.get(&key).cloned();
+            if let Some(ref b) = before {
+                let neg = b.weight.checked_neg().ok_or_else(invalid_runtime_state)?;
+                deltas.push((b.clone(), neg));
+            }
+            if let Some(a) = after {
+                let w = a.weight;
+                deltas.push((a, w));
+            }
+            rollback.push((key, before));
+        }
+        Ok((rollback, deltas))
+    }
+
+    fn rollback_side(
+        intervals: &mut BTreeMap<String, IntervalRow>,
+        by_start: &mut BTreeSet<(i64, String)>,
+        lengths: &mut BTreeMap<i64, usize>,
+        rollback: Vec<(String, Option<IntervalRow>)>,
+    ) {
+        for (key, before) in rollback {
+            if let Some(cur) = intervals.remove(&key) {
+                by_start.remove(&(cur.start_ns, key.clone()));
+                Self::dec_len(lengths, cur.end_ns.saturating_sub(cur.start_ns));
+            }
+            if let Some(row) = before {
+                by_start.insert((row.start_ns, key.clone()));
+                Self::inc_len(lengths, row.end_ns.saturating_sub(row.start_ns));
+                intervals.insert(key, row);
+            }
+        }
+    }
+
+    fn emit_interval_match(
         &self,
-        left: &BTreeMap<String, IntervalRow>,
-        right: &BTreeMap<String, IntervalRow>,
-    ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
-        if u64::try_from(left.len()).unwrap_or(u64::MAX)
-            > self.plan.resource_contract.max_intervals_per_side
-            || u64::try_from(right.len()).unwrap_or(u64::MAX)
-                > self.plan.resource_contract.max_intervals_per_side
-        {
+        left_row: &IntervalRow,
+        right_row: &IntervalRow,
+        weight: i64,
+        touched: &mut BTreeMap<String, DeltaRecord>,
+        op_count: &mut u64,
+    ) -> Result<(), StandingProgramRuntimeError> {
+        if weight == 0 {
+            return Ok(());
+        }
+        *op_count = op_count.saturating_add(1);
+        if *op_count > self.plan.resource_contract.max_matches_per_epoch {
             return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
                 field: "interval_join_resource_contract",
             });
         }
-        let mut records = Vec::new();
-        for left_row in left.values() {
-            for right_row in right.values() {
-                let overlaps =
-                    left_row.start_ns < right_row.end_ns && right_row.start_ns < left_row.end_ns;
-                if !overlaps {
-                    continue;
-                }
-                // Every match is keyed by its full projected row, so the
-                // output schema primary key must cover all output columns
-                // (uniqueness per (left row, right row) pair).
-                let mut output = serde_json::Map::new();
-                for column in &self.plan.output_columns {
-                    let value = left_row
-                        .values
-                        .get(&column.left_column_id)
-                        .ok_or_else(invalid_runtime_state)?;
-                    output.insert(column.output_name.clone(), value.clone());
-                }
-                let right_key = right_row
-                    .values
-                    .get(&self.plan.right_key_column_id)
+        let mut output = serde_json::Map::new();
+        for column in &self.plan.output_columns {
+            let value = left_row
+                .values
+                .get(&column.left_column_id)
+                .ok_or_else(invalid_runtime_state)?;
+            output.insert(column.output_name.clone(), value.clone());
+        }
+        let right_key = right_row
+            .values
+            .get(&self.plan.right_key_column_id)
+            .ok_or_else(invalid_runtime_state)?;
+        output.insert(self.plan.right_key_output_name.clone(), right_key.clone());
+        let key_json = Value::Object(output);
+        let key_str = canonical_json(&key_json);
+        match touched.get_mut(&key_str) {
+            Some(existing) => {
+                existing.weight = existing
+                    .weight
+                    .checked_add(weight)
                     .ok_or_else(invalid_runtime_state)?;
-                output.insert(self.plan.right_key_output_name.clone(), right_key.clone());
-                records.push(DeltaRecord::new(
-                    DeltaKey::from_json(Value::Object(output)),
-                    DeltaValue::from_json(Value::Object(serde_json::Map::new())),
-                    left_row
-                        .weight
-                        .checked_mul(right_row.weight)
-                        .ok_or_else(invalid_runtime_state)?,
-                ));
-                if records.len() as u64 > self.plan.resource_contract.max_matches_per_epoch {
-                    return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                        field: "interval_join_resource_contract",
-                    });
-                }
+            }
+            None => {
+                touched.insert(
+                    key_str,
+                    DeltaRecord::new(
+                        DeltaKey::from_json(key_json),
+                        DeltaValue::from_json(Value::Object(serde_json::Map::new())),
+                        weight,
+                    ),
+                );
             }
         }
-        Ok(DeltaBatch::from_records(records))
+        Ok(())
     }
 
     /// Left columns the runtime must carry in state: the output projection
@@ -321,12 +422,10 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
         let mut next_event_time_frontiers = self.input_event_time_frontiers.clone();
         let left_value_columns = self.left_state_columns();
         let right_value_columns = self.right_state_columns();
-        // Stage both sides in clones so a failed epoch leaves the runtime
-        // state untouched and the same epoch can be retried exactly once.
-        let mut next_left = self.left_intervals.clone();
-        let mut next_right = self.right_intervals.clone();
+        let mut left_records = Vec::new();
+        let mut right_records = Vec::new();
         for input in &input_changes {
-            let (side, schema, catalog, start_column, end_column, intervals) =
+            let (side, schema, catalog, start_column, end_column, target) =
                 if input.relation_id == self.plan.left_input_relation_id {
                     (
                         "left",
@@ -334,7 +433,7 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
                         &self.left_catalog,
                         self.plan.left_start_column_id.as_str(),
                         self.plan.left_end_column_id.as_str(),
-                        &mut next_left,
+                        &mut left_records,
                     )
                 } else if input.relation_id == self.plan.right_input_relation_id {
                     (
@@ -343,7 +442,7 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
                         &self.right_catalog,
                         self.plan.right_start_column_id.as_str(),
                         self.plan.right_end_column_id.as_str(),
-                        &mut next_right,
+                        &mut right_records,
                     )
                 } else {
                     return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
@@ -385,31 +484,233 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
                     }
                 })?
             };
-            for record in delta.net_rows().map_err(|_| invalid_runtime_state())? {
-                Self::apply_side(intervals, start_column, end_column, &record)?;
-            }
+            target.extend(delta.net_rows().map_err(|_| invalid_runtime_state())?);
             advance_input_frontier(&mut next_frontiers, input)?;
             advance_input_event_time_frontier(&mut next_event_time_frontiers, input)?;
         }
-        let next_output = self.recompute_all_matches(&next_left, &next_right)?;
-        let output_delta = self
-            .published_output
-            .diff(&next_output)
-            .map_err(|_| invalid_runtime_state())?;
+
+        let (left_rollback, left_deltas) = Self::apply_side_incremental(
+            &mut self.left_intervals,
+            &mut self.left_by_start,
+            &mut self.left_lengths,
+            self.plan.left_start_column_id.as_str(),
+            self.plan.left_end_column_id.as_str(),
+            &left_records,
+        )?;
+        if u64::try_from(self.left_intervals.len()).unwrap_or(u64::MAX)
+            > self.plan.resource_contract.max_intervals_per_side
+        {
+            Self::rollback_side(
+                &mut self.left_intervals,
+                &mut self.left_by_start,
+                &mut self.left_lengths,
+                left_rollback,
+            );
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "interval_join_resource_contract",
+            });
+        }
+        let mut touched_pairs = BTreeMap::new();
+        let mut op_count = 0u64;
+        let right_max_len = Self::max_len(&self.right_lengths);
+        for (left_row, dw_left) in &left_deltas {
+            let min_start = left_row.start_ns.saturating_sub(right_max_len);
+            for (_, right_key) in self.right_by_start.range((
+                std::ops::Bound::Included((min_start, String::new())),
+                std::ops::Bound::Excluded((left_row.end_ns, String::new())),
+            )) {
+                let right_row = &self.right_intervals[right_key];
+                if left_row.start_ns >= right_row.end_ns {
+                    continue;
+                }
+                let weight = match dw_left.checked_mul(right_row.weight) {
+                    Some(w) => w,
+                    None => {
+                        Self::rollback_side(
+                            &mut self.left_intervals,
+                            &mut self.left_by_start,
+                            &mut self.left_lengths,
+                            left_rollback,
+                        );
+                        return Err(invalid_runtime_state());
+                    }
+                };
+                if let Err(err) = self.emit_interval_match(
+                    left_row,
+                    right_row,
+                    weight,
+                    &mut touched_pairs,
+                    &mut op_count,
+                ) {
+                    Self::rollback_side(
+                        &mut self.left_intervals,
+                        &mut self.left_by_start,
+                        &mut self.left_lengths,
+                        left_rollback,
+                    );
+                    return Err(err);
+                }
+            }
+        }
+        let (right_rollback, right_deltas) = match Self::apply_side_incremental(
+            &mut self.right_intervals,
+            &mut self.right_by_start,
+            &mut self.right_lengths,
+            self.plan.right_start_column_id.as_str(),
+            self.plan.right_end_column_id.as_str(),
+            &right_records,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                Self::rollback_side(
+                    &mut self.left_intervals,
+                    &mut self.left_by_start,
+                    &mut self.left_lengths,
+                    left_rollback,
+                );
+                return Err(err);
+            }
+        };
+        if u64::try_from(self.right_intervals.len()).unwrap_or(u64::MAX)
+            > self.plan.resource_contract.max_intervals_per_side
+        {
+            Self::rollback_side(
+                &mut self.right_intervals,
+                &mut self.right_by_start,
+                &mut self.right_lengths,
+                right_rollback,
+            );
+            Self::rollback_side(
+                &mut self.left_intervals,
+                &mut self.left_by_start,
+                &mut self.left_lengths,
+                left_rollback,
+            );
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "interval_join_resource_contract",
+            });
+        }
+        let left_max_len = Self::max_len(&self.left_lengths);
+        for (right_row, dw_right) in &right_deltas {
+            let min_start = right_row.start_ns.saturating_sub(left_max_len);
+            for (_, left_key) in self.left_by_start.range((
+                std::ops::Bound::Included((min_start, String::new())),
+                std::ops::Bound::Excluded((right_row.end_ns, String::new())),
+            )) {
+                let left_row = &self.left_intervals[left_key];
+                if right_row.start_ns >= left_row.end_ns {
+                    continue;
+                }
+                let weight = match left_row.weight.checked_mul(*dw_right) {
+                    Some(w) => w,
+                    None => {
+                        Self::rollback_side(
+                            &mut self.right_intervals,
+                            &mut self.right_by_start,
+                            &mut self.right_lengths,
+                            right_rollback,
+                        );
+                        Self::rollback_side(
+                            &mut self.left_intervals,
+                            &mut self.left_by_start,
+                            &mut self.left_lengths,
+                            left_rollback,
+                        );
+                        return Err(invalid_runtime_state());
+                    }
+                };
+                if let Err(err) = self.emit_interval_match(
+                    left_row,
+                    right_row,
+                    weight,
+                    &mut touched_pairs,
+                    &mut op_count,
+                ) {
+                    Self::rollback_side(
+                        &mut self.right_intervals,
+                        &mut self.right_by_start,
+                        &mut self.right_lengths,
+                        right_rollback,
+                    );
+                    Self::rollback_side(
+                        &mut self.left_intervals,
+                        &mut self.left_by_start,
+                        &mut self.left_lengths,
+                        left_rollback,
+                    );
+                    return Err(err);
+                }
+            }
+        }
+        let output_delta = DeltaBatch::from_records(
+            touched_pairs
+                .into_values()
+                .filter(|record| record.weight != 0),
+        );
+        let output_rollback =
+            match apply_delta_to_keyed_map(&mut self.published_output_map, &output_delta) {
+                Ok(rb) => rb,
+                Err(err) => {
+                    Self::rollback_side(
+                        &mut self.right_intervals,
+                        &mut self.right_by_start,
+                        &mut self.right_lengths,
+                        right_rollback,
+                    );
+                    Self::rollback_side(
+                        &mut self.left_intervals,
+                        &mut self.left_by_start,
+                        &mut self.left_lengths,
+                        left_rollback,
+                    );
+                    return Err(err);
+                }
+            };
+        if self.published_output_map.len() as u64
+            > self.plan.resource_contract.max_matches_per_epoch
+        {
+            rollback_keyed_map(&mut self.published_output_map, output_rollback);
+            Self::rollback_side(
+                &mut self.right_intervals,
+                &mut self.right_by_start,
+                &mut self.right_lengths,
+                right_rollback,
+            );
+            Self::rollback_side(
+                &mut self.left_intervals,
+                &mut self.left_by_start,
+                &mut self.left_lengths,
+                left_rollback,
+            );
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "interval_join_resource_contract",
+            });
+        }
         // Validate output before commit
-        let output_batches = vec![ViewOutputBatch {
-            view_id: self.identity.view_ids[0].clone(),
-            schema_fingerprint: self.output_schema_fingerprint(),
-            batches: vec![materialized_delta_to_record_batch(
-                &self.output_schema,
-                &next_output,
-                Some(&[]),
-            )?],
-        }];
+        let output_batches = match self.materialized_batch() {
+            Ok(batch) => vec![ViewOutputBatch {
+                view_id: self.identity.view_ids[0].clone(),
+                schema_fingerprint: self.output_schema_fingerprint(),
+                batches: vec![batch],
+            }],
+            Err(err) => {
+                rollback_keyed_map(&mut self.published_output_map, output_rollback);
+                Self::rollback_side(
+                    &mut self.right_intervals,
+                    &mut self.right_by_start,
+                    &mut self.right_lengths,
+                    right_rollback,
+                );
+                Self::rollback_side(
+                    &mut self.left_intervals,
+                    &mut self.left_by_start,
+                    &mut self.left_lengths,
+                    left_rollback,
+                );
+                return Err(err);
+            }
+        };
         // Commit staged state
-        self.left_intervals = next_left;
-        self.right_intervals = next_right;
-        self.published_output = next_output;
         self.input_frontiers = next_frontiers.clone();
         self.input_event_time_frontiers = next_event_time_frontiers.clone();
         self.applied_epochs
@@ -474,7 +775,7 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
             input_event_time_frontiers: self.input_event_time_frontiers.clone(),
             left_intervals: self.left_intervals.clone(),
             right_intervals: self.right_intervals.clone(),
-            published_output: self.published_output.clone(),
+            published_output: self.published_output_batch(),
             applied_epochs: self
                 .applied_epochs
                 .iter()
@@ -571,6 +872,24 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
             .map(|entry| (entry.idempotency_key, entry.logical_epoch))
             .collect();
         retain_recent_applied_epochs(&mut applied_epochs);
+        let left_by_start = payload
+            .left_intervals
+            .iter()
+            .map(|(k, r)| (r.start_ns, k.clone()))
+            .collect();
+        let right_by_start = payload
+            .right_intervals
+            .iter()
+            .map(|(k, r)| (r.start_ns, k.clone()))
+            .collect();
+        let mut left_lengths = BTreeMap::new();
+        for r in payload.left_intervals.values() {
+            Self::inc_len(&mut left_lengths, r.end_ns.saturating_sub(r.start_ns));
+        }
+        let mut right_lengths = BTreeMap::new();
+        for r in payload.right_intervals.values() {
+            Self::inc_len(&mut right_lengths, r.end_ns.saturating_sub(r.start_ns));
+        }
         Ok(Self {
             identity: checkpoint.identity,
             left_catalog: payload.left_catalog,
@@ -583,7 +902,11 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
             logical_plan: payload.logical_plan,
             left_intervals: payload.left_intervals,
             right_intervals: payload.right_intervals,
-            published_output: payload.published_output,
+            left_by_start,
+            right_by_start,
+            left_lengths,
+            right_lengths,
+            published_output_map: delta_batch_to_keyed_map(&payload.published_output)?,
             input_frontiers: checkpoint.input_frontiers,
             input_event_time_frontiers: checkpoint.input_event_time_frontiers,
             applied_epochs,

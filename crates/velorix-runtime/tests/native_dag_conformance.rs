@@ -493,3 +493,313 @@ async fn integer_avg_cancellation_uses_exact_oracle_and_records_datafusion_diffe
     )
     .await
 }
+
+fn df_dag_catalog(
+    id: &str,
+    cols: &[(&str, ArrowPhysicalTypeV1, bool)],
+) -> VelorixRelationCatalogV1 {
+    let mut schema_cols: Vec<RelationColumnV1> = cols
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, ty, nullable))| RelationColumnV1 {
+            column_id: (*name).to_owned(),
+            name: (*name).to_owned(),
+            ordinal: idx as u32,
+            logical_type: match ty {
+                ArrowPhysicalTypeV1::Utf8 => VelorixLogicalTypeV1::Utf8,
+                ArrowPhysicalTypeV1::Int64 => VelorixLogicalTypeV1::Int64,
+                _ => unreachable!(),
+            },
+            physical_arrow_type: ty.clone(),
+            nullable: *nullable,
+            semantic_role: RelationSemanticRoleV1::Value,
+        })
+        .collect();
+    schema_cols.push(RelationColumnV1 {
+        column_id: "velorix_weight".to_owned(),
+        name: "velorix_weight".to_owned(),
+        ordinal: schema_cols.len() as u32,
+        logical_type: VelorixLogicalTypeV1::Int64,
+        physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+        nullable: false,
+        semantic_role: RelationSemanticRoleV1::Weight,
+    });
+    VelorixRelationCatalogV1::from_relation_schema(
+        VelorixRelationSchemaV1 {
+            relation_id: id.to_owned(),
+            relation_name: id.to_owned(),
+            relation_version: "v1".to_owned(),
+            columns: schema_cols,
+            primary_key_column_ids: Vec::new(),
+            weight_column_id: "velorix_weight".to_owned(),
+            allowed_operations: vec![RelationOperationV1::Insert],
+            event_time_column_id: None,
+        },
+        CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.to_owned(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn datafusion_generic_dag_joins_cte_union_distinct_match_oracle_and_restore() -> TestResult {
+    use velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view;
+
+    let customers = df_dag_catalog(
+        "customers",
+        &[
+            ("cid", ArrowPhysicalTypeV1::Int64, true),
+            ("region", ArrowPhysicalTypeV1::Utf8, false),
+        ],
+    );
+    let orders = df_dag_catalog(
+        "orders",
+        &[
+            ("cid", ArrowPhysicalTypeV1::Int64, true),
+            ("amount", ArrowPhysicalTypeV1::Int64, false),
+        ],
+    );
+    let catalogs = vec![customers.clone(), orders.clone()];
+    let input_schemas: Vec<RelationSchema> = catalogs
+        .iter()
+        .map(|c| catalog_input_relation_schema(c).unwrap())
+        .collect();
+
+    let queries = [
+        // INNER JOIN + CTE + DataFusion string/CASE expression + GROUP BY + HAVING
+        "WITH big_orders AS (SELECT cid, amount FROM orders WHERE amount >= 10) \
+         SELECT UPPER(c.region) AS region, SUM(CASE WHEN o.amount > 20 THEN o.amount ELSE 0 END) AS big_sum, COUNT(*) AS cnt \
+         FROM customers c INNER JOIN big_orders o ON c.cid = o.cid \
+         GROUP BY UPPER(c.region) HAVING COUNT(*) >= 1",
+        // LEFT JOIN (tests 0 <-> positive transitions & NULL join keys)
+        "SELECT c.cid AS cid, c.region AS region, o.amount AS amount FROM customers c LEFT JOIN orders o ON c.cid = o.cid",
+        // FULL OUTER JOIN
+        "SELECT COALESCE(c.cid, o.cid) AS cid, c.region AS region, o.amount AS amount FROM customers c FULL OUTER JOIN orders o ON c.cid = o.cid",
+        // LEFT SEMI / LEFT ANTI
+        "SELECT c.cid AS cid, c.region AS region FROM customers c LEFT SEMI JOIN orders o ON c.cid = o.cid",
+        "SELECT c.cid AS cid, c.region AS region FROM customers c LEFT ANTI JOIN orders o ON c.cid = o.cid",
+        // UNION DISTINCT + SELECT DISTINCT
+        "SELECT region FROM customers UNION SELECT region FROM customers WHERE region = 'north'",
+    ];
+
+    let mk_cust_batch = |rows: &[(Option<i64>, &str, i64)]| -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("cid", DataType::Int64, true),
+                Field::new("region", DataType::Utf8, false),
+                Field::new("velorix_weight", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let mk_ord_batch = |rows: &[(Option<i64>, i64, i64)]| -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("cid", DataType::Int64, true),
+                Field::new("amount", DataType::Int64, false),
+                Field::new("velorix_weight", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+
+    for (q_idx, sql) in queries.iter().enumerate() {
+        let view_id = format!("df_dag_view_{q_idx}");
+        let logical =
+            try_plan_datafusion_generic_dag_view(sql, &catalogs, &view_id, Default::default())
+                .await?
+                .expect("query must plan via DataFusion generic DAG");
+        let output_schema = match &logical.execution {
+            velorix_core::view_plan::VelorixLogicalViewExecutionV1::NativeDag { plan, .. } => {
+                plan.output_schema.clone()
+            }
+            _ => panic!("expected NativeDag"),
+        };
+        let identity = StandingProgramIdentity {
+            tenant_id: "tenant".to_owned(),
+            program_id: format!("program_{q_idx}"),
+            view_ids: vec![view_id.clone()],
+            sql_hash: stable_bytes_hash(sql.as_bytes()),
+            input_catalog_hash: stable_bytes_hash(&serde_json::to_vec(&input_schemas).unwrap()),
+            output_schema_hash: stable_bytes_hash(
+                &serde_json::to_vec(std::slice::from_ref(&output_schema)).unwrap(),
+            ),
+            planner_identity: "velorix-logical-view-planner@1".to_owned(),
+            builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+                name: CRATE_NAME.to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+            }],
+            runtime_capabilities: vec!["materialized-view-runtime-v1".to_owned()],
+            runtime_compatibility: "velorix-materialized-view-runtime-v1".to_owned(),
+            checkpoint_codec_identity: "velorix-materialized-view-state-v1".to_owned(),
+            native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+        };
+        let uses_orders = logical
+            .input_relations
+            .iter()
+            .any(|r| r.relation_id == "orders");
+        let mut runtime = create_standing_runtime_with_logical_plan_and_catalogs(
+            &identity,
+            &catalogs,
+            logical,
+            &input_schemas,
+            std::slice::from_ref(&output_schema),
+        )?;
+
+        // Epoch 1: insert customers (including NULL cid) and orders (cid=1 matches, cid=3 unmatched)
+        let e1_c = vec![
+            (Some(1), "north", 1),
+            (Some(2), "south", 1),
+            (None, "west", 1),
+        ];
+        let e1_o = vec![(Some(1), 25, 1), (Some(3), 15, 1), (None, 30, 1)];
+        let e1_batches = if uses_orders {
+            vec![
+                RelationInputBatch {
+                    encoding:
+                        velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+                    relation_id: "customers".to_owned(),
+                    relation_version: "v1".to_owned(),
+                    stream_id: "s1".to_owned(),
+                    partition_id: 0,
+                    schema_fingerprint: customers.schema_fingerprint.to_string(),
+                    start_offset_inclusive: 0,
+                    end_offset_exclusive: 3,
+                    event_time_watermark: None,
+                    batches: vec![mk_cust_batch(&e1_c)],
+                },
+                RelationInputBatch {
+                    encoding:
+                        velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+                    relation_id: "orders".to_owned(),
+                    relation_version: "v1".to_owned(),
+                    stream_id: "s2".to_owned(),
+                    partition_id: 0,
+                    schema_fingerprint: orders.schema_fingerprint.to_string(),
+                    start_offset_inclusive: 0,
+                    end_offset_exclusive: 3,
+                    event_time_watermark: None,
+                    batches: vec![mk_ord_batch(&e1_o)],
+                },
+            ]
+        } else {
+            vec![RelationInputBatch {
+                encoding: velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+                relation_id: "customers".to_owned(),
+                relation_version: "v1".to_owned(),
+                stream_id: "s1".to_owned(),
+                partition_id: 0,
+                schema_fingerprint: customers.schema_fingerprint.to_string(),
+                start_offset_inclusive: 0,
+                end_offset_exclusive: 3,
+                event_time_watermark: None,
+                batches: vec![mk_cust_batch(&e1_c)],
+            }]
+        };
+        runtime.apply_changes(1, EpochIdempotencyKey::new("e1").unwrap(), e1_batches)?;
+
+        // Checkpoint & restore, then Epoch 2: retract order cid=1 (1->0 match transition!), insert order cid=2 (0->1 match transition!)
+        let cp = runtime.checkpoint()?;
+        let mut restored = restore_standing_runtime(cp)?;
+        if uses_orders {
+            restored.apply_changes(
+                2,
+                EpochIdempotencyKey::new("e2").unwrap(),
+                vec![RelationInputBatch {
+                    encoding:
+                        velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+                    relation_id: "orders".to_owned(),
+                    relation_version: "v1".to_owned(),
+                    stream_id: "s2".to_owned(),
+                    partition_id: 0,
+                    schema_fingerprint: orders.schema_fingerprint.to_string(),
+                    start_offset_inclusive: 3,
+                    end_offset_exclusive: 5,
+                    event_time_watermark: None,
+                    batches: vec![mk_ord_batch(&[(Some(1), 25, -1), (Some(2), 30, 1)])],
+                }],
+            )?;
+        } else {
+            restored.apply_changes(
+                2,
+                EpochIdempotencyKey::new("e2").unwrap(),
+                vec![RelationInputBatch {
+                    encoding:
+                        velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+                    relation_id: "customers".to_owned(),
+                    relation_version: "v1".to_owned(),
+                    stream_id: "s1".to_owned(),
+                    partition_id: 0,
+                    schema_fingerprint: customers.schema_fingerprint.to_string(),
+                    start_offset_inclusive: 3,
+                    end_offset_exclusive: 4,
+                    event_time_watermark: None,
+                    batches: vec![mk_cust_batch(&[(None, "west", -1)])],
+                }],
+            )?;
+        }
+
+        // Oracle verification via DataFusion MemTable on final state
+        let final_c = if uses_orders {
+            mk_cust_batch(&[
+                (Some(1), "north", 1),
+                (Some(2), "south", 1),
+                (None, "west", 1),
+            ])
+        } else {
+            mk_cust_batch(&[(Some(1), "north", 1), (Some(2), "south", 1)])
+        };
+        let final_o = mk_ord_batch(&[(Some(3), 15, 1), (None, 30, 1), (Some(2), 30, 1)]);
+        let ctx = SessionContext::new();
+        ctx.register_table(
+            "customers",
+            Arc::new(MemTable::try_new(
+                final_c.schema().project(&[0, 1])?.into(),
+                vec![vec![final_c.project(&[0, 1])?]],
+            )?),
+        )?;
+        ctx.register_table(
+            "orders",
+            Arc::new(MemTable::try_new(
+                final_o.schema().project(&[0, 1])?.into(),
+                vec![vec![final_o.project(&[0, 1])?]],
+            )?),
+        )?;
+        let expected_batches = ctx.sql(sql).await?.collect().await?;
+        let actual_page = restored.materialized_view_page(
+            ScopedViewId {
+                tenant_id: "tenant".to_owned(),
+                program_id: format!("program_{q_idx}"),
+                view_id,
+            },
+            SnapshotPageRequest::default(),
+        )?;
+        assert_eq!(
+            bag(&actual_page.batches, false),
+            bag(&expected_batches, false),
+            "oracle mismatch for query {q_idx}: {sql}"
+        );
+    }
+    Ok(())
+}

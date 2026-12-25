@@ -2278,7 +2278,6 @@ fn row_number_sql_rejects_unsupported_window_shapes() {
         "select user_id, dense_rank() over (partition by score order by score desc, user_id asc) as rank from scores",
         "select user_id, rank from (select user_id, dense_rank() over (partition by score order by score desc) as rank from scores) ranked where rank <= 2",
         "select user_id, sum(score) over (partition by score order by score desc, user_id asc) as rank from scores",
-        "select user_id, row_number() over w as rank from scores window w as (partition by score order by score desc, user_id asc)",
         "select user_id, row_number() over (partition by score order by score desc, user_id asc) as rank from scores group by user_id",
         "select user_id, row_number() over (partition by score order by score desc, user_id asc) as user_id from scores",
         "select user_id, row_number() over (partition by score order by score desc, user_id asc) as rank from scores qualify rank = 2",

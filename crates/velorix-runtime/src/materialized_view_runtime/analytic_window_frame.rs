@@ -19,8 +19,10 @@ pub struct AnalyticWindowFrameRuntime {
     view_sql: String,
     plan: SupportedAnalyticWindowFramePlanV1,
     logical_plan: VelorixLogicalViewPlanV1,
-    rows: BTreeMap<String, AnalyticFrameRow>,
-    published_output: DeltaBatch,
+    partitions: BTreeMap<String, BTreeMap<String, AnalyticFrameRow>>,
+    key_partitions: BTreeMap<String, String>,
+    partition_outputs: BTreeMap<String, DeltaBatch>,
+    published_output_map: BTreeMap<String, DeltaRecord>,
     input_frontiers: Vec<RelationFrontier>,
     input_event_time_frontiers: Vec<InputEventTimeFrontier>,
     applied_epochs: BTreeMap<String, LogicalEpoch>,
@@ -73,8 +75,10 @@ impl AnalyticWindowFrameRuntime {
             view_sql,
             plan,
             logical_plan,
-            rows: BTreeMap::new(),
-            published_output: DeltaBatch::default(),
+            partitions: BTreeMap::new(),
+            key_partitions: BTreeMap::new(),
+            partition_outputs: BTreeMap::new(),
+            published_output_map: BTreeMap::new(),
             input_frontiers: Vec::new(),
             input_event_time_frontiers: Vec::new(),
             applied_epochs: BTreeMap::new(),
@@ -82,21 +86,28 @@ impl AnalyticWindowFrameRuntime {
         })
     }
 
+    fn published_output_batch(&self) -> DeltaBatch {
+        DeltaBatch::from_records(self.published_output_map.values().cloned())
+    }
+
     fn output_schema_fingerprint(&self) -> String {
         self.output_schema.schema_fingerprint.clone()
     }
 
     fn materialized_batch(&self) -> Result<RecordBatch, StandingProgramRuntimeError> {
-        materialized_generic_delta_to_record_batch(&self.output_schema, &self.published_output)
+        let mut rows: Vec<&DeltaRecord> = self.published_output_map.values().collect();
+        rows.sort_by_cached_key(|r| encode_kv_ordered(r.key.as_json(), &Value::Null));
+        materialized_generic_delta_refs_to_record_batch(&self.output_schema, rows)
     }
 
     fn materialized_page_batch(
         &self,
         page: SnapshotPageRequest,
     ) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
+        let published_output = self.published_output_batch();
         materialized_generic_delta_page_batch(
             &self.output_schema,
-            &self.published_output,
+            &published_output,
             self.logical_epoch,
             page,
         )
@@ -110,43 +121,40 @@ impl AnalyticWindowFrameRuntime {
         catalog_column_by_id(&self.catalog, &self.plan.order_column_id)
     }
 
-    fn recompute_all_outputs(&self) -> Result<DeltaBatch, StandingProgramRuntimeError> {
+    fn recompute_partition(
+        &self,
+        partition_rows: &BTreeMap<String, AnalyticFrameRow>,
+    ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
+        if partition_rows.is_empty() {
+            return Ok(DeltaBatch::default());
+        }
         let key_column = self.key_column()?;
         let order_column = self.order_column()?;
-        let mut partitions: BTreeMap<String, Vec<&AnalyticFrameRow>> = BTreeMap::new();
-        for row in self.rows.values() {
-            partitions
-                .entry(sql_equality_key(&row.partition_value))
-                .or_default()
-                .push(row);
-        }
-        let mut records = Vec::new();
-        for rows in partitions.into_values() {
-            let mut rows = rows;
-            rows.sort_by(|left, right| {
-                let ordering =
-                    compare_row_number_values(order_column, &left.order_value, &right.order_value);
-                let ordering = if self.plan.order_descending {
-                    ordering.reverse()
-                } else {
-                    ordering
-                };
-                ordering.then_with(|| compare_row_number_values(key_column, &left.key, &right.key))
-            });
-            for (index, row) in rows.iter().enumerate() {
-                let frame_start = index.saturating_sub(self.plan.frame_preceding as usize);
-                let frame_end = (index + self.plan.frame_following as usize + 1).min(rows.len());
-                let frame_slice = &rows[frame_start..frame_end];
-                let Some(value) =
-                    self.navigation_value_with_sorted_partition(row, &rows, index, frame_slice)
-                else {
-                    continue;
-                };
-                let mut output = Map::new();
-                output.insert(self.plan.output_column_id.clone(), value);
-                let output_key = if let Some(output_key_input_column_id) =
-                    &self.plan.output_key_input_column_id
-                {
+        let mut rows: Vec<&AnalyticFrameRow> = partition_rows.values().collect();
+        rows.sort_by(|left, right| {
+            let ordering =
+                compare_row_number_values(order_column, &left.order_value, &right.order_value);
+            let ordering = if self.plan.order_descending {
+                ordering.reverse()
+            } else {
+                ordering
+            };
+            ordering.then_with(|| compare_row_number_values(key_column, &left.key, &right.key))
+        });
+        let mut records = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            let frame_start = index.saturating_sub(self.plan.frame_preceding as usize);
+            let frame_end = (index + self.plan.frame_following as usize + 1).min(rows.len());
+            let frame_slice = &rows[frame_start..frame_end];
+            let Some(value) =
+                self.navigation_value_with_sorted_partition(row, &rows, index, frame_slice)
+            else {
+                continue;
+            };
+            let mut output = Map::new();
+            output.insert(self.plan.output_column_id.clone(), value);
+            let output_key =
+                if let Some(output_key_input_column_id) = &self.plan.output_key_input_column_id {
                     row.values
                         .get(output_key_input_column_id)
                         .cloned()
@@ -154,14 +162,34 @@ impl AnalyticWindowFrameRuntime {
                 } else {
                     row.key.clone()
                 };
-                records.push(DeltaRecord::new(
-                    DeltaKey::from_json(output_key),
-                    DeltaValue::from_json(Value::Object(output)),
-                    1,
-                ));
-            }
+            records.push(DeltaRecord::new(
+                DeltaKey::from_json(output_key),
+                DeltaValue::from_json(Value::Object(output)),
+                1,
+            ));
         }
         Ok(DeltaBatch::from_records(records))
+    }
+
+    fn rollback_dirty(
+        partitions: &mut BTreeMap<String, BTreeMap<String, AnalyticFrameRow>>,
+        key_partitions: &mut BTreeMap<String, String>,
+        rollback_rows: Vec<(String, Option<(String, AnalyticFrameRow)>)>,
+    ) {
+        for (key, old) in rollback_rows {
+            if let Some(cur_p) = key_partitions.remove(&key) {
+                if let Some(p_map) = partitions.get_mut(&cur_p) {
+                    p_map.remove(&key);
+                    if p_map.is_empty() {
+                        partitions.remove(&cur_p);
+                    }
+                }
+            }
+            if let Some((old_p, old_row)) = old {
+                key_partitions.insert(key.clone(), old_p.clone());
+                partitions.entry(old_p).or_default().insert(key, old_row);
+            }
+        }
     }
 
     /// Computes the navigation function result for the current row using the
@@ -256,8 +284,9 @@ impl StandingProgramRuntime for AnalyticWindowFrameRuntime {
 
         let mut next_frontiers = self.input_frontiers.clone();
         let mut next_event_time_frontiers = self.input_event_time_frontiers.clone();
-        // Clone rows for staged mutation — if any step fails, self.rows is restored.
-        let original_rows = self.rows.clone();
+        let mut rollback_rows: BTreeMap<String, Option<(String, AnalyticFrameRow)>> =
+            BTreeMap::new();
+        let mut dirty_partitions = BTreeSet::new();
         for input in &input_changes {
             validate_input_matches_schema(input, &self.input_schema, "analytic_frame_input")?;
             let delta =
@@ -282,80 +311,180 @@ impl StandingProgramRuntime for AnalyticWindowFrameRuntime {
                 };
             for record in delta.net_rows().map_err(|_| invalid_runtime_state())? {
                 let key = canonical_json(record.key.as_json());
-                let entry = self
-                    .rows
-                    .entry(key.clone())
-                    .or_insert_with(|| AnalyticFrameRow {
+                if !rollback_rows.contains_key(&key) {
+                    let old = self.key_partitions.get(&key).and_then(|p| {
+                        self.partitions
+                            .get(p)
+                            .and_then(|m| m.get(&key))
+                            .map(|r| (p.clone(), r.clone()))
+                    });
+                    rollback_rows.insert(key.clone(), old);
+                }
+                let old_partition = self.key_partitions.get(&key).cloned();
+                let mut entry = if let Some(ref p) = old_partition {
+                    self.partitions
+                        .get(p)
+                        .and_then(|m| m.get(&key))
+                        .cloned()
+                        .unwrap_or(AnalyticFrameRow {
+                            key: record.key.as_json().clone(),
+                            partition_value: Value::Null,
+                            order_value: Value::Null,
+                            values: BTreeMap::new(),
+                            weight: 0,
+                        })
+                } else {
+                    AnalyticFrameRow {
                         key: record.key.as_json().clone(),
                         partition_value: Value::Null,
                         order_value: Value::Null,
                         values: BTreeMap::new(),
                         weight: 0,
-                    });
-                entry.weight = entry
-                    .weight
-                    .checked_add(record.weight)
-                    .ok_or_else(invalid_runtime_state)?;
-                if entry.weight < 0 {
-                    self.rows = original_rows;
-                    return Err(invalid_runtime_state());
-                }
+                    }
+                };
+                entry.weight = match entry.weight.checked_add(record.weight) {
+                    Some(w) if w >= 0 => w,
+                    _ => {
+                        Self::rollback_dirty(
+                            &mut self.partitions,
+                            &mut self.key_partitions,
+                            rollback_rows.into_iter().collect(),
+                        );
+                        return Err(invalid_runtime_state());
+                    }
+                };
                 if entry.weight == 0 {
-                    self.rows.remove(&key);
+                    if let Some(p) = self.key_partitions.remove(&key) {
+                        if let Some(m) = self.partitions.get_mut(&p) {
+                            m.remove(&key);
+                            if m.is_empty() {
+                                self.partitions.remove(&p);
+                            }
+                        }
+                        dirty_partitions.insert(p);
+                    }
                     continue;
                 }
-                let value = record
-                    .value
-                    .as_json()
-                    .as_object()
-                    .ok_or_else(invalid_runtime_state)?;
-                entry.partition_value = value
-                    .get(&self.plan.partition_column_id)
-                    .cloned()
-                    .ok_or_else(invalid_runtime_state)?;
-                entry.order_value = value
-                    .get(&self.plan.order_column_id)
-                    .cloned()
-                    .ok_or_else(invalid_runtime_state)?;
-                entry.values = value
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect();
+                let parse_res =
+                    (|| -> Result<(String, AnalyticFrameRow), StandingProgramRuntimeError> {
+                        let value = record
+                            .value
+                            .as_json()
+                            .as_object()
+                            .ok_or_else(invalid_runtime_state)?;
+                        entry.partition_value = value
+                            .get(&self.plan.partition_column_id)
+                            .cloned()
+                            .ok_or_else(invalid_runtime_state)?;
+                        entry.order_value = value
+                            .get(&self.plan.order_column_id)
+                            .cloned()
+                            .ok_or_else(invalid_runtime_state)?;
+                        entry.values = value.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                        let new_partition = sql_equality_key(&entry.partition_value);
+                        Ok((new_partition, entry))
+                    })();
+                match parse_res {
+                    Ok((new_partition, updated)) => {
+                        if let Some(old_p) = old_partition {
+                            if old_p != new_partition {
+                                if let Some(m) = self.partitions.get_mut(&old_p) {
+                                    m.remove(&key);
+                                    if m.is_empty() {
+                                        self.partitions.remove(&old_p);
+                                    }
+                                }
+                                dirty_partitions.insert(old_p);
+                            }
+                        }
+                        self.key_partitions
+                            .insert(key.clone(), new_partition.clone());
+                        self.partitions
+                            .entry(new_partition.clone())
+                            .or_default()
+                            .insert(key, updated);
+                        dirty_partitions.insert(new_partition);
+                    }
+                    Err(err) => {
+                        Self::rollback_dirty(
+                            &mut self.partitions,
+                            &mut self.key_partitions,
+                            rollback_rows.into_iter().collect(),
+                        );
+                        return Err(err);
+                    }
+                }
             }
             advance_input_frontier(&mut next_frontiers, input)?;
             advance_input_event_time_frontier(&mut next_event_time_frontiers, input)?;
         }
-        // All subsequent operations may fail. Rollback rows on any error.
-        let next_output = match self.recompute_all_outputs() {
-            Ok(output) => output,
-            Err(e) => {
-                self.rows = original_rows;
-                return Err(e);
-            }
-        };
-        let output_delta = match self.published_output.diff(&next_output) {
-            Ok(delta) => delta,
-            Err(_) => {
-                self.rows = original_rows;
-                return Err(invalid_runtime_state());
-            }
-        };
-        // Validate output before commit — use next_output (local), not self.published_output.
-        // Rollback rows if serialization fails.
-        let output_batches =
-            match materialized_generic_delta_to_record_batch(&self.output_schema, &next_output) {
-                Ok(batch) => vec![ViewOutputBatch {
-                    view_id: self.identity.view_ids[0].clone(),
-                    schema_fingerprint: self.output_schema_fingerprint(),
-                    batches: vec![batch],
-                }],
+        let rollback_vec: Vec<_> = rollback_rows.into_iter().collect();
+        let mut delta_records = Vec::new();
+        let mut next_partition_outputs = Vec::new();
+        for p in &dirty_partitions {
+            let new_batch = match self.partitions.get(p) {
+                Some(p_rows) => match self.recompute_partition(p_rows) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        Self::rollback_dirty(
+                            &mut self.partitions,
+                            &mut self.key_partitions,
+                            rollback_vec,
+                        );
+                        return Err(e);
+                    }
+                },
+                None => DeltaBatch::default(),
+            };
+            let old_batch = self.partition_outputs.get(p).cloned().unwrap_or_default();
+            let diff = match old_batch.diff(&new_batch) {
+                Ok(d) => d,
+                Err(_) => {
+                    Self::rollback_dirty(
+                        &mut self.partitions,
+                        &mut self.key_partitions,
+                        rollback_vec,
+                    );
+                    return Err(invalid_runtime_state());
+                }
+            };
+            delta_records.extend(diff.records().iter().cloned());
+            next_partition_outputs.push((p.clone(), new_batch));
+        }
+        let output_delta = DeltaBatch::from_records(delta_records);
+        let output_rollback =
+            match apply_delta_to_keyed_map(&mut self.published_output_map, &output_delta) {
+                Ok(rb) => rb,
                 Err(e) => {
-                    self.rows = original_rows;
+                    Self::rollback_dirty(
+                        &mut self.partitions,
+                        &mut self.key_partitions,
+                        rollback_vec,
+                    );
                     return Err(e);
                 }
             };
-        // Commit staged state — only after all validations pass
-        self.published_output = next_output;
+        // Validate output before commit
+        let output_batches = match self.materialized_batch() {
+            Ok(batch) => vec![ViewOutputBatch {
+                view_id: self.identity.view_ids[0].clone(),
+                schema_fingerprint: self.output_schema_fingerprint(),
+                batches: vec![batch],
+            }],
+            Err(e) => {
+                rollback_keyed_map(&mut self.published_output_map, output_rollback);
+                Self::rollback_dirty(&mut self.partitions, &mut self.key_partitions, rollback_vec);
+                return Err(e);
+            }
+        };
+        // Commit staged state
+        for (p, batch) in next_partition_outputs {
+            if batch.records().is_empty() {
+                self.partition_outputs.remove(&p);
+            } else {
+                self.partition_outputs.insert(p, batch);
+            }
+        }
         self.input_frontiers = next_frontiers.clone();
         self.input_event_time_frontiers = next_event_time_frontiers.clone();
         self.applied_epochs
@@ -405,6 +534,11 @@ impl StandingProgramRuntime for AnalyticWindowFrameRuntime {
     }
 
     fn checkpoint(&self) -> Result<RuntimeCheckpoint, StandingProgramRuntimeError> {
+        let rows = self
+            .partitions
+            .values()
+            .flat_map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())))
+            .collect();
         let payload = AnalyticFrameCheckpointPayload {
             schema_version: CHECKPOINT_PAYLOAD_SCHEMA_VERSION,
             runtime_kind: ANALYTIC_FRAME_RUNTIME_KIND.to_string(),
@@ -416,8 +550,8 @@ impl StandingProgramRuntime for AnalyticWindowFrameRuntime {
             logical_plan: self.logical_plan.clone(),
             input_frontiers: self.input_frontiers.clone(),
             input_event_time_frontiers: self.input_event_time_frontiers.clone(),
-            rows: self.rows.clone(),
-            published_output: self.published_output.clone(),
+            rows,
+            published_output: self.published_output_batch(),
             applied_epochs: self
                 .applied_epochs
                 .iter()
@@ -511,7 +645,15 @@ impl StandingProgramRuntime for AnalyticWindowFrameRuntime {
             .map(|entry| (entry.idempotency_key, entry.logical_epoch))
             .collect();
         retain_recent_applied_epochs(&mut applied_epochs);
-        Ok(Self {
+        let mut partitions: BTreeMap<String, BTreeMap<String, AnalyticFrameRow>> = BTreeMap::new();
+        let mut key_partitions = BTreeMap::new();
+        for (key, row) in payload.rows {
+            let p = sql_equality_key(&row.partition_value);
+            key_partitions.insert(key.clone(), p.clone());
+            partitions.entry(p).or_default().insert(key, row);
+        }
+        let published_output_map = delta_batch_to_keyed_map(&payload.published_output)?;
+        let mut runtime = Self {
             identity: checkpoint.identity,
             catalog: payload.catalog,
             input_schema: payload.input_schema,
@@ -519,13 +661,22 @@ impl StandingProgramRuntime for AnalyticWindowFrameRuntime {
             view_sql: payload.view_sql,
             plan: payload.plan,
             logical_plan: payload.logical_plan,
-            rows: payload.rows,
-            published_output: payload.published_output,
+            partitions,
+            key_partitions,
+            partition_outputs: BTreeMap::new(),
+            published_output_map,
             input_frontiers: checkpoint.input_frontiers,
             input_event_time_frontiers: checkpoint.input_event_time_frontiers,
             applied_epochs,
             logical_epoch: checkpoint.logical_epoch,
-        })
+        };
+        for (p, p_rows) in &runtime.partitions {
+            let batch = runtime.recompute_partition(p_rows)?;
+            if !batch.records().is_empty() {
+                runtime.partition_outputs.insert(p.clone(), batch);
+            }
+        }
+        Ok(runtime)
     }
 }
 
@@ -644,8 +795,11 @@ fn validate_analytic_frame_contract(
     Ok(())
 }
 
+use std::collections::VecDeque;
 use velorix_core::view_plan::{
-    validate_supported_ordered_window_sql, OrderedWindowFunctionV1, SupportedOrderedWindowPlanV1,
+    validate_supported_ordered_window_sql, OrderedWindowFrameBoundV1, OrderedWindowFrameUnitsV1,
+    OrderedWindowFrameV1, OrderedWindowFunctionV1, OrderedWindowOrderKeyV1, OrderedWindowQualifyV1,
+    OrderedWindowQualifyValueV1, OrderedWindowSpecV1, SupportedOrderedWindowPlanV1,
 };
 
 pub(super) const ORDERED_WINDOW_RUNTIME_KIND: &str = "ordered_window";
@@ -806,54 +960,127 @@ impl OrderedWindowRuntime {
         })
     }
 
-    fn partition_id(
-        &self,
+    fn partition_id_for_cols(
+        column_ids: &[String],
         values: &Map<String, Value>,
     ) -> Result<String, StandingProgramRuntimeError> {
-        let values = self
-            .plan
-            .partition_column_ids
+        let values = column_ids
             .iter()
             .map(|id| values.get(id).cloned().ok_or_else(invalid_runtime_state))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(sql_equality_key(&Value::Array(values)))
     }
 
-    fn compare_order_values(
+    fn partition_id(
         &self,
-        column: &RelationColumnV1,
-        left: &Value,
-        right: &Value,
-    ) -> Ordering {
-        let nulls_first = self
-            .plan
-            .order_nulls_first
-            .unwrap_or(self.plan.order_descending);
-        match (left.is_null(), right.is_null()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => {
-                if nulls_first {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                }
+        values: &Map<String, Value>,
+    ) -> Result<String, StandingProgramRuntimeError> {
+        Self::partition_id_for_cols(&self.plan.partition_column_ids, values)
+    }
+
+    fn has_cross_partition_specs(&self) -> bool {
+        self.plan.outputs.iter().any(|o| {
+            o.window_spec
+                .as_ref()
+                .is_some_and(|s| s.partition_column_ids != self.plan.partition_column_ids)
+        })
+    }
+
+    fn evaluate_all_partitions_cross_spec(
+        &self,
+        partitions: &BTreeMap<String, &OrderedPartition>,
+        expansion: &mut (usize, usize),
+    ) -> Result<BTreeMap<String, DeltaBatch>, StandingProgramRuntimeError> {
+        let key_columns = self
+            .catalog
+            .relation_schema
+            .primary_key_column_ids
+            .iter()
+            .map(|id| catalog_column_by_id(&self.catalog, id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut all_rows: Vec<&OrderedWindowRow> = Vec::new();
+        let mut primary_ranges: Vec<(String, std::ops::Range<usize>)> = Vec::new();
+        for (partition_key, partition) in partitions {
+            let start = all_rows.len();
+            for row in partition.values() {
+                let copies = usize::try_from(row.multiplicity)
+                    .ok()
+                    .filter(|c| *c > 0)
+                    .ok_or_else(invalid_runtime_state)?;
+                let width = serde_json::to_vec(&row.values)
+                    .map_err(|_| invalid_runtime_state())?
+                    .len()
+                    .checked_add(std::mem::size_of::<OrderedWindowRow>())
+                    .ok_or_else(invalid_runtime_state)?;
+                self.limits
+                    .charge_expansion(&mut expansion.0, &mut expansion.1, width, copies)?;
+                all_rows.extend(std::iter::repeat_n(row, copies));
             }
-            (false, true) => {
-                if nulls_first {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                }
+            primary_ranges.push((partition_key.clone(), start..all_rows.len()));
+        }
+        let mut all_values = vec![Map::new(); all_rows.len()];
+        for projection in &self.plan.projections {
+            for (index, row) in all_rows.iter().enumerate() {
+                let value = row
+                    .values
+                    .get(&projection.input_column_id)
+                    .ok_or_else(invalid_runtime_state)?;
+                let value =
+                    self.clone_output_value(&projection.output_column_id, value, expansion)?;
+                all_values[index].insert(projection.output_column_id.clone(), value);
             }
-            (false, false) => {
-                let order = compare_row_number_values(column, left, right);
-                if self.plan.order_descending {
-                    order.reverse()
-                } else {
-                    order
+        }
+        let primary_spec = self.primary_window_spec();
+        for (_, range) in &primary_ranges {
+            if !range.is_empty() {
+                self.evaluate_outputs_for_spec(
+                    &all_rows[range.clone()],
+                    &primary_spec,
+                    &key_columns,
+                    None,
+                    &mut all_values[range.clone()],
+                    expansion,
+                )?;
+            }
+        }
+        let mut extra_specs = Vec::<OrderedWindowSpecV1>::new();
+        for output in &self.plan.outputs {
+            if let Some(spec) = &output.window_spec {
+                if !extra_specs.contains(spec) {
+                    extra_specs.push(spec.clone());
                 }
             }
         }
+        for spec in &extra_specs {
+            let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (idx, row) in all_rows.iter().enumerate() {
+                let p = Self::partition_id_for_cols(&spec.partition_column_ids, &row.values)?;
+                groups.entry(p).or_default().push(idx);
+            }
+            for indices in groups.into_values() {
+                let sub_rows: Vec<&OrderedWindowRow> =
+                    indices.iter().map(|&i| all_rows[i]).collect();
+                let mut sub_values = vec![Map::new(); sub_rows.len()];
+                self.evaluate_outputs_for_spec(
+                    &sub_rows,
+                    spec,
+                    &key_columns,
+                    Some(spec),
+                    &mut sub_values,
+                    expansion,
+                )?;
+                for (orig_idx, map) in indices.into_iter().zip(sub_values) {
+                    all_values[orig_idx].extend(map);
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        for (partition_key, range) in primary_ranges {
+            let batch =
+                self.emit_partition_records(&all_rows[range.clone()], all_values[range].to_vec())?;
+            out.insert(partition_key, batch);
+        }
+        Ok(out)
     }
 
     fn clone_output_value(
@@ -883,7 +1110,6 @@ impl OrderedWindowRuntime {
         partition: &OrderedPartition,
         expansion: &mut (usize, usize),
     ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
-        let order_column = catalog_column_by_id(&self.catalog, &self.plan.order_column_id)?;
         let key_columns = self
             .catalog
             .relation_schema
@@ -910,26 +1136,7 @@ impl OrderedWindowRuntime {
             // Occurrences occupy ordinals 0..multiplicity; retractions remove the suffix.
             rows.extend(std::iter::repeat_n(row, row.multiplicity as usize));
         }
-        rows.sort_by(|left, right| {
-            let order = self.compare_order_values(
-                order_column,
-                &left.values[&self.plan.order_column_id],
-                &right.values[&self.plan.order_column_id],
-            );
-            order.then_with(|| {
-                key_columns
-                    .iter()
-                    .map(|column| {
-                        let left = &left.values[&column.column_id];
-                        let right = &right.values[&column.column_id];
-                        left.is_null()
-                            .cmp(&right.is_null())
-                            .then_with(|| compare_row_number_values(column, left, right))
-                    })
-                    .find(|order| !order.is_eq())
-                    .unwrap_or(Ordering::Equal)
-            })
-        });
+        let primary_spec = self.primary_window_spec();
         let mut values = vec![Map::new(); rows.len()];
         for projection in &self.plan.projections {
             for (index, row) in rows.iter().enumerate() {
@@ -942,22 +1149,284 @@ impl OrderedWindowRuntime {
                 values[index].insert(projection.output_column_id.clone(), value);
             }
         }
+        self.evaluate_outputs_for_spec(
+            &rows,
+            &primary_spec,
+            &key_columns,
+            None,
+            &mut values,
+            expansion,
+        )?;
+        let mut extra_specs = Vec::<OrderedWindowSpecV1>::new();
         for output in &self.plan.outputs {
+            if let Some(spec) = &output.window_spec {
+                if spec.partition_column_ids == self.plan.partition_column_ids
+                    && !extra_specs.contains(spec)
+                {
+                    extra_specs.push(spec.clone());
+                }
+            }
+        }
+        for spec in &extra_specs {
+            self.evaluate_outputs_for_spec(
+                &rows,
+                spec,
+                &key_columns,
+                Some(spec),
+                &mut values,
+                expansion,
+            )?;
+        }
+        self.emit_partition_records(&rows, values)
+    }
+
+    fn primary_window_spec(&self) -> OrderedWindowSpecV1 {
+        let mut order_by = Vec::new();
+        if !self.plan.order_column_id.is_empty() {
+            let nulls_first = self
+                .plan
+                .order_nulls_first
+                .unwrap_or(self.plan.order_descending);
+            order_by.push(OrderedWindowOrderKeyV1 {
+                column_id: self.plan.order_column_id.clone(),
+                descending: self.plan.order_descending,
+                nulls_first,
+            });
+            order_by.extend(self.plan.extra_order_by.iter().cloned());
+        }
+        OrderedWindowSpecV1 {
+            partition_column_ids: self.plan.partition_column_ids.clone(),
+            order_by,
+        }
+    }
+
+    fn compare_spec_order_keys(
+        order_columns: &[(&RelationColumnV1, &OrderedWindowOrderKeyV1)],
+        left: &OrderedWindowRow,
+        right: &OrderedWindowRow,
+    ) -> Ordering {
+        for (col, key) in order_columns {
+            let l = &left.values[&key.column_id];
+            let r = &right.values[&key.column_id];
+            let ord = match (l.is_null(), r.is_null()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => {
+                    if key.nulls_first {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                }
+                (false, true) => {
+                    if key.nulls_first {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }
+                }
+                (false, false) => {
+                    let o = compare_row_number_values(col, l, r);
+                    if key.descending {
+                        o.reverse()
+                    } else {
+                        o
+                    }
+                }
+            };
+            if !ord.is_eq() {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    }
+
+    fn compare_pk_tie_breaker(
+        key_columns: &[&RelationColumnV1],
+        left: &OrderedWindowRow,
+        right: &OrderedWindowRow,
+    ) -> Ordering {
+        key_columns
+            .iter()
+            .map(|column| {
+                let l = &left.values[&column.column_id];
+                let r = &right.values[&column.column_id];
+                l.is_null()
+                    .cmp(&r.is_null())
+                    .then_with(|| compare_row_number_values(column, l, r))
+            })
+            .find(|order| !order.is_eq())
+            .unwrap_or(Ordering::Equal)
+    }
+
+    fn evaluate_outputs_for_spec(
+        &self,
+        rows_in: &[&OrderedWindowRow],
+        spec: &OrderedWindowSpecV1,
+        key_columns: &[&RelationColumnV1],
+        filter_spec_match: Option<&OrderedWindowSpecV1>,
+        values: &mut [Map<String, Value>],
+        expansion: &mut (usize, usize),
+    ) -> Result<(), StandingProgramRuntimeError> {
+        let order_columns = spec
+            .order_by
+            .iter()
+            .map(|k| Ok((catalog_column_by_id(&self.catalog, &k.column_id)?, k)))
+            .collect::<Result<Vec<_>, StandingProgramRuntimeError>>()?;
+
+        let mut perm: Vec<usize> = (0..rows_in.len()).collect();
+        perm.sort_by(|&li, &ri| {
+            let left = rows_in[li];
+            let right = rows_in[ri];
+            Self::compare_spec_order_keys(&order_columns, left, right)
+                .then_with(|| Self::compare_pk_tie_breaker(key_columns, left, right))
+                .then_with(|| li.cmp(&ri))
+        });
+
+        let sorted_rows: Vec<&OrderedWindowRow> = perm.iter().map(|&i| rows_in[i]).collect();
+        let n = sorted_rows.len();
+
+        // Precompute peer group boundaries [peer_start, peer_end)
+        let mut peer_starts = vec![0usize; n];
+        let mut peer_ends = vec![0usize; n];
+        let mut i = 0;
+        while i < n {
+            let mut j = i + 1;
+            while j < n
+                && Self::compare_spec_order_keys(&order_columns, sorted_rows[i], sorted_rows[j])
+                    == Ordering::Equal
+            {
+                j += 1;
+            }
+            for k in i..j {
+                peer_starts[k] = i;
+                peer_ends[k] = j;
+            }
+            i = j;
+        }
+
+        let frame_bounds = |frame: &OrderedWindowFrameV1, idx: usize| -> (usize, usize) {
+            match frame.units {
+                OrderedWindowFrameUnitsV1::Rows => {
+                    let start = match frame.start {
+                        OrderedWindowFrameBoundV1::UnboundedPreceding => 0,
+                        OrderedWindowFrameBoundV1::Preceding(k) => {
+                            idx.saturating_sub(usize::try_from(k).unwrap_or(usize::MAX))
+                        }
+                        OrderedWindowFrameBoundV1::CurrentRow => idx,
+                        OrderedWindowFrameBoundV1::Following(k) => {
+                            idx.saturating_add(usize::try_from(k).unwrap_or(usize::MAX))
+                        }
+                        OrderedWindowFrameBoundV1::UnboundedFollowing => n,
+                    };
+                    let end = match frame.end {
+                        OrderedWindowFrameBoundV1::UnboundedPreceding => 0,
+                        OrderedWindowFrameBoundV1::Preceding(k) => {
+                            let off = usize::try_from(k).unwrap_or(usize::MAX);
+                            if idx < off {
+                                0
+                            } else {
+                                idx - off + 1
+                            }
+                        }
+                        OrderedWindowFrameBoundV1::CurrentRow => idx + 1,
+                        OrderedWindowFrameBoundV1::Following(k) => idx
+                            .saturating_add(usize::try_from(k).unwrap_or(usize::MAX))
+                            .saturating_add(1)
+                            .min(n),
+                        OrderedWindowFrameBoundV1::UnboundedFollowing => n,
+                    };
+                    (start.min(n), end.min(n))
+                }
+                OrderedWindowFrameUnitsV1::Range => {
+                    let start = match frame.start {
+                        OrderedWindowFrameBoundV1::UnboundedPreceding => 0,
+                        OrderedWindowFrameBoundV1::CurrentRow => peer_starts[idx],
+                        OrderedWindowFrameBoundV1::UnboundedFollowing => n,
+                        _ => 0,
+                    };
+                    let end = match frame.end {
+                        OrderedWindowFrameBoundV1::UnboundedPreceding => 0,
+                        OrderedWindowFrameBoundV1::CurrentRow => peer_ends[idx],
+                        OrderedWindowFrameBoundV1::UnboundedFollowing => n,
+                        _ => n,
+                    };
+                    (start, end)
+                }
+            }
+        };
+
+        for output in &self.plan.outputs {
+            if let Some(target_spec) = filter_spec_match {
+                let out_spec = output.window_spec.as_ref().unwrap_or(target_spec);
+                if output.window_spec.is_some() && out_spec != target_spec {
+                    continue;
+                }
+                if output.window_spec.is_none() && target_spec != &self.primary_window_spec() {
+                    continue;
+                }
+            } else if output.window_spec.is_some() {
+                continue;
+            }
+            let primary_spec_for_legacy = self.primary_window_spec();
+            let _ = primary_spec_for_legacy;
+
+            let mut computed = Vec::with_capacity(n);
             match &output.function {
                 OrderedWindowFunctionV1::Lag {
                     value_column_id,
                     offset,
                 } => {
-                    for (index, value_row) in values.iter_mut().enumerate() {
-                        let value = usize::try_from(*offset)
+                    for index in 0..n {
+                        let v = usize::try_from(*offset)
                             .ok()
-                            .and_then(|offset| index.checked_sub(offset))
-                            .and_then(|target| rows.get(target))
+                            .and_then(|off| index.checked_sub(off))
+                            .and_then(|t| sorted_rows.get(t))
                             .and_then(|row| row.values.get(value_column_id))
                             .unwrap_or(&Value::Null);
-                        let value =
-                            self.clone_output_value(&output.output_column_id, value, expansion)?;
-                        value_row.insert(output.output_column_id.clone(), value);
+                        computed.push(self.clone_output_value(
+                            &output.output_column_id,
+                            v,
+                            expansion,
+                        )?);
+                    }
+                }
+                OrderedWindowFunctionV1::LagWithDefault {
+                    value_column_id,
+                    offset,
+                    default_value,
+                } => {
+                    for index in 0..n {
+                        let v = usize::try_from(*offset)
+                            .ok()
+                            .and_then(|off| index.checked_sub(off))
+                            .and_then(|t| sorted_rows.get(t))
+                            .and_then(|row| row.values.get(value_column_id))
+                            .unwrap_or(default_value);
+                        computed.push(self.clone_output_value(
+                            &output.output_column_id,
+                            v,
+                            expansion,
+                        )?);
+                    }
+                }
+                OrderedWindowFunctionV1::Lead {
+                    value_column_id,
+                    offset,
+                    default_value,
+                } => {
+                    let fallback = default_value.as_ref().unwrap_or(&Value::Null);
+                    for index in 0..n {
+                        let v = usize::try_from(*offset)
+                            .ok()
+                            .and_then(|off| index.checked_add(off))
+                            .and_then(|t| sorted_rows.get(t))
+                            .and_then(|row| row.values.get(value_column_id))
+                            .unwrap_or(fallback);
+                        computed.push(self.clone_output_value(
+                            &output.output_column_id,
+                            v,
+                            expansion,
+                        )?);
                     }
                 }
                 OrderedWindowFunctionV1::SumFloat64 {
@@ -965,11 +1434,11 @@ impl OrderedWindowRuntime {
                     rows: row_frame,
                     preceding,
                 } => {
-                    let mut prefixes = Vec::with_capacity(rows.len() + 1);
+                    let mut prefixes = Vec::with_capacity(n + 1);
                     let mut sum = 0.0;
                     let mut count = 0u64;
                     prefixes.push(Value::Null);
-                    for row in &rows {
+                    for row in &sorted_rows {
                         let value = row
                             .values
                             .get(value_column_id)
@@ -987,42 +1456,482 @@ impl OrderedWindowRuntime {
                             Value::from(sum)
                         });
                     }
-                    let mut peer_end = 0;
-                    for (index, value_row) in values.iter_mut().enumerate() {
+                    for (index, &peer_end) in peer_ends.iter().enumerate() {
                         let end = if *row_frame {
                             usize::try_from(*preceding)
                                 .ok()
-                                .and_then(|preceding| (index + 1).checked_sub(preceding))
+                                .and_then(|p| (index + 1).checked_sub(p))
                                 .unwrap_or(0)
                         } else {
-                            if peer_end <= index {
-                                peer_end = index + 1;
-                                while peer_end < rows.len()
-                                    && self.compare_order_values(
-                                        order_column,
-                                        &rows[index].values[&self.plan.order_column_id],
-                                        &rows[peer_end].values[&self.plan.order_column_id],
-                                    ) == Ordering::Equal
-                                {
-                                    peer_end += 1;
-                                }
-                            }
                             peer_end
                         };
-                        let value = self.clone_output_value(
+                        computed.push(self.clone_output_value(
                             &output.output_column_id,
                             &prefixes[end],
                             expansion,
-                        )?;
-                        value_row.insert(output.output_column_id.clone(), value);
+                        )?);
+                    }
+                }
+                OrderedWindowFunctionV1::RowNumber => {
+                    for index in 0..n {
+                        let v = Value::from((index + 1) as i64);
+                        computed.push(self.clone_output_value(
+                            &output.output_column_id,
+                            &v,
+                            expansion,
+                        )?);
+                    }
+                }
+                OrderedWindowFunctionV1::Rank => {
+                    for &peer_start in &peer_starts {
+                        let v = Value::from((peer_start + 1) as i64);
+                        computed.push(self.clone_output_value(
+                            &output.output_column_id,
+                            &v,
+                            expansion,
+                        )?);
+                    }
+                }
+                OrderedWindowFunctionV1::DenseRank => {
+                    let mut dense = 0i64;
+                    for (index, &peer_start) in peer_starts.iter().enumerate() {
+                        if index == 0 || peer_start == index {
+                            dense += 1;
+                        }
+                        let v = Value::from(dense);
+                        computed.push(self.clone_output_value(
+                            &output.output_column_id,
+                            &v,
+                            expansion,
+                        )?);
+                    }
+                }
+                OrderedWindowFunctionV1::PercentRank => {
+                    for &peer_start in &peer_starts {
+                        let pct = if n <= 1 {
+                            0.0
+                        } else {
+                            (peer_start as f64) / ((n - 1) as f64)
+                        };
+                        let v = Value::from(pct);
+                        computed.push(self.clone_output_value(
+                            &output.output_column_id,
+                            &v,
+                            expansion,
+                        )?);
+                    }
+                }
+                OrderedWindowFunctionV1::CumeDist => {
+                    for &peer_end in &peer_ends {
+                        let cd = (peer_end as f64) / (n as f64);
+                        let v = Value::from(cd);
+                        computed.push(self.clone_output_value(
+                            &output.output_column_id,
+                            &v,
+                            expansion,
+                        )?);
+                    }
+                }
+                OrderedWindowFunctionV1::Ntile { buckets } => {
+                    let b = *buckets as usize;
+                    let q = n / b;
+                    let r = n % b;
+                    let large_limit = r * (q + 1);
+                    for index in 0..n {
+                        let bucket = if index < large_limit {
+                            index / (q + 1) + 1
+                        } else {
+                            r + (index - large_limit) / q.max(1) + 1
+                        };
+                        let v = Value::from(bucket as i64);
+                        computed.push(self.clone_output_value(
+                            &output.output_column_id,
+                            &v,
+                            expansion,
+                        )?);
+                    }
+                }
+                OrderedWindowFunctionV1::Count {
+                    value_column_id,
+                    frame,
+                } => {
+                    let mut prefix_counts = Vec::with_capacity(n + 1);
+                    prefix_counts.push(0i64);
+                    let mut acc = 0i64;
+                    for row in &sorted_rows {
+                        let non_null = match value_column_id {
+                            None => true,
+                            Some(col_id) => !row
+                                .values
+                                .get(col_id)
+                                .ok_or_else(invalid_runtime_state)?
+                                .is_null(),
+                        };
+                        if non_null {
+                            acc += 1;
+                        }
+                        prefix_counts.push(acc);
+                    }
+                    for index in 0..n {
+                        let (s, e) = frame_bounds(frame, index);
+                        let c = if s >= e {
+                            0
+                        } else {
+                            prefix_counts[e] - prefix_counts[s]
+                        };
+                        let v = Value::from(c);
+                        computed.push(self.clone_output_value(
+                            &output.output_column_id,
+                            &v,
+                            expansion,
+                        )?);
+                    }
+                }
+                OrderedWindowFunctionV1::Sum {
+                    value_column_id,
+                    frame,
+                }
+                | OrderedWindowFunctionV1::Avg {
+                    value_column_id,
+                    frame,
+                } => {
+                    let is_avg = matches!(output.function, OrderedWindowFunctionV1::Avg { .. });
+                    let col = catalog_column_by_id(&self.catalog, value_column_id)?;
+                    let is_int = matches!(
+                        col.physical_arrow_type,
+                        ArrowPhysicalTypeV1::Int32 | ArrowPhysicalTypeV1::Int64
+                    );
+                    let mut prefix_counts = Vec::with_capacity(n + 1);
+                    prefix_counts.push(0i64);
+                    if is_int {
+                        let mut prefix_sums = Vec::with_capacity(n + 1);
+                        prefix_sums.push(0i128);
+                        let mut acc = 0i128;
+                        let mut cnt = 0i64;
+                        for row in &sorted_rows {
+                            let val = row
+                                .values
+                                .get(value_column_id)
+                                .ok_or_else(invalid_runtime_state)?;
+                            if !val.is_null() {
+                                acc = acc
+                                    .checked_add(i128::from(
+                                        val.as_i64().ok_or_else(invalid_runtime_state)?,
+                                    ))
+                                    .ok_or_else(invalid_runtime_state)?;
+                                cnt += 1;
+                            }
+                            prefix_sums.push(acc);
+                            prefix_counts.push(cnt);
+                        }
+                        for index in 0..n {
+                            let (s, e) = frame_bounds(frame, index);
+                            let c = if s >= e {
+                                0
+                            } else {
+                                prefix_counts[e] - prefix_counts[s]
+                            };
+                            let v = if c == 0 {
+                                Value::Null
+                            } else {
+                                let sum_val = prefix_sums[e] - prefix_sums[s];
+                                if is_avg {
+                                    Value::from(sum_val as f64 / c as f64)
+                                } else {
+                                    Value::from(
+                                        i64::try_from(sum_val)
+                                            .map_err(|_| invalid_runtime_state())?,
+                                    )
+                                }
+                            };
+                            computed.push(self.clone_output_value(
+                                &output.output_column_id,
+                                &v,
+                                expansion,
+                            )?);
+                        }
+                    } else {
+                        let mut prefix_sums = Vec::with_capacity(n + 1);
+                        prefix_sums.push(0.0f64);
+                        let mut acc = 0.0f64;
+                        let mut cnt = 0i64;
+                        for row in &sorted_rows {
+                            let val = row
+                                .values
+                                .get(value_column_id)
+                                .ok_or_else(invalid_runtime_state)?;
+                            if !val.is_null() {
+                                acc += val.as_f64().ok_or_else(invalid_runtime_state)?;
+                                if !acc.is_finite() {
+                                    return Err(invalid_runtime_state());
+                                }
+                                cnt += 1;
+                            }
+                            prefix_sums.push(acc);
+                            prefix_counts.push(cnt);
+                        }
+                        for index in 0..n {
+                            let (s, e) = frame_bounds(frame, index);
+                            let c = if s >= e {
+                                0
+                            } else {
+                                prefix_counts[e] - prefix_counts[s]
+                            };
+                            let v = if c == 0 {
+                                Value::Null
+                            } else {
+                                let sum_val = prefix_sums[e] - prefix_sums[s];
+                                if is_avg {
+                                    Value::from(sum_val / c as f64)
+                                } else {
+                                    Value::from(sum_val)
+                                }
+                            };
+                            computed.push(self.clone_output_value(
+                                &output.output_column_id,
+                                &v,
+                                expansion,
+                            )?);
+                        }
+                    }
+                }
+                OrderedWindowFunctionV1::Min {
+                    value_column_id,
+                    frame,
+                }
+                | OrderedWindowFunctionV1::Max {
+                    value_column_id,
+                    frame,
+                } => {
+                    let is_max = matches!(output.function, OrderedWindowFunctionV1::Max { .. });
+                    let col = catalog_column_by_id(&self.catalog, value_column_id)?;
+                    // Monotonic deque O(n) for monotonic sliding window bounds
+                    let mut deque: VecDeque<usize> = VecDeque::new();
+                    let mut prev_s = 0usize;
+                    let mut prev_e = 0usize;
+                    let mut right_ptr = 0usize;
+                    let mut monotonic_ok = true;
+                    for index in 0..n {
+                        let (s, e) = frame_bounds(frame, index);
+                        if s < prev_s || e < prev_e {
+                            monotonic_ok = false;
+                            break;
+                        }
+                        prev_s = s;
+                        prev_e = e;
+                        if s >= e {
+                            computed.push(Value::Null);
+                            continue;
+                        }
+                        while right_ptr < e {
+                            let vj = &sorted_rows[right_ptr].values[value_column_id];
+                            if !vj.is_null() {
+                                while let Some(&back) = deque.back() {
+                                    let vb = &sorted_rows[back].values[value_column_id];
+                                    let ord = compare_row_number_values(col, vb, vj);
+                                    if (is_max && ord != Ordering::Greater)
+                                        || (!is_max && ord != Ordering::Less)
+                                    {
+                                        deque.pop_back();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                deque.push_back(right_ptr);
+                            }
+                            right_ptr += 1;
+                        }
+                        while deque.front().is_some_and(|&front| front < s) {
+                            deque.pop_front();
+                        }
+                        let v = deque
+                            .front()
+                            .map(|&front| &sorted_rows[front].values[value_column_id])
+                            .unwrap_or(&Value::Null);
+                        computed.push(self.clone_output_value(
+                            &output.output_column_id,
+                            v,
+                            expansion,
+                        )?);
+                    }
+                    if !monotonic_ok {
+                        computed.clear();
+                        for index in 0..n {
+                            let (s, e) = frame_bounds(frame, index);
+                            let mut best: Option<&Value> = None;
+                            for r in &sorted_rows[s..e] {
+                                let rv = &r.values[value_column_id];
+                                if rv.is_null() {
+                                    continue;
+                                }
+                                best = Some(match best {
+                                    None => rv,
+                                    Some(cur) => {
+                                        let ord = compare_row_number_values(col, rv, cur);
+                                        if (is_max && ord == Ordering::Greater)
+                                            || (!is_max && ord == Ordering::Less)
+                                        {
+                                            rv
+                                        } else {
+                                            cur
+                                        }
+                                    }
+                                });
+                            }
+                            computed.push(self.clone_output_value(
+                                &output.output_column_id,
+                                best.unwrap_or(&Value::Null),
+                                expansion,
+                            )?);
+                        }
+                    }
+                }
+                OrderedWindowFunctionV1::FirstValue {
+                    value_column_id,
+                    frame,
+                    ignore_nulls,
+                } => {
+                    for index in 0..n {
+                        let (s, e) = frame_bounds(frame, index);
+                        let v = if *ignore_nulls {
+                            sorted_rows[s..e]
+                                .iter()
+                                .map(|r| &r.values[value_column_id])
+                                .find(|v| !v.is_null())
+                                .unwrap_or(&Value::Null)
+                        } else {
+                            sorted_rows[s..e]
+                                .first()
+                                .map(|r| &r.values[value_column_id])
+                                .unwrap_or(&Value::Null)
+                        };
+                        computed.push(self.clone_output_value(
+                            &output.output_column_id,
+                            v,
+                            expansion,
+                        )?);
+                    }
+                }
+                OrderedWindowFunctionV1::LastValue {
+                    value_column_id,
+                    frame,
+                    ignore_nulls,
+                } => {
+                    for index in 0..n {
+                        let (s, e) = frame_bounds(frame, index);
+                        let v = if *ignore_nulls {
+                            sorted_rows[s..e]
+                                .iter()
+                                .rev()
+                                .map(|r| &r.values[value_column_id])
+                                .find(|v| !v.is_null())
+                                .unwrap_or(&Value::Null)
+                        } else {
+                            sorted_rows[s..e]
+                                .last()
+                                .map(|r| &r.values[value_column_id])
+                                .unwrap_or(&Value::Null)
+                        };
+                        computed.push(self.clone_output_value(
+                            &output.output_column_id,
+                            v,
+                            expansion,
+                        )?);
+                    }
+                }
+                OrderedWindowFunctionV1::NthValue {
+                    value_column_id,
+                    n: nth,
+                    frame,
+                    ignore_nulls,
+                } => {
+                    let target = usize::try_from(*nth).unwrap_or(usize::MAX);
+                    for index in 0..n {
+                        let (s, e) = frame_bounds(frame, index);
+                        let v = if target == 0 {
+                            &Value::Null
+                        } else if *ignore_nulls {
+                            sorted_rows[s..e]
+                                .iter()
+                                .map(|r| &r.values[value_column_id])
+                                .filter(|v| !v.is_null())
+                                .nth(target - 1)
+                                .unwrap_or(&Value::Null)
+                        } else {
+                            sorted_rows[s..e]
+                                .get(target - 1)
+                                .map(|r| &r.values[value_column_id])
+                                .unwrap_or(&Value::Null)
+                        };
+                        computed.push(self.clone_output_value(
+                            &output.output_column_id,
+                            v,
+                            expansion,
+                        )?);
                     }
                 }
             }
+            for (sorted_idx, &orig_idx) in perm.iter().enumerate() {
+                values[orig_idx].insert(
+                    output.output_column_id.clone(),
+                    std::mem::replace(&mut computed[sorted_idx], Value::Null),
+                );
+            }
         }
+        Ok(())
+    }
+
+    fn qualify_matches(qualify: &OrderedWindowQualifyV1, row: &Map<String, Value>) -> bool {
+        let Some(val) = row.get(&qualify.output_column_id) else {
+            return false;
+        };
+        if val.is_null() {
+            return false;
+        }
+        let ord = match qualify.value {
+            OrderedWindowQualifyValueV1::Int(rhs) => {
+                if let Some(lhs) = val.as_i64() {
+                    lhs.cmp(&rhs)
+                } else if let Some(lhs) = val.as_f64() {
+                    lhs.partial_cmp(&(rhs as f64)).unwrap_or(Ordering::Equal)
+                } else {
+                    return false;
+                }
+            }
+            OrderedWindowQualifyValueV1::FloatBits(bits) => {
+                let rhs = f64::from_bits(bits);
+                let Some(lhs) = val.as_f64() else {
+                    return false;
+                };
+                lhs.partial_cmp(&rhs).unwrap_or(Ordering::Equal)
+            }
+        };
+        match qualify.op {
+            PredicateOp::Eq => ord == Ordering::Equal,
+            PredicateOp::NotEq => ord != Ordering::Equal,
+            PredicateOp::Lt => ord == Ordering::Less,
+            PredicateOp::LtEq => ord != Ordering::Greater,
+            PredicateOp::Gt => ord == Ordering::Greater,
+            PredicateOp::GtEq => ord != Ordering::Less,
+            _ => false,
+        }
+    }
+
+    fn emit_partition_records(
+        &self,
+        rows: &[&OrderedWindowRow],
+        values: Vec<Map<String, Value>>,
+    ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
         let mut output_keys = BTreeSet::new();
         let records = rows
             .iter()
             .zip(values)
+            .filter(|(_, vals)| {
+                self.plan
+                    .qualify_expr
+                    .as_ref()
+                    .is_none_or(|q| Self::qualify_matches(q, vals))
+            })
             .map(|(row, mut values)| {
                 if self.plan.schema_version == 3 {
                     return Ok(DeltaRecord::new(
@@ -1343,6 +2252,15 @@ impl StandingProgramRuntime for OrderedWindowRuntime {
             validate_input_matches_schema(input, &self.input_schema, "ordered_window_input")?;
             let delta = self.input_delta(input)?;
             for record in delta.net_rows().map_err(|_| invalid_runtime_state())? {
+                if let Some(predicate_expr) = &self.plan.predicate_expr {
+                    if !analytic_row_number_predicate_expr_matches_record(
+                        predicate_expr,
+                        &self.catalog,
+                        &record,
+                    )? {
+                        continue;
+                    }
+                }
                 changes
                     .entry(self.row_identity(record.key.as_json()))
                     .or_default()
@@ -1390,7 +2308,9 @@ impl StandingProgramRuntime for OrderedWindowRuntime {
                     .as_object()
                     .cloned()
                     .ok_or_else(invalid_runtime_state)?;
-                if values.get(&self.plan.order_column_id).is_none() {
+                if !self.plan.order_column_id.is_empty()
+                    && values.get(&self.plan.order_column_id).is_none()
+                {
                     return Err(invalid_runtime_state());
                 }
                 let partition = self.partition_id(&values)?;
@@ -1415,21 +2335,66 @@ impl StandingProgramRuntime for OrderedWindowRuntime {
         let mut delta_records = Vec::new();
         let empty_output = DeltaBatch::default();
         let mut expansion = (0, 0);
-        for (partition, rows) in &staged {
-            let output = self.evaluate_partition(rows, &mut expansion)?;
-            let previous = self
-                .partition_outputs
-                .get(partition)
-                .unwrap_or(&empty_output);
-            delta_records.extend(
-                previous
-                    .diff(&output)
-                    .map_err(|_| invalid_runtime_state())?
-                    .records()
-                    .iter()
-                    .cloned(),
-            );
-            updated_outputs.insert(partition.clone(), output);
+        if self.has_cross_partition_specs() {
+            let mut candidate_refs: BTreeMap<String, &OrderedPartition> = self
+                .partitions
+                .iter()
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            for (partition, rows) in &staged {
+                if rows.is_empty() {
+                    candidate_refs.remove(partition);
+                } else {
+                    candidate_refs.insert(partition.clone(), rows);
+                }
+            }
+            let evaluated =
+                self.evaluate_all_partitions_cross_spec(&candidate_refs, &mut expansion)?;
+            for partition in self.partition_outputs.keys() {
+                if !evaluated.contains_key(partition) {
+                    let previous = &self.partition_outputs[partition];
+                    delta_records.extend(
+                        previous
+                            .diff(&empty_output)
+                            .map_err(|_| invalid_runtime_state())?
+                            .records()
+                            .iter()
+                            .cloned(),
+                    );
+                }
+            }
+            for (partition, output) in evaluated {
+                let previous = self
+                    .partition_outputs
+                    .get(&partition)
+                    .unwrap_or(&empty_output);
+                delta_records.extend(
+                    previous
+                        .diff(&output)
+                        .map_err(|_| invalid_runtime_state())?
+                        .records()
+                        .iter()
+                        .cloned(),
+                );
+                updated_outputs.insert(partition, output);
+            }
+        } else {
+            for (partition, rows) in &staged {
+                let output = self.evaluate_partition(rows, &mut expansion)?;
+                let previous = self
+                    .partition_outputs
+                    .get(partition)
+                    .unwrap_or(&empty_output);
+                delta_records.extend(
+                    previous
+                        .diff(&output)
+                        .map_err(|_| invalid_runtime_state())?
+                        .records()
+                        .iter()
+                        .cloned(),
+                );
+                updated_outputs.insert(partition.clone(), output);
+            }
         }
         let delta = DeltaBatch::from_records(
             DeltaBatch::from_records(delta_records)
@@ -1684,7 +2649,8 @@ impl OrderedWindowRuntime {
                                 .is_none_or(|value| !column.nullable && value.is_null())
                         })
                     || runtime.partition_id(&row.values)? != *partition
-                    || row.values.get(&runtime.plan.order_column_id).is_none()
+                    || (!runtime.plan.order_column_id.is_empty()
+                        && row.values.get(&runtime.plan.order_column_id).is_none())
                     || runtime
                         .key_partitions
                         .insert(key.clone(), partition.clone())
@@ -1693,9 +2659,23 @@ impl OrderedWindowRuntime {
                     return Err(invalid_checkpoint());
                 }
             }
-            let output = runtime.evaluate_partition(rows, &mut (0, 0))?;
-            outputs.extend_from_slice(output.records());
-            runtime.partition_outputs.insert(partition.clone(), output);
+            if !runtime.has_cross_partition_specs() {
+                let output = runtime.evaluate_partition(rows, &mut (0, 0))?;
+                outputs.extend_from_slice(output.records());
+                runtime.partition_outputs.insert(partition.clone(), output);
+            }
+        }
+        if runtime.has_cross_partition_specs() {
+            let refs: BTreeMap<String, &OrderedPartition> = runtime
+                .partitions
+                .iter()
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            let evaluated = runtime.evaluate_all_partitions_cross_spec(&refs, &mut (0, 0))?;
+            for (partition, output) in evaluated {
+                outputs.extend_from_slice(output.records());
+                runtime.partition_outputs.insert(partition, output);
+            }
         }
         // Apply retains canonical net-row order for every identity mode. Window
         // evaluation order can differ (especially for NULL peers), so restore
@@ -1776,7 +2756,12 @@ fn validate_ordered_window_contract(
     {
         return Err(invalid_runtime_state());
     }
-    catalog_column_by_id(catalog, &plan.order_column_id)?;
+    if !plan.order_column_id.is_empty() {
+        catalog_column_by_id(catalog, &plan.order_column_id)?;
+    }
+    for key in &plan.extra_order_by {
+        catalog_column_by_id(catalog, &key.column_id)?;
+    }
     for id in &plan.partition_column_ids {
         catalog_column_by_id(catalog, id)?;
     }
@@ -1814,7 +2799,15 @@ fn validate_ordered_window_contract(
         }
     }
     for window in &plan.outputs {
-        let data_type = match &window.function {
+        if let Some(spec) = &window.window_spec {
+            for id in &spec.partition_column_ids {
+                catalog_column_by_id(catalog, id)?;
+            }
+            for key in &spec.order_by {
+                catalog_column_by_id(catalog, &key.column_id)?;
+            }
+        }
+        let (data_type, nullable) = match &window.function {
             OrderedWindowFunctionV1::SumFloat64 {
                 value_column_id,
                 rows,
@@ -1826,14 +2819,66 @@ fn validate_ordered_window_contract(
                 {
                     return Err(invalid_runtime_state());
                 }
-                SqlDataType::Float64
+                (SqlDataType::Float64, true)
+            }
+            OrderedWindowFunctionV1::Avg {
+                value_column_id, ..
+            } => {
+                catalog_column_by_id(catalog, value_column_id)?;
+                (SqlDataType::Float64, true)
+            }
+            OrderedWindowFunctionV1::PercentRank | OrderedWindowFunctionV1::CumeDist => {
+                (SqlDataType::Float64, false)
+            }
+            OrderedWindowFunctionV1::RowNumber
+            | OrderedWindowFunctionV1::Rank
+            | OrderedWindowFunctionV1::DenseRank
+            | OrderedWindowFunctionV1::Ntile { .. } => (SqlDataType::Int64, false),
+            OrderedWindowFunctionV1::Count {
+                value_column_id, ..
+            } => {
+                if let Some(col_id) = value_column_id {
+                    catalog_column_by_id(catalog, col_id)?;
+                }
+                (SqlDataType::Int64, false)
+            }
+            OrderedWindowFunctionV1::Sum {
+                value_column_id, ..
+            } => {
+                let dt =
+                    sql_type_from_catalog_column(catalog_column_by_id(catalog, value_column_id)?)?;
+                (dt, true)
             }
             OrderedWindowFunctionV1::Lag {
                 value_column_id, ..
-            } => sql_type_from_catalog_column(catalog_column_by_id(catalog, value_column_id)?)?,
+            }
+            | OrderedWindowFunctionV1::LagWithDefault {
+                value_column_id, ..
+            }
+            | OrderedWindowFunctionV1::Lead {
+                value_column_id, ..
+            }
+            | OrderedWindowFunctionV1::Min {
+                value_column_id, ..
+            }
+            | OrderedWindowFunctionV1::Max {
+                value_column_id, ..
+            }
+            | OrderedWindowFunctionV1::FirstValue {
+                value_column_id, ..
+            }
+            | OrderedWindowFunctionV1::LastValue {
+                value_column_id, ..
+            }
+            | OrderedWindowFunctionV1::NthValue {
+                value_column_id, ..
+            } => (
+                sql_type_from_catalog_column(catalog_column_by_id(catalog, value_column_id)?)?,
+                true,
+            ),
         };
         if expected
-            .insert(window.output_column_id.clone(), (data_type, true))
+            .insert(window.output_column_id.clone(), (data_type, nullable))
             .is_some()
         {
             return Err(invalid_runtime_state());

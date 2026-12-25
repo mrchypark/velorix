@@ -68,6 +68,17 @@ pub enum GenericDagAggregateOutputV1 {
     Aggregate { index: usize },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenericDagJoinKindV1 {
+    Inner,
+    Left,
+    Right,
+    Full,
+    LeftSemi,
+    LeftAnti,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GenericDagNodeKindV1 {
@@ -95,6 +106,13 @@ pub enum GenericDagNodeKindV1 {
         input: String,
         backend_id: String,
         projection_sql: String,
+    },
+    Join {
+        left: String,
+        right: String,
+        join_kind: GenericDagJoinKindV1,
+        left_keys: Vec<usize>,
+        right_keys: Vec<usize>,
     },
     UnionAll {
         inputs: Vec<String>,
@@ -1082,6 +1100,12 @@ pub(super) fn logical_plan_from_generic(
                     .enumerate()
                     .map(|(index, id)| (format!("input_{index}"), id.clone()))
                     .collect(),
+                GenericDagNodeKindV1::Join { left, right, .. } => {
+                    vec![
+                        ("left".to_string(), left.clone()),
+                        ("right".to_string(), right.clone()),
+                    ]
+                }
                 GenericDagNodeKindV1::Output { .. } => unreachable!(),
             };
             let inputs = input_nodes
@@ -1099,6 +1123,36 @@ pub(super) fn logical_plan_from_generic(
                     })
                 })
                 .collect::<Result<Vec<_>, ViewPlanError>>()?;
+            if let GenericDagNodeKindV1::Join {
+                left,
+                right,
+                left_keys,
+                right_keys,
+                ..
+            } = &node.kind
+            {
+                let mut key_columns = Vec::with_capacity(left_keys.len() + right_keys.len());
+                for &ordinal in left_keys {
+                    key_columns.push(LogicalPlanColumnRef {
+                        relation_id: left.clone(),
+                        input_instance_id: None,
+                        column_id: ordinal.to_string(),
+                    });
+                }
+                for &ordinal in right_keys {
+                    key_columns.push(LogicalPlanColumnRef {
+                        relation_id: right.clone(),
+                        input_instance_id: None,
+                        column_id: ordinal.to_string(),
+                    });
+                }
+                state_requirements.push(LogicalPlanStateRequirementV1 {
+                    node_id: node.node_id.clone(),
+                    state_kind: LogicalPlanStateKindV1::JoinIndex,
+                    key_columns,
+                    codec_version: NATIVE_DAG_STATE_CODEC_V1.to_string(),
+                });
+            }
             if let GenericDagNodeKindV1::Aggregate { group_keys, .. } = &node.kind {
                 let key_columns = group_keys
                     .iter()
@@ -1164,6 +1218,197 @@ pub fn lower_native_dag_to_logical_plan(
     finalize_logical_plan(logical_plan_from_generic(generic, catalogs.to_vec())?)
 }
 
+/// Builds and validates a `VelorixLogicalViewPlanV1` from a runtime-planned
+/// `GenericDagPlanV1` (which may contain `DataFusionFilter`, `DataFusionProject`,
+/// or `Join` nodes) while keeping `velorix-core` `datafusion`-free.
+pub fn build_native_dag_logical_plan(
+    generic: GenericDagPlanV1,
+    catalogs: Vec<VelorixRelationCatalogV1>,
+) -> Result<VelorixLogicalViewPlanV1, ViewPlanError> {
+    let sql = generic.view_sql.clone();
+    let output_schema = generic.output_schema.clone();
+    validate_runtime_generic_dag_structure(&generic, &sql, &catalogs, &output_schema)?;
+    finalize_logical_plan(logical_plan_from_generic(generic, catalogs)?)
+}
+
+fn generic_dag_uses_runtime_nodes(plan: &GenericDagPlanV1) -> bool {
+    plan.nodes.iter().any(|node| {
+        matches!(
+            &node.kind,
+            GenericDagNodeKindV1::DataFusionFilter { .. }
+                | GenericDagNodeKindV1::DataFusionProject { .. }
+                | GenericDagNodeKindV1::Join { .. }
+        )
+    })
+}
+
+fn validate_runtime_generic_dag_structure(
+    plan: &GenericDagPlanV1,
+    original_sql: &str,
+    catalogs: &[VelorixRelationCatalogV1],
+    output_schema: &RelationSchema,
+) -> Result<(), ViewPlanError> {
+    if plan.schema_version != 1
+        || plan.view_sql != original_sql
+        || plan.sql_hash != stable_bytes_hash(original_sql.as_bytes())
+        || &plan.output_schema != output_schema
+        || plan.nodes.is_empty()
+    {
+        return invalid_logical_plan("runtime generic DAG metadata mismatch");
+    }
+    for catalog in catalogs {
+        catalog.validate()?;
+    }
+    if plan
+        .output_schema
+        .columns
+        .iter()
+        .any(|column| scalar_type(&column.data_type).is_err())
+        || plan
+            .nodes
+            .iter()
+            .flat_map(|node| &node.fields)
+            .any(|field| scalar_type(&field.data_type).is_err())
+    {
+        return invalid_logical_plan("runtime generic DAG contains an unsupported field type");
+    }
+    let mut node_fields = BTreeMap::<String, Vec<GenericDagFieldV1>>::new();
+    for (idx, node) in plan.nodes.iter().enumerate() {
+        let is_last = idx + 1 == plan.nodes.len();
+        match &node.kind {
+            GenericDagNodeKindV1::Output { input } => {
+                if !is_last || node.node_id != plan.output_node_id {
+                    return invalid_logical_plan("runtime generic DAG output must be final node");
+                }
+                let Some(in_fields) = node_fields.get(input) else {
+                    return invalid_logical_plan("runtime generic DAG output input missing");
+                };
+                if in_fields.len() != output_schema.columns.len()
+                    || node.fields.len() != output_schema.columns.len()
+                {
+                    return invalid_logical_plan("runtime generic DAG output arity mismatch");
+                }
+                for (f, col) in node.fields.iter().zip(&output_schema.columns) {
+                    if f.data_type != col.data_type {
+                        return invalid_logical_plan("runtime generic DAG output type mismatch");
+                    }
+                }
+            }
+            GenericDagNodeKindV1::Scan {
+                relation,
+                source_column_ids,
+            } => {
+                let Some(cat) = catalogs.iter().find(|c| {
+                    c.relation_schema.relation_id == relation.relation_id
+                        && c.relation_schema.relation_version == relation.relation_version
+                        && c.schema_fingerprint.to_string() == relation.schema_fingerprint
+                }) else {
+                    return invalid_logical_plan("runtime generic DAG scan catalog mismatch");
+                };
+                let input_rel = catalog_input_relation_schema(cat).map_err(|e| {
+                    ViewPlanError::InvalidLogicalPlan {
+                        reason: e.to_string(),
+                    }
+                })?;
+                if source_column_ids.len() != node.fields.len() {
+                    return invalid_logical_plan("runtime generic DAG scan column count mismatch");
+                }
+                for (col_id, field) in source_column_ids.iter().zip(&node.fields) {
+                    let Some(col) = cat
+                        .relation_schema
+                        .columns
+                        .iter()
+                        .find(|c| &c.column_id == col_id)
+                    else {
+                        return invalid_logical_plan("runtime generic DAG scan column missing");
+                    };
+                    if col.column_id == cat.relation_schema.weight_column_id {
+                        return invalid_logical_plan(
+                            "runtime generic DAG cannot scan weight column",
+                        );
+                    }
+                    let Some(in_col) = input_rel.columns.iter().find(|c| c.name == col.name) else {
+                        return invalid_logical_plan(
+                            "runtime generic DAG scan input column missing",
+                        );
+                    };
+                    if field.data_type != in_col.data_type {
+                        return invalid_logical_plan(
+                            "runtime generic DAG scan field type mismatch",
+                        );
+                    }
+                }
+            }
+            GenericDagNodeKindV1::Values { .. } => {}
+            GenericDagNodeKindV1::Filter { input, .. }
+            | GenericDagNodeKindV1::DataFusionFilter { input, .. } => {
+                let Some(in_fields) = node_fields.get(input) else {
+                    return invalid_logical_plan("runtime generic DAG filter input missing");
+                };
+                if in_fields.len() != node.fields.len() {
+                    return invalid_logical_plan("runtime generic DAG filter arity mismatch");
+                }
+            }
+            GenericDagNodeKindV1::Project { input, .. }
+            | GenericDagNodeKindV1::DataFusionProject { input, .. }
+            | GenericDagNodeKindV1::Aggregate { input, .. } => {
+                if !node_fields.contains_key(input) {
+                    return invalid_logical_plan("runtime generic DAG unary input missing");
+                }
+            }
+            GenericDagNodeKindV1::UnionAll { inputs } => {
+                if inputs.is_empty() {
+                    return invalid_logical_plan("runtime generic DAG union inputs empty");
+                }
+                for input in inputs {
+                    let Some(in_fields) = node_fields.get(input) else {
+                        return invalid_logical_plan("runtime generic DAG union input missing");
+                    };
+                    if in_fields.len() != node.fields.len() {
+                        return invalid_logical_plan("runtime generic DAG union arity mismatch");
+                    }
+                }
+            }
+            GenericDagNodeKindV1::Join {
+                left,
+                right,
+                join_kind,
+                left_keys,
+                right_keys,
+            } => {
+                let (Some(lf), Some(rf)) = (node_fields.get(left), node_fields.get(right)) else {
+                    return invalid_logical_plan("runtime generic DAG join input missing");
+                };
+                if left_keys.is_empty() || left_keys.len() != right_keys.len() {
+                    return invalid_logical_plan("runtime generic DAG join keys invalid");
+                }
+                for (&lk, &rk) in left_keys.iter().zip(right_keys) {
+                    let (Some(l_field), Some(r_field)) = (lf.get(lk), rf.get(rk)) else {
+                        return invalid_logical_plan("runtime generic DAG join key out of bounds");
+                    };
+                    if l_field.data_type != r_field.data_type {
+                        return invalid_logical_plan("runtime generic DAG join key type mismatch");
+                    }
+                }
+                let expected_len = match join_kind {
+                    GenericDagJoinKindV1::LeftSemi | GenericDagJoinKindV1::LeftAnti => lf.len(),
+                    _ => lf.len() + rf.len(),
+                };
+                if node.fields.len() != expected_len {
+                    return invalid_logical_plan("runtime generic DAG join output arity mismatch");
+                }
+            }
+        }
+        if node_fields
+            .insert(node.node_id.clone(), node.fields.clone())
+            .is_some()
+        {
+            return invalid_logical_plan("runtime generic DAG duplicate node identity");
+        }
+    }
+    Ok(())
+}
+
 /// Classify an already SQL-binding-validated plan; this does not validate it.
 pub fn generic_dag_is_source_free(plan: &GenericDagPlanV1) -> bool {
     plan.input_relations.is_empty()
@@ -1197,8 +1442,12 @@ pub(super) fn validate_native_dag_logical_binding(
         return Ok(());
     };
     validate_generic_dag_binding(plan, &logical.view_sql, catalogs, &plan.output_schema)?;
-    let expected_generic = plan_generic_dag(&logical.view_sql, catalogs, &plan.output_schema)?;
-    let expected = logical_plan_from_generic(expected_generic, catalogs.clone())?;
+    let expected = if generic_dag_uses_runtime_nodes(plan) {
+        logical_plan_from_generic((**plan).clone(), catalogs.clone())?
+    } else {
+        let expected_generic = plan_generic_dag(&logical.view_sql, catalogs, &plan.output_schema)?;
+        logical_plan_from_generic(expected_generic, catalogs.clone())?
+    };
     if logical.input_relations != expected.input_relations
         || logical.output_relation != expected.output_relation
         || logical.state_requirements != expected.state_requirements
@@ -1289,6 +1538,9 @@ pub fn validate_generic_dag_binding(
 ) -> Result<(), ViewPlanError> {
     if plan.schema_version != 1 {
         return invalid_logical_plan("unsupported generic DAG schema version");
+    }
+    if generic_dag_uses_runtime_nodes(plan) {
+        return validate_runtime_generic_dag_structure(plan, original_sql, catalogs, output_schema);
     }
     let expected = plan_generic_dag(original_sql, catalogs, output_schema)?;
     if plan.nodes.len() != expected.nodes.len()
@@ -1486,6 +1738,22 @@ fn nodes_equal(a: &GenericDagNodeV1, b: &GenericDagNodeV1) -> bool {
             GenericDagNodeKindV1::UnionAll { inputs: a },
             GenericDagNodeKindV1::UnionAll { inputs: b },
         ) => a == b,
+        (
+            GenericDagNodeKindV1::Join {
+                left: al,
+                right: ar,
+                join_kind: ak,
+                left_keys: alk,
+                right_keys: ark,
+            },
+            GenericDagNodeKindV1::Join {
+                left: bl,
+                right: br,
+                join_kind: bk,
+                left_keys: blk,
+                right_keys: brk,
+            },
+        ) => al == bl && ar == br && ak == bk && alk == blk && ark == brk,
         (
             GenericDagNodeKindV1::Aggregate {
                 input: ai,

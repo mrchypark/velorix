@@ -147,16 +147,19 @@ where
         let mut output = Vec::new();
         let mut overlay = SideOverlay::default();
         for record in input.records() {
-            let key = sql_key(record.key.as_json());
-            let value = canonical_json(record.value.as_json());
-            let representative = side_record(&self.left, &overlay, &key, &value)
-                .map_or(&record.key, |previous| &previous.key);
-            for right in self.right.net_records_for_key(&record.key)? {
-                let weight = checked_weight_product(record.weight, right.weight)?;
-                let value = (self.join_values)(&record.value, &right.value)?;
-                output.push(DeltaRecord::new(representative.clone(), value, weight));
+            let key_str = sql_key(record.key.as_json());
+            let value_str = canonical_json(record.value.as_json());
+            let representative = side_record(&self.left, &overlay, &key_str, &value_str)
+                .map_or(&record.key, |previous| &previous.key)
+                .clone();
+            if let Some(right_records) = self.right.records_by_key.get(&key_str) {
+                for right in right_records.values() {
+                    let weight = checked_weight_product(record.weight, right.weight)?;
+                    let value = (self.join_values)(&record.value, &right.value)?;
+                    output.push(DeltaRecord::new(representative.clone(), value, weight));
+                }
             }
-            apply_overlay_record(&self.left, &mut overlay, record)?;
+            apply_overlay_record_with_keys(&self.left, &mut overlay, record, key_str, value_str)?;
         }
         apply_overlay(&mut self.left, overlay);
         self.revision = self.revision.wrapping_add(1);
@@ -165,14 +168,20 @@ where
 
     pub fn apply_right(&mut self, input: &DeltaBatch) -> Result<DeltaBatch, OperatorError> {
         let mut output = Vec::new();
+        let mut overlay = SideOverlay::default();
         for record in input.records() {
-            for left in self.left.net_records_for_key(&record.key)? {
-                let weight = checked_weight_product(record.weight, left.weight)?;
-                let value = (self.join_values)(&left.value, &record.value)?;
-                output.push(DeltaRecord::new(left.key.clone(), value, weight));
+            let key_str = sql_key(record.key.as_json());
+            let value_str = canonical_json(record.value.as_json());
+            if let Some(left_records) = self.left.records_by_key.get(&key_str) {
+                for left in left_records.values() {
+                    let weight = checked_weight_product(record.weight, left.weight)?;
+                    let value = (self.join_values)(&left.value, &record.value)?;
+                    output.push(DeltaRecord::new(left.key.clone(), value, weight));
+                }
             }
+            apply_overlay_record_with_keys(&self.right, &mut overlay, record, key_str, value_str)?;
         }
-        self.right = self.right.applied(input)?;
+        apply_overlay(&mut self.right, overlay);
         self.revision = self.revision.wrapping_add(1);
         Ok(DeltaBatch::from_records(output))
     }
@@ -193,43 +202,67 @@ where
         let mut output = Vec::new();
         for (side, input) in inputs {
             for record in input.records() {
+                let key_str = sql_key(record.key.as_json());
+                let value_str = canonical_json(record.value.as_json());
                 touched_keys
-                    .entry(sql_key(record.key.as_json()))
+                    .entry(key_str.clone())
                     .or_insert_with(|| record.key.clone());
-                let other = match side {
+                match side {
                     JoinInputSide::Left => {
-                        merged_records_for_key(&self.right, &right_overlay, &record.key)?
+                        let representative =
+                            side_record(&self.left, &left_overlay, &key_str, &value_str)
+                                .map_or(&record.key, |previous| &previous.key)
+                                .clone();
+                        for_each_merged_record_for_key(
+                            &self.right,
+                            &right_overlay,
+                            &key_str,
+                            |other_record| {
+                                let weight =
+                                    checked_weight_product(record.weight, other_record.weight)?;
+                                let value = (self.join_values)(&record.value, &other_record.value)?;
+                                output.push(DeltaRecord::new(
+                                    representative.clone(),
+                                    value,
+                                    weight,
+                                ));
+                                Ok(())
+                            },
+                        )?;
+                        apply_overlay_record_with_keys(
+                            &self.left,
+                            &mut left_overlay,
+                            record,
+                            key_str,
+                            value_str,
+                        )?;
                     }
                     JoinInputSide::Right => {
-                        merged_records_for_key(&self.left, &left_overlay, &record.key)?
+                        for_each_merged_record_for_key(
+                            &self.left,
+                            &left_overlay,
+                            &key_str,
+                            |other_record| {
+                                let weight =
+                                    checked_weight_product(record.weight, other_record.weight)?;
+                                let value = (self.join_values)(&other_record.value, &record.value)?;
+                                output.push(DeltaRecord::new(
+                                    other_record.key.clone(),
+                                    value,
+                                    weight,
+                                ));
+                                Ok(())
+                            },
+                        )?;
+                        apply_overlay_record_with_keys(
+                            &self.right,
+                            &mut right_overlay,
+                            record,
+                            key_str,
+                            value_str,
+                        )?;
                     }
-                };
-                for other_record in other {
-                    let weight = checked_weight_product(record.weight, other_record.weight)?;
-                    let value = match side {
-                        JoinInputSide::Left => {
-                            (self.join_values)(&record.value, &other_record.value)?
-                        }
-                        JoinInputSide::Right => {
-                            (self.join_values)(&other_record.value, &record.value)?
-                        }
-                    };
-                    let key = match side {
-                        JoinInputSide::Left => {
-                            let key = sql_key(record.key.as_json());
-                            let value = canonical_json(record.value.as_json());
-                            side_record(&self.left, &left_overlay, &key, &value)
-                                .map_or_else(|| record.key.clone(), |previous| previous.key.clone())
-                        }
-                        JoinInputSide::Right => other_record.key.clone(),
-                    };
-                    output.push(DeltaRecord::new(key, value, weight));
                 }
-                let (base, overlay) = match side {
-                    JoinInputSide::Left => (&self.left, &mut left_overlay),
-                    JoinInputSide::Right => (&self.right, &mut right_overlay),
-                };
-                apply_overlay_record(base, overlay, record)?;
             }
         }
         Ok(PreparedKeyedEquiJoinEpoch {
@@ -283,6 +316,69 @@ where
             merged_records_for_key(base, prepared.overlay(side), key)
         } else {
             base.net_records_for_key(key)
+        }
+    }
+
+    pub fn prepared_side_net_weight(
+        &self,
+        prepared: &PreparedKeyedEquiJoinEpoch,
+        side: JoinInputSide,
+        key: &DeltaKey,
+        after: bool,
+    ) -> Result<DeltaWeight, OperatorError> {
+        let base = match side {
+            JoinInputSide::Left => &self.left,
+            JoinInputSide::Right => &self.right,
+        };
+        let key_str = sql_key(key.as_json());
+        let mut total = 0_i128;
+        if after {
+            for_each_merged_record_for_key(base, prepared.overlay(side), &key_str, |rec| {
+                if rec.weight < 0 {
+                    return Err(OperatorError::WeightOverflow);
+                }
+                total = total
+                    .checked_add(i128::from(rec.weight))
+                    .ok_or(OperatorError::WeightOverflow)?;
+                Ok(())
+            })?;
+        } else if let Some(records) = base.records_by_key.get(&key_str) {
+            for rec in records.values() {
+                if rec.weight < 0 {
+                    return Err(OperatorError::WeightOverflow);
+                }
+                total = total
+                    .checked_add(i128::from(rec.weight))
+                    .ok_or(OperatorError::WeightOverflow)?;
+            }
+        }
+        total.try_into().map_err(|_| OperatorError::WeightOverflow)
+    }
+
+    pub fn for_each_prepared_side_record(
+        &self,
+        prepared: &PreparedKeyedEquiJoinEpoch,
+        side: JoinInputSide,
+        key: &DeltaKey,
+        after: bool,
+        mut f: impl FnMut(&DeltaKey, &DeltaValue, DeltaWeight) -> Result<(), OperatorError>,
+    ) -> Result<(), OperatorError> {
+        let base = match side {
+            JoinInputSide::Left => &self.left,
+            JoinInputSide::Right => &self.right,
+        };
+        let key_str = sql_key(key.as_json());
+        if after {
+            for_each_merged_record_for_key(base, prepared.overlay(side), &key_str, |rec| {
+                f(&rec.key, &rec.value, rec.weight)
+            })
+        } else {
+            if let Some(records) = base.records_by_key.get(&key_str) {
+                for rec in records.values() {
+                    f(&rec.key, &rec.value, rec.weight)?;
+                }
+            }
+            Ok(())
         }
     }
 
@@ -460,14 +556,14 @@ impl KeyedSumCountAggregate {
             change.add(amount, value, record.weight)?;
         }
 
-        let mut output = Vec::new();
+        let mut output = Vec::with_capacity(changes.len() * 2);
         let mut prepared = BTreeMap::new();
 
         for (key, change) in changes {
-            let before = self.state.get(&key).cloned();
-            let after = change.apply_to(before.clone(), self.track_extrema)?;
+            let before = self.state.get(&key);
+            let after = change.apply_to(before.cloned(), self.track_extrema)?;
 
-            if before == after {
+            if before == after.as_ref() {
                 continue;
             }
 
@@ -549,39 +645,50 @@ fn side_record<'a>(
     }
 }
 
+fn for_each_merged_record_for_key(
+    base: &SideState,
+    overlay: &SideOverlay,
+    key_text: &str,
+    mut f: impl FnMut(&SideStateRecord) -> Result<(), OperatorError>,
+) -> Result<(), OperatorError> {
+    let overlay_for_key = overlay.get(key_text);
+    if let Some(base_records) = base.records_by_key.get(key_text) {
+        for (value, rec) in base_records {
+            if overlay_for_key.is_some_and(|ov| ov.contains_key(value)) {
+                continue;
+            }
+            f(rec)?;
+        }
+    }
+    if let Some(overlay_records) = overlay_for_key {
+        for rec in overlay_records.values().flatten() {
+            f(rec)?;
+        }
+    }
+    Ok(())
+}
+
 fn merged_records_for_key(
     base: &SideState,
     overlay: &SideOverlay,
     key: &DeltaKey,
 ) -> Result<Vec<DeltaRecord>, OperatorError> {
     let key_text = sql_key(key.as_json());
-    let mut values = base
-        .records_by_key
-        .get(&key_text)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(replacements) = overlay.get(&key_text) {
-        for (value, replacement) in replacements {
-            match replacement {
-                Some(record) => {
-                    values.insert(value.clone(), record.clone());
-                }
-                None => {
-                    values.remove(value);
-                }
-            }
-        }
-    }
-    values.values().map(SideStateRecord::to_record).collect()
+    let mut records = Vec::new();
+    for_each_merged_record_for_key(base, overlay, &key_text, |rec| {
+        records.push(rec.to_record()?);
+        Ok(())
+    })?;
+    Ok(records)
 }
 
-fn apply_overlay_record(
+fn apply_overlay_record_with_keys(
     base: &SideState,
     overlay: &mut SideOverlay,
     record: &DeltaRecord,
+    key: String,
+    value: String,
 ) -> Result<(), OperatorError> {
-    let key = sql_key(record.key.as_json());
-    let value = canonical_json(record.value.as_json());
     let previous = side_record(base, overlay, &key, &value);
     let weight = i128::from(previous.map_or(0, |entry| entry.weight))
         .checked_add(i128::from(record.weight))

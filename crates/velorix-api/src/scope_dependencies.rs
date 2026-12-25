@@ -1283,6 +1283,8 @@ mod tests {
             top_k: None,
             window_start_output_column_id: "ws".to_string(),
             window_end_output_column_id: "we".to_string(),
+            global_window: false,
+            output_column_order: Vec::new(),
             late_row_policy: None,
             retention_contract: None,
         };

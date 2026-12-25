@@ -14,42 +14,87 @@ pub(super) async fn create_view(
         .map(|input| input.catalog())
         .collect::<Result<Vec<_>, ApiError>>()?;
     validate_public_view_feature_admission(&state, &request)?;
+    #[allow(clippy::large_enum_variant)]
+    enum DataFusionFallbackPlan {
+        Scalar(velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::DataFusionScalarPlannedView),
+        GenericDag(Box<VelorixLogicalViewPlanV1>),
+    }
     let (spec, datafusion_planned) = match view_spec_from_request(&state, &request, &catalogs) {
         Ok(spec) => (spec, None),
         Err(original_err)
-            if catalogs.len() == 1
-                && request.correction_horizon_ns.is_none()
+            if request.correction_horizon_ns.is_none()
                 && resolved_sql_source_kind_for_create_view(&request)
                     == SqlSourceKind::StandingView =>
         {
-            match velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_scalar_view(
-                &request.sql,
-                &catalogs[0],
-                &request.view_id,
-                state.runtime_resource_limits(),
-            )
-            .await
-            {
-                Ok(Some(planned)) => {
-                    let input_relation = catalog_input_relation_schema(&catalogs[0])
-                        .map_err(ApiError::bad_request)?;
-                    let spec = StandingViewSpec {
-                        view_id: request.view_id.clone(),
-                        sql: request.sql.clone(),
-                        dialect: SqlDialect::VelorixSql,
-                        source_kind: SqlSourceKind::StandingView,
-                        input_relations: vec![input_relation],
-                        output_relations: vec![planned.output_schema.clone()],
-                        shape: StandingViewShape {
-                            is_materialized: true,
-                            multi_input: false,
-                            multi_output: false,
-                        },
-                    };
-                    (spec, Some(planned))
+            let scalar_opt = if catalogs.len() == 1 {
+                match velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_scalar_view(
+                    &request.sql,
+                    &catalogs[0],
+                    &request.view_id,
+                    state.runtime_resource_limits(),
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(error) => return Err(ApiError::bad_request(error.to_string())),
                 }
-                Ok(None) => return Err(original_err),
-                Err(error) => return Err(ApiError::bad_request(error.to_string())),
+            } else {
+                None
+            };
+            if let Some(planned) = scalar_opt {
+                let input_relation =
+                    catalog_input_relation_schema(&catalogs[0]).map_err(ApiError::bad_request)?;
+                let spec = StandingViewSpec {
+                    view_id: request.view_id.clone(),
+                    sql: request.sql.clone(),
+                    dialect: SqlDialect::VelorixSql,
+                    source_kind: SqlSourceKind::StandingView,
+                    input_relations: vec![input_relation],
+                    output_relations: vec![planned.output_schema.clone()],
+                    shape: StandingViewShape {
+                        is_materialized: true,
+                        multi_input: false,
+                        multi_output: false,
+                    },
+                };
+                (spec, Some(DataFusionFallbackPlan::Scalar(planned)))
+            } else {
+                match velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view(
+                    &request.sql,
+                    &catalogs,
+                    &request.view_id,
+                    state.runtime_resource_limits(),
+                )
+                .await
+                {
+                    Ok(Some(logical_plan)) => {
+                        let input_relations = catalogs
+                            .iter()
+                            .map(|c| catalog_input_relation_schema(c).map_err(ApiError::bad_request))
+                            .collect::<Result<Vec<_>, ApiError>>()?;
+                        let output_schema = match &logical_plan.execution {
+                            VelorixLogicalViewExecutionV1::NativeDag { plan, .. } => {
+                                plan.output_schema.clone()
+                            }
+                            _ => return Err(original_err),
+                        };
+                        let spec = StandingViewSpec {
+                            view_id: request.view_id.clone(),
+                            sql: request.sql.clone(),
+                            dialect: SqlDialect::VelorixSql,
+                            source_kind: SqlSourceKind::StandingView,
+                            input_relations,
+                            output_relations: vec![output_schema],
+                            shape: StandingViewShape {
+                                is_materialized: true,
+                                multi_input: catalogs.len() > 1,
+                                multi_output: false,
+                            },
+                        };
+                        (spec, Some(DataFusionFallbackPlan::GenericDag(Box::new(logical_plan))))
+                    }
+                    Ok(None) | Err(_) => return Err(original_err),
+                }
             }
         }
         Err(original_err) => return Err(original_err),
@@ -123,37 +168,56 @@ pub(super) async fn create_view(
         // output cursor is payload work and waits for the consumer's lease.
         input_bindings_for_resolved_inputs(&state, "default", &resolved_inputs, false).await?
     };
-    let mut runtime_binding = if let Some(planned) = datafusion_planned {
-        let input_relation =
-            catalog_input_relation_schema(&catalogs[0]).map_err(ApiError::bad_request)?;
-        let mut identity = standing_program_identity_from_materialized_view_runtime(
-            &catalogs,
-            &spec,
-            &input_bindings,
-        )?;
-        identity.checkpoint_codec_identity =
-            velorix_core::view_plan::DATAFUSION_SCALAR_STATE_CODEC_V1.to_string();
-        identity.planner_identity = planned.backend_id.clone();
-        identity.builtin_runtime_identities = vec![BuiltinRuntimeIdentity {
-            name: "datafusion-stateless-physical-expr".to_string(),
-            version: "55.1.0".to_string(),
-        }];
-        let logical_plan = velorix_core::view_plan::build_datafusion_scalar_logical_plan(
-            &request.sql,
-            &input_relation,
-            &planned.output_schema,
-            planned.backend_id,
-            planned.projection_sql,
-            planned.filter_sql,
-        )
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        MaterializedViewRuntimeBinding {
-            runtime_kind: MATERIALIZED_VIEW_RUNTIME_NAME.to_string(),
-            runtime_version: "builtin-v1".to_string(),
-            standing_program_identity: identity,
-            logical_plan: Some(logical_plan),
-            published_relations: Vec::new(),
-            input_bindings: input_bindings.clone(),
+    let mut runtime_binding = if let Some(fallback) = datafusion_planned {
+        match fallback {
+            DataFusionFallbackPlan::Scalar(planned) => {
+                let input_relation =
+                    catalog_input_relation_schema(&catalogs[0]).map_err(ApiError::bad_request)?;
+                let mut identity = standing_program_identity_from_materialized_view_runtime(
+                    &catalogs,
+                    &spec,
+                    &input_bindings,
+                )?;
+                identity.checkpoint_codec_identity =
+                    velorix_core::view_plan::DATAFUSION_SCALAR_STATE_CODEC_V1.to_string();
+                identity.planner_identity = planned.backend_id.clone();
+                identity.builtin_runtime_identities = vec![BuiltinRuntimeIdentity {
+                    name: "datafusion-stateless-physical-expr".to_string(),
+                    version: "55.1.0".to_string(),
+                }];
+                let logical_plan = velorix_core::view_plan::build_datafusion_scalar_logical_plan(
+                    &request.sql,
+                    &input_relation,
+                    &planned.output_schema,
+                    planned.backend_id,
+                    planned.projection_sql,
+                    planned.filter_sql,
+                )
+                .map_err(|e| ApiError::bad_request(e.to_string()))?;
+                MaterializedViewRuntimeBinding {
+                    runtime_kind: MATERIALIZED_VIEW_RUNTIME_NAME.to_string(),
+                    runtime_version: "builtin-v1".to_string(),
+                    standing_program_identity: identity,
+                    logical_plan: Some(logical_plan),
+                    published_relations: Vec::new(),
+                    input_bindings: input_bindings.clone(),
+                }
+            }
+            DataFusionFallbackPlan::GenericDag(logical_plan) => {
+                let identity = standing_program_identity_from_materialized_view_runtime(
+                    &catalogs,
+                    &spec,
+                    &input_bindings,
+                )?;
+                MaterializedViewRuntimeBinding {
+                    runtime_kind: MATERIALIZED_VIEW_RUNTIME_NAME.to_string(),
+                    runtime_version: "builtin-v1".to_string(),
+                    standing_program_identity: identity,
+                    logical_plan: Some(*logical_plan),
+                    published_relations: Vec::new(),
+                    input_bindings: input_bindings.clone(),
+                }
+            }
         }
     } else {
         materialized_view_runtime_binding_for_spec(

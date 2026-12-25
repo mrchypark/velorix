@@ -17,8 +17,8 @@ pub struct TwoInputJoinRuntime {
     comparison_graph: Option<JoinSpecializationComparisonGraph>,
     engine: KeyedAggregateKernel,
     join: JoinOperator,
-    published_output: DeltaBatch,
-    filtered_aggregate_state: DeltaBatch,
+    published_output_map: BTreeMap<String, DeltaRecord>,
+    filtered_aggregate_state_map: BTreeMap<String, DeltaRecord>,
     input_frontiers: Vec<RelationFrontier>,
     input_event_time_frontiers: Vec<InputEventTimeFrontier>,
     applied_epochs: BTreeMap<String, LogicalEpoch>,
@@ -2537,6 +2537,13 @@ fn prepared_join_output_for_plan(
     prepared: &velorix_core::operator::PreparedKeyedEquiJoinEpoch,
     kind: SupportedJoinKind,
 ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
+    if kind == SupportedJoinKind::Inner {
+        return prepared
+            .output_changes()
+            .net_rows()
+            .map(DeltaBatch::from_records)
+            .map_err(|_| invalid_runtime_state());
+    }
     let mut keys = BTreeMap::new();
     for side in [JoinInputSide::Left, JoinInputSide::Right] {
         for key in prepared.touched_keys(side) {
@@ -2545,32 +2552,84 @@ fn prepared_join_output_for_plan(
     }
     let mut output = prepared.output_changes().records().to_vec();
     for key in keys.into_values() {
-        let left_before = join
-            .prepared_side_records(prepared, JoinInputSide::Left, &key, false)
+        let left_after_weight = join
+            .prepared_side_net_weight(prepared, JoinInputSide::Left, &key, true)
             .map_err(|_| invalid_runtime_state())?;
-        let right_before = join
-            .prepared_side_records(prepared, JoinInputSide::Right, &key, false)
+        let right_before_weight = join
+            .prepared_side_net_weight(prepared, JoinInputSide::Right, &key, false)
             .map_err(|_| invalid_runtime_state())?;
-        let left_after = join
-            .prepared_side_records(prepared, JoinInputSide::Left, &key, true)
+        let right_after_weight = join
+            .prepared_side_net_weight(prepared, JoinInputSide::Right, &key, true)
             .map_err(|_| invalid_runtime_state())?;
-        let right_after = join
-            .prepared_side_records(prepared, JoinInputSide::Right, &key, true)
+        if right_before_weight == 0 {
+            join.for_each_prepared_side_record(
+                prepared,
+                JoinInputSide::Left,
+                &key,
+                false,
+                |rec_key, rec_val, rec_weight| {
+                    let value = unmatched_left_join_output_value(rec_val)
+                        .map_err(|_| velorix_core::operator::OperatorError::WeightOverflow)?;
+                    let weight = rec_weight
+                        .checked_mul(-1)
+                        .ok_or(velorix_core::operator::OperatorError::WeightOverflow)?;
+                    output.push(DeltaRecord::new(rec_key.clone(), value, weight));
+                    Ok(())
+                },
+            )
             .map_err(|_| invalid_runtime_state())?;
-        if kind != SupportedJoinKind::Inner {
-            if join_records_weight(&right_before)? == 0 {
-                append_unmatched_records(&mut output, &left_before, false, -1)?;
-            }
-            if join_records_weight(&right_after)? == 0 {
-                append_unmatched_records(&mut output, &left_after, false, 1)?;
-            }
+        }
+        if right_after_weight == 0 {
+            join.for_each_prepared_side_record(
+                prepared,
+                JoinInputSide::Left,
+                &key,
+                true,
+                |rec_key, rec_val, rec_weight| {
+                    let value = unmatched_left_join_output_value(rec_val)
+                        .map_err(|_| velorix_core::operator::OperatorError::WeightOverflow)?;
+                    output.push(DeltaRecord::new(rec_key.clone(), value, rec_weight));
+                    Ok(())
+                },
+            )
+            .map_err(|_| invalid_runtime_state())?;
         }
         if kind == SupportedJoinKind::Full {
-            if join_records_weight(&left_before)? == 0 {
-                append_unmatched_records(&mut output, &right_before, true, -1)?;
+            let left_before_weight = join
+                .prepared_side_net_weight(prepared, JoinInputSide::Left, &key, false)
+                .map_err(|_| invalid_runtime_state())?;
+            if left_before_weight == 0 {
+                join.for_each_prepared_side_record(
+                    prepared,
+                    JoinInputSide::Right,
+                    &key,
+                    false,
+                    |rec_key, rec_val, rec_weight| {
+                        let value = unmatched_right_join_output_value(rec_val)
+                            .map_err(|_| velorix_core::operator::OperatorError::WeightOverflow)?;
+                        let weight = rec_weight
+                            .checked_mul(-1)
+                            .ok_or(velorix_core::operator::OperatorError::WeightOverflow)?;
+                        output.push(DeltaRecord::new(rec_key.clone(), value, weight));
+                        Ok(())
+                    },
+                )
+                .map_err(|_| invalid_runtime_state())?;
             }
-            if join_records_weight(&left_after)? == 0 {
-                append_unmatched_records(&mut output, &right_after, true, 1)?;
+            if left_after_weight == 0 {
+                join.for_each_prepared_side_record(
+                    prepared,
+                    JoinInputSide::Right,
+                    &key,
+                    true,
+                    |rec_key, rec_val, rec_weight| {
+                        let value = unmatched_right_join_output_value(rec_val)
+                            .map_err(|_| velorix_core::operator::OperatorError::WeightOverflow)?;
+                        output.push(DeltaRecord::new(rec_key.clone(), value, rec_weight));
+                        Ok(())
+                    },
+                )
+                .map_err(|_| invalid_runtime_state())?;
             }
         }
     }
@@ -2905,28 +2964,6 @@ fn adjust_checkpoint_row_cost(
         .ok_or_else(invalid_runtime_state)
 }
 
-fn append_unmatched_records(
-    output: &mut Vec<DeltaRecord>,
-    records: &[DeltaRecord],
-    right: bool,
-    sign: i64,
-) -> Result<(), StandingProgramRuntimeError> {
-    for row in records {
-        let value = if right {
-            unmatched_right_join_output_value(&row.value)
-        } else {
-            unmatched_left_join_output_value(&row.value)
-        }
-        .map_err(|_| invalid_runtime_state())?;
-        let weight = row
-            .weight
-            .checked_mul(sign)
-            .ok_or_else(invalid_runtime_state)?;
-        output.push(DeltaRecord::new(row.key.clone(), value, weight));
-    }
-    Ok(())
-}
-
 impl TwoInputJoinRuntime {
     pub fn new_with_plan(
         identity: StandingProgramIdentity,
@@ -3043,8 +3080,9 @@ impl TwoInputJoinRuntime {
         } else {
             None
         };
-        let filtered_aggregate_state = DeltaBatch::default();
-        let published_output = publish_join_aggregate_state(&filtered_aggregate_state, &plan)?;
+        let filtered_aggregate_state_map = BTreeMap::new();
+        let published_output = publish_join_aggregate_state(&DeltaBatch::default(), &plan)?;
+        let published_output_map = delta_batch_to_keyed_map(&published_output)?;
         Ok(Self {
             identity,
             catalogs,
@@ -3060,12 +3098,16 @@ impl TwoInputJoinRuntime {
                 track_extrema,
             ),
             join: new_join_operator(),
-            published_output,
-            filtered_aggregate_state,
+            published_output_map,
+            filtered_aggregate_state_map,
             input_frontiers: Vec::new(),
             input_event_time_frontiers: Vec::new(),
             applied_epochs: BTreeMap::new(),
         })
+    }
+
+    fn published_output_batch(&self) -> DeltaBatch {
+        DeltaBatch::from_records(self.published_output_map.values().cloned())
     }
 
     fn output_schema_fingerprint(&self) -> String {
@@ -3073,9 +3115,9 @@ impl TwoInputJoinRuntime {
     }
 
     fn materialized_batch(&self) -> Result<RecordBatch, StandingProgramRuntimeError> {
-        materialized_delta_to_record_batch(
+        materialized_delta_refs_to_record_batch(
             &self.output_schema,
-            &self.published_output,
+            self.published_output_map.values(),
             Some(&supported_join_view_plan_aggregate_outputs(&self.plan)),
         )
     }
@@ -3084,9 +3126,10 @@ impl TwoInputJoinRuntime {
         &self,
         page: SnapshotPageRequest,
     ) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
+        let published_output = self.published_output_batch();
         materialized_delta_page_batch(
             &self.output_schema,
-            &self.published_output,
+            &published_output,
             self.engine.logical_epoch(),
             page,
             Some(&supported_join_view_plan_aggregate_outputs(&self.plan)),
@@ -3096,6 +3139,9 @@ impl TwoInputJoinRuntime {
     fn checkpoint_payload(
         &self,
     ) -> Result<velorix_core::arrow_state::ArrowState, StandingProgramRuntimeError> {
+        let published_output = self.published_output_batch();
+        let filtered_aggregate_state =
+            DeltaBatch::from_records(self.filtered_aggregate_state_map.values().cloned());
         let payload = JoinCheckpointPayload {
             schema_version: CHECKPOINT_PAYLOAD_SCHEMA_VERSION,
             runtime_kind: match self.execution_binding.mode {
@@ -3116,8 +3162,8 @@ impl TwoInputJoinRuntime {
             left_state: self.join.left_state(),
             right_state: self.join.right_state(),
             engine: self.engine.checkpoint_state().to_payload(),
-            published_output: Some(self.published_output.clone()),
-            filtered_aggregate_state: self.filtered_aggregate_state.clone(),
+            published_output: Some(published_output),
+            filtered_aggregate_state,
             comparison_graph: self
                 .comparison_graph
                 .as_ref()
@@ -3490,8 +3536,8 @@ impl TwoInputJoinRuntime {
             comparison_graph,
             engine,
             join: restore_join_operator(&payload.left_state, &payload.right_state)?,
-            published_output,
-            filtered_aggregate_state,
+            published_output_map: delta_batch_to_keyed_map(&published_output)?,
+            filtered_aggregate_state_map: delta_batch_to_keyed_map(&filtered_aggregate_state)?,
             input_frontiers: checkpoint.input_frontiers,
             input_event_time_frontiers: checkpoint.input_event_time_frontiers,
             applied_epochs,
@@ -3588,22 +3634,27 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
             self.engine
                 .push_changes(logical_epoch, &DeltaBatch::default())
                 .map_err(|_| invalid_runtime_state())?;
-            let staged_output =
-                apply_published_output_delta(&self.published_output, &output_delta)?;
+            let touched_output_before =
+                apply_delta_to_keyed_map(&mut self.published_output_map, &output_delta)?;
             let public_delta = public_join_delta(&output_delta, &self.plan)?;
             let aggregate_outputs = supported_join_view_plan_aggregate_outputs(&self.plan);
             // Validate output before commit
-            let output_batches = vec![ViewOutputBatch {
-                view_id: self.identity.view_ids[0].clone(),
-                schema_fingerprint: self.output_schema_fingerprint(),
-                batches: vec![materialized_delta_to_record_batch(
-                    &self.output_schema,
-                    &staged_output,
-                    Some(&aggregate_outputs),
-                )?],
-            }];
+            let output_batches = match materialized_delta_refs_to_record_batch(
+                &self.output_schema,
+                self.published_output_map.values(),
+                Some(&aggregate_outputs),
+            ) {
+                Ok(batch) => vec![ViewOutputBatch {
+                    view_id: self.identity.view_ids[0].clone(),
+                    schema_fingerprint: self.output_schema_fingerprint(),
+                    batches: vec![batch],
+                }],
+                Err(err) => {
+                    rollback_keyed_map(&mut self.published_output_map, touched_output_before);
+                    return Err(err);
+                }
+            };
             // Commit staged state
-            self.published_output = staged_output;
             self.input_frontiers = input_frontiers.clone();
             self.input_event_time_frontiers = input_event_time_frontiers.clone();
             self.applied_epochs
@@ -3682,26 +3733,13 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
                 &self.plan,
                 &self.catalogs,
             )?;
-            let (next_state, _) = apply_filtered_join_aggregate_delta(
-                &self.filtered_aggregate_state,
+            let (touched_agg_before, agg_delta) = apply_filtered_join_aggregate_delta_incremental(
+                &mut self.filtered_aggregate_state_map,
                 &joined_changes,
                 &self.plan,
                 &self.catalogs,
             )?;
             let aggregate_outputs = supported_join_view_plan_aggregate_outputs(&self.plan);
-            let published_state = publish_join_aggregate_state(&next_state, &self.plan)?;
-            let visible_output = filter_output_delta_for_having(
-                &published_state,
-                self.plan.having.as_ref(),
-                self.plan.having_expr.as_ref(),
-                &self.output_schema,
-                Some(&aggregate_outputs),
-            )?;
-            let visible_output = apply_top_k_to_published_output(
-                visible_output,
-                self.plan.top_k.as_ref(),
-                &aggregate_outputs,
-            )?;
             let project = |batch: &DeltaBatch| -> Result<DeltaBatch, StandingProgramRuntimeError> {
                 batch
                     .records()
@@ -3730,45 +3768,186 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
                     .collect::<Result<Vec<_>, StandingProgramRuntimeError>>()
                     .map(DeltaBatch::from_records)
             };
-            let output_delta = if join_group_key_is_payload(&self.plan)
+            let needs_project = join_group_key_is_payload(&self.plan)
                 || (self.plan.join_kind == SupportedJoinKind::Left
-                    && self.plan.join_key_domain.is_some())
+                    && self.plan.join_key_domain.is_some());
+            let (touched_output_before, output_delta) = if self.plan.top_k.is_none()
+                && !supported_join_view_plan_is_singleton(&self.plan)
             {
-                project(&self.published_output)?.diff(&project(&visible_output)?)
+                let visible_delta = match filter_output_delta_for_having(
+                    &agg_delta,
+                    self.plan.having.as_ref(),
+                    self.plan.having_expr.as_ref(),
+                    &self.output_schema,
+                    Some(&aggregate_outputs),
+                ) {
+                    Ok(delta) => delta,
+                    Err(err) => {
+                        rollback_keyed_map(
+                            &mut self.filtered_aggregate_state_map,
+                            touched_agg_before,
+                        );
+                        return Err(err);
+                    }
+                };
+                let output_delta = if needs_project {
+                    project(&visible_delta).and_then(|b| {
+                        b.net_rows()
+                            .map(DeltaBatch::from_records)
+                            .map_err(|_| invalid_runtime_state())
+                    })
+                } else {
+                    Ok(visible_delta.clone())
+                };
+                let output_delta = match output_delta {
+                    Ok(delta) => delta,
+                    Err(err) => {
+                        rollback_keyed_map(
+                            &mut self.filtered_aggregate_state_map,
+                            touched_agg_before,
+                        );
+                        return Err(err);
+                    }
+                };
+                let touched_output_before = match apply_delta_to_keyed_map(
+                    &mut self.published_output_map,
+                    &visible_delta,
+                ) {
+                    Ok(before) => before,
+                    Err(err) => {
+                        rollback_keyed_map(
+                            &mut self.filtered_aggregate_state_map,
+                            touched_agg_before,
+                        );
+                        return Err(err);
+                    }
+                };
+                (touched_output_before, output_delta)
             } else {
-                self.published_output.diff(&visible_output)
-            }
-            .map_err(|_| invalid_runtime_state())?;
-            let public_delta = public_join_delta(&output_delta, &self.plan)?;
-            let prepared_engine = self
+                let full_state =
+                    DeltaBatch::from_records(self.filtered_aggregate_state_map.values().cloned());
+                let visible_output = publish_join_aggregate_state(&full_state, &self.plan)
+                    .and_then(|published_state| {
+                        filter_output_delta_for_having(
+                            &published_state,
+                            self.plan.having.as_ref(),
+                            self.plan.having_expr.as_ref(),
+                            &self.output_schema,
+                            Some(&aggregate_outputs),
+                        )
+                    })
+                    .and_then(|filtered| {
+                        apply_top_k_to_published_output(
+                            filtered,
+                            self.plan.top_k.as_ref(),
+                            &aggregate_outputs,
+                        )
+                    });
+                let visible_output = match visible_output {
+                    Ok(v) => v,
+                    Err(err) => {
+                        rollback_keyed_map(
+                            &mut self.filtered_aggregate_state_map,
+                            touched_agg_before,
+                        );
+                        return Err(err);
+                    }
+                };
+                let previous_output = self.published_output_batch();
+                let output_delta = if needs_project {
+                    project(&previous_output)
+                        .and_then(|p| Ok((p, project(&visible_output)?)))
+                        .and_then(|(p, v)| p.diff(&v).map_err(|_| invalid_runtime_state()))
+                } else {
+                    previous_output
+                        .diff(&visible_output)
+                        .map_err(|_| invalid_runtime_state())
+                };
+                let output_delta = match output_delta {
+                    Ok(d) => d,
+                    Err(err) => {
+                        rollback_keyed_map(
+                            &mut self.filtered_aggregate_state_map,
+                            touched_agg_before,
+                        );
+                        return Err(err);
+                    }
+                };
+                let previous_map = std::mem::take(&mut self.published_output_map);
+                match delta_batch_to_keyed_map(&visible_output) {
+                    Ok(map) => {
+                        self.published_output_map = map;
+                    }
+                    Err(err) => {
+                        self.published_output_map = previous_map;
+                        rollback_keyed_map(
+                            &mut self.filtered_aggregate_state_map,
+                            touched_agg_before,
+                        );
+                        return Err(err);
+                    }
+                }
+                (
+                    previous_map
+                        .into_iter()
+                        .map(|(k, v)| (k, Some(v)))
+                        .collect(),
+                    output_delta,
+                )
+            };
+            let public_delta = match public_join_delta(&output_delta, &self.plan) {
+                Ok(d) => d,
+                Err(err) => {
+                    rollback_keyed_map(&mut self.published_output_map, touched_output_before);
+                    rollback_keyed_map(&mut self.filtered_aggregate_state_map, touched_agg_before);
+                    return Err(err);
+                }
+            };
+            let prepared_engine = match self
                 .engine
                 .prepare_epoch(logical_epoch, &DeltaBatch::default())
-                .map_err(|_| invalid_runtime_state())?;
+            {
+                Ok(pe) => pe,
+                Err(_) => {
+                    rollback_keyed_map(&mut self.published_output_map, touched_output_before);
+                    rollback_keyed_map(&mut self.filtered_aggregate_state_map, touched_agg_before);
+                    return Err(invalid_runtime_state());
+                }
+            };
             // Validate output before commit
-            let output_batches = vec![ViewOutputBatch {
-                view_id: self.identity.view_ids[0].clone(),
-                schema_fingerprint: self.output_schema_fingerprint(),
-                batches: vec![materialized_delta_to_record_batch(
-                    &self.output_schema,
-                    &visible_output,
-                    Some(&aggregate_outputs),
-                )?],
-            }];
+            let output_batches = match materialized_delta_refs_to_record_batch(
+                &self.output_schema,
+                self.published_output_map.values(),
+                Some(&aggregate_outputs),
+            ) {
+                Ok(batch) => vec![ViewOutputBatch {
+                    view_id: self.identity.view_ids[0].clone(),
+                    schema_fingerprint: self.output_schema_fingerprint(),
+                    batches: vec![batch],
+                }],
+                Err(err) => {
+                    rollback_keyed_map(&mut self.published_output_map, touched_output_before);
+                    rollback_keyed_map(&mut self.filtered_aggregate_state_map, touched_agg_before);
+                    return Err(err);
+                }
+            };
             // Fence both opaque epochs before either sparse mutation.
-            self.join
-                .validate_prepared_epoch(&prepared_join)
-                .map_err(|_| invalid_runtime_state())?;
-            self.engine
-                .validate_prepared_epoch(&prepared_engine)
-                .map_err(|_| invalid_runtime_state())?;
+            if self.join.validate_prepared_epoch(&prepared_join).is_err()
+                || self
+                    .engine
+                    .validate_prepared_epoch(&prepared_engine)
+                    .is_err()
+            {
+                rollback_keyed_map(&mut self.published_output_map, touched_output_before);
+                rollback_keyed_map(&mut self.filtered_aggregate_state_map, touched_agg_before);
+                return Err(invalid_runtime_state());
+            }
             self.join
                 .commit_prepared_epoch(prepared_join)
                 .map_err(|_| invalid_runtime_state())?;
             self.engine
                 .commit_prepared_epoch(prepared_engine)
                 .map_err(|_| invalid_runtime_state())?;
-            self.filtered_aggregate_state = next_state;
-            self.published_output = visible_output;
             self.input_frontiers = input_frontiers.clone();
             self.input_event_time_frontiers = input_event_time_frontiers.clone();
             self.applied_epochs
@@ -3819,7 +3998,7 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
             Some(&supported_join_view_plan_aggregate_outputs(&self.plan)),
         )?;
         if self.plan.top_k.is_some() {
-            let previous_output = self.published_output.clone();
+            let previous_output = self.published_output_batch();
             let aggregate_outputs = supported_join_view_plan_aggregate_outputs(&self.plan);
             let staged_engine_state = apply_published_output_delta(
                 &self.engine.materialized_state(),
@@ -3860,7 +4039,7 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
                 .commit_prepared_epoch(prepared_engine)
                 .map_err(|_| invalid_runtime_state())?;
             // Publish only after output and both state tokens validated.
-            self.published_output = staged_output;
+            self.published_output_map = delta_batch_to_keyed_map(&staged_output)?;
             self.input_frontiers = executor_commit.input_frontiers.clone();
             self.input_event_time_frontiers = executor_commit.input_event_time_frontiers.clone();
             self.applied_epochs
@@ -3875,31 +4054,40 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
                     view_id: self.identity.view_ids[0].clone(),
                     schema_fingerprint: self.output_schema_fingerprint(),
                     delta: previous_output
-                        .diff(&self.published_output)
+                        .diff(&staged_output)
                         .map_err(|_| invalid_runtime_state())?,
                 }],
                 output_batches,
             })
         } else {
             let aggregate_outputs = supported_join_view_plan_aggregate_outputs(&self.plan);
-            let staged_output =
-                apply_published_output_delta(&self.published_output, &output_delta)?;
+            let touched_output_before =
+                apply_delta_to_keyed_map(&mut self.published_output_map, &output_delta)?;
             // Validate output before commit
-            let output_batches = vec![ViewOutputBatch {
-                view_id: self.identity.view_ids[0].clone(),
-                schema_fingerprint: self.output_schema_fingerprint(),
-                batches: vec![materialized_delta_to_record_batch(
-                    &self.output_schema,
-                    &staged_output,
-                    Some(&aggregate_outputs),
-                )?],
-            }];
-            self.join
-                .validate_prepared_epoch(&prepared_join)
-                .map_err(|_| invalid_runtime_state())?;
-            self.engine
-                .validate_prepared_epoch(&prepared_engine)
-                .map_err(|_| invalid_runtime_state())?;
+            let output_batches = match materialized_delta_refs_to_record_batch(
+                &self.output_schema,
+                self.published_output_map.values(),
+                Some(&aggregate_outputs),
+            ) {
+                Ok(batch) => vec![ViewOutputBatch {
+                    view_id: self.identity.view_ids[0].clone(),
+                    schema_fingerprint: self.output_schema_fingerprint(),
+                    batches: vec![batch],
+                }],
+                Err(err) => {
+                    rollback_keyed_map(&mut self.published_output_map, touched_output_before);
+                    return Err(err);
+                }
+            };
+            if self.join.validate_prepared_epoch(&prepared_join).is_err()
+                || self
+                    .engine
+                    .validate_prepared_epoch(&prepared_engine)
+                    .is_err()
+            {
+                rollback_keyed_map(&mut self.published_output_map, touched_output_before);
+                return Err(invalid_runtime_state());
+            }
             self.join
                 .commit_prepared_epoch(prepared_join)
                 .map_err(|_| invalid_runtime_state())?;
@@ -3907,7 +4095,6 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
                 .commit_prepared_epoch(prepared_engine)
                 .map_err(|_| invalid_runtime_state())?;
             // Publish only after output and both state tokens validated.
-            self.published_output = staged_output;
             self.input_frontiers = executor_commit.input_frontiers.clone();
             self.input_event_time_frontiers = executor_commit.input_event_time_frontiers.clone();
             self.applied_epochs

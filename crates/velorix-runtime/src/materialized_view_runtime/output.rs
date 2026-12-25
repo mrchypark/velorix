@@ -33,6 +33,15 @@ pub(super) fn materialized_delta_to_record_batch(
     state: &DeltaBatch,
     aggregate_outputs: Option<&[SupportedAggregateOutput]>,
 ) -> Result<RecordBatch, StandingProgramRuntimeError> {
+    let rows = state.net_rows().map_err(|_| invalid_runtime_state())?;
+    materialized_delta_refs_to_record_batch(output_schema, rows.iter(), aggregate_outputs)
+}
+
+pub(super) fn materialized_delta_refs_to_record_batch<'a>(
+    output_schema: &RelationSchema,
+    rows: impl IntoIterator<Item = &'a DeltaRecord>,
+    aggregate_outputs: Option<&[SupportedAggregateOutput]>,
+) -> Result<RecordBatch, StandingProgramRuntimeError> {
     let key_count = output_schema.primary_key.len();
     if output_schema.columns.len() < key_count {
         return Err(invalid_runtime_state());
@@ -42,9 +51,10 @@ pub(super) fn materialized_delta_to_record_batch(
     if aggregate_columns.len() != aggregate_outputs.len() {
         return Err(invalid_runtime_state());
     }
-    let rows = state.net_rows().map_err(|_| invalid_runtime_state())?;
-    let mut key_values = vec![Vec::new(); key_count];
-    let mut aggregate_values = vec![Vec::new(); aggregate_outputs.len()];
+    let mut rows: Vec<&'a DeltaRecord> = rows.into_iter().collect();
+    rows.sort_by_cached_key(|row| encode_kv_ordered(row.key.as_json(), &Value::Null));
+    let mut key_values = vec![Vec::with_capacity(rows.len()); key_count];
+    let mut aggregate_values = vec![Vec::with_capacity(rows.len()); aggregate_outputs.len()];
     for row in rows {
         if row.weight != 1 {
             return Err(StandingProgramRuntimeError::InvalidProgramIdentityDynamic {
@@ -162,30 +172,39 @@ pub(super) fn materialized_tumbling_delta_to_record_batch(
     state: &DeltaBatch,
     aggregate_outputs: &[SupportedAggregateOutput],
 ) -> Result<RecordBatch, StandingProgramRuntimeError> {
-    let [key_column, window_start_column, remaining_columns @ ..] =
-        output_schema.columns.as_slice()
-    else {
-        return Err(invalid_runtime_state());
-    };
-    let (window_end_column, aggregate_columns) =
-        if remaining_columns.len() == aggregate_outputs.len() + 1 {
-            let (window_end_column, aggregate_columns) = remaining_columns
-                .split_first()
-                .ok_or_else(invalid_runtime_state)?;
-            (Some(window_end_column), aggregate_columns)
-        } else if remaining_columns.len() == aggregate_outputs.len() {
-            (None, remaining_columns)
-        } else {
-            return Err(invalid_runtime_state());
-        };
-    if aggregate_columns.len() != aggregate_outputs.len() {
+    let key_count = output_schema.primary_key.len();
+    if key_count == 0 || output_schema.columns.len() != key_count + aggregate_outputs.len() {
         return Err(invalid_runtime_state());
     }
+    enum ColSource<'a> {
+        Key {
+            pk_index: usize,
+            col: &'a ColumnSchema,
+        },
+        Agg {
+            agg_index: usize,
+            col: &'a ColumnSchema,
+        },
+    }
+    let mut sources = Vec::with_capacity(output_schema.columns.len());
+    for col in &output_schema.columns {
+        if let Some(pk_index) = output_schema
+            .primary_key
+            .iter()
+            .position(|k| k == &col.name)
+        {
+            sources.push(ColSource::Key { pk_index, col });
+        } else if let Some(agg_index) = aggregate_outputs
+            .iter()
+            .position(|a| a.output_column_id == col.name)
+        {
+            sources.push(ColSource::Agg { agg_index, col });
+        } else {
+            return Err(invalid_runtime_state());
+        }
+    }
     let rows = state.net_rows().map_err(|_| invalid_runtime_state())?;
-    let mut group_keys = Vec::new();
-    let mut window_starts = Vec::new();
-    let mut window_ends = Vec::new();
-    let mut aggregate_values = vec![Vec::new(); aggregate_columns.len()];
+    let mut col_values = vec![Vec::with_capacity(rows.len()); output_schema.columns.len()];
     for row in rows {
         if row.weight != 1 {
             return Err(StandingProgramRuntimeError::InvalidProgramIdentityDynamic {
@@ -197,58 +216,59 @@ pub(super) fn materialized_tumbling_delta_to_record_batch(
             .as_json()
             .as_array()
             .ok_or_else(invalid_runtime_state)?;
-        let expected_key_len = if window_end_column.is_some() { 3 } else { 2 };
-        if key_values.len() != expected_key_len {
+        if key_values.len() != key_count {
             return Err(invalid_runtime_state());
         }
-        let group_key = &key_values[0];
-        let window_start = &key_values[1];
         let value = row
             .value
             .as_json()
             .as_object()
             .ok_or_else(invalid_runtime_state)?;
-        group_keys.push(group_key.clone());
-        window_starts.push(window_start.clone());
-        if let Some(window_end) = key_values.get(2) {
-            window_ends.push(window_end.clone());
-        }
-        for (index, aggregate) in aggregate_outputs.iter().enumerate() {
-            aggregate_values[index].push(project_aggregate_value(value, aggregate)?);
+        for (idx, source) in sources.iter().enumerate() {
+            match source {
+                ColSource::Key { pk_index, .. } => {
+                    col_values[idx].push(key_values[*pk_index].clone());
+                }
+                ColSource::Agg { agg_index, .. } => {
+                    col_values[idx].push(project_aggregate_value(
+                        value,
+                        &aggregate_outputs[*agg_index],
+                    )?);
+                }
+            }
         }
     }
-
     let mut fields = Vec::with_capacity(output_schema.columns.len());
-    let mut key_columns = vec![key_column, window_start_column];
-    key_columns.extend(window_end_column);
-    for column in key_columns {
-        fields.push(Field::new(
-            column.name.as_str(),
-            arrow_data_type(&column.data_type)?,
-            false,
-        ));
-    }
-    for column in aggregate_columns {
-        fields.push(Field::new(
-            column.name.as_str(),
-            arrow_data_type(&column.data_type)?,
-            column.nullable,
-        ));
-    }
     let mut arrays = Vec::with_capacity(output_schema.columns.len());
-    arrays.push(key_array(&key_column.data_type, &group_keys)?);
-    arrays.push(output_value_array(
-        &window_start_column.data_type,
-        &window_starts,
-    )?);
-    if let Some(window_end_column) = window_end_column {
-        arrays.push(output_value_array(
-            &window_end_column.data_type,
-            &window_ends,
-        )?);
-    }
-    for (column, values) in aggregate_columns.iter().zip(aggregate_values.iter()) {
-        arrays.push(output_column_value_array(column, values)?);
+    for (source, values) in sources.iter().zip(col_values.iter()) {
+        match source {
+            ColSource::Key { pk_index, col } => {
+                fields.push(Field::new(
+                    col.name.as_str(),
+                    arrow_data_type(&col.data_type)?,
+                    false,
+                ));
+                let is_group_key = *pk_index == 0 && key_count >= 2 && {
+                    // Only the group key uses key_array when it is the first key in a keyed window;
+                    // window_start/window_end are Int64 and work identically with output_value_array.
+                    col.data_type != SqlDataType::Int64
+                        || output_schema.primary_key[0] != "window_start"
+                };
+                if is_group_key {
+                    arrays.push(key_array(&col.data_type, values)?);
+                } else {
+                    arrays.push(output_value_array(&col.data_type, values)?);
+                }
+            }
+            ColSource::Agg { col, .. } => {
+                fields.push(Field::new(
+                    col.name.as_str(),
+                    arrow_data_type(&col.data_type)?,
+                    col.nullable,
+                ));
+                arrays.push(output_column_value_array(col, values)?);
+            }
+        }
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(|_| invalid_runtime_state())
 }
@@ -318,6 +338,13 @@ pub(super) fn materialized_generic_delta_to_record_batch(
 pub(super) fn materialized_generic_rows_to_record_batch(
     output_schema: &RelationSchema,
     rows: &[DeltaRecord],
+) -> Result<RecordBatch, StandingProgramRuntimeError> {
+    materialized_generic_delta_refs_to_record_batch(output_schema, rows.iter())
+}
+
+pub(super) fn materialized_generic_delta_refs_to_record_batch<'a>(
+    output_schema: &RelationSchema,
+    rows: impl IntoIterator<Item = &'a DeltaRecord>,
 ) -> Result<RecordBatch, StandingProgramRuntimeError> {
     let [key_name] = output_schema.primary_key.as_slice() else {
         return Err(invalid_runtime_state());
@@ -480,7 +507,7 @@ fn output_value_array(
     )
 }
 
-fn output_column_value_array(
+pub(super) fn output_column_value_array(
     column: &ColumnSchema,
     values: &[Value],
 ) -> Result<ArrayRef, StandingProgramRuntimeError> {

@@ -771,6 +771,61 @@ pub enum WindowNavigationFunctionV1 {
     },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderedWindowFrameUnitsV1 {
+    Rows,
+    Range,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "offset", rename_all = "snake_case")]
+pub enum OrderedWindowFrameBoundV1 {
+    UnboundedPreceding,
+    Preceding(u64),
+    CurrentRow,
+    Following(u64),
+    UnboundedFollowing,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrderedWindowFrameV1 {
+    pub units: OrderedWindowFrameUnitsV1,
+    pub start: OrderedWindowFrameBoundV1,
+    pub end: OrderedWindowFrameBoundV1,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrderedWindowOrderKeyV1 {
+    pub column_id: String,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrderedWindowSpecV1 {
+    pub partition_column_ids: Vec<String>,
+    pub order_by: Vec<OrderedWindowOrderKeyV1>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum OrderedWindowQualifyValueV1 {
+    Int(i64),
+    FloatBits(u64),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrderedWindowQualifyV1 {
+    pub output_column_id: String,
+    pub op: PredicateOp,
+    pub value: OrderedWindowQualifyValueV1,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SupportedOrderedWindowPlanV1 {
@@ -787,6 +842,12 @@ pub struct SupportedOrderedWindowPlanV1 {
     /// NULL last for ASC and first for DESC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order_nulls_first: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_order_by: Vec<OrderedWindowOrderKeyV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate_expr: Option<RowPredicateExpr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualify_expr: Option<OrderedWindowQualifyV1>,
     pub outputs: Vec<OrderedWindowOutputV1>,
     pub projections: Vec<OrderedWindowProjectionV1>,
 }
@@ -833,6 +894,8 @@ pub struct SupportedTypedJoinProjectionV1 {
 pub struct OrderedWindowOutputV1 {
     pub output_column_id: String,
     pub function: OrderedWindowFunctionV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_spec: Option<OrderedWindowSpecV1>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -853,6 +916,64 @@ pub enum OrderedWindowFunctionV1 {
     Lag {
         value_column_id: String,
         offset: u64,
+    },
+    LagWithDefault {
+        value_column_id: String,
+        offset: u64,
+        default_value: serde_json::Value,
+    },
+    Lead {
+        value_column_id: String,
+        offset: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_value: Option<serde_json::Value>,
+    },
+    RowNumber,
+    Rank,
+    DenseRank,
+    Ntile {
+        buckets: u64,
+    },
+    PercentRank,
+    CumeDist,
+    FirstValue {
+        value_column_id: String,
+        frame: OrderedWindowFrameV1,
+        #[serde(default)]
+        ignore_nulls: bool,
+    },
+    LastValue {
+        value_column_id: String,
+        frame: OrderedWindowFrameV1,
+        #[serde(default)]
+        ignore_nulls: bool,
+    },
+    NthValue {
+        value_column_id: String,
+        n: u64,
+        frame: OrderedWindowFrameV1,
+        #[serde(default)]
+        ignore_nulls: bool,
+    },
+    Sum {
+        value_column_id: String,
+        frame: OrderedWindowFrameV1,
+    },
+    Count {
+        value_column_id: Option<String>,
+        frame: OrderedWindowFrameV1,
+    },
+    Avg {
+        value_column_id: String,
+        frame: OrderedWindowFrameV1,
+    },
+    Min {
+        value_column_id: String,
+        frame: OrderedWindowFrameV1,
+    },
+    Max {
+        value_column_id: String,
+        frame: OrderedWindowFrameV1,
     },
 }
 
@@ -1232,6 +1353,10 @@ pub struct SupportedTumblingWindowPlan {
     pub top_k: Option<SupportedTopKPlan>,
     pub window_start_output_column_id: String,
     pub window_end_output_column_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub global_window: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_column_order: Vec<String>,
     /// `None` accepts late rows and retains all window state, including for
     /// SESSION/TopK. `Some(Reject)` explicitly opts into strict rejection.
     /// Public admission supplies correction hot-state retention for new
@@ -1249,6 +1374,7 @@ pub enum SupportedEventTimeWindowKind {
     Tumbling,
     Hopping,
     Session,
+    Cumulate,
 }
 
 pub fn supported_view_plan_aggregate_outputs(
@@ -1838,9 +1964,6 @@ fn lower_supported_sql_to_specialized_logical_plan(
         }
     }
     if let [catalog] = catalogs {
-        if let Ok(plan) = validate_supported_ordered_window_sql(sql, catalog) {
-            return ordered_window_logical_plan(sql, catalog, output_schema, plan);
-        }
         if let Ok(query) = parse_single_query(sql) {
             if query.with.as_ref().is_some_and(|with| with.recursive) {
                 return lower_supported_recursive_cte_sql_to_logical_plan(
@@ -1902,6 +2025,10 @@ fn lower_supported_sql_to_specialized_logical_plan(
                     catalog,
                     output_schema
                 )
+            );
+            try_candidate!(
+                "ordered_window",
+                lower_supported_ordered_window_sql_to_logical_plan(sql, catalog, output_schema)
             );
             try_candidate!(
                 "filter_project",
@@ -3067,21 +3194,24 @@ pub fn validate_supported_tumbling_window_sql(
             Err(error) => return Err(error),
         };
     let relation_alias = from_source.alias.as_deref();
-    // A grouping key identifies an output group, not a unique source row.
-    let key_column = if matches!(adapter, SupportedIncrementalAdapterSpec::Generic) {
-        catalog
-            .relation_schema
-            .columns
-            .iter()
-            .find(|column| {
-                select
-                    .projection
-                    .first()
-                    .is_some_and(|item| select_item_references_column(item, column, relation_alias))
-            })
-            .ok_or_else(|| ViewPlanError::UnsupportedShape {
-                reason: "first tumbling projection must reference a grouping column".to_string(),
-            })?
+    let projected_key_column = select.projection.iter().find_map(|item| {
+        if select_item_identifier_alias_or_default(item, "window_start").is_some()
+            || select_item_identifier_alias_or_default(item, "window_end").is_some()
+        {
+            return None;
+        }
+        let expr = match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+            _ => return None,
+        };
+        expression_catalog_column(expr, catalog, relation_alias)
+            .filter(|col| col.column_id != catalog.relation_schema.weight_column_id)
+    });
+    let global_window = projected_key_column.is_none();
+    let key_column = if global_window {
+        event_time_column
+    } else if matches!(adapter, SupportedIncrementalAdapterSpec::Generic) {
+        projected_key_column.unwrap()
     } else {
         catalog_primary_key_column(catalog)?
     };
@@ -3091,6 +3221,7 @@ pub fn validate_supported_tumbling_window_sql(
         key_column,
         event_time_column,
         relation_alias,
+        global_window,
     )?;
     let predicate_expr = combine_row_predicate_exprs(
         validate_tumbling_cte_selection(
@@ -3116,6 +3247,8 @@ pub fn validate_supported_tumbling_window_sql(
         key_column,
         relation_alias,
         &projection.output_key_column_id,
+        global_window,
+        !projection.window_end_output_column_id.is_empty(),
     )?;
     let having_expr = validate_having(
         select,
@@ -3155,15 +3288,10 @@ pub fn validate_supported_tumbling_window_sql(
         }
         (None, None) => {
             return unsupported(
-                "event-time window SQL requires either FROM TUMBLE/HOP/SESSION(...) or GROUP BY TUMBLE/HOP/SESSION(...)",
+                "event-time window SQL requires either FROM TUMBLE/HOP/SESSION/CUMULATE(...) or GROUP BY TUMBLE/HOP/SESSION/CUMULATE(...)",
             );
         }
     };
-    if projection.window_end_output_column_id.is_empty()
-        && window.kind != SupportedEventTimeWindowKind::Tumbling
-    {
-        return unsupported("projecting window_start without window_end currently requires TUMBLE");
-    }
 
     let aggregate_filter_exprs = if let Some(shared_filter) = &projection.aggregate_filter_expr {
         projection
@@ -3191,6 +3319,8 @@ pub fn validate_supported_tumbling_window_sql(
         top_k,
         window_start_output_column_id: projection.window_start_output_column_id,
         window_end_output_column_id: projection.window_end_output_column_id,
+        global_window,
+        output_column_order: projection.output_column_order,
         late_row_policy: None,
         retention_contract: None,
     })
@@ -4139,6 +4269,7 @@ fn logical_node_kind(node: &VelorixLogicalViewPlanNodeV1) -> &'static str {
             generic_dag::GenericDagNodeKindV1::Project { .. } => "project",
             generic_dag::GenericDagNodeKindV1::DataFusionFilter { .. } => "datafusion_filter",
             generic_dag::GenericDagNodeKindV1::DataFusionProject { .. } => "datafusion_project",
+            generic_dag::GenericDagNodeKindV1::Join { .. } => "join",
             generic_dag::GenericDagNodeKindV1::UnionAll { .. } => "union_all",
             generic_dag::GenericDagNodeKindV1::Aggregate { .. } => "aggregate",
             generic_dag::GenericDagNodeKindV1::Output { .. } => "output",
@@ -4765,11 +4896,13 @@ fn augment_execution_output_aliases(
             VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { plan: supported },
             VelorixLogicalViewPlanNodeV1::Aggregate { .. },
         ) => {
-            aliases.extend([
-                supported.output_key_column_id.clone(),
-                supported.window_start_output_column_id.clone(),
-                supported.window_end_output_column_id.clone(),
-            ]);
+            if !supported.global_window {
+                aliases.push(supported.output_key_column_id.clone());
+            }
+            aliases.push(supported.window_start_output_column_id.clone());
+            if !supported.window_end_output_column_id.is_empty() {
+                aliases.push(supported.window_end_output_column_id.clone());
+            }
         }
         (
             VelorixLogicalViewExecutionV1::FilterProject { plan: supported },
@@ -6366,7 +6499,11 @@ fn tumbling_window_logical_plan(
         VelorixLogicalViewPlanNodeV1::Aggregate {
             node_id: aggregate_node.clone(),
             input: window_node,
-            group_keys: vec![group_key.clone(), event_time],
+            group_keys: if supported.global_window {
+                vec![event_time]
+            } else {
+                vec![group_key.clone(), event_time]
+            },
             accumulators,
         },
     ]);
@@ -7891,7 +8028,7 @@ fn validate_plain_select_clauses(select: &Select) -> Result<(), ViewPlanError> {
 }
 
 fn validate_plain_select_clauses_allow_qualify(select: &Select) -> Result<(), ViewPlanError> {
-    validate_plain_select_clauses_with_options(select, false, false, true)
+    validate_plain_select_clauses_with_options_full(select, false, false, true, true)
 }
 
 fn validate_plain_select_clauses_allow_having(select: &Select) -> Result<(), ViewPlanError> {
@@ -7917,6 +8054,22 @@ fn validate_plain_select_clauses_with_options(
     allow_distinct_on: bool,
     allow_qualify: bool,
 ) -> Result<(), ViewPlanError> {
+    validate_plain_select_clauses_with_options_full(
+        select,
+        allow_having,
+        allow_distinct_on,
+        allow_qualify,
+        false,
+    )
+}
+
+fn validate_plain_select_clauses_with_options_full(
+    select: &Select,
+    allow_having: bool,
+    allow_distinct_on: bool,
+    allow_qualify: bool,
+    allow_named_window: bool,
+) -> Result<(), ViewPlanError> {
     if (!allow_distinct_on && matches!(select.distinct, Some(Distinct::On(_))))
         || select.select_modifiers.is_some()
         || select.top.is_some()
@@ -7928,7 +8081,7 @@ fn validate_plain_select_clauses_with_options(
         || !select.distribute_by.is_empty()
         || !select.sort_by.is_empty()
         || (!allow_having && select.having.is_some())
-        || !select.named_window.is_empty()
+        || (!allow_named_window && !select.named_window.is_empty())
         || (!allow_qualify && select.qualify.is_some())
         || select.value_table_mode.is_some()
     {
@@ -8225,8 +8378,13 @@ fn validate_event_time_window_from_relation_with_cte<'a>(
         return unsupported("FROM must use TUMBLE/HOP/SESSION(relation, event_time, interval...)");
     };
     let function_name = function_name.to_ascii_lowercase();
-    if !matches!(function_name.as_str(), "tumble" | "hop" | "session") {
-        return unsupported("FROM must use TUMBLE/HOP/SESSION(relation, event_time, interval...)");
+    if !matches!(
+        function_name.as_str(),
+        "tumble" | "hop" | "session" | "cumulate"
+    ) {
+        return unsupported(
+            "FROM must use TUMBLE/HOP/SESSION/CUMULATE(relation, event_time, interval...)",
+        );
     }
     let Some(args) = args else {
         return unsupported("event-time window table function requires arguments");
@@ -8283,6 +8441,28 @@ fn validate_event_time_window_from_relation_with_cte<'a>(
                     window_size_ns: session_gap_ns,
                     hop_slide_ns: None,
                     session_gap_ns: Some(session_gap_ns),
+                },
+            )
+        }
+        "cumulate" => {
+            let [relation_arg, event_time_arg, step_arg, size_arg] = args.args.as_slice() else {
+                return unsupported(
+                    "cumulate requires relation, event_time, step, and size arguments",
+                );
+            };
+            let step_ns = positive_window_interval_ns(step_arg, "CUMULATE step")?;
+            let window_size_ns = positive_window_interval_ns(size_arg, "CUMULATE size")?;
+            if window_size_ns < step_ns || window_size_ns % step_ns != 0 {
+                return unsupported("CUMULATE requires size to be a positive multiple of step");
+            }
+            (
+                relation_arg,
+                event_time_arg,
+                EventTimeWindowGroupBySpec {
+                    kind: SupportedEventTimeWindowKind::Cumulate,
+                    window_size_ns,
+                    hop_slide_ns: Some(step_ns),
+                    session_gap_ns: None,
                 },
             )
         }
@@ -11119,18 +11299,32 @@ fn validate_row_number_selection(
     select: &Select,
     catalog: &VelorixRelationCatalogV1,
     key_column: &RelationColumnV1,
-    partition_column: &RelationColumnV1,
+    _partition_column: &RelationColumnV1,
     order_column: &RelationColumnV1,
     relation_alias: Option<&str>,
 ) -> Result<Option<RowPredicateExpr>, ViewPlanError> {
-    validate_latest_selection(
-        select,
+    let Some(selection) = &select.selection else {
+        return Ok(None);
+    };
+    if matches!(
+        selection,
+        Expr::Value(sqlparser::ast::ValueWithSpan {
+            value: sqlparser::ast::Value::Boolean(true),
+            ..
+        })
+    ) {
+        return Ok(None);
+    }
+    validate_row_predicate_expr(
+        selection,
         catalog,
         key_column,
-        partition_column,
         order_column,
         relation_alias,
+        true,
+        true,
     )
+    .map(Some)
 }
 
 fn validate_row_number_qualify(
@@ -13207,6 +13401,7 @@ fn validate_projection<'a>(
         output_key_column_id,
         window_start_output_column_id: String::new(),
         window_end_output_column_id: String::new(),
+        output_column_order: Vec::new(),
         value_column,
         aggregate_outputs,
         aggregate_filter_expr,
@@ -14292,61 +14487,61 @@ fn validate_tumbling_projection<'a>(
     key_column: &RelationColumnV1,
     event_time_column: &RelationColumnV1,
     relation_alias: Option<&str>,
+    global_window: bool,
 ) -> Result<ValidatedAggregateProjection<'a>, ViewPlanError> {
-    let [key, window_start, projection_tail @ ..] = select.projection.as_slice() else {
-        return unsupported(
-            "expected projection: key, window_start, optional window_end, aggregate...",
-        );
-    };
-    if !select_item_references_column(key, key_column, relation_alias) {
-        return unsupported("first tumbling projection must be the grouping column");
-    }
-    let output_key_column_id = select_item_alias_or_default(key, key_column.name.as_str())?;
-    let Some(window_start_output_column_id) =
-        select_item_identifier_alias_or_default(window_start, "window_start")
-    else {
-        return unsupported("tumbling projection must include window_start");
-    };
-    let (window_end_output_column_id, aggregates) = match projection_tail.split_first() {
-        Some((window_end, aggregates)) => {
-            match select_item_identifier_alias_or_default(window_end, "window_end") {
-                Some(output_column_id) => (output_column_id, aggregates),
-                None => (String::new(), projection_tail),
-            }
-        }
-        None => (String::new(), projection_tail),
-    };
-    if aggregates.is_empty() {
-        return unsupported("expected at least one tumbling aggregate projection");
-    }
-
-    let mut output_ids = [
-        output_key_column_id.to_ascii_lowercase(),
-        window_start_output_column_id.to_ascii_lowercase(),
-    ]
-    .into_iter()
-    .chain(
-        (!window_end_output_column_id.is_empty())
-            .then(|| window_end_output_column_id.to_ascii_lowercase()),
-    )
-    .collect::<BTreeSet<_>>();
-    let fixed_output_count = if window_end_output_column_id.is_empty() {
-        2
-    } else {
-        3
-    };
-    if output_ids.len() != fixed_output_count {
-        return unsupported("tumbling output column ids must be unique");
-    }
+    let mut output_key_column_id: Option<String> = None;
+    let mut window_start_output_column_id: Option<String> = None;
+    let mut window_end_output_column_id = String::new();
+    let mut has_window_end = false;
+    let mut output_ids = BTreeSet::new();
+    let mut projected_order = Vec::with_capacity(select.projection.len());
     let mut value_column: Option<&RelationColumnV1> = None;
-    let mut aggregate_outputs = Vec::with_capacity(aggregates.len());
+    let mut aggregate_outputs = Vec::new();
     let mut aggregate_filter_exprs = Vec::new();
 
-    for item in aggregates {
+    for item in &select.projection {
+        if let Some(ws_id) = select_item_identifier_alias_or_default(item, "window_start") {
+            if window_start_output_column_id.is_some() {
+                return unsupported("tumbling projection may include window_start at most once");
+            }
+            if !output_ids.insert(ws_id.to_ascii_lowercase()) {
+                return unsupported("tumbling output column ids must be unique");
+            }
+            projected_order.push(ws_id.clone());
+            window_start_output_column_id = Some(ws_id);
+            continue;
+        }
+        if let Some(we_id) = select_item_identifier_alias_or_default(item, "window_end") {
+            if has_window_end {
+                return unsupported("tumbling projection may include window_end at most once");
+            }
+            if !output_ids.insert(we_id.to_ascii_lowercase()) {
+                return unsupported("tumbling output column ids must be unique");
+            }
+            has_window_end = true;
+            projected_order.push(we_id.clone());
+            window_end_output_column_id = we_id;
+            continue;
+        }
+        if !global_window && select_item_references_column(item, key_column, relation_alias) {
+            if output_key_column_id.is_some() {
+                return unsupported(
+                    "tumbling projection may include the grouping column at most once",
+                );
+            }
+            let key_out = select_item_alias_or_default(item, key_column.name.as_str())?;
+            if !output_ids.insert(key_out.to_ascii_lowercase()) {
+                return unsupported("tumbling output column ids must be unique");
+            }
+            projected_order.push(key_out.clone());
+            output_key_column_id = Some(key_out);
+            continue;
+        }
         let aggregate = select_item_aggregate(item, catalog, relation_alias, true, None, true)?;
         if !output_ids.insert(aggregate.output.output_column_id.to_ascii_lowercase()) {
             return unsupported("aggregate output column ids must be unique");
         }
+        projected_order.push(aggregate.output.output_column_id.clone());
         if let Some(filter_expr) = aggregate.filter_expr {
             aggregate_filter_exprs.push((aggregate.output.output_column_id.clone(), filter_expr));
         }
@@ -14379,6 +14574,37 @@ fn validate_tumbling_projection<'a>(
         }
         aggregate_outputs.push(aggregate.output);
     }
+
+    let Some(window_start_output_column_id) = window_start_output_column_id else {
+        return unsupported("tumbling projection must include window_start");
+    };
+    if aggregate_outputs.is_empty() {
+        return unsupported("expected at least one tumbling aggregate projection");
+    }
+    let output_key_column_id = if global_window {
+        String::new()
+    } else {
+        let Some(key_id) = output_key_column_id else {
+            return unsupported("tumbling projection must include the grouping column");
+        };
+        key_id
+    };
+    let mut canonical_order = Vec::new();
+    if !global_window {
+        canonical_order.push(output_key_column_id.clone());
+    }
+    canonical_order.push(window_start_output_column_id.clone());
+    if !window_end_output_column_id.is_empty() {
+        canonical_order.push(window_end_output_column_id.clone());
+    }
+    for agg in &aggregate_outputs {
+        canonical_order.push(agg.output_column_id.clone());
+    }
+    let output_column_order = if projected_order != canonical_order {
+        projected_order
+    } else {
+        Vec::new()
+    };
 
     let value_column = match value_column {
         Some(value_column) => value_column,
@@ -14468,6 +14694,7 @@ fn validate_tumbling_projection<'a>(
         output_key_column_id,
         window_start_output_column_id,
         window_end_output_column_id,
+        output_column_order,
         value_column,
         aggregate_outputs,
         aggregate_filter_expr,
@@ -14479,6 +14706,7 @@ struct ValidatedAggregateProjection<'a> {
     output_key_column_id: String,
     window_start_output_column_id: String,
     window_end_output_column_id: String,
+    output_column_order: Vec<String>,
     value_column: &'a RelationColumnV1,
     aggregate_outputs: Vec<SupportedAggregateOutput>,
     aggregate_filter_expr: Option<RowPredicateExpr>,
@@ -14775,8 +15003,25 @@ fn validate_row_number_projection<'a>(
     {
         return unsupported("ROW_NUMBER arguments must be empty");
     }
-    let Some(WindowType::WindowSpec(window)) = function.over.as_ref() else {
-        return unsupported("ROW_NUMBER requires an inline OVER window specification");
+    let window = match function.over.as_ref() {
+        Some(WindowType::WindowSpec(window)) => window,
+        Some(WindowType::NamedWindow(ident)) => select
+            .named_window
+            .iter()
+            .find_map(|nw| {
+                if identifier_eq(&nw.0.value, &ident.value) {
+                    match &nw.1 {
+                        sqlparser::ast::NamedWindowExpr::WindowSpec(spec) => Some(spec),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| ViewPlanError::UnsupportedShape {
+                reason: "ROW_NUMBER named window not found in WINDOW clause".into(),
+            })?,
+        None => return unsupported("ROW_NUMBER requires an OVER window specification"),
     };
     if window.window_name.is_some() || window.window_frame.is_some() {
         return unsupported("ROW_NUMBER named windows and frames are not supported");
@@ -16101,6 +16346,8 @@ fn validate_tumbling_group_by(
     key_column: &RelationColumnV1,
     relation_alias: Option<&str>,
     output_key_column_id: &str,
+    global_window: bool,
+    has_window_end: bool,
 ) -> Result<Option<EventTimeWindowGroupBySpec>, ViewPlanError> {
     let (expressions, modifiers) = match &select.group_by {
         GroupByExpr::All(modifiers) if modifiers.is_empty() => return Ok(None),
@@ -16110,63 +16357,69 @@ fn validate_tumbling_group_by(
     if !modifiers.is_empty() {
         return unsupported("GROUP BY modifiers are not supported");
     }
-    match expressions.as_slice() {
-        [group_key, window_start]
-            if (expression_is_first_select_projection_ordinal(group_key)
-                || expression_references_group_key(
-                    group_key,
-                    catalog,
-                    key_column,
-                    relation_alias,
-                    output_key_column_id,
-                ))
-                && expression_references_identifier(window_start, "window_start") =>
-        {
-            Ok(None)
-        }
-        [group_key, window_start, window_end]
-            if (expression_is_first_select_projection_ordinal(group_key)
-                || expression_references_group_key(
-                group_key,
+    let mut seen_key = false;
+    let mut seen_start = false;
+    let mut seen_end = false;
+    let mut window_fn: Option<EventTimeWindowGroupBySpec> = None;
+    for expr in expressions {
+        if !global_window
+            && !seen_key
+            && (expression_references_group_key(
+                expr,
                 catalog,
                 key_column,
                 relation_alias,
                 output_key_column_id,
-            ))
-                && expression_references_identifier(window_start, "window_start")
-                && expression_references_identifier(window_end, "window_end") =>
+            ) || select
+                .projection
+                .iter()
+                .position(|item| select_item_references_column(item, key_column, relation_alias))
+                .is_some_and(|pos| {
+                    matches!(
+                        expr,
+                        Expr::Value(sqlparser::ast::ValueWithSpan {
+                            value: sqlparser::ast::Value::Number(n, false),
+                            ..
+                        }) if n.parse::<usize>().ok() == Some(pos + 1)
+                    )
+                }))
         {
-            Ok(None)
+            seen_key = true;
+            continue;
         }
-        [group_key, window]
-            if (expression_is_first_select_projection_ordinal(group_key)
-                || expression_references_group_key(
-                group_key,
-                catalog,
-                key_column,
-                relation_alias,
-                output_key_column_id,
-            ))
-                && expression_is_event_time_window_function(window) =>
-        {
-            Ok(Some(event_time_window_group_by_spec(window, catalog)?))
+        if !seen_start && expression_references_identifier(expr, "window_start") {
+            seen_start = true;
+            continue;
         }
-        [group_key, ..]
-            if !(expression_is_first_select_projection_ordinal(group_key)
-                || expression_references_group_key(
-                    group_key,
-                    catalog,
-                    key_column,
-                    relation_alias,
-                    output_key_column_id,
-                )) =>
-        {
-            unsupported("tumbling GROUP BY first expression must be the catalog primary key column")
+        if !seen_end && expression_references_identifier(expr, "window_end") {
+            seen_end = true;
+            continue;
         }
-        _ => unsupported(
-            "expected GROUP BY key, window_start, window_end or GROUP BY key, TUMBLE/HOP/SESSION(interval...)",
-        ),
+        if window_fn.is_none() && expression_is_event_time_window_function(expr) {
+            window_fn = Some(event_time_window_group_by_spec(expr, catalog)?);
+            continue;
+        }
+        return unsupported(
+            "expected GROUP BY key, window_start, window_end or GROUP BY key, TUMBLE/HOP/SESSION/CUMULATE(interval...)",
+        );
     }
+    if (!global_window && !seen_key) || (global_window && seen_key) {
+        return unsupported("tumbling GROUP BY key must match SELECT grouping key");
+    }
+    if let Some(spec) = window_fn {
+        if seen_start || seen_end {
+            return unsupported(
+                "GROUP BY cannot mix window_start/window_end with TUMBLE/HOP/SESSION/CUMULATE",
+            );
+        }
+        return Ok(Some(spec));
+    }
+    if !seen_start || (seen_end && !has_window_end) {
+        return unsupported(
+            "expected GROUP BY key, window_start, [window_end] or GROUP BY key, TUMBLE/HOP/SESSION/CUMULATE(interval...)",
+        );
+    }
+    Ok(None)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -16183,7 +16436,8 @@ fn expression_is_event_time_window_function(expr: &Expr) -> bool {
     };
     let is_window = function_name_eq(&function.name, "tumble")
         || function_name_eq(&function.name, "hop")
-        || function_name_eq(&function.name, "session");
+        || function_name_eq(&function.name, "session")
+        || function_name_eq(&function.name, "cumulate");
     is_window
         && matches!(function.parameters, FunctionArguments::None)
         && function.filter.is_none()
@@ -16296,6 +16550,33 @@ fn event_time_window_group_by_spec(
                 window_size_ns: session_gap_ns,
                 hop_slide_ns: None,
                 session_gap_ns: Some(session_gap_ns),
+            })
+        }
+        "cumulate" => {
+            let (step_arg, size_arg) = match arguments.args.as_slice() {
+                [step_arg, size_arg] => (step_arg, size_arg),
+                [event_time_arg, step_arg, size_arg] => {
+                    validate_event_time(event_time_arg)?;
+                    (step_arg, size_arg)
+                }
+                _ => {
+                    return unsupported(
+                        "GROUP BY CUMULATE requires (step, size) or (event_time, step, size) arguments",
+                    );
+                }
+            };
+            let step_ns = positive_window_interval_ns(step_arg, "CUMULATE step")?;
+            let window_size_ns = positive_window_interval_ns(size_arg, "CUMULATE size")?;
+            if window_size_ns < step_ns || window_size_ns % step_ns != 0 {
+                return unsupported(
+                    "GROUP BY CUMULATE requires size to be a positive multiple of step",
+                );
+            }
+            Ok(EventTimeWindowGroupBySpec {
+                kind: SupportedEventTimeWindowKind::Cumulate,
+                window_size_ns,
+                hop_slide_ns: Some(step_ns),
+                session_gap_ns: None,
             })
         }
         _ => unsupported("unsupported event-time window function"),
@@ -22889,14 +23170,12 @@ pub fn validate_supported_ordered_window_sql(
     let mut plain_select = select.clone();
     plain_select.named_window.clear();
     validate_plain_select_clauses_allow_qualify(&plain_select)?;
-    if select.selection.is_some()
-        || select.qualify.is_some()
-        || select.distinct.is_some()
+    if select.distinct.is_some()
         || !group_by_is_empty(&select.group_by)
         || select.having.is_some()
         || query.order_by.is_some()
     {
-        return unsupported("ordered windows require projected source rows without WHERE, QUALIFY, DISTINCT, GROUP BY, HAVING or output ORDER BY");
+        return unsupported("ordered windows require projected source rows without DISTINCT, GROUP BY, HAVING or output ORDER BY");
     }
     let [from] = select.from.as_slice() else {
         return unsupported("ordered windows require one registered relation");
@@ -22924,6 +23203,20 @@ pub fn validate_supported_ordered_window_sql(
         }
         (None, _) => String::new(),
     };
+    let predicate_expr = select
+        .selection
+        .as_ref()
+        .map(|selection| {
+            let fallback = key.unwrap_or_else(|| {
+                catalog
+                    .relation_schema
+                    .columns
+                    .first()
+                    .expect("validated catalog has columns")
+            });
+            validate_row_predicate_expr(selection, catalog, fallback, fallback, alias, true, true)
+        })
+        .transpose()?;
     let mut plan = SupportedOrderedWindowPlanV1 {
         schema_version: if keys.is_empty() {
             3
@@ -22944,9 +23237,13 @@ pub fn validate_supported_ordered_window_sql(
         order_column_id: String::new(),
         order_descending: false,
         order_nulls_first: None,
+        extra_order_by: Vec::new(),
+        predicate_expr,
+        qualify_expr: None,
         outputs: Vec::new(),
         projections: Vec::new(),
     };
+    let mut primary_spec: Option<OrderedWindowSpecV1> = None;
     let mut names = BTreeSet::new();
     if key.is_some() {
         names.insert(output_key_column_id.to_ascii_lowercase());
@@ -22978,7 +23275,7 @@ pub fn validate_supported_ordered_window_sql(
         }
         let Expr::Function(function) = expr else {
             return unsupported(
-                "ordered window expressions must be direct columns or SUM/LAG window calls",
+                "ordered window expressions must be direct columns or window function calls",
             );
         };
         if function.filter.is_some()
@@ -22987,11 +23284,10 @@ pub fn validate_supported_ordered_window_sql(
         {
             return unsupported("ordered window function modifiers are unsupported");
         }
-        if function.null_treatment.is_some() {
-            return unsupported(
-                "ordered window NULL treatment modifiers are unsupported; LAG respects NULLs",
-            );
-        }
+        let ignore_nulls = matches!(
+            function.null_treatment,
+            Some(sqlparser::ast::NullTreatment::IgnoreNulls)
+        );
         let window = match &function.over {
             Some(WindowType::WindowSpec(window)) => window,
             Some(WindowType::NamedWindow(name)) => {
@@ -23033,124 +23329,444 @@ pub fn validate_supported_ordered_window_sql(
                 Ok(column.column_id.clone())
             })
             .collect::<Result<Vec<_>, ViewPlanError>>()?;
-        let [order] = window.order_by.as_slice() else {
-            return unsupported("ordered windows require one ORDER BY column");
+        let mut order_keys = Vec::with_capacity(window.order_by.len());
+        for order in &window.order_by {
+            let order_column =
+                expression_catalog_column(&order.expr, catalog, alias).ok_or_else(|| {
+                    ViewPlanError::UnsupportedShape {
+                        reason: "ordered window ORDER BY must reference a registered column".into(),
+                    }
+                })?;
+            if order.with_fill.is_some() {
+                return unsupported("ordered window WITH FILL is unsupported");
+            }
+            if order_column.column_id == catalog.relation_schema.weight_column_id
+                || !matches!(
+                    order_column.physical_arrow_type,
+                    ArrowPhysicalTypeV1::Int32
+                        | ArrowPhysicalTypeV1::Int64
+                        | ArrowPhysicalTypeV1::Float64
+                        | ArrowPhysicalTypeV1::Utf8
+                        | ArrowPhysicalTypeV1::Boolean
+                        | ArrowPhysicalTypeV1::Date32
+                        | ArrowPhysicalTypeV1::TimestampNanosecond { .. }
+                )
+            {
+                return unsupported("ordered window ORDER BY column type is unsupported");
+            }
+            let descending = supported_order_ascending(order)? == Some(false);
+            let nulls_first = order.options.nulls_first.unwrap_or(descending);
+            order_keys.push((
+                OrderedWindowOrderKeyV1 {
+                    column_id: order_column.column_id.clone(),
+                    descending,
+                    nulls_first,
+                },
+                order_column.nullable || order.options.nulls_first.is_some(),
+            ));
+        }
+        let current_spec = OrderedWindowSpecV1 {
+            partition_column_ids: partitions.clone(),
+            order_by: order_keys.iter().map(|(k, _)| k.clone()).collect(),
         };
-        let order_column =
-            expression_catalog_column(&order.expr, catalog, alias).ok_or_else(|| {
-                ViewPlanError::UnsupportedShape {
-                    reason: "ordered window ORDER BY must reference a registered column".into(),
+        let window_spec_override = match &primary_spec {
+            None => {
+                plan.partition_column_ids = partitions;
+                if let Some((first_key, explicit_nulls)) = order_keys.first() {
+                    plan.order_column_id = first_key.column_id.clone();
+                    plan.order_descending = first_key.descending;
+                    plan.order_nulls_first = (*explicit_nulls).then_some(first_key.nulls_first);
+                    plan.extra_order_by =
+                        order_keys.iter().skip(1).map(|(k, _)| k.clone()).collect();
                 }
-            })?;
-        if order.with_fill.is_some() {
-            return unsupported("ordered window WITH FILL is unsupported");
-        }
-        let mut nonnullable_order = order_column.clone();
-        nonnullable_order.nullable = false;
-        validate_latest_ordering_column(catalog, &nonnullable_order)?;
-        let descending = supported_order_ascending(order)? == Some(false);
-        let nulls_first = order.options.nulls_first.unwrap_or(descending);
-        let bound_nulls_first =
-            (order_column.nullable || order.options.nulls_first.is_some()).then_some(nulls_first);
-        if plan.outputs.is_empty() {
-            plan.partition_column_ids = partitions;
-            plan.order_column_id = order_column.column_id.clone();
-            plan.order_descending = descending;
-            plan.order_nulls_first = bound_nulls_first;
-        } else if partitions != plan.partition_column_ids
-            || order_column.column_id != plan.order_column_id
-            || descending != plan.order_descending
-            || nulls_first != plan.order_nulls_first.unwrap_or(plan.order_descending)
-        {
-            return unsupported(
-                "ordered window outputs must share the same partition and order columns",
-            );
-        }
+                primary_spec = Some(current_spec);
+                None
+            }
+            Some(primary) if primary == &current_spec => None,
+            Some(_) => Some(current_spec),
+        };
         let FunctionArguments::List(args) = &function.args else {
             return unsupported("ordered windows require normal arguments");
         };
         if args.duplicate_treatment.is_some() || !args.clauses.is_empty() {
             return unsupported("ordered windows do not support DISTINCT or argument clauses");
         }
-        let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(value_expr))) = args.args.first()
-        else {
-            return unsupported("ordered window function requires a column argument");
-        };
-        let value = expression_catalog_column(value_expr, catalog, alias).ok_or_else(|| {
-            ViewPlanError::UnsupportedShape {
-                reason: "ordered window input must be a projected registered column".into(),
-            }
-        })?;
-        if value.column_id == catalog.relation_schema.weight_column_id {
-            return unsupported("ordered windows must not expose weight columns");
-        }
         let name = function.name.to_string().to_ascii_lowercase();
-        let spec = match name.as_str() {
-            "sum" => {
-                if args.args.len() != 1 || value.physical_arrow_type != ArrowPhysicalTypeV1::Float64
-                {
-                    return unsupported("ordered SUM requires one Float64 column");
+        let arg_col = |arg_idx: usize| -> Result<&RelationColumnV1, ViewPlanError> {
+            let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(value_expr))) =
+                args.args.get(arg_idx)
+            else {
+                return unsupported("ordered window function requires a column argument");
+            };
+            let value = expression_catalog_column(value_expr, catalog, alias).ok_or_else(|| {
+                ViewPlanError::UnsupportedShape {
+                    reason: "ordered window input must be a projected registered column".into(),
                 }
-                let (rows, preceding) = match &window.window_frame {
-                    None => (false, 0),
-                    Some(frame) => {
-                        if !matches!(frame.start_bound, WindowFrameBound::Preceding(None)) {
-                            return unsupported("ordered SUM requires UNBOUNDED PRECEDING start");
+            })?;
+            if value.column_id == catalog.relation_schema.weight_column_id {
+                return unsupported("ordered windows must not expose weight columns");
+            }
+            Ok(value)
+        };
+        let parse_frame = |has_order: bool| -> Result<OrderedWindowFrameV1, ViewPlanError> {
+            let Some(frame) = &window.window_frame else {
+                return Ok(if has_order {
+                    OrderedWindowFrameV1 {
+                        units: OrderedWindowFrameUnitsV1::Range,
+                        start: OrderedWindowFrameBoundV1::UnboundedPreceding,
+                        end: OrderedWindowFrameBoundV1::CurrentRow,
+                    }
+                } else {
+                    OrderedWindowFrameV1 {
+                        units: OrderedWindowFrameUnitsV1::Rows,
+                        start: OrderedWindowFrameBoundV1::UnboundedPreceding,
+                        end: OrderedWindowFrameBoundV1::UnboundedFollowing,
+                    }
+                });
+            };
+            let units = match frame.units {
+                WindowFrameUnits::Rows => OrderedWindowFrameUnitsV1::Rows,
+                WindowFrameUnits::Range => OrderedWindowFrameUnitsV1::Range,
+                WindowFrameUnits::Groups => {
+                    return unsupported("GROUPS window frames are unsupported")
+                }
+            };
+            let convert_bound = |b: &WindowFrameBound,
+                                 is_start: bool|
+             -> Result<OrderedWindowFrameBoundV1, ViewPlanError> {
+                match b {
+                    WindowFrameBound::Preceding(None) => {
+                        if !is_start {
+                            return unsupported("UNBOUNDED PRECEDING is not valid as frame end");
                         }
-                        let preceding = match frame
-                            .end_bound
-                            .as_ref()
-                            .unwrap_or(&WindowFrameBound::CurrentRow)
-                        {
-                            WindowFrameBound::CurrentRow => 0,
-                            WindowFrameBound::Preceding(Some(expr)) => {
-                                const_frame_bound(expr, "PRECEDING")?
-                            }
-                            _ => {
-                                return unsupported(
-                                    "ordered SUM end must be CURRENT ROW or constant PRECEDING",
+                        Ok(OrderedWindowFrameBoundV1::UnboundedPreceding)
+                    }
+                    WindowFrameBound::Following(None) => {
+                        if is_start {
+                            return unsupported("UNBOUNDED FOLLOWING is not valid as frame start");
+                        }
+                        Ok(OrderedWindowFrameBoundV1::UnboundedFollowing)
+                    }
+                    WindowFrameBound::CurrentRow => Ok(OrderedWindowFrameBoundV1::CurrentRow),
+                    WindowFrameBound::Preceding(Some(expr)) => {
+                        if units == OrderedWindowFrameUnitsV1::Range {
+                            return unsupported("RANGE offset bounds are unsupported");
+                        }
+                        Ok(OrderedWindowFrameBoundV1::Preceding(const_frame_bound(
+                            expr,
+                            "PRECEDING",
+                        )?))
+                    }
+                    WindowFrameBound::Following(Some(expr)) => {
+                        if units == OrderedWindowFrameUnitsV1::Range {
+                            return unsupported("RANGE offset bounds are unsupported");
+                        }
+                        Ok(OrderedWindowFrameBoundV1::Following(const_frame_bound(
+                            expr,
+                            "FOLLOWING",
+                        )?))
+                    }
+                }
+            };
+            let start = convert_bound(&frame.start_bound, true)?;
+            let end = convert_bound(
+                frame
+                    .end_bound
+                    .as_ref()
+                    .unwrap_or(&WindowFrameBound::CurrentRow),
+                false,
+            )?;
+            validate_ordered_window_frame_bounds(start, end)?;
+            Ok(OrderedWindowFrameV1 { units, start, end })
+        };
+        let has_order = !order_keys.is_empty();
+        let spec = match name.as_str() {
+            "row_number" => {
+                if !args.args.is_empty() || window.window_frame.is_some() || ignore_nulls {
+                    return unsupported("ROW_NUMBER takes no arguments and no frame");
+                }
+                OrderedWindowFunctionV1::RowNumber
+            }
+            "rank" => {
+                if !args.args.is_empty()
+                    || window.window_frame.is_some()
+                    || !has_order
+                    || ignore_nulls
+                {
+                    return unsupported("RANK requires ORDER BY, no arguments, and no frame");
+                }
+                OrderedWindowFunctionV1::Rank
+            }
+            "dense_rank" => {
+                if !args.args.is_empty()
+                    || window.window_frame.is_some()
+                    || !has_order
+                    || ignore_nulls
+                {
+                    return unsupported("DENSE_RANK requires ORDER BY, no arguments, and no frame");
+                }
+                OrderedWindowFunctionV1::DenseRank
+            }
+            "percent_rank" => {
+                if !args.args.is_empty()
+                    || window.window_frame.is_some()
+                    || !has_order
+                    || ignore_nulls
+                {
+                    return unsupported(
+                        "PERCENT_RANK requires ORDER BY, no arguments, and no frame",
+                    );
+                }
+                OrderedWindowFunctionV1::PercentRank
+            }
+            "cume_dist" => {
+                if !args.args.is_empty()
+                    || window.window_frame.is_some()
+                    || !has_order
+                    || ignore_nulls
+                {
+                    return unsupported("CUME_DIST requires ORDER BY, no arguments, and no frame");
+                }
+                OrderedWindowFunctionV1::CumeDist
+            }
+            "ntile" => {
+                if args.args.len() != 1 || window.window_frame.is_some() || ignore_nulls {
+                    return unsupported(
+                        "NTILE requires one positive integer argument and no frame",
+                    );
+                }
+                let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))) = args.args.first()
+                else {
+                    return unsupported("NTILE requires a positive integer argument");
+                };
+                let buckets = const_frame_bound(expr, "NTILE")?;
+                if buckets == 0 {
+                    return unsupported("NTILE buckets must be positive");
+                }
+                OrderedWindowFunctionV1::Ntile { buckets }
+            }
+            "sum" => {
+                if args.args.len() != 1 || ignore_nulls {
+                    return unsupported("ordered SUM requires one column argument");
+                }
+                let value = arg_col(0)?;
+                validate_numeric_sum_column(catalog, value)?;
+                if value.physical_arrow_type == ArrowPhysicalTypeV1::Float64
+                    && order_keys.len() == 1
+                    && window_spec_override.is_none()
+                    && match &window.window_frame {
+                        None => true,
+                        Some(frame) => {
+                            matches!(frame.start_bound, WindowFrameBound::Preceding(None))
+                                && matches!(
+                                    frame
+                                        .end_bound
+                                        .as_ref()
+                                        .unwrap_or(&WindowFrameBound::CurrentRow),
+                                    WindowFrameBound::CurrentRow
+                                        | WindowFrameBound::Preceding(Some(_))
                                 )
-                            }
-                        };
-                        match frame.units {
-                            WindowFrameUnits::Rows => (true, preceding),
-                            WindowFrameUnits::Range if preceding == 0 => (false, 0),
-                            _ => return unsupported(
-                                "ordered SUM supports cumulative ROWS or RANGE CURRENT ROW only",
-                            ),
+                                && matches!(
+                                    frame.units,
+                                    WindowFrameUnits::Rows | WindowFrameUnits::Range
+                                )
+                                && !(matches!(frame.units, WindowFrameUnits::Range)
+                                    && matches!(
+                                        frame.end_bound,
+                                        Some(WindowFrameBound::Preceding(Some(_)))
+                                    ))
                         }
                     }
-                };
-                OrderedWindowFunctionV1::SumFloat64 {
-                    value_column_id: value.column_id.clone(),
-                    rows,
-                    preceding,
+                {
+                    let (rows, preceding) = match &window.window_frame {
+                        None => (false, 0),
+                        Some(frame) => {
+                            let preceding = match frame
+                                .end_bound
+                                .as_ref()
+                                .unwrap_or(&WindowFrameBound::CurrentRow)
+                            {
+                                WindowFrameBound::CurrentRow => 0,
+                                WindowFrameBound::Preceding(Some(expr)) => {
+                                    const_frame_bound(expr, "PRECEDING")?
+                                }
+                                _ => unreachable!(),
+                            };
+                            (matches!(frame.units, WindowFrameUnits::Rows), preceding)
+                        }
+                    };
+                    OrderedWindowFunctionV1::SumFloat64 {
+                        value_column_id: value.column_id.clone(),
+                        rows,
+                        preceding,
+                    }
+                } else {
+                    let frame = parse_frame(has_order)?;
+                    OrderedWindowFunctionV1::Sum {
+                        value_column_id: value.column_id.clone(),
+                        frame,
+                    }
                 }
             }
-            "lag" => {
-                if args.args.len() > 2 || window.window_frame.is_some() {
-                    return unsupported("ordered LAG supports one value and optional constant offset, without frame/default argument");
+            "count" => {
+                if args.args.len() != 1 || ignore_nulls {
+                    return unsupported("ordered COUNT requires one argument");
                 }
+                let value_column_id = match args.args.first() {
+                    Some(FunctionArg::Unnamed(FunctionArgExpr::Wildcard)) => None,
+                    Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v))))
+                        if matches!(v.value, SqlValue::Number(_, false)) =>
+                    {
+                        None
+                    }
+                    _ => {
+                        let value = arg_col(0)?;
+                        validate_ordered_window_value_column(catalog, value)?;
+                        Some(value.column_id.clone())
+                    }
+                };
+                let frame = parse_frame(has_order)?;
+                OrderedWindowFunctionV1::Count {
+                    value_column_id,
+                    frame,
+                }
+            }
+            "avg" => {
+                if args.args.len() != 1 || ignore_nulls {
+                    return unsupported("ordered AVG requires one numeric column argument");
+                }
+                let value = arg_col(0)?;
+                validate_numeric_avg_column(value)?;
+                let frame = parse_frame(has_order)?;
+                OrderedWindowFunctionV1::Avg {
+                    value_column_id: value.column_id.clone(),
+                    frame,
+                }
+            }
+            "min" => {
+                if args.args.len() != 1 || ignore_nulls {
+                    return unsupported("ordered MIN requires one column argument");
+                }
+                let value = arg_col(0)?;
+                validate_ordered_window_value_column(catalog, value)?;
+                let frame = parse_frame(has_order)?;
+                OrderedWindowFunctionV1::Min {
+                    value_column_id: value.column_id.clone(),
+                    frame,
+                }
+            }
+            "max" => {
+                if args.args.len() != 1 || ignore_nulls {
+                    return unsupported("ordered MAX requires one column argument");
+                }
+                let value = arg_col(0)?;
+                validate_ordered_window_value_column(catalog, value)?;
+                let frame = parse_frame(has_order)?;
+                OrderedWindowFunctionV1::Max {
+                    value_column_id: value.column_id.clone(),
+                    frame,
+                }
+            }
+            "lag" | "lead" => {
+                if ignore_nulls {
+                    return unsupported(
+                        "ordered LAG/LEAD does not support IGNORE NULLS NULL treatment modifier",
+                    );
+                }
+                if args.args.is_empty()
+                    || args.args.len() > 3
+                    || window.window_frame.is_some()
+                    || !has_order
+                {
+                    return unsupported(
+                        "ordered LAG/LEAD requires ORDER BY, 1..3 args, and no frame",
+                    );
+                }
+                let value = arg_col(0)?;
+                validate_ordered_window_value_column(catalog, value)?;
                 let offset = if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))) =
                     args.args.get(1)
                 {
-                    const_frame_bound(expr, "LAG offset")?
+                    const_frame_bound(expr, "LAG/LEAD offset")?
                 } else if args.args.len() == 1 {
                     1
                 } else {
-                    return unsupported("LAG offset must be a constant integer");
+                    return unsupported("LAG/LEAD offset must be a constant integer");
                 };
-                validate_ordered_window_value_column(catalog, value)?;
-                OrderedWindowFunctionV1::Lag {
-                    value_column_id: value.column_id.clone(),
-                    offset,
+                let default_value = if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))) =
+                    args.args.get(2)
+                {
+                    Some(ordered_window_constant_json(expr)?)
+                } else if args.args.len() <= 2 {
+                    None
+                } else {
+                    return unsupported("LAG/LEAD default must be a constant literal");
+                };
+                if name == "lag" {
+                    if let Some(default_value) = default_value {
+                        OrderedWindowFunctionV1::LagWithDefault {
+                            value_column_id: value.column_id.clone(),
+                            offset,
+                            default_value,
+                        }
+                    } else {
+                        OrderedWindowFunctionV1::Lag {
+                            value_column_id: value.column_id.clone(),
+                            offset,
+                        }
+                    }
+                } else {
+                    OrderedWindowFunctionV1::Lead {
+                        value_column_id: value.column_id.clone(),
+                        offset,
+                        default_value,
+                    }
                 }
             }
-            _ => {
-                return unsupported(format!(
-                    "ordered window function `{name}` is unsupported; native SUM/LAG only"
-                ))
+            "first_value" | "last_value" => {
+                if args.args.len() != 1 {
+                    return unsupported("FIRST_VALUE/LAST_VALUE requires one column argument");
+                }
+                let value = arg_col(0)?;
+                validate_ordered_window_value_column(catalog, value)?;
+                let frame = parse_frame(has_order)?;
+                if name == "first_value" {
+                    OrderedWindowFunctionV1::FirstValue {
+                        value_column_id: value.column_id.clone(),
+                        frame,
+                        ignore_nulls,
+                    }
+                } else {
+                    OrderedWindowFunctionV1::LastValue {
+                        value_column_id: value.column_id.clone(),
+                        frame,
+                        ignore_nulls,
+                    }
+                }
             }
+            "nth_value" => {
+                if args.args.len() != 2 {
+                    return unsupported("NTH_VALUE requires column and positive integer arguments");
+                }
+                let value = arg_col(0)?;
+                validate_ordered_window_value_column(catalog, value)?;
+                let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))) = args.args.get(1)
+                else {
+                    return unsupported("NTH_VALUE n must be a positive integer");
+                };
+                let n = const_frame_bound(expr, "NTH_VALUE")?;
+                if n == 0 {
+                    return unsupported("NTH_VALUE n must be positive");
+                }
+                let frame = parse_frame(has_order)?;
+                OrderedWindowFunctionV1::NthValue {
+                    value_column_id: value.column_id.clone(),
+                    n,
+                    frame,
+                    ignore_nulls,
+                }
+            }
+            _ => return unsupported(format!("ordered window function `{name}` is unsupported")),
         };
         let output = output_alias.unwrap_or(&name).to_string();
         if !names.insert(output.to_ascii_lowercase()) {
@@ -23159,13 +23775,132 @@ pub fn validate_supported_ordered_window_sql(
         plan.outputs.push(OrderedWindowOutputV1 {
             output_column_id: output,
             function: spec,
+            window_spec: window_spec_override,
         });
     }
     if plan.outputs.is_empty() {
-        return unsupported("ordered windows require a SUM or LAG output");
+        return unsupported("ordered windows require at least one window output");
+    }
+    if let Some(qualify) = &select.qualify {
+        plan.qualify_expr = Some(parse_ordered_window_qualify(qualify, &plan.outputs)?);
     }
     supported_ordered_window_output_primary_key(catalog, &plan)?;
     Ok(plan)
+}
+
+fn validate_ordered_window_frame_bounds(
+    start: OrderedWindowFrameBoundV1,
+    end: OrderedWindowFrameBoundV1,
+) -> Result<(), ViewPlanError> {
+    use OrderedWindowFrameBoundV1 as B;
+    let valid = match (start, end) {
+        (B::UnboundedPreceding, _) | (_, B::UnboundedFollowing) => true,
+        (B::Preceding(s), B::Preceding(e)) => s >= e,
+        (B::Preceding(_), B::CurrentRow | B::Following(_)) => true,
+        (B::CurrentRow, B::CurrentRow | B::Following(_)) => true,
+        (B::Following(s), B::Following(e)) => s <= e,
+        _ => false,
+    };
+    if !valid {
+        return unsupported("window frame start cannot follow frame end");
+    }
+    Ok(())
+}
+
+fn ordered_window_constant_json(expr: &Expr) -> Result<serde_json::Value, ViewPlanError> {
+    match expr {
+        Expr::Value(v) => match &v.value {
+            SqlValue::Null => Ok(serde_json::Value::Null),
+            SqlValue::Boolean(b) => Ok(serde_json::Value::Bool(*b)),
+            SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s) => {
+                Ok(serde_json::Value::String(s.clone()))
+            }
+            SqlValue::Number(s, false) => {
+                if let Ok(i) = s.parse::<i64>() {
+                    Ok(serde_json::Value::Number(i.into()))
+                } else if let Ok(f) = s.parse::<f64>() {
+                    serde_json::Number::from_f64(f)
+                        .map(serde_json::Value::Number)
+                        .ok_or_else(|| ViewPlanError::UnsupportedShape {
+                            reason: "non-finite float literal in window default".into(),
+                        })
+                } else {
+                    unsupported("unsupported numeric literal in window default")
+                }
+            }
+            _ => unsupported("unsupported literal in window default"),
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => match ordered_window_constant_json(expr)? {
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    i.checked_neg()
+                        .map(|v| serde_json::Value::Number(v.into()))
+                        .ok_or_else(|| ViewPlanError::UnsupportedShape {
+                            reason: "integer overflow in window default".into(),
+                        })
+                } else if let Some(f) = n.as_f64() {
+                    serde_json::Number::from_f64(-f)
+                        .map(serde_json::Value::Number)
+                        .ok_or_else(|| ViewPlanError::UnsupportedShape {
+                            reason: "non-finite float in window default".into(),
+                        })
+                } else {
+                    unsupported("unsupported negative literal in window default")
+                }
+            }
+            _ => unsupported("unary minus requires numeric literal in window default"),
+        },
+        _ => unsupported("window default value must be a constant literal"),
+    }
+}
+
+fn parse_ordered_window_qualify(
+    qualify: &Expr,
+    outputs: &[OrderedWindowOutputV1],
+) -> Result<OrderedWindowQualifyV1, ViewPlanError> {
+    let Expr::BinaryOp { left, op, right } = qualify else {
+        return unsupported(
+            "ordered window QUALIFY must compare a window output alias to a literal",
+        );
+    };
+    let Some(ident) = expression_identifier(left) else {
+        return unsupported("ordered window QUALIFY left side must be a window output alias");
+    };
+    let Some(output) = outputs
+        .iter()
+        .find(|o| identifier_eq(&o.output_column_id, ident))
+    else {
+        return unsupported("ordered window QUALIFY must reference a projected window output");
+    };
+    let pred_op = match op {
+        BinaryOperator::Eq => PredicateOp::Eq,
+        BinaryOperator::NotEq => PredicateOp::NotEq,
+        BinaryOperator::Lt => PredicateOp::Lt,
+        BinaryOperator::LtEq => PredicateOp::LtEq,
+        BinaryOperator::Gt => PredicateOp::Gt,
+        BinaryOperator::GtEq => PredicateOp::GtEq,
+        _ => return unsupported("ordered window QUALIFY operator is unsupported"),
+    };
+    let value = match ordered_window_constant_json(right)? {
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                OrderedWindowQualifyValueV1::Int(i)
+            } else if let Some(f) = n.as_f64() {
+                OrderedWindowQualifyValueV1::FloatBits(f.to_bits())
+            } else {
+                return unsupported("ordered window QUALIFY literal must be int or float");
+            }
+        }
+        _ => return unsupported("ordered window QUALIFY right side must be a numeric literal"),
+    };
+    Ok(OrderedWindowQualifyV1 {
+        output_column_id: output.output_column_id.clone(),
+        op: pred_op,
+        value,
+    })
 }
 
 /// Output aliases for the declared identity tuple, in catalog key order.
@@ -23203,8 +23938,11 @@ fn validate_ordered_window_value_column(
             column.physical_arrow_type,
             ArrowPhysicalTypeV1::Boolean
                 | ArrowPhysicalTypeV1::Utf8
+                | ArrowPhysicalTypeV1::Int32
                 | ArrowPhysicalTypeV1::Int64
+                | ArrowPhysicalTypeV1::Float32
                 | ArrowPhysicalTypeV1::Float64
+                | ArrowPhysicalTypeV1::Decimal128 { .. }
                 | ArrowPhysicalTypeV1::Date32
                 | ArrowPhysicalTypeV1::TimestampNanosecond { timezone: None }
         )
@@ -23275,18 +24013,55 @@ pub fn supported_ordered_window_output_columns(
         );
     }
     for output in &supported.outputs {
-        let data_type = match &output.function {
-            OrderedWindowFunctionV1::SumFloat64 { .. } => SqlDataType::Float64,
+        let (data_type, nullable) = match &output.function {
+            OrderedWindowFunctionV1::SumFloat64 { .. } | OrderedWindowFunctionV1::Avg { .. } => {
+                (SqlDataType::Float64, true)
+            }
+            OrderedWindowFunctionV1::PercentRank | OrderedWindowFunctionV1::CumeDist => {
+                (SqlDataType::Float64, false)
+            }
+            OrderedWindowFunctionV1::RowNumber
+            | OrderedWindowFunctionV1::Rank
+            | OrderedWindowFunctionV1::DenseRank
+            | OrderedWindowFunctionV1::Ntile { .. }
+            | OrderedWindowFunctionV1::Count { .. } => (SqlDataType::Int64, false),
+            OrderedWindowFunctionV1::Sum {
+                value_column_id, ..
+            } => {
+                let dt = source_type(value_column_id)?;
+                (dt, true)
+            }
             OrderedWindowFunctionV1::Lag {
                 value_column_id, ..
-            } => source_type(value_column_id)?,
+            }
+            | OrderedWindowFunctionV1::LagWithDefault {
+                value_column_id, ..
+            }
+            | OrderedWindowFunctionV1::Lead {
+                value_column_id, ..
+            }
+            | OrderedWindowFunctionV1::FirstValue {
+                value_column_id, ..
+            }
+            | OrderedWindowFunctionV1::LastValue {
+                value_column_id, ..
+            }
+            | OrderedWindowFunctionV1::NthValue {
+                value_column_id, ..
+            }
+            | OrderedWindowFunctionV1::Min {
+                value_column_id, ..
+            }
+            | OrderedWindowFunctionV1::Max {
+                value_column_id, ..
+            } => (source_type(value_column_id)?, true),
         };
         by_name.insert(
             output.output_column_id.clone(),
             ColumnSchema {
                 name: output.output_column_id.clone(),
                 data_type,
-                nullable: true,
+                nullable,
             },
         );
     }
@@ -23329,6 +24104,19 @@ fn ordered_window_logical_plan(
             "ordered window output schema must match admitted SQL order, types and nullability",
         );
     }
+    let fallback_col_id = if !supported.order_column_id.is_empty() {
+        supported.order_column_id.clone()
+    } else if let Some(first_part) = supported.partition_column_ids.first() {
+        first_part.clone()
+    } else {
+        catalog
+            .relation_schema
+            .columns
+            .iter()
+            .find(|c| c.column_id != catalog.relation_schema.weight_column_id)
+            .map(|c| c.column_id.clone())
+            .unwrap_or_default()
+    };
     let mut plan = analytic_row_number_logical_plan(
         sql,
         catalog,
@@ -23336,7 +24124,7 @@ fn ordered_window_logical_plan(
         SupportedAnalyticRowNumberPlan {
             input_relation_id: supported.input_relation_id.clone(),
             key_column_id: if supported.schema_version == 3 {
-                supported.order_column_id.clone()
+                fallback_col_id.clone()
             } else {
                 supported.key_column_id.clone()
             },
@@ -23346,12 +24134,12 @@ fn ordered_window_logical_plan(
                 .partition_column_ids
                 .first()
                 .unwrap_or(if supported.schema_version == 3 {
-                    &supported.order_column_id
+                    &fallback_col_id
                 } else {
                     &supported.key_column_id
                 })
                 .clone(),
-            order_column_id: supported.order_column_id.clone(),
+            order_column_id: fallback_col_id,
             order_descending: supported.order_descending,
             output_row_number_column_id: supported.outputs[0].output_column_id.clone(),
             projection: Vec::new(),
