@@ -215,6 +215,25 @@ fn owner_error_class(message: &str) -> &'static str {
         "owner_endpoint_unavailable"
     } else if message.contains("claim expired") || message.contains("owner lease expired") {
         "owner_claim_expired"
+    } else if message.contains("runtime_checkpoint_bytes")
+        || message.contains("exceeds configured state budget")
+        || message.contains("exceeds logical state byte limit")
+    {
+        "runtime_checkpoint_bytes_exceeded"
+    } else if message.contains("runtime_expansion_bytes") || message.contains("dag work byte limit")
+    {
+        "runtime_expansion_bytes_exceeded"
+    } else if message.contains("runtime_expansion_rows") {
+        "runtime_expansion_rows_exceeded"
+    } else if message.contains("runtime_snapshot_bytes") || message.contains("snapshot byte limit")
+    {
+        "runtime_snapshot_bytes_exceeded"
+    } else if message.contains("published dependency must complete") {
+        "published_dependency_incomplete"
+    } else if message.contains("authenticated source watermark") {
+        "source_watermark_monotonicity_mismatch"
+    } else if message.contains("retained window state unavailable") {
+        "retained_window_state_unavailable"
     } else {
         "unclassified_owner_failure"
     }
@@ -1541,6 +1560,50 @@ mod tests {
         assert_eq!(
             owner_error_class("backfill owner renewal failed: endpoint=https://private"),
             "backfill_owner_renewal_failed"
+        );
+        assert_eq!(
+            owner_error_class("invalid runtime_checkpoint_bytes limit"),
+            "runtime_checkpoint_bytes_exceeded"
+        );
+        assert_eq!(
+            owner_error_class("checkpoint exceeds configured state budget: 99 bytes"),
+            "runtime_checkpoint_bytes_exceeded"
+        );
+        assert_eq!(
+            owner_error_class("payload exceeds logical state byte limit"),
+            "runtime_checkpoint_bytes_exceeded"
+        );
+        assert_eq!(
+            owner_error_class("runtime_expansion_bytes hit"),
+            "runtime_expansion_bytes_exceeded"
+        );
+        assert_eq!(
+            owner_error_class("DAG work byte limit exceeded"),
+            "runtime_expansion_bytes_exceeded"
+        );
+        assert_eq!(
+            owner_error_class("runtime_expansion_rows hit"),
+            "runtime_expansion_rows_exceeded"
+        );
+        assert_eq!(
+            owner_error_class("runtime_snapshot_bytes hit"),
+            "runtime_snapshot_bytes_exceeded"
+        );
+        assert_eq!(
+            owner_error_class("snapshot byte limit exceeded"),
+            "runtime_snapshot_bytes_exceeded"
+        );
+        assert_eq!(
+            owner_error_class("published dependency must complete before downstream"),
+            "published_dependency_incomplete"
+        );
+        assert_eq!(
+            owner_error_class("authenticated source watermark regressed"),
+            "source_watermark_monotonicity_mismatch"
+        );
+        assert_eq!(
+            owner_error_class("retained window state unavailable for epoch 5"),
+            "retained_window_state_unavailable"
         );
         assert_eq!(
             owner_error_class("some unrecognized private detail"),

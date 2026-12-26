@@ -200,6 +200,7 @@ fn json_to_arrow_array_nullable(
 mod tests {
     use super::*;
     use crate::delta::{DeltaKey, DeltaRecord, DeltaValue};
+    use arrow::array::Int64Array;
 
     #[test]
     fn delta_to_arrow_basic() {
@@ -239,6 +240,16 @@ mod tests {
         let rb = delta_batch_to_record_batch(&schema, &batch).unwrap();
         assert_eq!(rb.num_rows(), 2);
         assert_eq!(rb.num_columns(), 2);
+        assert_eq!(rb.schema().field(0).name(), "key");
+        assert_eq!(rb.schema().field(0).data_type(), &DataType::Utf8);
+        assert_eq!(rb.schema().field(1).name(), "value");
+        assert_eq!(rb.schema().field(1).data_type(), &DataType::Int64);
+        let keys = rb.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+        let vals = rb.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(keys.value(0), "a");
+        assert_eq!(keys.value(1), "b");
+        assert_eq!(vals.value(0), 10);
+        assert_eq!(vals.value(1), 20);
     }
 
     #[test]

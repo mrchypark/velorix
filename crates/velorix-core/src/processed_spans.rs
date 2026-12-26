@@ -189,10 +189,16 @@ mod tests {
         let mut spans = ProcessedSpans::from_prefix(10, 3).unwrap();
         let before = spans.clone();
         for (start, end) in [(3, 3), (7, 6), (9, 11), (11, 12)] {
-            assert!(spans.insert(start, end).is_err());
+            assert_eq!(
+                spans.insert(start, end),
+                Err(ProcessedSpansError::InvalidBounds)
+            );
             assert_eq!(spans, before);
         }
-        assert!(ProcessedSpans::from_prefix(10, 11).is_err());
+        assert_eq!(
+            ProcessedSpans::from_prefix(10, 11),
+            Err(ProcessedSpansError::InvalidBounds)
+        );
     }
 
     #[test]
@@ -220,12 +226,20 @@ mod tests {
             vec![[5, 7], [0, 2]],
         ] {
             let wire = serde_json::json!({"rows_total": 10, "spans": spans});
-            assert!(serde_json::from_value::<ProcessedSpans>(wire).is_err());
+            let err = serde_json::from_value::<ProcessedSpans>(wire).unwrap_err();
+            assert!(
+                err.to_string().contains("processed span")
+                    || err.to_string().contains("persisted spans"),
+                "unexpected error: {err}"
+            );
         }
-        assert!(serde_json::from_str::<ProcessedSpans>(
-            r#"{"rows_total":0,"spans":[],"extra":true}"#
-        )
-        .is_err());
+        let err =
+            serde_json::from_str::<ProcessedSpans>(r#"{"rows_total":0,"spans":[],"extra":true}"#)
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `extra`"),
+            "unexpected error: {err}"
+        );
         let valid = ProcessedSpans::from_spans(10, vec![[0, 2], [5, 10]]).unwrap();
         let restored: ProcessedSpans =
             serde_json::from_slice(&serde_json::to_vec(&valid).unwrap()).unwrap();

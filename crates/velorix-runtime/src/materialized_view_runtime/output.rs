@@ -1471,8 +1471,15 @@ mod bag_page_tests {
             &float64_column,
             &[Value::String(FLOAT32_POSITIVE_INFINITY_SENTINEL.into())]
         )
-        .is_err());
-        assert!(output_column_value_array(&float32_column, &[serde_json::json!(1e100)]).is_err());
+        .unwrap_err()
+        .to_string()
+        .contains("invalid"));
+        assert!(
+            output_column_value_array(&float32_column, &[serde_json::json!(1e100)])
+                .unwrap_err()
+                .to_string()
+                .contains("invalid")
+        );
         let underflow =
             output_column_value_array(&float32_column, &[serde_json::json!(1e-100)]).unwrap();
         assert_eq!(

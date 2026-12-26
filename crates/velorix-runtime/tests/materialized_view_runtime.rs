@@ -922,7 +922,17 @@ fn runtime_restore_rejects_single_key_group_count_key_mismatch() {
     state_payload.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
     checkpoint.state_root.content_hash = stable_bytes_hash(state_payload.payload.as_bytes());
 
-    assert!(restore_standing_runtime(checkpoint).is_err());
+    let err = restore_standing_runtime(checkpoint)
+        .err()
+        .expect("mismatched group_input_counts key must fail restore");
+    assert!(
+        err.contains("checkpoint")
+            || err.contains("invalid")
+            || err.contains("mismatch")
+            || err.contains("group")
+            || err.contains("state"),
+        "unexpected: {err}"
+    );
 }
 
 #[test]
@@ -2789,7 +2799,16 @@ fn filter_project_delta_only_matches_snapshots_rollback_and_restore() {
             payload["published_output"]["records"] = json!([]);
             state.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
             torn.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
-            assert!(restore_standing_runtime(torn).is_err());
+            let err = restore_standing_runtime(torn)
+                .err()
+                .expect("torn published_output must fail restore");
+            assert!(
+                err.contains("output")
+                    || err.contains("mismatch")
+                    || err.contains("checkpoint")
+                    || err.contains("invalid"),
+                "unexpected: {err}"
+            );
         }
         // Rejected ordinary calls must not alter delta-only state or frontiers.
         for (epoch, key) in [(4, "epoch-3"), (3, "stale-epoch")] {
@@ -8656,7 +8675,16 @@ fn runtime_restore_without_admitted_plan_metadata_fails_closed() {
     state_payload.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
     checkpoint.state_root.content_hash = stable_bytes_hash(state_payload.payload.as_bytes());
 
-    assert!(restore_standing_runtime(checkpoint).is_err());
+    let err = restore_standing_runtime(checkpoint)
+        .err()
+        .expect("missing plan must fail restore");
+    assert!(
+        err.contains("plan")
+            || err.contains("missing")
+            || err.contains("invalid")
+            || err.contains("checkpoint"),
+        "unexpected: {err}"
+    );
 }
 
 #[test]
@@ -8947,7 +8975,15 @@ fn payload_group_decimal_sum_updates_retracts_restores_and_rolls_back_overflow()
             batch(&[("alice", 1, 1)]),
         )],
     );
-    assert!(too_large.is_err());
+    let err = too_large.expect_err("oversized batch must fail apply_changes");
+    assert!(
+        matches!(
+            err,
+            StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+        ),
+        "unexpected: {err}"
+    );
     assert_eq!(runtime.checkpoint().unwrap(), before);
     let last = runtime
         .apply_changes(
@@ -9234,7 +9270,17 @@ fn runtime_materializes_composite_primary_key_join_across_retract_and_restart() 
         }
         state_payload.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
         tampered.state_root.content_hash = stable_bytes_hash(state_payload.payload.as_bytes());
-        assert!(restore_standing_runtime(tampered).is_err());
+        let err = restore_standing_runtime(tampered)
+            .err()
+            .expect("tampered composite key checkpoint must fail restore");
+        assert!(
+            err.contains("codec")
+                || err.contains("key")
+                || err.contains("checkpoint")
+                || err.contains("invalid")
+                || err.contains("mismatch"),
+            "unexpected: {err}"
+        );
     }
     let mut tampered_binding = checkpoint.clone();
     let state_payload = tampered_binding.state_payload.as_mut().unwrap();
@@ -9243,7 +9289,16 @@ fn runtime_materializes_composite_primary_key_join_across_retract_and_restart() 
         Value::String("unknown-composite-key-codec-v9".into());
     state_payload.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
     tampered_binding.state_root.content_hash = stable_bytes_hash(state_payload.payload.as_bytes());
-    assert!(restore_standing_runtime(tampered_binding).is_err());
+    let err = restore_standing_runtime(tampered_binding)
+        .err()
+        .expect("unknown composite key codec must fail restore");
+    assert!(
+        err.contains("codec")
+            || err.contains("composite")
+            || err.contains("checkpoint")
+            || err.contains("invalid"),
+        "unexpected: {err}"
+    );
 
     let mut restored = restore_standing_runtime(checkpoint).unwrap();
     assert_join_page_for_view(restored.as_ref(), "scores_by_tenant", 1, &[("t1", 65, 7)]);
@@ -9586,7 +9641,15 @@ fn three_input_join_epoch_rolls_back_on_overflow_and_restore_rejects_torn_checkp
             ),
         ],
     );
-    assert!(overflow.is_err());
+    let err = overflow.expect_err("overflowing input must fail apply_changes");
+    assert!(
+        matches!(
+            err,
+            StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+        ),
+        "unexpected: {err}"
+    );
     assert_eq!(runtime.checkpoint().unwrap(), empty);
 
     runtime
@@ -9632,7 +9695,15 @@ fn three_input_join_epoch_rolls_back_on_overflow_and_restore_rejects_torn_checkp
             composite_accounts_rows_batch(&[("alice", 0, "active", "t1", 1)]),
         )],
     );
-    assert!(gap.is_err());
+    let err = gap.expect_err("offset gap must fail apply_changes");
+    assert!(
+        matches!(
+            err,
+            StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+        ),
+        "unexpected: {err}"
+    );
     assert_eq!(runtime.checkpoint().unwrap(), committed);
 
     let mut torn_output = committed.clone();
@@ -9640,14 +9711,34 @@ fn three_input_join_epoch_rolls_back_on_overflow_and_restore_rejects_torn_checkp
     let mut payload: Value = velorix_core::arrow_state::from_state(&state_payload.payload).unwrap();
     payload["published_output"] = json!({"records": []});
     state_payload.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
-    assert!(restore_standing_runtime(torn_output).is_err());
+    torn_output.state_root.content_hash = stable_bytes_hash(state_payload.payload.as_bytes());
+    let err = restore_standing_runtime(torn_output)
+        .err()
+        .expect("torn published_output must fail restore");
+    assert!(
+        err.contains("output")
+            || err.contains("mismatch")
+            || err.contains("invalid")
+            || err.contains("checkpoint"),
+        "unexpected: {err}"
+    );
 
     let mut torn_epoch = committed;
     let state_payload = torn_epoch.state_payload.as_mut().unwrap();
     let mut payload: Value = velorix_core::arrow_state::from_state(&state_payload.payload).unwrap();
     payload["graph"]["logical_epoch"] = json!(2);
     state_payload.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
-    assert!(restore_standing_runtime(torn_epoch).is_err());
+    torn_epoch.state_root.content_hash = stable_bytes_hash(state_payload.payload.as_bytes());
+    let err = restore_standing_runtime(torn_epoch)
+        .err()
+        .expect("torn graph logical_epoch must fail restore");
+    assert!(
+        err.contains("epoch")
+            || err.contains("mismatch")
+            || err.contains("invalid")
+            || err.contains("checkpoint"),
+        "unexpected: {err}"
+    );
 
     let mut unknown_policy = runtime.checkpoint().unwrap();
     let state_payload = unknown_policy.state_payload.as_mut().unwrap();
@@ -9655,7 +9746,17 @@ fn three_input_join_epoch_rolls_back_on_overflow_and_restore_rejects_torn_checkp
     payload["logical_plan"]["execution"]["plan"]["join_order_policy_id"] =
         json!("unknown-three-input-policy");
     state_payload.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
-    assert!(restore_standing_runtime(unknown_policy).is_err());
+    unknown_policy.state_root.content_hash = stable_bytes_hash(state_payload.payload.as_bytes());
+    let err = restore_standing_runtime(unknown_policy)
+        .err()
+        .expect("unknown join_order_policy_id must fail restore");
+    assert!(
+        err.contains("policy")
+            || err.contains("plan")
+            || err.contains("invalid")
+            || err.contains("checkpoint"),
+        "unexpected: {err}"
+    );
 }
 
 fn assert_three_input_count_page(
@@ -9773,7 +9874,17 @@ fn runtime_materializes_non_primary_duplicate_join_across_retract_and_restart() 
         Value::String("velorix-composite-pk-positional-json-array-join-key-v1".into());
     state_payload.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
     wrong_domain.state_root.content_hash = stable_bytes_hash(state_payload.payload.as_bytes());
-    assert!(restore_standing_runtime(wrong_domain).is_err());
+    let err = restore_standing_runtime(wrong_domain)
+        .err()
+        .expect("wrong key codec domain must fail restore");
+    assert!(
+        err.contains("codec")
+            || err.contains("domain")
+            || err.contains("key")
+            || err.contains("checkpoint")
+            || err.contains("invalid"),
+        "unexpected: {err}"
+    );
 
     let mut restored = restore_standing_runtime(checkpoint).unwrap();
     assert_int_join_page_for_view(
@@ -10032,7 +10143,15 @@ fn selected_left_join_rejects_invalid_right_atomically_and_retries_same_key() {
             ),
         ],
     );
-    assert!(failed.is_err());
+    let err = failed.expect_err("failed apply_changes must return error");
+    assert!(
+        matches!(
+            err,
+            StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+        ),
+        "unexpected: {err}"
+    );
     assert_eq!(runtime.checkpoint().unwrap(), before);
     let retry = runtime
         .apply_changes(
@@ -10722,9 +10841,28 @@ fn retained_join_specializations_toggle_to_common_dag_with_equivalent_recovery()
         let selected_checkpoint = selected.checkpoint().unwrap();
         let reference_checkpoint = reference.checkpoint().unwrap();
         assert_join_checkpoint_canonical_equivalent(&selected_checkpoint, &reference_checkpoint);
-        assert!(TwoInputJoinRuntime::restore(reference_checkpoint.clone()).is_err());
+        let err = TwoInputJoinRuntime::restore(reference_checkpoint.clone())
+            .err()
+            .expect("reference checkpoint must not restore into TwoInputJoinRuntime");
         assert!(
-            restore_common_dag_reference_standing_runtime(selected_checkpoint.clone()).is_err()
+            matches!(
+                err,
+                StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                    | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+                    | StandingProgramRuntimeError::CheckpointCodecMismatch { .. }
+            ),
+            "unexpected: {err}"
+        );
+        let err = restore_common_dag_reference_standing_runtime(selected_checkpoint.clone())
+            .err()
+            .expect("selected checkpoint must not restore into reference runtime");
+        assert!(
+            err.contains("codec")
+                || err.contains("plan")
+                || err.contains("runtime")
+                || err.contains("checkpoint")
+                || err.contains("invalid"),
+            "unexpected: {err}"
         );
         let automatically_restored_reference =
             restore_standing_runtime(reference_checkpoint.clone()).unwrap();
@@ -11453,7 +11591,17 @@ fn runtime_materializes_left_join_right_aggregate_filter_and_restores_state() {
     payload["plan"]["right_value_column_ids"] = json!(["missing_right_value"]);
     state_payload.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
     tampered.state_root.content_hash = stable_bytes_hash(state_payload.payload.as_bytes());
-    assert!(restore_standing_runtime(tampered).is_err());
+    let err = restore_standing_runtime(tampered)
+        .err()
+        .expect("missing right value column must fail restore");
+    assert!(
+        err.contains("right_value")
+            || err.contains("column")
+            || err.contains("plan")
+            || err.contains("invalid")
+            || err.contains("checkpoint"),
+        "unexpected: {err}"
+    );
 
     let mut restored = restore_standing_runtime(checkpoint).unwrap();
     restored
@@ -26416,7 +26564,16 @@ fn recursive_cte_restore_rejects_unreachable_state_contamination() {
         }));
     state_payload.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
     contaminated.state_root.content_hash = stable_bytes_hash(state_payload.payload.as_bytes());
-    assert!(restore_standing_runtime(contaminated).is_err());
+    let err = restore_standing_runtime(contaminated)
+        .err()
+        .expect("contaminated checkpoint must fail restore");
+    assert!(
+        err.contains("invalid")
+            || err.contains("state")
+            || err.contains("mismatch")
+            || err.contains("checkpoint"),
+        "unexpected: {err}"
+    );
 
     let mut tampered_output = checkpoint;
     let state_payload = tampered_output.state_payload.as_mut().unwrap();
@@ -26425,7 +26582,16 @@ fn recursive_cte_restore_rejects_unreachable_state_contamination() {
     assert!(serde_json::from_value::<DeltaBatch>(payload["published_output"].clone()).is_ok());
     state_payload.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
     tampered_output.state_root.content_hash = stable_bytes_hash(state_payload.payload.as_bytes());
-    assert!(restore_standing_runtime(tampered_output).is_err());
+    let err = restore_standing_runtime(tampered_output)
+        .err()
+        .expect("tampered published_output must fail restore");
+    assert!(
+        err.contains("output")
+            || err.contains("mismatch")
+            || err.contains("invalid")
+            || err.contains("checkpoint"),
+        "unexpected: {err}"
+    );
 }
 
 fn temporal_join_rides_catalog() -> VelorixRelationCatalogV1 {
@@ -27136,7 +27302,16 @@ fn fault_injection_input_validation_preserves_state() {
     );
 
     // Should fail
-    assert!(wrong_schema_result.is_err());
+    let err = wrong_schema_result.expect_err("mismatched schema fingerprint must fail");
+    assert!(
+        matches!(
+            err,
+            StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+                | StandingProgramRuntimeError::ExternalRuntime { .. }
+        ),
+        "unexpected: {err}"
+    );
 
     // State should be unchanged
     let checkpoint_after = runtime.checkpoint().unwrap();
@@ -28896,11 +29071,19 @@ fn cold_correction_expired_extrema_avg_missing_corrupt_and_fault_rollback() {
         .collect();
     let before = runtime.checkpoint().unwrap();
     // A failed persistence call cannot discard hot rows; acknowledgement needs staging.
-    assert!(runtime.acknowledge_event_time_state(&references).is_err());
+    assert!(matches!(
+        runtime.acknowledge_event_time_state(&references),
+        Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+            | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+    ));
     assert_eq!(runtime.checkpoint().unwrap(), before);
     let mut bad_references = references.clone();
     bad_references[1].logical_epoch += 1;
-    assert!(runtime.stage_event_time_state(&bad_references).is_err());
+    assert!(matches!(
+        runtime.stage_event_time_state(&bad_references),
+        Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+            | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+    ));
     assert_eq!(runtime.checkpoint().unwrap(), before);
     let mut durable = std::collections::BTreeMap::new();
     archive_window_state(runtime.as_mut(), &mut durable);
@@ -28990,7 +29173,11 @@ fn cold_correction_expired_extrema_avg_missing_corrupt_and_fault_rollback() {
     assert_eq!(runtime.checkpoint().unwrap(), checkpoint);
     let mut stale = request.clone();
     stale.logical_epoch += 1;
-    assert!(runtime.hydrate_event_time_state(&stale, payload).is_err());
+    assert!(matches!(
+        runtime.hydrate_event_time_state(&stale, payload),
+        Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+            | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+    ));
     runtime.hydrate_event_time_state(request, payload).unwrap();
     // Retraction mutates the loaded multiset before a SUM overflow; undo restores all fields.
     let before = runtime.checkpoint().unwrap();
@@ -29025,7 +29212,11 @@ fn cold_correction_expired_extrema_avg_missing_corrupt_and_fault_rollback() {
             ("bob", 0, 60_000_000_000, 100, 1, 100, 100, 100.0),
         ],
     );
-    assert!(runtime.acknowledge_event_time_state(&references).is_err());
+    assert!(matches!(
+        runtime.acknowledge_event_time_state(&references),
+        Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+            | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+    ));
     archive_window_state(runtime.as_mut(), &mut durable);
     runtime = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
     // A previously unseen timestamp far behind W creates a new historical window.
@@ -29160,7 +29351,11 @@ fn cold_correction_legacy_expired_auxiliary_state_replays_only_requested_window(
         .remove(0);
     assert!(request.reference.is_none());
     let before = runtime.checkpoint().unwrap();
-    assert!(runtime.reconstruct_event_time_state(&request, &[]).is_err());
+    assert!(matches!(
+        runtime.reconstruct_event_time_state(&request, &[]),
+        Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+            | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+    ));
     assert_eq!(runtime.checkpoint().unwrap(), before);
     runtime
         .reconstruct_event_time_state(&request, std::slice::from_ref(&original))
@@ -29194,7 +29389,11 @@ fn cold_correction_legacy_expired_auxiliary_state_replays_only_requested_window(
         .event_time_state_requests(&inputs)
         .unwrap()
         .remove(0);
-    assert!(runtime.reconstruct_event_time_state(&request, &[]).is_err());
+    assert!(matches!(
+        runtime.reconstruct_event_time_state(&request, &[]),
+        Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+            | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+    ));
     runtime
         .reconstruct_event_time_state(&request, &[original, suffix])
         .unwrap();
@@ -30495,8 +30694,144 @@ fn ordered_window_full_sql_functions_frames_multi_spec_qualify_and_restart() {
         )
         .unwrap();
     let b1 = &page1.batches[0];
-    // alice(rnk=1), bob(rnk=1), carol(rnk=3); dave filtered by WHERE, eve(rnk=4) filtered by QUALIFY.
+    // alice(rnk=1), bob(rnk=2), carol(rnk=3); dave filtered by WHERE, eve(rnk=4) filtered by QUALIFY.
     assert_eq!(b1.num_rows(), 3);
+    assert_eq!(b1.num_columns(), 16);
+    type ExpectedOrderedRow<'a> = (
+        &'a str,
+        i64,
+        i64,
+        i64,
+        f64,
+        f64,
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        i64,
+        i64,
+        f64,
+        i64,
+        i64,
+    );
+    let check_ordered_rows = |b: &RecordBatch, expected: &[ExpectedOrderedRow<'_>]| {
+        let uids = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+        let mut order: Vec<usize> = (0..b.num_rows()).collect();
+        order.sort_by_key(|&i| uids.value(i).to_owned());
+        assert_eq!(order.len(), expected.len());
+        let col_i64 = |idx: usize, row: usize| {
+            b.column(idx)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(row)
+        };
+        let col_opt_i64 = |idx: usize, row: usize| {
+            let arr = b.column(idx).as_any().downcast_ref::<Int64Array>().unwrap();
+            (!arr.is_null(row)).then(|| arr.value(row))
+        };
+        let col_f64 = |idx: usize, row: usize| {
+            b.column(idx)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .value(row)
+        };
+        for (pos, exp) in expected.iter().enumerate() {
+            let r = order[pos];
+            assert_eq!(uids.value(r), exp.0, "col 0 user_id row {pos}");
+            assert_eq!(col_i64(1, r), exp.1, "col 1 rnk row {pos}");
+            assert_eq!(col_i64(2, r), exp.2, "col 2 drnk row {pos}");
+            assert_eq!(col_i64(3, r), exp.3, "col 3 tile row {pos}");
+            assert!(
+                (col_f64(4, r) - exp.4).abs() < 1e-12,
+                "col 4 prnk row {pos}: {} vs {}",
+                col_f64(4, r),
+                exp.4
+            );
+            assert!(
+                (col_f64(5, r) - exp.5).abs() < 1e-12,
+                "col 5 cdist row {pos}: {} vs {}",
+                col_f64(5, r),
+                exp.5
+            );
+            assert_eq!(col_i64(6, r), exp.6, "col 6 prev_s row {pos}");
+            assert_eq!(col_i64(7, r), exp.7, "col 7 next_s row {pos}");
+            assert_eq!(col_i64(8, r), exp.8, "col 8 fv row {pos}");
+            assert_eq!(col_i64(9, r), exp.9, "col 9 lv row {pos}");
+            assert_eq!(col_opt_i64(10, r), exp.10, "col 10 nthv row {pos}");
+            assert_eq!(col_i64(11, r), exp.11, "col 11 rsum row {pos}");
+            assert_eq!(col_i64(12, r), exp.12, "col 12 rcnt row {pos}");
+            assert!(
+                (col_f64(13, r) - exp.13).abs() < 1e-12,
+                "col 13 ravg row {pos}: {} vs {}",
+                col_f64(13, r),
+                exp.13
+            );
+            assert_eq!(col_i64(14, r), exp.14, "col 14 rmin row {pos}");
+            assert_eq!(col_i64(15, r), exp.15, "col 15 rmax row {pos}");
+        }
+    };
+    check_ordered_rows(
+        b1,
+        &[
+            (
+                "alice",
+                1,
+                1,
+                1,
+                0.0,
+                0.25,
+                -99,
+                10,
+                10,
+                10,
+                Some(10),
+                10,
+                1,
+                17.5,
+                10,
+                10,
+            ),
+            (
+                "bob",
+                2,
+                2,
+                1,
+                1.0 / 3.0,
+                0.5,
+                10,
+                20,
+                10,
+                10,
+                Some(10),
+                20,
+                2,
+                20.0,
+                10,
+                20,
+            ),
+            (
+                "carol",
+                3,
+                3,
+                2,
+                2.0 / 3.0,
+                0.75,
+                10,
+                30,
+                20,
+                20,
+                None,
+                30,
+                3,
+                25.0,
+                10,
+                30,
+            ),
+        ],
+    );
 
     // Checkpoint & restore, then retract bob(10) so carol becomes rnk=2 and eve becomes rnk=3!
     let cp = runtime.checkpoint().unwrap();
@@ -30532,12 +30867,50 @@ fn ordered_window_full_sql_functions_frames_multi_spec_qualify_and_restart() {
     let b2 = &page2.batches[0];
     // Now remaining >= 0 are alice(10, rnk=1), carol(20, rnk=2), eve(30, rnk=3) -> all 3 qualify!
     assert_eq!(b2.num_rows(), 3);
-    let uids = b2.column(0).as_any().downcast_ref::<StringArray>().unwrap();
-    let mut out_users: Vec<String> = (0..b2.num_rows())
-        .map(|i| uids.value(i).to_string())
-        .collect();
-    out_users.sort();
-    assert_eq!(out_users, vec!["alice", "carol", "eve"]);
+    check_ordered_rows(
+        b2,
+        &[
+            (
+                "alice",
+                1,
+                1,
+                1,
+                0.0,
+                1.0 / 3.0,
+                -99,
+                20,
+                10,
+                10,
+                None,
+                10,
+                1,
+                20.0,
+                10,
+                20,
+            ),
+            (
+                "carol",
+                2,
+                2,
+                1,
+                0.5,
+                2.0 / 3.0,
+                10,
+                30,
+                20,
+                20,
+                None,
+                30,
+                2,
+                25.0,
+                10,
+                30,
+            ),
+            (
+                "eve", 3, 3, 2, 1.0, 1.0, 20, -1, 30, 30, None, 50, 3, 30.0, 20, 30,
+            ),
+        ],
+    );
 }
 
 #[test]

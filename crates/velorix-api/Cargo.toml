@@ -5,6 +5,10 @@ edition = "2021"
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
 
+[features]
+default = []
+rhiza-backend = ["velorix-control/rhiza-backend"]
+
 [dependencies]
 sqlparser = { workspace = true, features = ["visitor"] }
 anyhow = { workspace = true }

@@ -20,9 +20,10 @@ use uuid::Uuid;
 
 use crate::rhiza_kv::{RhizaKvError, RhizaKvStore, RhizaNotificationStream, RhizaTipStream};
 use crate::rhiza_sql_store::{
-    entry_key, relation_pub_scope, scoped_rows_to_state, state_to_rows, stream_partition_scope,
-    view_pub_scope, MetaClockRow, RhizaSqlStateStore, ScopedRowMap, SqlCommitOutcome,
-    SqlStoreError, VELORIX_META_CLOCK_TABLE, VELORIX_META_ENTRIES_TABLE,
+    active_view_scope_key, entry_key, relation_pub_scope, scoped_rows_to_state, state_to_rows,
+    stream_partition_scope, view_pub_scope, MetaClockRow, RhizaSqlStateStore, ScopedRowMap,
+    SqlCommitOutcome, SqlStoreError, ACTIVE_VIEW_RECORDS_SECTION,
+    ACTIVE_VIEW_REGISTRY_HEADS_SECTION, VELORIX_META_CLOCK_TABLE, VELORIX_META_ENTRIES_TABLE,
 };
 use crate::{
     AcquirePartitionAuthorityOutcome, AcquirePartitionAuthorityRequest,
@@ -378,15 +379,29 @@ impl RhizaKvMetaStore {
         let _guard = self.graph_sync_locks[self.graph_sync_stripe(scope, view_id)]
             .lock()
             .await;
-        // Re-read the authoritative committed record under the per-view lock so
-        // concurrent post-commit syncs always converge to the latest SQL state.
-        let snapshot = match self
-            .read_active_view_registry_snapshot(crate::ActiveViewRegistryReadRequestV1 {
-                scope: scope.clone(),
-            })
-            .await
-        {
-            Ok(snap) => snap,
+        // Point-load only the target view row under the per-view lock so
+        // concurrent post-commit syncs converge without scanning the namespace.
+        let point_scope = match MutationScope::default()
+            .key(ACTIVE_VIEW_REGISTRY_HEADS_SECTION, scope)
+            .and_then(|s| {
+                s.key(
+                    ACTIVE_VIEW_RECORDS_SECTION,
+                    &(scope.clone(), view_id.to_owned()),
+                )
+            }) {
+            Ok(s) => s,
+            Err(err) => {
+                if std::env::var_os("VELORIX_META_DIAGNOSTICS").is_some() {
+                    eprintln!(
+                        "meta_graph_sync_scope_failed view={view_id} ns={} err={err}",
+                        scope.namespace
+                    );
+                }
+                return;
+            }
+        };
+        let loaded = match self.load_scoped(&point_scope).await {
+            Ok(loaded) => loaded,
             Err(err) => {
                 if std::env::var_os("VELORIX_META_DIAGNOSTICS").is_some() {
                     eprintln!(
@@ -397,11 +412,12 @@ impl RhizaKvMetaStore {
                 return;
             }
         };
-        let record = snapshot
-            .records
-            .into_iter()
-            .find(|entry| entry.record.view_id == view_id)
-            .map(|entry| entry.record);
+        let record = loaded
+            .state
+            .active_view_registries
+            .get(scope)
+            .and_then(|reg| reg.records.get(view_id))
+            .map(|entry| entry.record.clone());
         let consumer_tenant = record
             .as_ref()
             .and_then(|r| r.runtime.as_ref())
@@ -471,9 +487,27 @@ impl RhizaKvMetaStore {
                 let Ok(p_esc) = cypher_escape(&producer_key) else {
                     continue;
                 };
+                let Ok(ct_esc) = cypher_escape(consumer_tenant) else {
+                    continue;
+                };
+                let Ok(cv_esc) = cypher_escape(view_id) else {
+                    continue;
+                };
+                let Ok(pt_esc) = cypher_escape(producer_tenant_id) else {
+                    continue;
+                };
+                let Ok(pv_esc) = cypher_escape(producer_id) else {
+                    continue;
+                };
                 let statements = [
-                    format!("MERGE (n:{VIEW_NODE_LABEL} {{{VIEW_KEY_PROP}: '{c_esc}'}})"),
-                    format!("MERGE (n:{VIEW_NODE_LABEL} {{{VIEW_KEY_PROP}: '{p_esc}'}})"),
+                    format!(
+                        "MERGE (n:{VIEW_NODE_LABEL} {{{VIEW_KEY_PROP}: '{c_esc}'}}) \
+                         SET n.tenant_id = '{ct_esc}', n.view_id = '{cv_esc}'"
+                    ),
+                    format!(
+                        "MERGE (n:{VIEW_NODE_LABEL} {{{VIEW_KEY_PROP}: '{p_esc}'}}) \
+                         SET n.tenant_id = '{pt_esc}', n.view_id = '{pv_esc}'"
+                    ),
                     format!(
                         "MATCH (c:{VIEW_NODE_LABEL} {{{VIEW_KEY_PROP}: '{c_esc}'}}), \
                          (p:{VIEW_NODE_LABEL} {{{VIEW_KEY_PROP}: '{p_esc}'}}) \
@@ -634,7 +668,7 @@ impl RhizaKvMetaStore {
                         })
                         .to_string()
                         .into_bytes();
-                        // Best-effort zero-consensus QUIC ephemeral wakeup (v0.54.0).
+                        // Best-effort zero-consensus QUIC ephemeral wakeup (v0.55.0).
                         let _ = self
                             .sql
                             .kv()
@@ -688,6 +722,14 @@ impl RhizaKvMetaStore {
         };
         capabilities
     }
+}
+
+fn active_view_scope(
+    scope: &crate::ActiveViewRegistryScopeV1,
+) -> Result<MutationScope, MetaStoreError> {
+    Ok(MutationScope::default()
+        .key(ACTIVE_VIEW_REGISTRY_HEADS_SECTION, scope)?
+        .scope(ACTIVE_VIEW_RECORDS_SECTION, active_view_scope_key(scope)))
 }
 
 fn view_graph_node_key(tenant_id: &str, view_id: &str) -> Result<String, MetaStoreError> {
@@ -839,7 +881,7 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: crate::ActiveViewRegistryReadRequestV1,
     ) -> Result<crate::ActiveViewRegistrySnapshotV1, MetaStoreError> {
-        let scope = MutationScope::default().key("active_view_registries", &request.scope)?;
+        let scope = active_view_scope(&request.scope)?;
         self.read_scoped(
             "read_active_view_registry_snapshot",
             scope,
@@ -852,7 +894,7 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: crate::CreateActiveViewRecordRequestV1,
     ) -> Result<CreateActiveViewRecordOutcomeV1, MetaStoreError> {
-        let scope = MutationScope::default().key("active_view_registries", &request.scope)?;
+        let scope = active_view_scope(&request.scope)?;
         let registry_scope = request.scope.clone();
         let view_id = request.record.view_id.clone();
         let outcome = self
@@ -872,7 +914,7 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: crate::CompareExchangeActiveViewRecordRequestV1,
     ) -> Result<CompareExchangeActiveViewRecordOutcomeV1, MetaStoreError> {
-        let mut scope = MutationScope::default().key("active_view_registries", &request.scope)?;
+        let mut scope = active_view_scope(&request.scope)?;
         if let Some(owner) = request.owner.as_ref() {
             let owner_key = (
                 owner.tenant_id.clone(),
@@ -906,7 +948,7 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: crate::ImportActiveViewRegistryRequestV1,
     ) -> Result<ImportActiveViewRegistryOutcomeV1, MetaStoreError> {
-        let scope = MutationScope::default().key("active_view_registries", &request.scope)?;
+        let scope = active_view_scope(&request.scope)?;
         let registry_scope = request.scope.clone();
         let view_ids: Vec<String> = request.records.iter().map(|r| r.view_id.clone()).collect();
         let outcome = self
@@ -933,12 +975,11 @@ impl MetaStore for RhizaKvMetaStore {
             request.bootstrap.program_id.clone(),
             request.bootstrap.view_id.clone(),
         );
-        let scope = MutationScope::default()
+        let scope = active_view_scope(&request.scope)?
             .strict_tick()
             .guarded_key("standing_runtime_owners", &key)?
             .guarded_key("standing_runtime_checkpoints", &key)?
-            .key("view_bootstraps", &key)?
-            .key("active_view_registries", &request.scope)?;
+            .key("view_bootstraps", &key)?;
         let registry_scope = request.scope.clone();
         let view_id = request.record.view_id.clone();
         let fallback_tenant = request.bootstrap.tenant_id.clone();

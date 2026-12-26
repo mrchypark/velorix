@@ -158,3 +158,112 @@ fn ready_status(checkpoint_version: u64) -> StreamStatus {
         }),
     }
 }
+
+fn mock_status_client<F>(handler: F) -> kube::Client
+where
+    F: Fn(
+            http::Request<kube::client::Body>,
+        ) -> futures::future::BoxFuture<'static, (http::StatusCode, Value)>
+        + Send
+        + Sync
+        + 'static,
+{
+    let handler = Arc::new(handler);
+    let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+        let handler = Arc::clone(&handler);
+        async move {
+            let (status, body) = handler(request).await;
+            Ok::<_, std::convert::Infallible>(
+                http::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(kube::client::Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+        }
+    });
+    kube::client::ClientBuilder::new(service, "default").build()
+}
+
+#[tokio::test]
+async fn kube_stream_status_api_sends_merge_patch_to_status_subresource() {
+    use http_body_util::BodyExt as _;
+    use velorix_k8s::status::KubeStreamStatusApi;
+
+    let observed = Arc::new(Mutex::new(None::<(http::Method, String, String, Value)>));
+    let observed_clone = Arc::clone(&observed);
+    let response_stream = serde_json::to_value(stream()).unwrap();
+    let api = KubeStreamStatusApi::new(mock_status_client(move |req| {
+        let observed = Arc::clone(&observed_clone);
+        let response_stream = response_stream.clone();
+        Box::pin(async move {
+            let method = req.method().clone();
+            let path = req.uri().path().to_string();
+            let content_type = req
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let json: Value = serde_json::from_slice(&bytes).unwrap();
+            *observed.lock().unwrap() = Some((method, path, content_type, json));
+            (http::StatusCode::OK, response_stream)
+        })
+    }));
+
+    let patch = json!({ "status": ready_status(9) });
+    api.patch_status("analytics", "deposits", patch.clone())
+        .await
+        .unwrap();
+
+    let (method, path, content_type, body) = observed.lock().unwrap().clone().unwrap();
+    assert_eq!(method, http::Method::PATCH);
+    assert!(
+        path.ends_with("/namespaces/analytics/velorixstreams/deposits/status"),
+        "unexpected path: {path}"
+    );
+    assert_eq!(content_type, "application/merge-patch+json");
+    assert_eq!(body, patch);
+}
+
+#[tokio::test]
+async fn kube_stream_status_api_propagates_409_and_500_errors() {
+    use velorix_k8s::status::KubeStreamStatusApi;
+
+    for (status, reason) in [
+        (http::StatusCode::CONFLICT, "Conflict"),
+        (http::StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
+    ] {
+        let api = KubeStreamStatusApi::new(mock_status_client(move |_| {
+            let body = json!({
+                "apiVersion": "v1",
+                "kind": "Status",
+                "metadata": {},
+                "status": "Failure",
+                "reason": reason,
+                "message": "status patch failed",
+                "code": status.as_u16(),
+            });
+            Box::pin(async move { (status, body) })
+        }));
+        let err = api
+            .patch_status(
+                "analytics",
+                "deposits",
+                json!({ "status": ready_status(1) }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                KubernetesStatusError::Api {
+                    operation: "patch_status",
+                    ..
+                }
+            ),
+            "unexpected error for {status}: {err:?}"
+        );
+    }
+}

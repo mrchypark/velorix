@@ -1,4 +1,6 @@
 use super::*;
+#[path = "auth_admin_query_tests.rs"]
+mod auth_admin_query_tests;
 #[path = "bounded_demand_test_requests.rs"]
 mod bounded_demand_requests;
 use crate::example_fixtures::default_positive_scores_view_request;
@@ -13855,26 +13857,26 @@ async fn rest_scalar_aggregate_modifier_admission_and_plain_matrix() {
         "{key_only_response:?}"
     );
 
-    for (view_id, sql, modifier) in [
+    for (view_id, sql, expected_error) in [
         (
             "scalar_sum_distinct_rejected",
             "select s.user_id, s.score from scores s where s.score > (select sum(distinct a.limit) from accounts a)",
-            "DISTINCT",
+            "native DAG declaration requires metadata-only demand materialization",
         ),
         (
             "scalar_count_distinct_rejected",
             "select s.user_id, s.score from scores s where s.score > (select count(distinct a.limit) from accounts a)",
-            "DISTINCT",
+            "native DAG declaration requires metadata-only demand materialization",
         ),
         (
             "scalar_sum_filter_rejected",
             "select s.user_id, s.score from scores s where s.score > (select sum(a.limit) filter (where a.limit > 60) from accounts a)",
-            "FILTER",
+            "native DAG declaration requires metadata-only demand materialization",
         ),
         (
             "scalar_typed_projection_rejected",
             "select s.user_id, lower(s.user_id) as normalized_user from scores s where s.score > (select sum(a.limit) from accounts a)",
-            "UNSUPPORTED VIEW SQL",
+            "native DAG declaration requires metadata-only demand materialization",
         ),
     ] {
         let view_request = CreateViewRequest {
@@ -13900,10 +13902,8 @@ async fn rest_scalar_aggregate_modifier_admission_and_plain_matrix() {
         assert_eq!(response.0, StatusCode::BAD_REQUEST, "{response:?}");
         let error = response.1["error"].as_str().unwrap_or_default();
         assert!(
-            !error.is_empty()
-                && (error.to_ascii_uppercase().contains(modifier)
-                    || error.contains("native DAG declaration requires metadata-only demand materialization")),
-            "modifier rejection should identify {modifier} or eager-mode NativeDag refusal: {response:?}"
+            error.contains(expected_error),
+            "{view_id} rejection should contain {expected_error:?}: {response:?}"
         );
     }
 
@@ -26055,55 +26055,43 @@ async fn view_on_view_chain_rejects_cycles_at_admission() {
 
 #[test]
 fn parse_bool_env_defaults_to_false_when_unset() {
-    // Ensure the env var is not set for this test.
-    std::env::remove_var("VELORIX_TEST_PARSE_BOOL_UNSET");
-    let result = parse_bool_env("VELORIX_TEST_PARSE_BOOL_UNSET", false);
+    let result = parse_bool_env_value("VELORIX_TEST_PARSE_BOOL_UNSET", None, false);
     assert!(!result.unwrap());
 }
 
 #[test]
 fn parse_bool_env_defaults_to_true_when_unset() {
-    std::env::remove_var("VELORIX_TEST_PARSE_BOOL_UNSET_DEFAULT_TRUE");
-    let result = parse_bool_env("VELORIX_TEST_PARSE_BOOL_UNSET_DEFAULT_TRUE", true);
+    let result = parse_bool_env_value("VELORIX_TEST_PARSE_BOOL_UNSET_DEFAULT_TRUE", None, true);
     assert!(result.unwrap());
 }
 
 #[test]
 fn parse_bool_env_accepts_one_as_true() {
-    std::env::set_var("VELORIX_TEST_PARSE_BOOL_ONE", "1");
-    let result = parse_bool_env("VELORIX_TEST_PARSE_BOOL_ONE", false);
+    let result = parse_bool_env_value("VELORIX_TEST_PARSE_BOOL_ONE", Some("1"), false);
     assert!(result.unwrap());
-    std::env::remove_var("VELORIX_TEST_PARSE_BOOL_ONE");
 }
 
 #[test]
 fn parse_bool_env_accepts_true_literal() {
-    std::env::set_var("VELORIX_TEST_PARSE_BOOL_TRUE", "true");
-    let result = parse_bool_env("VELORIX_TEST_PARSE_BOOL_TRUE", false);
+    let result = parse_bool_env_value("VELORIX_TEST_PARSE_BOOL_TRUE", Some("true"), false);
     assert!(result.unwrap());
-    std::env::remove_var("VELORIX_TEST_PARSE_BOOL_TRUE");
 }
 
 #[test]
 fn parse_bool_env_accepts_zero_as_false() {
-    std::env::set_var("VELORIX_TEST_PARSE_BOOL_ZERO", "0");
-    let result = parse_bool_env("VELORIX_TEST_PARSE_BOOL_ZERO", true);
+    let result = parse_bool_env_value("VELORIX_TEST_PARSE_BOOL_ZERO", Some("0"), true);
     assert!(!result.unwrap());
-    std::env::remove_var("VELORIX_TEST_PARSE_BOOL_ZERO");
 }
 
 #[test]
 fn parse_bool_env_accepts_false_literal() {
-    std::env::set_var("VELORIX_TEST_PARSE_BOOL_FALSE", "false");
-    let result = parse_bool_env("VELORIX_TEST_PARSE_BOOL_FALSE", true);
+    let result = parse_bool_env_value("VELORIX_TEST_PARSE_BOOL_FALSE", Some("false"), true);
     assert!(!result.unwrap());
-    std::env::remove_var("VELORIX_TEST_PARSE_BOOL_FALSE");
 }
 
 #[test]
 fn parse_bool_env_rejects_invalid_value() {
-    std::env::set_var("VELORIX_TEST_PARSE_BOOL_INVALID", "yes");
-    let result = parse_bool_env("VELORIX_TEST_PARSE_BOOL_INVALID", false);
+    let result = parse_bool_env_value("VELORIX_TEST_PARSE_BOOL_INVALID", Some("yes"), false);
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(
@@ -26114,7 +26102,6 @@ fn parse_bool_env_rejects_invalid_value() {
         err.contains("yes"),
         "error should show the invalid value: {err}"
     );
-    std::env::remove_var("VELORIX_TEST_PARSE_BOOL_INVALID");
 }
 
 #[test]
@@ -26475,11 +26462,16 @@ fn authoritative_correction_checkpoint_restart_on_two_mib_stack() {
         .env(CHILD, "1")
         .output()
         .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
     assert!(
         child.status.success(),
-        "2 MiB correction checkpoint child failed: {}\n{}\n{}",
+        "2 MiB correction checkpoint child failed: {}\n{stdout}\n{}",
         child.status,
-        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "2 MiB correction checkpoint child did not execute: {stdout}\n{}",
         String::from_utf8_lossy(&child.stderr)
     );
 }

@@ -3,7 +3,8 @@ use super::*;
 const MAX_RETAINED_IDEMPOTENCY_KEYS: usize = 1_024;
 
 /// Default checkpoint payload budget; deployments may override it through RuntimeResourceLimits.
-pub const MAX_CHECKPOINT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CHECKPOINT_PAYLOAD_BYTES: usize =
+    velorix_core::arrow_state::DEFAULT_MAX_ARROW_STATE_BYTES;
 
 /// Keeps checkpointed idempotency history to 1,024 entries while retaining the most recent epochs.
 ///

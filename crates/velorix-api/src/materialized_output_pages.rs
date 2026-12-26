@@ -64,9 +64,10 @@ fn codec_spec(codec: &str) -> Option<&'static CodecSpec> {
     }
 }
 const PAGE_ROWS: usize = 512;
-// Reuse the API state-body byte budget for the compact index; a conservative
-// 1KiB/ref preflight bounds page expansion before any page bodies are allocated.
-const MAX_INDEX_BYTES: usize = DEFAULT_MAX_STANDING_RUNTIME_STATE_PAYLOAD_BYTES;
+// Keep the compact page index bounded at 8 MiB independent of the 64 MiB
+// checkpoint payload default; a conservative 1 KiB/ref preflight bounds page
+// expansion before any page bodies are allocated.
+const MAX_INDEX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PAGES: usize = MAX_INDEX_BYTES / 1024;
 pub(super) fn fits_page_index(output: &DeltaBatch) -> Result<bool, ApiError> {
     let total = output
@@ -5056,13 +5057,23 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("page.arrow");
         std::fs::write(&path, encode_page(&publication.page_records[0].1).unwrap()).unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
-            .arg("native_output_pages::tests::native_ipc_codec_reads_persisted_bytes_in_fresh_process")
+            .arg("materialized_output_pages::tests::native_ipc_codec_reads_persisted_bytes_in_fresh_process")
             .arg("--nocapture")
             .env(CHILD_PATH, &path)
-            .status().unwrap();
-        assert!(status.success());
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child test failed: stdout={stdout}\nstderr={stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "child test did not actually execute: stdout={stdout}\nstderr={stderr}"
+        );
     }
 
     #[test]

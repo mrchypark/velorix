@@ -1261,19 +1261,36 @@ mod tests {
         view_spec_hash(&spec).expect("constant spec can be hashed without evaluation");
         let valid = spec.clone();
         spec.sql = "SELECT n FROM missing".into();
-        assert!(validate_materialized_standing_view_spec(&spec).is_err());
+        assert!(matches!(
+            validate_materialized_standing_view_spec(&spec),
+            Err(ViewContractError::InvalidField { .. })
+        ));
         spec = valid.clone();
         spec.sql = "SELECT random() AS n".into();
-        assert!(validate_materialized_standing_view_spec(&spec).is_err());
+        assert!(matches!(
+            validate_materialized_standing_view_spec(&spec),
+            Err(ViewContractError::InvalidField { .. })
+        ));
         spec = valid.clone();
         spec.output_relations[0].columns[0].nullable = false;
-        assert!(validate_materialized_standing_view_spec(&spec).is_err());
+        assert!(matches!(
+            validate_materialized_standing_view_spec(&spec),
+            Err(ViewContractError::InvalidField { .. })
+                | Err(ViewContractError::RelationSchemaMismatch { .. })
+        ));
         spec = valid.clone();
         spec.output_relations[0].primary_key.push("n".into());
-        assert!(validate_materialized_standing_view_spec(&spec).is_err());
+        assert!(matches!(
+            validate_materialized_standing_view_spec(&spec),
+            Err(ViewContractError::InvalidField { .. })
+                | Err(ViewContractError::RelationSchemaMismatch { .. })
+        ));
         spec = valid;
         spec.shape.multi_input = true;
-        assert!(validate_materialized_standing_view_spec(&spec).is_err());
+        assert!(matches!(
+            validate_materialized_standing_view_spec(&spec),
+            Err(ViewContractError::InvalidField { .. })
+        ));
     }
     #[test]
     fn view_spec_hash_uses_path_safe_namespaced_hex() {
@@ -1445,7 +1462,12 @@ mod tests {
             *bootstrap_cursor = None;
         }
         deferred.validate().unwrap();
-        assert!(deferred.validate_for_execution().is_err());
+        assert_eq!(
+            deferred.validate_for_execution(),
+            Err(ViewContractError::InvalidField {
+                field: "input_binding.published_view.bootstrap_cursor"
+            })
+        );
         let wire = serde_json::to_value(&deferred).unwrap();
         assert!(wire.get("bootstrap_cursor").is_none());
         let restored: StandingInputBindingV1 = serde_json::from_value(wire).unwrap();
@@ -1461,7 +1483,12 @@ mod tests {
         {
             published_relation.producer_view_generation += 1;
         }
-        assert!(stale.validate().is_err());
+        assert_eq!(
+            stale.validate(),
+            Err(ViewContractError::InvalidField {
+                field: "published_relation.output_stream_id"
+            })
+        );
         let mut wrong_cursor = input.clone();
         if let StandingInputBindingV1::PublishedView {
             bootstrap_cursor, ..
@@ -1747,7 +1774,14 @@ mod tests {
             data_type: SqlDataType::Int64,
             nullable: false,
         });
-        assert!(catalog_from_published_relation_binding(&binding).is_err());
+        binding.output_schema_hash =
+            stable_serialized_hash(&binding.relation, "published relation output schema").unwrap();
+        assert_eq!(
+            catalog_from_published_relation_binding(&binding),
+            Err(ViewContractError::InvalidField {
+                field: "published_relation.column.name"
+            })
+        );
     }
     #[test]
     fn published_relation_descriptor_catalog_rejects_unsupported_column_types() {
@@ -1757,6 +1791,9 @@ mod tests {
             data_type: SqlDataType::Null,
             nullable: true,
         });
-        assert!(catalog_from_published_relation_binding(&binding).is_err());
+        assert!(matches!(
+            catalog_from_published_relation_binding(&binding),
+            Err(ViewContractError::InvalidField { .. })
+        ));
     }
 }

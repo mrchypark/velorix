@@ -144,31 +144,12 @@ apply helper, `scripts/apply-vind-product-ingress.sh`, creates Kubernetes
 `Ingress` resources only. It does not create DNS records, public certificates,
 TLS Secrets, or PVCs.
 
-For the embedded Rhiza KV metadata service's isolated three-node/no-PVC
-service-connection and pod-replacement recovery check, use
+For the embedded Rhiza KV metadata service's Operator-managed Kubernetes
+deployment and recovery workflow, see
 [`development/rhiza-kv-k8s.md`](rhiza-kv-k8s.md) and
-`scripts/run-rhiza-kv-k8s-gate.sh`. The harness is preflight-only unless
-`VELORIX_RHIZA_EXECUTE=1` is explicitly set and records production trust as
-false.
-
-That harness targets the Rhiza 0.19.0 peer-identity contract: the membership
-document carries `node_id`, `url`, `peer_url`, and `public_key` — standard
-padded base64 of each node's 32-byte Ed25519 public key — and rejects the
-legacy per-member `token` as an unknown field. Private peer tokens are supplied
-separately as one node-keyed shared map: the harness passes
-`VELORIX_RHIZA_PEER_TOKENS`, which the gate materializes as the native
-`RHIZA_PEER_TOKENS` Secret, and every Pod selects only its own entry by
-`RHIZA_NODE_ID` rather than reading a per-Pod
-`VELORIX_RHIZA_PEER_TOKEN_FILE`. It is greenfield: it provisions a fresh
-namespace, object-store prefix, cluster identity, and empty node directories,
-and it has no migration path from a pre-0.19.0 membership document.
-
-The 0.19.0 version label above is historical; current dependency governance
-pins Rhiza 0.21.2. The current isolated Kubernetes gate still validates the
-same four-field member records, separately supplied node-keyed peer-token map,
-and rejection of per-member tokens in
-[`run-rhiza-kv-k8s-gate.sh`](../../scripts/run-rhiza-kv-k8s-gate.sh). This
-source-level contract does not establish runtime or deployment qualification.
+[`deploy/rhiza-k8s/managed/README.md`](../../deploy/rhiza-k8s/managed/README.md).
+The legacy v0.19.0 harness scripts have been removed in favor of
+`v1alpha2 RhizaCluster`.
 
 Refresh deployed image digest evidence with:
 

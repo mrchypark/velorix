@@ -2963,7 +2963,10 @@ mod tests {
         let get = |_: &str| Some(RuntimeScalarValue::Utf8("ab".into()));
         let size = |_: &str| Some(2);
         let mut limited = 7;
-        assert!(evaluate_node_with_string_budget(&nested, &get, &size, &mut limited).is_err());
+        assert!(matches!(
+            evaluate_node_with_string_budget(&nested, &get, &size, &mut limited),
+            Err(ExpressionEvaluationError::Failed(ref msg)) if msg.contains("budget")
+        ));
         assert_eq!(limited, 3); // Inner CONCAT's four-byte result was never allocated.
         assert_eq!(
             evaluate_node(&nested, &get).unwrap(),
@@ -3101,7 +3104,10 @@ mod tests {
         evaluate_node_with_string_budget(&node, &get, &size, &mut remaining).unwrap();
         evaluate_node_with_string_budget(&node, &get, &size, &mut remaining).unwrap();
         assert_eq!(remaining, 0);
-        assert!(evaluate_node_with_string_budget(&node, &get, &size, &mut remaining).is_err());
+        assert!(matches!(
+            evaluate_node_with_string_budget(&node, &get, &size, &mut remaining),
+            Err(ExpressionEvaluationError::Failed(ref msg)) if msg.contains("budget")
+        ));
         remaining = 2;
         assert!(evaluate_node_with_string_budget(&node, &get, &size, &mut remaining).is_ok());
     }
@@ -3150,7 +3156,10 @@ mod tests {
             RuntimeScalarTypeV1::Utf8,
             vec![number],
         );
-        assert!(evaluate_node_with_string_budget(&cast, &get, &size, &mut 2).is_err());
+        assert!(matches!(
+            evaluate_node_with_string_budget(&cast, &get, &size, &mut 2),
+            Err(ExpressionEvaluationError::Failed(ref msg)) if msg.contains("budget")
+        ));
         assert_eq!(
             evaluate_node_with_string_budget(&cast, &get, &size, &mut 3).unwrap(),
             RuntimeScalarValue::Utf8("-42".into())
@@ -3278,7 +3287,10 @@ mod tests {
                     },
                 },
             };
-            assert!(arithmetic.validate().is_err());
+            assert!(matches!(
+                arithmetic.validate(),
+                Err(velorix_core::view_plan::TypedExprError::Invalid(_))
+            ));
         }
         assert_eq!(
             evaluate_call(
@@ -3366,7 +3378,10 @@ mod tests {
         ] {
             assert_eq!(slice(start, len).unwrap(), Utf8(want.into()));
         }
-        assert!(slice(0, -1).is_err());
+        assert!(matches!(
+            slice(0, -1),
+            Err(ExpressionEvaluationError::Failed(_))
+        ));
     }
 
     #[test]
@@ -3772,7 +3787,10 @@ mod tests {
             evaluate_call(BuiltinScalarFunctionV1::FactorialInt64, &[Int64(5)]).unwrap(),
             Int64(120)
         );
-        assert!(evaluate_call(BuiltinScalarFunctionV1::FactorialInt64, &[Int64(21)]).is_err());
+        assert!(matches!(
+            evaluate_call(BuiltinScalarFunctionV1::FactorialInt64, &[Int64(21)]),
+            Err(ExpressionEvaluationError::Failed(_))
+        ));
     }
 
     #[test]
@@ -3806,9 +3824,18 @@ mod tests {
             round(Int64(9007199254740995), -1).unwrap(),
             Int64(9007199254741000)
         );
-        assert!(round(UInt8(255), -1).is_err());
-        assert!(round(Int64(i64::MIN), -1).is_err());
-        assert!(round(UInt64(u64::MAX), -19).is_err());
+        assert!(matches!(
+            round(UInt8(255), -1),
+            Err(ExpressionEvaluationError::IntegerRoundOverflow { .. })
+        ));
+        assert!(matches!(
+            round(Int64(i64::MIN), -1),
+            Err(ExpressionEvaluationError::IntegerRoundOverflow { .. })
+        ));
+        assert!(matches!(
+            round(UInt64(u64::MAX), -19),
+            Err(ExpressionEvaluationError::IntegerRoundOverflow { .. })
+        ));
     }
 
     #[test]
@@ -3981,7 +4008,10 @@ mod tests {
             evaluate_call(BuiltinScalarFunctionV1::SqrtFloat64, &[Float64(9.0)]).unwrap(),
             Float64(3.0)
         );
-        assert!(evaluate_call(BuiltinScalarFunctionV1::SqrtFloat64, &[Float64(-1.0)]).is_err());
+        assert!(matches!(
+            evaluate_call(BuiltinScalarFunctionV1::SqrtFloat64, &[Float64(-1.0)]),
+            Err(ExpressionEvaluationError::NonFiniteFloat | ExpressionEvaluationError::Failed(_))
+        ));
         assert!(evaluate_call(
             BuiltinScalarFunctionV1::PowerFloat64,
             &[Float64(0.0), Float64(-0.5)]
@@ -4297,7 +4327,10 @@ mod tests {
             evaluate_call(BuiltinScalarFunctionV1::Chr, &[Int32(0)]).unwrap(),
             RuntimeScalarValue::Utf8("\0".into())
         );
-        assert!(evaluate_call(BuiltinScalarFunctionV1::Chr, &[Int32(-1)]).is_err());
+        assert!(matches!(
+            evaluate_call(BuiltinScalarFunctionV1::Chr, &[Int32(-1)]),
+            Err(ExpressionEvaluationError::Failed(_))
+        ));
         assert_eq!(
             evaluate_call(
                 BuiltinScalarFunctionV1::StrPos,
@@ -4542,7 +4575,11 @@ mod tests {
             BuiltinScalarFunctionV1::DivideFloat64,
             BuiltinScalarFunctionV1::ModuloFloat64,
         ] {
-            assert!(evaluate_call(function, &[Float64(1.0), Float64(0.0)]).is_err());
+            assert!(matches!(
+                evaluate_call(function, &[Float64(1.0), Float64(0.0)]),
+                Err(ExpressionEvaluationError::NonFiniteFloat
+                    | ExpressionEvaluationError::Failed(_))
+            ));
         }
         assert_eq!(
             evaluate_call(

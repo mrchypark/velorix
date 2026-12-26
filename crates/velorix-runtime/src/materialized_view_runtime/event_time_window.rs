@@ -2091,7 +2091,11 @@ mod tests {
         );
         validate_window_sum_counts(&row, &runtime.plan).unwrap();
         row.sum_counts.remove(&aggregate.output_column_id);
-        assert!(validate_window_sum_counts(&row, &runtime.plan).is_err());
+        assert!(matches!(
+            validate_window_sum_counts(&row, &runtime.plan),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
     }
 
     #[test]
@@ -2114,7 +2118,17 @@ mod tests {
             .sum_counts
             .clear();
         let checkpoint = runtime.checkpoint().unwrap();
-        assert!(TumblingEventTimeAggregateRuntime::restore(checkpoint).is_err());
+        let err = TumblingEventTimeAggregateRuntime::restore(checkpoint)
+            .err()
+            .expect("missing window sum count must fail restore");
+        assert!(
+            matches!(
+                err,
+                StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                    | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+            ),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -2478,7 +2492,17 @@ mod tests {
         json["deferred_demand"]["coverage"] = serde_json::json!([]);
         payload.payload = velorix_core::arrow_state::to_state(&json).unwrap();
         corrupted.state_root.content_hash = stable_bytes_hash(payload.payload.as_bytes());
-        assert!(TumblingEventTimeAggregateRuntime::restore(corrupted).is_err());
+        let err = TumblingEventTimeAggregateRuntime::restore(corrupted)
+            .err()
+            .expect("corrupted deferred demand coverage must fail restore");
+        assert!(
+            matches!(
+                err,
+                StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                    | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+            ),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

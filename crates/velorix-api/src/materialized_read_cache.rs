@@ -143,26 +143,33 @@ pub struct MaterializedReadCache {
 }
 
 impl MaterializedReadCache {
+    pub const WORK_SUBDIR: &'static str = "foyer-v1";
+
     pub async fn open(config: MaterializedReadCacheConfig) -> anyhow::Result<Self> {
         config.validate()?;
         std::fs::create_dir_all(&config.directory)
             .context("create materialized read cache directory")?;
+        // Operate inside a child subdirectory so root-owned emptyDir mount roots
+        // never fail chmod(0700) under non-root container UIDs.
+        let work_dir = config.directory.join(Self::WORK_SUBDIR);
+        std::fs::create_dir_all(&work_dir)
+            .context("create materialized read cache work subdirectory")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&config.directory, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::set_permissions(&work_dir, std::fs::Permissions::from_mode(0o700))?;
         }
         let directory_lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(config.directory.join(".velorix-cache.lock"))?;
+            .open(work_dir.join(".velorix-cache.lock"))?;
         directory_lock
             .try_lock()
             .context("materialized read cache directory is already in use")?;
         let block_bytes = (config.disk_bytes / 4).min(16 * 1024 * 1024) / 4096 * 4096;
-        let device = FsDeviceBuilder::new(&config.directory)
+        let device = FsDeviceBuilder::new(&work_dir)
             .with_capacity(config.disk_bytes)
             .build()?;
         // Decoded artifacts avoid repeated IPC validation/recompression under bounded memory.
@@ -389,6 +396,11 @@ impl MaterializedReadCache {
         Ok(())
     }
 
+    /// Insert bytes that the caller has already durably validated or just written to S3.
+    pub(crate) async fn insert_validated(&self, key: MaterializedReadCacheKey, bytes: Vec<u8>) {
+        self.cache.insert(key, bytes);
+    }
+
     pub fn remove(&self, key: &MaterializedReadCacheKey) {
         // shortcut: Foyer may retain an in-flight write after remove; validate hits until strict deletion exists.
         self.cache.remove(key);
@@ -613,14 +625,28 @@ mod tests {
     #[tokio::test]
     async fn cache_directory_has_one_writer() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let cache = MaterializedReadCache::open(config(dir.path()))
             .await
             .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            // Parent mount root stays untouched while the child work dir is locked to 0700.
             assert_eq!(
                 std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            assert_eq!(
+                std::fs::metadata(dir.path().join(MaterializedReadCache::WORK_SUBDIR))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o700
             );
         }
@@ -633,6 +659,32 @@ mod tests {
             .await
             .unwrap();
         reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn insert_validated_serves_read_through_without_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = MaterializedReadCache::open(config(dir.path()))
+            .await
+            .unwrap();
+        cache
+            .insert_validated(key(), b"verified payload".to_vec())
+            .await;
+        let fetches = AtomicUsize::new(0);
+        let bytes = cache
+            .read_through(
+                key(),
+                || async {
+                    fetches.fetch_add(1, Ordering::Relaxed);
+                    Ok(b"should not fetch".to_vec())
+                },
+                validate,
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"verified payload");
+        assert_eq!(fetches.load(Ordering::Relaxed), 0);
+        cache.close().await.unwrap();
     }
 
     #[test]

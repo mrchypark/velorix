@@ -1948,12 +1948,27 @@ mod tests {
         wrong_sql.view_sql = "VALUES (2), (2), (NULL)".into();
         wrong_sql.plan_hash =
             Some(velorix_core::view_plan::logical_view_plan_hash(&wrong_sql).unwrap());
-        assert!(validate_logical_view_plan(&wrong_sql).is_err());
+        assert!(matches!(
+            validate_logical_view_plan(&wrong_sql),
+            Err(
+                velorix_core::view_plan::ViewPlanError::InvalidLogicalPlan { .. }
+                    | velorix_core::view_plan::ViewPlanError::UnsupportedShape { .. }
+            )
+        ));
         assert!(runtime.materialized_delta().records().is_empty());
         assert!(!runtime.initialized);
         let before = runtime.checkpoint().unwrap();
         let plan_hash = runtime.logical_plan.plan_hash.clone().unwrap();
-        assert!(verify_no_input_checkpoint(&before, 1, &plan_hash).is_err());
+        let err = verify_no_input_checkpoint(&before, 1, &plan_hash)
+            .expect_err("uninitialized constant checkpoint must fail verification");
+        assert!(
+            err.contains("checkpoint")
+                || err.contains("constant")
+                || err.contains("input")
+                || err.contains("epoch")
+                || err.contains("invalid"),
+            "unexpected: {err}"
+        );
         let mut untouched =
             restore_standing_runtime(before.clone()).expect("restore before initialization");
         let key = EpochIdempotencyKey::new("initial").unwrap();
@@ -1985,8 +2000,20 @@ mod tests {
             checkpoint.state_root.content_hash
         );
         assert_eq!(proof.logical_epoch, 1);
-        assert!(verify_no_input_checkpoint(&checkpoint, 0, &plan_hash).is_err());
-        assert!(verify_no_input_checkpoint(&checkpoint, 1, "wrong-plan").is_err());
+        let err = verify_no_input_checkpoint(&checkpoint, 0, &plan_hash)
+            .expect_err("generation 0 must fail no-input checkpoint verification");
+        assert!(
+            err.contains("generation")
+                || err.contains("view_generation")
+                || err.contains("invalid"),
+            "unexpected: {err}"
+        );
+        let err = verify_no_input_checkpoint(&checkpoint, 1, "wrong-plan")
+            .expect_err("wrong plan hash must fail no-input checkpoint verification");
+        assert!(
+            err.contains("plan") || err.contains("checkpoint") || err.contains("invalid"),
+            "unexpected: {err}"
+        );
         let mut attested = checkpoint.clone();
         let payload_bytes = checkpoint
             .state_payload
@@ -2079,24 +2106,36 @@ mod tests {
 
         let mut tampered = checkpoint.clone();
         tampered.identity.sql_hash = stable_bytes_hash(b"other");
-        assert!(restore_standing_runtime(tampered).is_err());
+        let err = restore_standing_runtime(tampered)
+            .err()
+            .expect("sql_hash mismatch must fail restore");
+        assert!(!err.is_empty());
         let mut tampered = checkpoint.clone();
         tampered.identity.output_schema_hash = stable_bytes_hash(b"other");
-        assert!(restore_standing_runtime(tampered).is_err());
+        let err = restore_standing_runtime(tampered)
+            .err()
+            .expect("output_schema_hash mismatch must fail restore");
+        assert!(!err.is_empty());
         let mut tampered = checkpoint.clone();
         let state = tampered.state_payload.as_mut().unwrap();
         let mut body: Checkpoint = velorix_core::arrow_state::from_state(&state.payload).unwrap();
         body.logical_plan.view_sql = "VALUES (2)".into();
         state.payload = velorix_core::arrow_state::to_state(&body).unwrap();
         tampered.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
-        assert!(restore_standing_runtime(tampered).is_err());
+        let err = restore_standing_runtime(tampered)
+            .err()
+            .expect("view_sql mismatch must fail restore");
+        assert!(!err.is_empty());
         let mut tampered = checkpoint;
         let state = tampered.state_payload.as_mut().unwrap();
         let mut body: Checkpoint = velorix_core::arrow_state::from_state(&state.payload).unwrap();
         body.initialized = false;
         state.payload = velorix_core::arrow_state::to_state(&body).unwrap();
         tampered.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
-        assert!(restore_standing_runtime(tampered).is_err());
+        let err = restore_standing_runtime(tampered)
+            .err()
+            .expect("uninitialized constant checkpoint must fail restore");
+        assert!(!err.is_empty());
     }
 
     #[test]
@@ -2135,7 +2174,10 @@ mod tests {
             direct_view_cursors: vec![],
             no_input: Some(proof),
         });
-        assert!(restore_standing_runtime(checkpoint).is_err());
+        let err = restore_standing_runtime(checkpoint)
+            .err()
+            .expect("source-bound checkpoint with no_input proof must fail restore");
+        assert!(!err.is_empty());
     }
 
     #[test]
@@ -2271,7 +2313,17 @@ mod tests {
             runtime.limits.max_checkpoint_bytes = expected.len();
             assert_eq!(runtime.checkpoint().unwrap(), checkpoint);
             runtime.limits.max_checkpoint_bytes -= 1;
-            assert!(runtime.checkpoint().is_err());
+            let err = runtime
+                .checkpoint()
+                .expect_err("reduced checkpoint byte budget must fail");
+            assert!(
+                matches!(
+                    err,
+                    StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                        | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+                ),
+                "unexpected error: {err}"
+            );
             runtime.limits = original_limits;
         }
     }
@@ -2329,12 +2381,25 @@ mod tests {
             max_checkpoint_bytes: checkpoint.state_payload.as_ref().unwrap().payload.len() - 1,
             ..defaults
         };
-        assert!(restore_standing_runtime_with_limits(checkpoint.clone(), lower).is_err());
+        let err = restore_standing_runtime_with_limits(checkpoint.clone(), lower)
+            .err()
+            .expect("lower byte limit must fail restore");
+        assert!(!err.is_empty());
         let lower = RuntimeResourceLimits {
             max_expansion_rows: 1,
             ..defaults
         };
-        assert!(SetOpsRuntime::restore_with_limits(checkpoint, lower).is_err());
+        let err = SetOpsRuntime::restore_with_limits(checkpoint, lower)
+            .err()
+            .expect("lower expansion row limit must fail restore");
+        assert!(
+            matches!(
+                err,
+                StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                    | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+            ),
+            "unexpected error: {err}"
+        );
         let view = ScopedViewId {
             tenant_id: populated.identity.tenant_id.clone(),
             program_id: populated.identity.program_id.clone(),
@@ -2606,111 +2671,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "isolated local rank profile; run with --ignored --exact --nocapture"]
-    fn profile_ranked_map_updates() {
-        use std::time::Instant;
-        for n in [1_000i64, 10_000] {
-            let source = catalog("measurements", ["id", "amount"]);
-            let mut runtime = runtime_with_columns(
-                "SELECT id, amount FROM measurements ORDER BY amount DESC, id ASC LIMIT 20 OFFSET 10",
-                vec![source.clone()],
-                ["id","amount"].into_iter().map(|name|velorix_core::view_contract::ColumnSchema {
-                    name:name.into(),data_type:SqlDataType::Int64,nullable:false,
-                }).collect(),
-            );
-            let seed = (0..n)
-                .map(|id| (id, (id * 137) % 997, 1))
-                .collect::<Vec<_>>();
-            let batch = input(&source, 0, &seed);
-            let start = Instant::now();
-            runtime
-                .apply_changes_delta_only(
-                    1,
-                    EpochIdempotencyKey::new("initial").unwrap(),
-                    vec![batch],
-                )
-                .unwrap();
-            let initial = start.elapsed();
-            let mut reference = runtime
-                .rank_candidates
-                .values()
-                .cloned()
-                .collect::<Vec<_>>();
-            assert_eq!(reference.len(), n as usize);
-            println!("rank_seed {n} {}", initial.as_nanos());
-            for i in 0..101i64 {
-                let id = n + i;
-                let amount = if i % 2 == 0 { id + 1000 } else { -id };
-                let change = DeltaRecord::new(
-                    DeltaKey::from_json(serde_json::json!({"id":id,"amount":amount})),
-                    DeltaValue::from_json(Value::Null),
-                    1,
-                );
-                reference.push(change.clone());
-                let delta = DeltaBatch::from_records([change]);
-                let full = DeltaBatch::from_records(reference.iter().cloned());
-                let indexed = || {
-                    let start = Instant::now();
-                    let (updates, _) = runtime.rank_updates(&delta).unwrap();
-                    let ranked = runtime.ranked_output(&updates, (10, 30)).unwrap();
-                    let result = runtime
-                        .batch(&DeltaBatch::from_records(ranked.into_values()))
-                        .unwrap();
-                    (result, start.elapsed())
-                };
-                let recompute = || {
-                    let start = Instant::now();
-                    let (result, _) = output::ordered_bag_page(
-                        &runtime.output_schema,
-                        &full,
-                        runtime.epochs.logical_epoch,
-                        SnapshotPageRequest {
-                            max_rows: Some(20),
-                            page_token: Some(
-                                serde_json::to_string(&(runtime.epochs.logical_epoch, 10usize))
-                                    .unwrap(),
-                            ),
-                            committed_epoch: None,
-                        },
-                        runtime.output_order(),
-                    )
-                    .unwrap();
-                    (result, start.elapsed())
-                };
-                let ((actual, index_time), (expected, full_time)) = if i % 4 < 2 {
-                    (indexed(), recompute())
-                } else {
-                    let baseline = recompute();
-                    (indexed(), baseline)
-                };
-                assert_eq!(actual, expected);
-                let batch = input(&source, id as u64, &[(id, amount, 1)]);
-                let key = EpochIdempotencyKey::new(format!("update-{i}")).unwrap();
-                let start = Instant::now();
-                runtime
-                    .apply_changes_delta_only(i as u64 + 2, key, vec![batch])
-                    .unwrap();
-                let epoch_time = start.elapsed();
-                assert_eq!(
-                    runtime.batch(&runtime.materialized_delta()).unwrap(),
-                    expected
-                );
-                let start = Instant::now();
-                let checkpoint = runtime.checkpoint().unwrap();
-                let checkpoint_time = start.elapsed();
-                std::hint::black_box(checkpoint);
-                println!(
-                    "rank_sample {n} {i} {} {} {} {}",
-                    index_time.as_nanos(),
-                    full_time.as_nanos(),
-                    epoch_time.as_nanos(),
-                    checkpoint_time.as_nanos()
-                );
-            }
-        }
-    }
-
-    #[test]
     fn validated_checkpoint_handoff_is_generation_local_and_limit_checked() {
         let source = catalog("measurements", ["id", "amount"]);
         let mut runtime = runtime_with_columns(
@@ -2732,7 +2692,11 @@ mod tests {
         let mut sibling = runtime.clone();
         let limit = runtime.limits.max_checkpoint_bytes;
         runtime.limits.max_checkpoint_bytes = 1;
-        assert!(runtime.checkpoint().is_err());
+        assert!(matches!(
+            runtime.checkpoint(),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
         assert!(runtime
             .apply_changes_delta_only(
                 2,
@@ -3344,7 +3308,11 @@ mod tests {
             body.output = body.output.combine(&DeltaBatch::from_records([extra]));
             state.payload = velorix_core::arrow_state::to_state(&body).unwrap();
             duplicate.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
-            assert!(SetOpsRuntime::restore(duplicate).is_err());
+            assert!(matches!(
+                SetOpsRuntime::restore(duplicate),
+                Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                    | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+            ));
             assert_eq!(
                 restored.materialized_delta().records()[0].key.as_json()["value"]
                     .as_f64()
@@ -3601,16 +3569,32 @@ mod tests {
         let initial = DeltaBatch::from_records([row(7, 2)]);
         let updates = prepare_bag(&bag, &initial).unwrap();
         commit_bag(&mut bag, updates);
-        assert!(prepare_bag(&bag, &DeltaBatch::from_records([row(7, -3)])).is_err());
+        assert!(matches!(
+            prepare_bag(&bag, &DeltaBatch::from_records([row(7, -3)])),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
         assert_eq!(bag.values().next().unwrap().weight, 2);
         let updates =
             prepare_bag(&bag, &DeltaBatch::from_records([row(7, -3), row(7, 1)])).unwrap();
         commit_bag(&mut bag, updates);
         assert!(bag.is_empty());
-        assert!(restore_bag(&DeltaBatch::from_records([row(7, 1), row(7, 1)])).is_err());
-        assert!(restore_bag(&DeltaBatch::from_records([row(7, -1)])).is_err());
+        assert!(matches!(
+            restore_bag(&DeltaBatch::from_records([row(7, 1), row(7, 1)])),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
+        assert!(matches!(
+            restore_bag(&DeltaBatch::from_records([row(7, -1)])),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
         let maximum = restore_bag(&DeltaBatch::from_records([row(7, i64::MAX)])).unwrap();
-        assert!(prepare_bag(&maximum, &DeltaBatch::from_records([row(7, 1)])).is_err());
+        assert!(matches!(
+            prepare_bag(&maximum, &DeltaBatch::from_records([row(7, 1)])),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
     }
 
     #[test]
@@ -3625,9 +3609,15 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
         let recent = EpochIdempotencyKey::new("epoch-1025").unwrap();
         assert!(state.is_replay(1025, &recent).unwrap());
-        assert!(state.is_replay(1026, &recent).is_err());
+        assert!(matches!(
+            state.is_replay(1026, &recent),
+            Err(StandingProgramRuntimeError::IdempotencyKeyConflict { .. })
+        ));
         let old = EpochIdempotencyKey::new("epoch-1").unwrap();
-        assert!(state.is_replay(1, &old).is_err());
+        assert!(matches!(
+            state.is_replay(1, &old),
+            Err(StandingProgramRuntimeError::NonMonotonicLogicalEpoch { .. })
+        ));
         assert!(!state.is_replay(1026, &old).unwrap());
     }
 
@@ -3640,10 +3630,26 @@ mod tests {
             series_values(I(i64::MAX), I(i64::MAX), I(1), 1).unwrap(),
             [i64::MAX]
         );
-        assert!(series_values(I(i64::MIN), I(i64::MAX), I(1), 10).is_err());
-        assert!(series_values(I(1), I(2), I(0), 10).is_err());
-        assert!(series_values(I(1), I(2), I(1), 1).is_err());
-        assert!(series_values(I(1), T(2), I(1), 10).is_err());
+        assert!(matches!(
+            series_values(I(i64::MIN), I(i64::MAX), I(1), 10),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
+        assert!(matches!(
+            series_values(I(1), I(2), I(0), 10),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
+        assert!(matches!(
+            series_values(I(1), I(2), I(1), 1),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
+        assert!(matches!(
+            series_values(I(1), T(2), I(1), 10),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
         let null_int = RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64);
         let null_time = RuntimeScalarValue::Null(RuntimeScalarTypeV1::TimestampNanosecond);
         for (start, end, step) in [
@@ -3657,7 +3663,11 @@ mod tests {
         ] {
             assert!(series_values(start, end, step, 0).unwrap().is_empty());
         }
-        assert!(series_values(T(1), T(2), I(0), 10).is_err());
+        assert!(matches!(
+            series_values(T(1), T(2), I(0), 10),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
         assert!(series_values(I(2), I(1), I(1), 0).unwrap().is_empty());
     }
 }

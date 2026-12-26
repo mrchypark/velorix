@@ -5140,7 +5140,15 @@ mod tests {
         // Tampered content hash fails closed on restore.
         let mut tampered = checkpoint.clone();
         tampered.state_root.content_hash = "sha256:0000".into();
-        assert!(DataFusionStatelessRuntime::restore(tampered).is_err());
+        let err = DataFusionStatelessRuntime::restore(tampered)
+            .err()
+            .expect("tampered content hash must fail restore");
+        assert!(
+            err.to_string().contains("content")
+                || err.to_string().contains("hash")
+                || err.to_string().contains("checkpoint"),
+            "unexpected tampered restore error: {err}"
+        );
 
         // Public standing runtime restore factory routes DataFusionScalar codec.
         let via_factory = crate::materialized_view_runtime::restore_standing_runtime_with_limits(
@@ -5422,7 +5430,13 @@ mod tests {
         let bad_weights = Int64Array::from(vec![1]);
         assert!(proj
             .evaluate_weighted(&filtered.rows, &bad_weights)
-            .is_err());
-        assert!(filter.filter_weighted(&input.rows, &bad_weights).is_err());
+            .unwrap_err()
+            .to_string()
+            .contains("weight array must match batch row count"));
+        assert!(filter
+            .filter_weighted(&input.rows, &bad_weights)
+            .unwrap_err()
+            .to_string()
+            .contains("weight array must match batch row count"));
     }
 }

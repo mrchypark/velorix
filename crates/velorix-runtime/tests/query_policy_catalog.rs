@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use bytes::Bytes;
+use futures::TryStreamExt;
 use object_store::{local::LocalFileSystem, path::Path, ObjectStore, ObjectStoreExt};
 use serde_json::json;
 use tempfile::TempDir;
@@ -296,13 +297,12 @@ async fn unchecked_query_policy_catalog_rejects_production_create_before_policy_
 }
 
 #[tokio::test]
-async fn query_policy_catalog_production_create_and_get_reject_default_policy() {
+async fn query_policy_catalog_production_create_and_get_accept_default_policy() {
     let (_temp_dir, store) = temp_store();
     let catalog =
         QueryPolicyCatalogStore::new_checked(Arc::clone(&store), &all_namespace_capabilities())
             .unwrap();
 
-    // Default policy now has all fields set, so it should be accepted in production mode
     catalog
         .create_for_production_table_scan(
             "tenant-a",
@@ -317,11 +317,85 @@ async fn query_policy_catalog_production_create_and_get_reject_default_policy() 
         .await
         .unwrap();
 
-    // Default policy now has all fields set, so get_for_production_table_scan should succeed
-    let _record = catalog
+    let record = catalog
         .get_for_production_table_scan("tenant-a", "bootstrap")
         .await
         .unwrap();
+    assert_eq!(record.policy, QueryExecutionPolicyV1::default());
+}
+
+#[tokio::test]
+async fn query_policy_catalog_production_rejects_each_missing_table_scan_limit() {
+    let (_temp_dir, store) = temp_store();
+    let catalog =
+        QueryPolicyCatalogStore::new_checked(Arc::clone(&store), &all_namespace_capabilities())
+            .unwrap();
+    let base = fully_bounded_production_policy();
+
+    let mut cases: Vec<(&'static str, QueryExecutionPolicyV1)> = Vec::new();
+    for field in [
+        "max_sql_bytes",
+        "planning_timeout_ms",
+        "execution_timeout_ms",
+        "max_output_rows",
+        "max_output_bytes",
+        "max_scan_files",
+        "max_scan_bytes",
+        "max_object_requests",
+        "memory_limit_bytes",
+        "spill_limit_bytes",
+    ] {
+        let mut policy = base;
+        match field {
+            "max_sql_bytes" => policy.max_sql_bytes = None,
+            "planning_timeout_ms" => policy.planning_timeout_ms = None,
+            "execution_timeout_ms" => policy.execution_timeout_ms = None,
+            "max_output_rows" => policy.max_output_rows = None,
+            "max_output_bytes" => policy.max_output_bytes = None,
+            "max_scan_files" => policy.max_scan_files = None,
+            "max_scan_bytes" => policy.max_scan_bytes = None,
+            "max_object_requests" => policy.max_object_requests = None,
+            "memory_limit_bytes" => policy.memory_limit_bytes = None,
+            "spill_limit_bytes" => policy.spill_limit_bytes = None,
+            _ => unreachable!(),
+        }
+        cases.push((field, policy));
+    }
+
+    for (field, policy) in cases {
+        let err = catalog
+            .create_for_production_table_scan("tenant-a", &format!("miss-{field}"), policy)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                QueryPolicyCatalogError::Policy(
+                    QueryPolicyError::MissingProductionTableScanLimit { field: reported }
+                ) if reported == field
+            ),
+            "field={field} unexpected error: {err:?}"
+        );
+
+        let policy_id = format!("stored-miss-{field}");
+        catalog
+            .create("tenant-a", &policy_id, policy)
+            .await
+            .unwrap();
+        let get_err = catalog
+            .get_for_production_table_scan("tenant-a", &policy_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                get_err,
+                QueryPolicyCatalogError::Policy(
+                    QueryPolicyError::MissingProductionTableScanLimit { field: reported }
+                ) if reported == field
+            ),
+            "field={field} unexpected get error: {get_err:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -362,18 +436,24 @@ async fn query_policy_catalog_rejects_unsafe_path_segments_without_writing() {
         ("tenant-a", "/standard"),
         ("tenant-a", "standard/base"),
     ] {
+        let err = catalog
+            .create(
+                tenant_id,
+                query_policy_id,
+                QueryExecutionPolicyV1::default(),
+            )
+            .await
+            .unwrap_err();
         assert!(
-            catalog
-                .create(
-                    tenant_id,
-                    query_policy_id,
-                    QueryExecutionPolicyV1::default(),
-                )
-                .await
-                .is_err(),
-            "accepted invalid policy identity: {tenant_id}/{query_policy_id}"
+            matches!(err, QueryPolicyCatalogError::ObjectKey(_)),
+            "unexpected error for {tenant_id}/{query_policy_id}: {err:?}"
         );
     }
+    let objects: Vec<_> = store.list(None).try_collect().await.unwrap();
+    assert!(
+        objects.is_empty(),
+        "rejected unsafe path segments must not write objects: {objects:?}"
+    );
 }
 
 fn fully_bounded_production_policy() -> QueryExecutionPolicyV1 {

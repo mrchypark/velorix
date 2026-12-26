@@ -2348,7 +2348,13 @@ mod tests {
         );
         for qualifier in ["t", "scan_0", "missing"] {
             let expr = Expr::CompoundIdentifier(vec![Ident::new(qualifier), Ident::new("a")]);
-            assert!(scope.resolve(&expr).is_err());
+            assert!(
+                matches!(
+                    scope.resolve(&expr),
+                    Err(ViewPlanError::UnsupportedShape { .. })
+                ),
+                "expected unsupported shape for {qualifier}.a"
+            );
         }
         let mut alias = scope.clone();
         alias.qualifier = Some(Ident::new("d"));
@@ -2359,6 +2365,9 @@ mod tests {
             ]))
             .is_ok());
         alias.fields.push((Ident::new("a"), field("scan_1", 0)));
-        assert!(alias.resolve(&Expr::Identifier(Ident::new("a"))).is_err());
+        assert!(matches!(
+            alias.resolve(&Expr::Identifier(Ident::new("a"))),
+            Err(ViewPlanError::UnsupportedShape { .. })
+        ));
     }
 }

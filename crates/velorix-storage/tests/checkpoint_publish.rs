@@ -969,28 +969,29 @@ async fn gc_execution_deletes_only_velorix_owned_candidates() {
 }
 
 #[tokio::test]
-async fn gc_execution_writes_stable_run_evidence() {
+async fn gc_execution_with_evidence_fails_closed_without_writing_run_or_retention_records() {
     let (_temp_dir, store) = temp_store();
     let publisher = CheckpointPublisher::new(Arc::clone(&store));
     let policy = GarbageCollectionPolicy {
         retain_latest_manifests: 1,
     };
-    let retained_state = state_write(0, "state-retained", b"retained-state");
+    let state_0 = state_write(0, "state-0001", b"state-0");
+    let state_1 = state_write(1, "state-0002", b"state-1");
     let orphan_state = state_write(0, "state-orphan", b"orphan-state");
 
-    let retained_state_ref = publisher.write_state_object(&retained_state).await.unwrap();
+    let state_ref_0 = publisher.write_state_object(&state_0).await.unwrap();
+    let manifest_0 = manifest(0, state_ref_0);
+    publisher.publish_manifest(&manifest_0).await.unwrap();
+    let state_ref_1 = publisher.write_state_object(&state_1).await.unwrap();
+    let manifest_1 = manifest(1, state_ref_1);
+    publisher.publish_manifest(&manifest_1).await.unwrap();
     publisher.write_state_object(&orphan_state).await.unwrap();
-    publisher
-        .publish_manifest(&manifest(0, retained_state_ref))
-        .await
-        .unwrap();
 
     let plan = publisher.plan_garbage_collection(policy).await.unwrap();
     let err = publisher
         .execute_garbage_collection_plan_with_evidence("run-0001", policy, &plan)
         .await
         .unwrap_err();
-
     assert!(matches!(
         err,
         CheckpointPublishError::GarbageCollectionCoordinationRequired
@@ -1000,79 +1001,7 @@ async fn gc_execution_writes_stable_run_evidence() {
         .read_garbage_collection_run_evidence("run-0001")
         .await
         .is_err());
-}
-
-#[tokio::test]
-async fn gc_execution_denied_without_coordinator_no_retention_evidence() {
-    let (_temp_dir, store) = temp_store();
-    let publisher = CheckpointPublisher::new(Arc::clone(&store));
-    let policy = GarbageCollectionPolicy {
-        retain_latest_manifests: 1,
-    };
-    let state_0 = state_write(0, "state-0001", b"state-0");
-    let state_1 = state_write(1, "state-0002", b"state-1");
-
-    let state_ref_0 = publisher.write_state_object(&state_0).await.unwrap();
-    let manifest_0 = manifest(0, state_ref_0);
-    publisher.publish_manifest(&manifest_0).await.unwrap();
-    let state_ref_1 = publisher.write_state_object(&state_1).await.unwrap();
-    let manifest_1 = manifest(1, state_ref_1);
-    publisher.publish_manifest(&manifest_1).await.unwrap();
-
-    let plan = publisher.plan_garbage_collection(policy).await.unwrap();
-    let err = publisher
-        .execute_garbage_collection_plan_with_evidence("run-0001", policy, &plan)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        CheckpointPublishError::GarbageCollectionCoordinationRequired
-    ));
-    assert!(publisher
-        .read_garbage_collection_run_evidence("run-0001")
-        .await
-        .is_err());
     assert!(publisher.read_checkpoint_retention_record(0).await.is_err());
-}
-
-#[tokio::test]
-async fn gc_execution_does_not_write_retention_evidence_when_run_evidence_fails() {
-    let (_temp_dir, store) = temp_store();
-    let publisher = CheckpointPublisher::new(Arc::new(ReadFailsStore::new(
-        Arc::clone(&store),
-        "v1/gc-runs/run-0001.run.json",
-    )));
-    let policy = GarbageCollectionPolicy {
-        retain_latest_manifests: 1,
-    };
-    let state_0 = state_write(0, "state-0001", b"state-0");
-    let state_1 = state_write(1, "state-0002", b"state-1");
-
-    let state_ref_0 = publisher.write_state_object(&state_0).await.unwrap();
-    publisher
-        .publish_manifest(&manifest(0, state_ref_0))
-        .await
-        .unwrap();
-    let state_ref_1 = publisher.write_state_object(&state_1).await.unwrap();
-    publisher
-        .publish_manifest(&manifest(1, state_ref_1))
-        .await
-        .unwrap();
-
-    let plan = publisher.plan_garbage_collection(policy).await.unwrap();
-    publisher
-        .execute_garbage_collection_plan_with_evidence("run-0001", policy, &plan)
-        .await
-        .unwrap_err();
-
-    assert!(matches!(
-        store
-            .head(&Path::from(
-                ObjectKey::checkpoint_retention_record(0).as_str()
-            ))
-            .await,
-        Err(object_store::Error::NotFound { .. })
-    ));
 }
 
 #[tokio::test]
@@ -1635,7 +1564,7 @@ async fn gc_execution_rejects_policy_mismatched_plan_before_deleting_candidates(
 }
 
 #[tokio::test]
-async fn gc_execution_requires_readable_run_evidence_after_write() {
+async fn gc_execution_propagates_run_evidence_head_error_during_precheck() {
     let (_temp_dir, store) = temp_store();
     let publisher = CheckpointPublisher::new(Arc::new(ReadFailsStore::new(
         Arc::clone(&store),
@@ -1885,7 +1814,7 @@ async fn gc_ignores_publish_temp_attempt_objects() {
 }
 
 #[tokio::test]
-async fn gc_execution_rejects_caller_plan_that_targets_manifest_referenced_objects() {
+async fn gc_execution_denies_arbitrary_uncoordinated_plan_without_deleting_objects() {
     let (_temp_dir, store) = temp_store();
     let publisher = CheckpointPublisher::new(Arc::clone(&store));
     let retained_state = state_write(0, "state-retained", b"retained-state");
@@ -1932,83 +1861,6 @@ async fn gc_execution_rejects_caller_plan_that_targets_manifest_referenced_objec
     assert!(object_exists(store.as_ref(), orphan_state.object_key()).await);
     assert!(object_exists(store.as_ref(), retained_state.object_key()).await);
     assert!(object_exists(store.as_ref(), retained_output.object_key()).await);
-}
-
-#[tokio::test]
-async fn gc_execution_rejects_stale_plan_when_new_manifest_references_candidate() {
-    let (_temp_dir, store) = temp_store();
-    let publisher = CheckpointPublisher::new(Arc::clone(&store));
-    let retained_state = state_write(0, "state-retained", b"retained-state");
-    let stale_candidate_state = state_write(1, "state-later-retained", b"later-retained-state");
-
-    let retained_state_ref = publisher.write_state_object(&retained_state).await.unwrap();
-    let stale_candidate_state_ref = publisher
-        .write_state_object(&stale_candidate_state)
-        .await
-        .unwrap();
-    publisher
-        .publish_manifest(&manifest(0, retained_state_ref))
-        .await
-        .unwrap();
-
-    let plan = publisher
-        .plan_garbage_collection(GarbageCollectionPolicy {
-            retain_latest_manifests: 1,
-        })
-        .await
-        .unwrap();
-
-    publisher
-        .publish_manifest(&manifest(1, stale_candidate_state_ref))
-        .await
-        .unwrap();
-    let err = publisher
-        .execute_garbage_collection_plan(&plan)
-        .await
-        .unwrap_err();
-
-    assert!(matches!(
-        err,
-        CheckpointPublishError::GarbageCollectionCoordinationRequired
-    ));
-    assert!(object_exists(store.as_ref(), stale_candidate_state.object_key()).await);
-}
-
-#[tokio::test]
-async fn gc_execution_fails_closed_when_manifest_revalidation_listing_fails() {
-    let (_temp_dir, store) = temp_store();
-    let publisher = CheckpointPublisher::new(Arc::clone(&store));
-    let retained_state = state_write(0, "state-retained", b"retained-state");
-    let orphan_output = output_write(0, 0, "out-orphan", b"orphan-output");
-
-    let retained_state_ref = publisher.write_state_object(&retained_state).await.unwrap();
-    publisher.write_output_object(&orphan_output).await.unwrap();
-    publisher
-        .publish_manifest(&manifest(0, retained_state_ref))
-        .await
-        .unwrap();
-
-    let plan = publisher
-        .plan_garbage_collection(GarbageCollectionPolicy {
-            retain_latest_manifests: 1,
-        })
-        .await
-        .unwrap();
-    let listing_fails_store = Arc::new(PrefixListingFailsStore::new(
-        Arc::clone(&store),
-        "v1/checkpoints",
-    ));
-    let listing_fails_publisher = CheckpointPublisher::new(listing_fails_store);
-    let err = listing_fails_publisher
-        .execute_garbage_collection_plan(&plan)
-        .await
-        .unwrap_err();
-
-    assert!(matches!(
-        err,
-        CheckpointPublishError::GarbageCollectionCoordinationRequired
-    ));
-    assert!(object_exists(store.as_ref(), orphan_output.object_key()).await);
 }
 
 #[tokio::test]

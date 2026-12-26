@@ -43,3 +43,6 @@ pub use velorix_meta::{
 /// depends on this facade instead of the metadata crate directly, so the
 /// crate boundary stays intact while tests can still host a local server.
 pub use velorix_meta::{proto, MetaGrpcService};
+
+#[cfg(feature = "rhiza-backend")]
+pub use velorix_meta::rhiza_meta::RhizaKvMetaStore;
