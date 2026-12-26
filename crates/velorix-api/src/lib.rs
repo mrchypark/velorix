@@ -2399,7 +2399,9 @@ pub async fn run_from_env() -> anyhow::Result<()> {
             )?,
             parse_positive_usize_env(
                 "VELORIX_STANDING_RUNTIME_MAX_SNAPSHOT_BYTES",
-                16 * 1024 * 1024,
+                config
+                    .max_standing_runtime_state_payload_bytes
+                    .max(16 * 1024 * 1024),
             )?,
         )?;
     if let Some(token) = config.api_bearer_token {

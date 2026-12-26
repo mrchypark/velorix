@@ -3643,7 +3643,7 @@ struct StoredJoinState {
 const BAG_WEIGHT_COLUMN: &str = "__velorix_weight_v1";
 const STATE_FORMAT_VERSION_V2: u32 = 2;
 pub(super) const STATE_BUCKET_COUNT: u16 = 64;
-const MAX_SPILL_BUCKETS_PER_EXPORT: usize = 16;
+const MAX_SPILL_BUCKETS_PER_EXPORT: usize = 64;
 const MAX_COLD_EXPORT_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_COLD_EXPORT_OBJECTS: usize = 64;
 
@@ -3698,7 +3698,12 @@ struct StoredGroupMetaV2 {
 #[serde(deny_unknown_fields)]
 struct StoredGroupStateV2 {
     rows: ColumnarBagV2,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     groups: Vec<StoredGroupMetaV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meta_ipc: Option<ColumnarBagV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extrema_ipc: Option<ColumnarBagV2>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -3948,18 +3953,104 @@ fn encode_group_state_v2<'a>(
     input_schema: &SchemaRef,
 ) -> Result<StoredGroupStateV2, String> {
     let mut rows: Vec<&'a StoredRow> = Vec::new();
-    let mut meta = Vec::new();
-    for (key, bag) in groups {
+    let mut keys: Vec<&'a [u8]> = Vec::new();
+    let mut row_counts: Vec<u64> = Vec::new();
+    let mut extrema_lens: Vec<u32> = Vec::new();
+    let mut ext_group_idx: Vec<u32> = Vec::new();
+    let mut ext_agg_idx: Vec<u32> = Vec::new();
+    let mut ext_val: Vec<i64> = Vec::new();
+    let mut ext_count_le: Vec<[u8; 16]> = Vec::new();
+
+    for (g_idx, (key, bag)) in groups.enumerate() {
+        let g_u32 = u32::try_from(g_idx).map_err(|_| "group index overflow")?;
         rows.extend(bag.rows.values());
-        meta.push(StoredGroupMetaV2 {
-            key: IpcBytes(key.clone()),
-            row_count: bag.rows.len() as u64,
-            extrema: bag.extrema.clone(),
-        });
+        keys.push(key.as_slice());
+        row_counts.push(bag.rows.len() as u64);
+        let ext_len = u32::try_from(bag.extrema.len()).map_err(|_| "group extrema len overflow")?;
+        extrema_lens.push(ext_len);
+        for (a_idx, map) in bag.extrema.iter().enumerate() {
+            let a_u32 = u32::try_from(a_idx).map_err(|_| "group agg index overflow")?;
+            for (&val, &cnt) in map {
+                ext_group_idx.push(g_u32);
+                ext_agg_idx.push(a_u32);
+                ext_val.push(val);
+                ext_count_le.push(cnt.to_le_bytes());
+            }
+        }
     }
+
+    let encode_batch_zstd = |batch: &RecordBatch| -> Result<ColumnarBagV2, String> {
+        let uncompressed_bytes = batch.columns().iter().try_fold(0u64, |acc, col| {
+            acc.checked_add(col.get_array_memory_size() as u64)
+                .ok_or("checkpoint IPC byte size overflow")
+        })?;
+        let options = IpcWriteOptions::default()
+            .try_with_compression(Some(CompressionType::ZSTD))
+            .and_then(|o| o.try_with_compression_level(Some(3)))
+            .map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        {
+            let mut writer =
+                StreamWriter::try_new_with_options(&mut bytes, &batch.schema(), options)
+                    .map_err(|e| e.to_string())?;
+            writer.write(batch).map_err(|e| e.to_string())?;
+            writer.finish().map_err(|e| e.to_string())?;
+        }
+        Ok(ColumnarBagV2 {
+            ipc: IpcBytes(bytes),
+            rows: batch.num_rows() as u64,
+            uncompressed_bytes,
+        })
+    };
+
+    let meta_ipc = if keys.is_empty() {
+        None
+    } else {
+        let meta_schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Binary, false),
+            Field::new("row_count", DataType::UInt64, false),
+            Field::new("extrema_len", DataType::UInt32, false),
+        ]));
+        let meta_batch = RecordBatch::try_new(
+            meta_schema,
+            vec![
+                Arc::new(arrow::array::BinaryArray::from_vec(keys)),
+                Arc::new(arrow::array::UInt64Array::from(row_counts)),
+                Arc::new(arrow::array::UInt32Array::from(extrema_lens)),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Some(encode_batch_zstd(&meta_batch)?)
+    };
+
+    let extrema_ipc = if ext_group_idx.is_empty() {
+        None
+    } else {
+        let ext_schema = Arc::new(Schema::new(vec![
+            Field::new("group_idx", DataType::UInt32, false),
+            Field::new("agg_idx", DataType::UInt32, false),
+            Field::new("val", DataType::Int64, false),
+            Field::new("count_le", DataType::Binary, false),
+        ]));
+        let count_refs: Vec<&[u8]> = ext_count_le.iter().map(|b| b.as_slice()).collect();
+        let ext_batch = RecordBatch::try_new(
+            ext_schema,
+            vec![
+                Arc::new(arrow::array::UInt32Array::from(ext_group_idx)),
+                Arc::new(arrow::array::UInt32Array::from(ext_agg_idx)),
+                Arc::new(Int64Array::from(ext_val)),
+                Arc::new(arrow::array::BinaryArray::from_vec(count_refs)),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Some(encode_batch_zstd(&ext_batch)?)
+    };
+
     Ok(StoredGroupStateV2 {
         rows: encode_rows_ipc(&rows, input_schema)?,
-        groups: meta,
+        groups: Vec::new(),
+        meta_ipc,
+        extrema_ipc,
     })
 }
 
@@ -3969,8 +4060,155 @@ fn decode_group_state_v2(
     max_bytes: usize,
 ) -> Result<GroupState, String> {
     let decoded_rows = decode_rows_ipc(&encoded.rows, input_schema, max_bytes)?;
-    let mut cursor = 0usize;
     let mut groups = GroupState::new();
+    let decode_batch_checked = |bag: &ColumnarBagV2, label: &str| -> Result<RecordBatch, String> {
+        if bag.uncompressed_bytes > max_bytes as u64 {
+            return Err(format!("runtime_checkpoint_bytes: {label} exceeds limit"));
+        }
+        if bag.ipc.0.is_empty() || bag.rows == 0 {
+            return Err(format!("invalid empty {label}"));
+        }
+        let mut reader = StreamReader::try_new(std::io::Cursor::new(&bag.ipc.0), None)
+            .map_err(|e| format!("invalid {label} IPC stream: {e}"))?;
+        let batch = reader
+            .next()
+            .transpose()
+            .map_err(|e| format!("invalid {label} IPC batch: {e}"))?
+            .ok_or_else(|| format!("missing {label} IPC batch"))?;
+        if reader.next().is_some() {
+            return Err(format!("extra {label} IPC batch"));
+        }
+        if batch.num_rows() as u64 != bag.rows {
+            return Err(format!("{label} row count mismatch"));
+        }
+        let actual_bytes = batch.columns().iter().try_fold(0usize, |acc, col| {
+            acc.checked_add(col.get_array_memory_size())
+                .ok_or("columnar IPC memory size overflow")
+        })?;
+        if actual_bytes > max_bytes {
+            return Err(format!(
+                "runtime_checkpoint_bytes: decoded {label} exceeds limit"
+            ));
+        }
+        Ok(batch)
+    };
+
+    if let Some(meta_bag) = &encoded.meta_ipc {
+        if !encoded.groups.is_empty() {
+            return Err("mixed legacy and columnar group metadata".into());
+        }
+        let meta_batch = decode_batch_checked(meta_bag, "group meta_ipc")?;
+        let expected_meta = Schema::new(vec![
+            Field::new("key", DataType::Binary, false),
+            Field::new("row_count", DataType::UInt64, false),
+            Field::new("extrema_len", DataType::UInt32, false),
+        ]);
+        if meta_batch.schema().fields() != expected_meta.fields() {
+            return Err("group meta_ipc schema mismatch".into());
+        }
+        let key_col = meta_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::BinaryArray>()
+            .ok_or("group meta_ipc key type mismatch")?;
+        let row_count_col = meta_batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::UInt64Array>()
+            .ok_or("group meta_ipc row_count type mismatch")?;
+        let ext_len_col = meta_batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow::array::UInt32Array>()
+            .ok_or("group meta_ipc extrema_len type mismatch")?;
+
+        let n_groups = meta_batch.num_rows();
+        let mut extrema_vecs: Vec<Vec<BTreeMap<i64, i128>>> = (0..n_groups)
+            .map(|i| vec![BTreeMap::new(); ext_len_col.value(i) as usize])
+            .collect();
+
+        if let Some(ext_bag) = &encoded.extrema_ipc {
+            let ext_batch = decode_batch_checked(ext_bag, "group extrema_ipc")?;
+            let expected_ext = Schema::new(vec![
+                Field::new("group_idx", DataType::UInt32, false),
+                Field::new("agg_idx", DataType::UInt32, false),
+                Field::new("val", DataType::Int64, false),
+                Field::new("count_le", DataType::Binary, false),
+            ]);
+            if ext_batch.schema().fields() != expected_ext.fields() {
+                return Err("group extrema_ipc schema mismatch".into());
+            }
+            let g_col = ext_batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt32Array>()
+                .ok_or("group extrema_ipc group_idx type mismatch")?;
+            let a_col = ext_batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt32Array>()
+                .ok_or("group extrema_ipc agg_idx type mismatch")?;
+            let v_col = ext_batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or("group extrema_ipc val type mismatch")?;
+            let c_col = ext_batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<arrow::array::BinaryArray>()
+                .ok_or("group extrema_ipc count_le type mismatch")?;
+            for i in 0..ext_batch.num_rows() {
+                let g_idx = g_col.value(i) as usize;
+                let a_idx = a_col.value(i) as usize;
+                let val = v_col.value(i);
+                let bytes: [u8; 16] = c_col
+                    .value(i)
+                    .try_into()
+                    .map_err(|_| "group extrema_ipc count_le width mismatch")?;
+                let cnt = i128::from_le_bytes(bytes);
+                let slot = extrema_vecs
+                    .get_mut(g_idx)
+                    .and_then(|v| v.get_mut(a_idx))
+                    .ok_or("group extrema_ipc index out of bounds")?;
+                if slot.insert(val, cnt).is_some() {
+                    return Err("duplicate group extrema_ipc entry".into());
+                }
+            }
+        }
+
+        let mut cursor = 0usize;
+        for (idx, extrema) in extrema_vecs.into_iter().enumerate() {
+            let count = usize::try_from(row_count_col.value(idx))
+                .map_err(|_| "group row count overflow")?;
+            let end = cursor
+                .checked_add(count)
+                .filter(|e| *e <= decoded_rows.len())
+                .ok_or("group row slice out of bounds")?;
+            let mut bag = RowBag::new();
+            for (rk, row) in &decoded_rows[cursor..end] {
+                if bag.insert(rk.clone(), row.clone()).is_some() {
+                    return Err("duplicate checkpoint group row".into());
+                }
+            }
+            cursor = end;
+            if groups
+                .insert(key_col.value(idx).to_vec(), GroupBag { rows: bag, extrema })
+                .is_some()
+            {
+                return Err("duplicate checkpoint group key".into());
+            }
+        }
+        if cursor != decoded_rows.len() {
+            return Err("trailing group rows in checkpoint".into());
+        }
+        return Ok(groups);
+    }
+
+    if encoded.extrema_ipc.is_some() {
+        return Err("group extrema_ipc present without meta_ipc".into());
+    }
+    let mut cursor = 0usize;
     for meta in &encoded.groups {
         let count = usize::try_from(meta.row_count).map_err(|_| "group row count overflow")?;
         let end = cursor
@@ -4650,7 +4888,7 @@ impl ArrowDag {
                 input_schema,
             )
             .map_err(engine_error)?;
-            if !encoded.groups.is_empty() {
+            if !encoded.groups.is_empty() || encoded.meta_ipc.as_ref().is_some_and(|m| m.rows > 0) {
                 groups_ipc.insert(id.clone(), encoded);
             }
         }
@@ -5450,7 +5688,9 @@ impl ArrowDag {
                     &self.schedule.nodes[input].schema,
                 )
                 .map_err(engine_error)?;
-                if encoded.groups.is_empty() {
+                if encoded.groups.is_empty()
+                    && !encoded.meta_ipc.as_ref().is_some_and(|m| m.rows > 0)
+                {
                     return Err(engine_error("empty group bucket export"));
                 }
                 (

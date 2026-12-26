@@ -3511,3 +3511,207 @@ async fn native_dag_group_and_join_bucket_spill_matches_unconstrained_oracle() -
     assert_eq!(bag(&actual.batches, false), bag(&expected.batches, false));
     Ok(())
 }
+
+#[tokio::test]
+async fn native_dag_100k_panels_tumble_ingest_checkpoint_spill_and_restore() -> TestResult {
+    use std::collections::HashMap;
+    use velorix_core::arrow_state::ArrowState;
+    use velorix_core::standing_program::InputEventTimeWatermark;
+    use velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view;
+    use velorix_runtime::materialized_view_runtime::{
+        restore_standing_runtime_with_limits, RuntimeResourceLimits,
+    };
+
+    let catalog = df_event_time_catalog(
+        "panel_100k_raw",
+        "ts",
+        &[
+            ("device_id", ArrowPhysicalTypeV1::Utf8, false),
+            ("edge_id", ArrowPhysicalTypeV1::Utf8, false),
+            ("ts", ArrowPhysicalTypeV1::Int64, false),
+            ("val", ArrowPhysicalTypeV1::Int64, false),
+        ],
+    );
+    let sql = "SELECT device_id, edge_id, window_start, window_end, COUNT(*) AS cnt, SUM(val) AS total FROM TUMBLE(panel_100k_raw, ts, INTERVAL '300 seconds') GROUP BY device_id, edge_id, window_start, window_end";
+    let planned = try_plan_datafusion_generic_dag_view(
+        sql,
+        std::slice::from_ref(&catalog),
+        "panel_100k_5m",
+        Default::default(),
+    )
+    .await?
+    .expect("100k panel TUMBLE must lower to NativeDag");
+    let output_schema = match &planned.execution {
+        velorix_core::view_plan::VelorixLogicalViewExecutionV1::NativeDag { plan, .. } => {
+            plan.output_schema.clone()
+        }
+        _ => panic!("expected NativeDag"),
+    };
+    let identity = StandingProgramIdentity {
+        tenant_id: "tenant".to_owned(),
+        program_id: "panel_100k_prog".to_owned(),
+        view_ids: vec!["panel_100k_5m".to_owned()],
+        sql_hash: stable_bytes_hash(sql.as_bytes()),
+        input_catalog_hash: catalog.schema_fingerprint.to_string(),
+        output_schema_hash: stable_bytes_hash(&serde_json::to_vec(&[&output_schema]).unwrap()),
+        planner_identity: "velorix-logical-view-planner@1".to_owned(),
+        builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+            name: CRATE_NAME.to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        }],
+        runtime_capabilities: vec!["materialized-view-runtime-v1".to_owned()],
+        runtime_compatibility: "velorix-materialized-view-runtime-v1".to_owned(),
+        checkpoint_codec_identity: "velorix-materialized-view-state-v1".to_owned(),
+        native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+    };
+    let scoped = ScopedViewId {
+        tenant_id: "tenant".to_owned(),
+        program_id: "panel_100k_prog".to_owned(),
+        view_id: "panel_100k_5m".to_owned(),
+    };
+    let limits = RuntimeResourceLimits {
+        max_checkpoint_bytes: 64 * 1024 * 1024,
+        max_expansion_bytes: 64 * 1024 * 1024,
+        max_expansion_rows: 250_000,
+        max_snapshot_bytes: 64 * 1024 * 1024,
+        max_hot_state_bytes: 2 * 1024 * 1024,
+    };
+    let base_rt = create_standing_runtime_with_logical_plan_and_catalogs(
+        &identity,
+        std::slice::from_ref(&catalog),
+        planned,
+        &[catalog_input_relation_schema(&catalog)?],
+        std::slice::from_ref(&output_schema),
+    )?;
+    let mut rt = restore_standing_runtime_with_limits(base_rt.checkpoint()?, limits)?;
+
+    let s = 1_000_000_000_i64;
+    let total_panels = 100_000usize;
+    let batch_size = 10_000usize;
+    let mut expected_sum = 0i64;
+    for chunk_idx in 0..(total_panels / batch_size) {
+        let start = chunk_idx * batch_size;
+        let end = start + batch_size;
+        let dev: Vec<String> = (start..end).map(|i| format!("DEV{i:06}")).collect();
+        let edge: Vec<String> = (start..end).map(|i| format!("edge-{}", i % 16)).collect();
+        let ts: Vec<i64> = (start..end).map(|i| (60 + (i % 120) as i64) * s).collect();
+        let val: Vec<i64> = (start..end).map(|i| ((i % 500) + 1) as i64).collect();
+        expected_sum += val.iter().sum::<i64>();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("device_id", DataType::Utf8, false),
+                Field::new("edge_id", DataType::Utf8, false),
+                Field::new("ts", DataType::Int64, false),
+                Field::new("val", DataType::Int64, false),
+                Field::new("velorix_weight", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(dev)),
+                Arc::new(StringArray::from(edge)),
+                Arc::new(Int64Array::from(ts)),
+                Arc::new(Int64Array::from(val)),
+                Arc::new(Int64Array::from(vec![1i64; batch_size])),
+            ],
+        )?;
+        let wm_ns = if chunk_idx + 1 == total_panels / batch_size {
+            400 * s
+        } else {
+            100 * s
+        };
+        rt.apply_changes_delta_only(
+            (chunk_idx + 1) as u64,
+            EpochIdempotencyKey::new(format!("p100k-{chunk_idx}")).unwrap(),
+            vec![RelationInputBatch {
+                encoding: velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+                relation_id: "panel_100k_raw".to_owned(),
+                relation_version: "v1".to_owned(),
+                stream_id: "s0".to_owned(),
+                partition_id: 0,
+                schema_fingerprint: catalog.schema_fingerprint.to_string(),
+                start_offset_inclusive: start as u64,
+                end_offset_exclusive: end as u64,
+                event_time_watermark: Some(InputEventTimeWatermark {
+                    stream_id: "s0".to_owned(),
+                    partition_id: 0,
+                    event_time_column_id: "ts".to_owned(),
+                    max_observed_event_time_ns: wm_ns,
+                    watermark_ns: wm_ns,
+                }),
+                batches: vec![batch],
+            }],
+        )?;
+    }
+
+    let hot_cp = rt.checkpoint()?;
+    let hot_outer = hot_cp.state_payload.as_ref().unwrap().payload.clone();
+    let hot_engine: ArrowState = hot_outer.field("engine").unwrap().unwrap();
+    assert!(
+        hot_outer.as_bytes().len() < 8 * 1024 * 1024,
+        "100k encoded checkpoint must be < 8 MiB, got {}",
+        hot_outer.as_bytes().len()
+    );
+    assert!(
+        hot_engine.len() < 16 * 1024 * 1024,
+        "100k inner expanded state must be < 16 MiB, got {}",
+        hot_engine.len()
+    );
+
+    // Spill cold chunks under tight 2 MiB hot budget.
+    let mut store: HashMap<String, ArrowState> = HashMap::new();
+    let mut spilled_count = 0usize;
+    loop {
+        let exported = rt.export_event_time_state()?;
+        if exported.is_empty() {
+            break;
+        }
+        let refs: Vec<_> = exported.iter().map(|o| o.reference.clone()).collect();
+        for obj in &exported {
+            store.insert(
+                obj.reference.state_root.object_key.clone(),
+                obj.payload.clone(),
+            );
+        }
+        rt.stage_event_time_state(&refs)?;
+        rt.acknowledge_event_time_state(&refs)?;
+        spilled_count += refs.len();
+    }
+    assert!(
+        spilled_count > 0,
+        "expected cold chunks spilled for 100k panels"
+    );
+    assert!(!store.is_empty());
+
+    // Restore from spilled checkpoint and paginate through all 100,000 rows.
+    let restarted = restore_standing_runtime_with_limits(rt.checkpoint()?, limits)?;
+    let mut token = None;
+    let mut seen_rows = 0usize;
+    let mut seen_sum = 0i64;
+    loop {
+        let page = restarted.materialized_view_page(
+            scoped.clone(),
+            SnapshotPageRequest {
+                committed_epoch: Some((total_panels / batch_size) as u64),
+                max_rows: Some(10_000),
+                page_token: token,
+            },
+        )?;
+        for batch in &page.batches {
+            seen_rows += batch.num_rows();
+            let total_col = batch
+                .column(5)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for r in 0..batch.num_rows() {
+                seen_sum += total_col.value(r);
+            }
+        }
+        token = page.next_page_token;
+        if token.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen_rows, total_panels);
+    assert_eq!(seen_sum, expected_sum);
+    Ok(())
+}

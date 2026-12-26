@@ -664,8 +664,8 @@ impl NativeDagRuntime {
             PreparedEpoch::Candidate(candidate) => candidate.into_parts(),
         };
         let delta = self.delta(&changes)?;
-        self.validate_output(&self.engine.output_bag(&candidate)?, true)?;
         let output_batches = if snapshot {
+            self.validate_output(&self.engine.output_bag(&candidate)?, true)?;
             self.snapshot(&candidate)?
         } else {
             Vec::new()
