@@ -648,7 +648,9 @@ mod tests {
         consumer.required_keys = vec![key(&["id", "value"], KeyEqualityV1::SqlNotDistinct)];
         assert!(producer_satisfies_consumer(&producer, &consumer).is_ok());
         consumer.required_keys[0].equality = KeyEqualityV1::NonNullEquality;
-        assert!(producer_satisfies_consumer(&producer, &consumer).is_err());
+        assert!(producer_satisfies_consumer(&producer, &consumer)
+            .unwrap_err()
+            .contains("candidate key guarantee"));
     }
 
     #[test]
@@ -659,7 +661,9 @@ mod tests {
             column_id: "value".into(),
             nullability: NullabilityV1::NonNull,
         });
-        assert!(producer_satisfies_consumer(&producer, &consumer).is_err());
+        assert!(producer_satisfies_consumer(&producer, &consumer)
+            .unwrap_err()
+            .contains("may be NULL"));
         consumer.required_columns[0].nullability = NullabilityV1::Nullable;
         assert!(producer_satisfies_consumer(&producer, &consumer).is_ok());
     }
@@ -673,13 +677,17 @@ mod tests {
         consumer.required_progress.watermark = WatermarkRequirementV1::Monotonic {
             event_time_column_id: "event_time".into(),
         };
-        assert!(producer_satisfies_consumer(&producer, &consumer).is_err());
+        assert!(producer_satisfies_consumer(&producer, &consumer)
+            .unwrap_err()
+            .contains("watermark"));
         producer.progress.watermark = WatermarkGuaranteeV1::Monotonic {
             event_time_column_id: "event_time".into(),
         };
         assert!(producer_satisfies_consumer(&producer, &consumer).is_ok());
         producer.progress.processing = ProcessingFrontierGuaranteeV1::None;
-        assert!(producer_satisfies_consumer(&producer, &consumer).is_err());
+        assert!(producer_satisfies_consumer(&producer, &consumer)
+            .unwrap_err()
+            .contains("processing"));
     }
 
     #[test]

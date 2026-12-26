@@ -1992,7 +1992,15 @@ mod tests {
             Field::new("text", DataType::Utf8, true),
         ]);
         assert_eq!(fixed_project_bytes(&schema, 3).unwrap(), 60);
-        assert!(fixed_project_bytes(&schema, usize::MAX).is_err());
+        let err = fixed_project_bytes(&schema, usize::MAX)
+            .expect_err("usize::MAX rows must overflow fixed_project_bytes");
+        assert!(
+            err.contains("overflow")
+                || err.contains("byte")
+                || err.contains("budget")
+                || err.contains("size"),
+            "unexpected: {err}"
+        );
     }
 
     #[test]
@@ -2233,7 +2241,18 @@ mod tests {
                 2,
             )
         };
-        assert!(build(false).is_err());
+        let err = build(false)
+            .err()
+            .expect("cycle/invalid DAG must fail build");
+        assert!(
+            err.contains("invalid")
+                || err.contains("node")
+                || err.contains("type")
+                || err.contains("column")
+                || err.contains("order")
+                || err.contains("input"),
+            "unexpected: {err}"
+        );
         assert!(build(true)
             .unwrap()
             .stage(&BTreeMap::new())
@@ -2432,7 +2451,13 @@ mod tests {
             source(),
             vec![ChangeBatch::new(wrong, Int64Array::from(vec![1])).unwrap()],
         )]);
-        assert!(graph.stage(&inputs).is_err());
+        let err = graph
+            .stage(&inputs)
+            .expect_err("mismatched schema batch must fail stage");
+        assert!(
+            err.contains("schema") || err.contains("type") || err.contains("input"),
+            "unexpected: {err}"
+        );
         assert!(graph.stage(&BTreeMap::new()).unwrap().is_empty());
         assert!(ArrowSchedule::new(
             vec![Node {
@@ -2658,7 +2683,13 @@ mod tests {
                 .value(1),
             0
         );
-        assert!(graph.stage_counts(&changes(-1), &state2).is_err());
+        let err = graph
+            .stage_counts(&changes(-1), &state2)
+            .expect_err("negative count must fail stage_counts");
+        assert!(
+            err.contains("count") || err.contains("negative") || err.contains("underflow"),
+            "unexpected: {err}"
+        );
         assert_eq!(state2["count"], 0);
     }
 
@@ -5199,7 +5230,18 @@ mod restore_consistency_tests {
         let (engine, catalog) = fixture();
         let state = insert(&engine, &catalog);
         let payload = mutated(&engine, &state, |body| body.sources[0].1[0].count = 2);
-        assert!(engine.restore_state(&payload).is_err());
+        let err = engine
+            .restore_state(&payload)
+            .err()
+            .expect("source-only corruption must fail restore");
+        assert!(
+            matches!(
+                err,
+                velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime { ref reason }
+                    if reason.contains("checkpoint source, aggregate, or output mismatch")
+            ),
+            "unexpected: {err}"
+        );
     }
 
     #[test]
@@ -5209,7 +5251,18 @@ mod restore_consistency_tests {
         let payload = mutated(&engine, &state, |body| {
             body.counts.insert("count".into(), 3);
         });
-        assert!(engine.restore_state(&payload).is_err());
+        let err = engine
+            .restore_state(&payload)
+            .err()
+            .expect("count-only corruption must fail restore");
+        assert!(
+            matches!(
+                err,
+                velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime { ref reason }
+                    if reason.contains("checkpoint source, aggregate, or output mismatch")
+            ),
+            "unexpected: {err}"
+        );
     }
 
     #[test]
@@ -5219,7 +5272,18 @@ mod restore_consistency_tests {
         let payload = mutated(&engine, &state, |body| {
             body.output[0].cells[0] = StoredCell::Signed(3)
         });
-        assert!(engine.restore_state(&payload).is_err());
+        let err = engine
+            .restore_state(&payload)
+            .err()
+            .expect("output-only corruption must fail restore");
+        assert!(
+            matches!(
+                err,
+                velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime { ref reason }
+                    if reason.contains("checkpoint source, aggregate, or output mismatch")
+            ),
+            "unexpected: {err}"
+        );
     }
 
     #[test]
@@ -6081,7 +6145,18 @@ mod generic_aggregate_red_tests {
             assert_eq!(result.is_ok(), succeeds, "limit {limit}");
         }
         engine.limits.max_expansion_bytes = scratch + capacity_bytes + row_bytes - 1;
-        assert!(engine.restore_state(&checkpoint).is_err());
+        let err = engine
+            .restore_state(&checkpoint)
+            .err()
+            .expect("tight max_expansion_bytes must reject restore");
+        assert!(
+            matches!(
+                err,
+                velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime { ref reason }
+                    if reason.contains("DAG work byte limit")
+            ),
+            "unexpected: {err}"
+        );
         engine.limits.max_expansion_bytes = 64 * 1024;
         let restored = engine.restore_state(&checkpoint).unwrap();
         assert_output(&engine, &restored, vec![(vec![f(4.0)], 1)]);
@@ -6632,7 +6707,18 @@ mod generic_aggregate_red_tests {
                 group.rows.values_mut().next().unwrap().count += 1;
             }
             let corrupt = engine.limits.checkpoint_arrow(&body).unwrap();
-            assert!(engine.restore_state(&corrupt).is_err());
+            let err = engine
+                .restore_state(&corrupt)
+                .err()
+                .expect("corrupt extrema/row count must fail restore");
+            assert!(
+                matches!(
+                    err,
+                    velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime { ref reason }
+                        if reason.contains("checkpoint source, aggregate, or output mismatch")
+                ),
+                "unexpected: {err}"
+            );
         }
     }
 

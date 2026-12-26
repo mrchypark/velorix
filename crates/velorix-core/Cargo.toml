@@ -21,3 +21,7 @@ tempfile = { workspace = true }
 zstd = { version = "0.14.3", default-features = false }
 
 tokio = { workspace = true }
+
+[[bench]]
+name = "arrow_state_snapshot"
+harness = false

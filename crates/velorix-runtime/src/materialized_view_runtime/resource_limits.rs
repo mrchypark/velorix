@@ -196,7 +196,11 @@ mod tests {
                 ..defaults
             },
         ] {
-            assert!(limits.validate().is_err());
+            assert!(limits
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("runtime_resource_limits_must_be_positive"));
         }
         let limits = RuntimeResourceLimits {
             max_checkpoint_bytes: 2,

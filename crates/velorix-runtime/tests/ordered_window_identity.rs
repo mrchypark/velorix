@@ -789,7 +789,13 @@ fn nullable_order_and_nullable_tuple_identity_survive_restart_and_retraction() {
             json["plan"]["order_nulls_first"] = serde_json::json!(!nulls_first);
             payload.payload = velorix_core::arrow_state::to_state(&json).unwrap();
             tampered.state_root.content_hash = stable_bytes_hash(payload.payload.as_bytes());
-            assert!(restore_standing_runtime(tampered).is_err());
+            let err = restore_standing_runtime(tampered)
+                .err()
+                .expect("tampered order_nulls_first must fail restore");
+            assert!(
+                err.contains("generic_runtime_state"),
+                "unexpected error: {err}"
+            );
             rt = restore_standing_runtime(checkpoint.clone()).unwrap();
             assert_eq!(
                 checkpoint.state_root.content_hash,

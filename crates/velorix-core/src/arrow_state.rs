@@ -701,6 +701,7 @@ mod tests {
     fn bounded_field_checks_before_deserialize_and_ignores_other_subtrees() {
         use std::cell::Cell;
         thread_local! { static CALLS: Cell<usize> = const { Cell::new(0) }; }
+        #[derive(Debug)]
         struct Observed(String);
         impl<'de> Deserialize<'de> for Observed {
             fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
@@ -721,7 +722,11 @@ mod tests {
         let size = ArrowState::measure_serializable(&value.output, usize::MAX).unwrap();
         assert!(state.len() > size);
         CALLS.with(|calls| calls.set(0));
-        assert!(state.field_bounded::<Observed>("output", size - 1).is_err());
+        assert!(state
+            .field_bounded::<Observed>("output", size - 1)
+            .unwrap_err()
+            .to_string()
+            .contains("runtime_field_bytes"));
         CALLS.with(|calls| assert_eq!(calls.get(), 0));
         assert_eq!(
             state
@@ -732,7 +737,11 @@ mod tests {
             "ok"
         );
         CALLS.with(|calls| assert_eq!(calls.get(), 1));
-        assert!(state.field_bounded::<Observed>("sources", size).is_err());
+        assert!(state
+            .field_bounded::<Observed>("sources", size)
+            .unwrap_err()
+            .to_string()
+            .contains("runtime_field_bytes"));
         CALLS.with(|calls| assert_eq!(calls.get(), 1));
         assert!(state
             .field_bounded::<Observed>("missing", 0)
@@ -798,13 +807,28 @@ mod tests {
             ArrowState::measure_serializable(&value, state.len()).unwrap(),
             state.len()
         );
-        assert!(ArrowState::measure_serializable(&value, state.len() - 1).is_err());
-        assert!(ArrowState::from_ipc(bytes, state.len() - 1).is_err());
-        assert!(ArrowState::from_ipc(b"{\"old\":true}", usize::MAX).is_err());
-        assert!(ArrowState::from_serializable_bounded(&value, 128).is_err());
+        assert!(ArrowState::measure_serializable(&value, state.len() - 1)
+            .unwrap_err()
+            .to_string()
+            .contains("runtime_checkpoint_bytes"));
+        assert!(ArrowState::from_ipc(bytes, state.len() - 1)
+            .unwrap_err()
+            .to_string()
+            .contains("runtime_checkpoint_bytes"));
+        assert!(ArrowState::from_ipc(b"{\"old\":true}", usize::MAX)
+            .unwrap_err()
+            .to_string()
+            .contains("IPC continuation"));
+        assert!(ArrowState::from_serializable_bounded(&value, 128)
+            .unwrap_err()
+            .to_string()
+            .contains("runtime_checkpoint_bytes"));
         let mut extra = bytes.to_vec();
         extra.push(0);
-        assert!(ArrowState::from_ipc(&extra, state.len()).is_err());
+        assert!(ArrowState::from_ipc(&extra, state.len())
+            .unwrap_err()
+            .to_string()
+            .contains("extra IPC data"));
         let metadata = [("owner".into(), "other".into())].into();
         let enveloped = ArrowState::replace_metadata(bytes, metadata, state.len()).unwrap();
         assert_eq!(
@@ -861,7 +885,11 @@ mod tests {
         );
         let invalid =
             to_state(&serde_json::json!({"9999999999999999999999999999999999999999": 1})).unwrap();
-        assert!(invalid.decode::<BTreeMap<i64, u64>>().is_err());
+        assert!(invalid
+            .decode::<BTreeMap<i64, u64>>()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid Arrow runtime state"));
         assert!(state.has_non_null_field("rows"));
         assert!(!state.has_non_null_field("missing"));
         assert_eq!(
@@ -891,74 +919,5 @@ mod tests {
         assert!(status.success());
         directory.close().unwrap();
         assert!(!path.exists());
-    }
-    #[test]
-    #[ignore = "explicit performance measurement"]
-    fn snapshot_benchmark() {
-        use std::{hint::black_box, time::Instant};
-        let value = fixture(25000);
-        let n = 10;
-        let json = serde_json::to_vec(&value).unwrap();
-        let state = to_state(&value).unwrap();
-        let start = Instant::now();
-        for _ in 0..n {
-            black_box(serde_json::to_vec(black_box(&value)).unwrap());
-        }
-        let json_encode = start.elapsed();
-        let start = Instant::now();
-        for _ in 0..n {
-            black_box(to_state(black_box(&value)).unwrap());
-        }
-        let arrow_encode = start.elapsed();
-        let start = Instant::now();
-        for _ in 0..n {
-            black_box(serde_json::from_slice::<State>(black_box(&json)).unwrap());
-        }
-        let json_decode = start.elapsed();
-        let start = Instant::now();
-        for _ in 0..n {
-            black_box(state.decode::<State>().unwrap());
-        }
-        let arrow_decode = start.elapsed();
-        let start = Instant::now();
-        for _ in 0..n * 100 {
-            black_box(state.field::<String>("runtime_kind").unwrap());
-        }
-        let fields = start.elapsed();
-        let compressed_json = zstd::bulk::compress(&json, 3).unwrap();
-        let start = Instant::now();
-        for _ in 0..n {
-            black_box(
-                zstd::bulk::compress(&serde_json::to_vec(black_box(&value)).unwrap(), 3).unwrap(),
-            );
-        }
-        let json_zstd_encode = start.elapsed();
-        let start = Instant::now();
-        for _ in 0..n {
-            black_box(
-                serde_json::from_slice::<State>(
-                    &zstd::bulk::decompress(black_box(&compressed_json), json.len()).unwrap(),
-                )
-                .unwrap(),
-            );
-        }
-        let json_zstd_decode = start.elapsed();
-        let start = Instant::now();
-        for _ in 0..n {
-            black_box(
-                ArrowState::from_ipc(black_box(state.as_bytes()), state.len())
-                    .unwrap()
-                    .decode::<State>()
-                    .unwrap(),
-            );
-        }
-        let arrow_cold_decode = start.elapsed();
-        let start = Instant::now();
-        for _ in 0..n {
-            black_box(ArrowState::measure_serializable(black_box(&value), state.len()).unwrap());
-        }
-        let validation = start.elapsed();
-        eprintln!("json_zstd3_bytes={} json_zstd_encode_ms={:.3} json_zstd_decode_ms={:.3} arrow_cold_decode_ms={:.3} candidate_validation_ms={:.3}", compressed_json.len(), json_zstd_encode.as_secs_f64()*1000.0/n as f64,json_zstd_decode.as_secs_f64()*1000.0/n as f64,arrow_cold_decode.as_secs_f64()*1000.0/n as f64,validation.as_secs_f64()*1000.0/n as f64);
-        eprintln!("rows=25000 rounds={n} json_bytes={} arrow_zstd_bytes={} expanded_bytes={} json_encode_ms={:.3} arrow_encode_ms={:.3} json_decode_ms={:.3} arrow_decode_ms={:.3} field_us={:.3}",json.len(),state.as_bytes().len(),state.len(),json_encode.as_secs_f64()*1000.0/n as f64,arrow_encode.as_secs_f64()*1000.0/n as f64,json_decode.as_secs_f64()*1000.0/n as f64,arrow_decode.as_secs_f64()*1000.0/n as f64,fields.as_secs_f64()*1e6/(n*100) as f64);
     }
 }

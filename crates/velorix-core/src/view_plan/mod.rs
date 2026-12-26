@@ -13720,7 +13720,18 @@ mod sqlparser_upgrade_tests {
         }
         // GenericDialect rejects this syntax today; also reject its AST should
         // dialect support expand in a future parser release.
-        assert!(parse_single_query("SELECT x FROM input ORDER BY x USING >").is_err());
+        assert!(
+            parse_single_query("SELECT x FROM input ORDER BY x USING >")
+                .unwrap_err()
+                .to_string()
+                .to_lowercase()
+                .contains("order by")
+                || parse_single_query("SELECT x FROM input ORDER BY x USING >")
+                    .unwrap_err()
+                    .to_string()
+                    .to_lowercase()
+                    .contains("expected")
+        );
         let mut query = parse_single_query("SELECT x FROM input ORDER BY x").unwrap();
         let OrderByKind::Expressions(orders) = &mut query.order_by.as_mut().unwrap().kind else {
             panic!("expected explicit order expressions");
@@ -13728,7 +13739,10 @@ mod sqlparser_upgrade_tests {
         orders[0].options.sort = Some(sqlparser::ast::OrderBySort::Using(ObjectName(vec![
             sqlparser::ast::ObjectNamePart::Identifier(Ident::new(">")),
         ])));
-        assert!(supported_order_ascending(&orders[0]).is_err());
+        assert!(supported_order_ascending(&orders[0])
+            .unwrap_err()
+            .to_string()
+            .contains("ORDER BY"));
     }
 }
 

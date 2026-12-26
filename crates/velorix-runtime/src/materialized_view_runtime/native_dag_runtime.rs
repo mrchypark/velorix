@@ -1278,7 +1278,16 @@ mod tests {
                 .unwrap();
         let initial = runtime.checkpoint().unwrap();
         assert!(restore_standing_runtime(initial.clone()).is_ok());
-        assert!(verify_no_input_checkpoint(&initial, 1, &plan_hash).is_err());
+        let err = verify_no_input_checkpoint(&initial, 1, &plan_hash)
+            .expect_err("uninitialized constant checkpoint must fail verification");
+        assert!(
+            err.contains("checkpoint")
+                || err.contains("constant")
+                || err.contains("input")
+                || err.contains("epoch")
+                || err.contains("invalid"),
+            "unexpected: {err}"
+        );
         let key = EpochIdempotencyKey::new("values-first").unwrap();
         let first = runtime.apply_changes(1, key.clone(), vec![]).unwrap();
         assert_eq!(
@@ -1396,7 +1405,10 @@ mod tests {
             assert!(runtime.apply_changes(1, key, vec![]).unwrap().output_deltas.is_empty());
             let checkpoint = runtime.checkpoint().unwrap();
             let tampered = repack(&checkpoint, |state| state.state_codec_id = "wrong-codec".into());
-            assert!(restore_standing_runtime(tampered).is_err());
+            let err = restore_standing_runtime(tampered)
+                .err()
+                .expect("wrong state codec must fail restore");
+            assert!(err.contains("codec") || err.contains("checkpoint") || err.contains("state"), "unexpected: {err}");
             let mut restored = restore_standing_runtime(checkpoint).unwrap();
             let later = restored.apply_changes(2, EpochIdempotencyKey::new("second").unwrap(), vec![]).unwrap();
             assert!(later.output_deltas[0].delta.records().is_empty());
@@ -1549,8 +1561,18 @@ mod tests {
             state_payload: None,
             ..zero
         };
-        assert!(NativeDagRuntime::restore(missing.clone()).is_err());
-        assert!(restore_standing_runtime(missing).is_err());
+        assert!(matches!(
+            NativeDagRuntime::restore(missing.clone()),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
+        let err = restore_standing_runtime(missing)
+            .err()
+            .expect("missing payload must fail restore");
+        assert!(
+            err.contains("payload") || err.contains("missing") || err.contains("checkpoint"),
+            "unexpected: {err}"
+        );
         let changes = input(&runtime, 0, &[(1, None, 1)]);
         let key = EpochIdempotencyKey::new("one").unwrap();
         runtime
@@ -1725,7 +1747,11 @@ mod tests {
             RuntimeResourceLimits::default()
         )
         .is_err());
-        assert!(NativeDagRuntime::restore(inconsistent_source).is_err());
+        assert!(matches!(
+            NativeDagRuntime::restore(inconsistent_source),
+            Err(StandingProgramRuntimeError::ExternalRuntime { ref reason })
+                if reason.contains("mismatch") || reason.contains("source") || reason.contains("checkpoint")
+        ));
     }
 
     #[test]
@@ -1775,8 +1801,26 @@ mod tests {
                 RuntimeResourceLimits::default()
             )
             .is_err());
-            assert!(NativeDagRuntime::restore(forged.clone()).is_err());
-            assert!(restore_standing_runtime(forged).is_err());
+            let err = NativeDagRuntime::restore(forged.clone())
+                .err()
+                .expect("forged checkpoint without groups must fail restore");
+            assert!(
+                matches!(
+                    err,
+                    StandingProgramRuntimeError::ExternalRuntime { ref reason }
+                        if reason.contains("groups") || reason.contains("Arrow runtime state") || reason.contains("missing")
+                ),
+                "unexpected: {err}"
+            );
+            let err = restore_standing_runtime(forged)
+                .err()
+                .expect("forged checkpoint without groups must fail restore");
+            assert!(
+                err.contains("groups")
+                    || err.contains("Arrow runtime state")
+                    || err.contains("missing"),
+                "unexpected: {err}"
+            );
         }
     }
 
@@ -1863,16 +1907,31 @@ mod tests {
             OUTER_CODEC
         );
         assert_ne!(OUTER_CODEC, NATIVE_DAG_STATE_CODEC_V1);
+        let expect_restore_err = |checkpoint: RuntimeCheckpoint, label: &str| {
+            let err = NativeDagRuntime::restore(checkpoint)
+                .err()
+                .unwrap_or_else(|| panic!("{label} must fail restore"));
+            assert!(
+                matches!(
+                    err,
+                    StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                        | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+                        | StandingProgramRuntimeError::CheckpointCodecMismatch { .. }
+                        | StandingProgramRuntimeError::ExternalRuntime { .. }
+                ),
+                "{label}: unexpected error: {err}"
+            );
+        };
         let mut outer_wrong = checkpoint.clone();
         outer_wrong.checkpoint_codec_identity = NATIVE_DAG_STATE_CODEC_V1.into();
-        assert!(NativeDagRuntime::restore(outer_wrong).is_err());
+        expect_restore_err(outer_wrong, "outer_wrong");
         let mut payload_outer_wrong = checkpoint.clone();
         payload_outer_wrong
             .state_payload
             .as_mut()
             .unwrap()
             .codec_identity = NATIVE_DAG_STATE_CODEC_V1.into();
-        assert!(NativeDagRuntime::restore(payload_outer_wrong).is_err());
+        expect_restore_err(payload_outer_wrong, "payload_outer_wrong");
         let mut aliased_outer = repack(&checkpoint, |saved| {
             saved.identity.checkpoint_codec_identity = NATIVE_DAG_STATE_CODEC_V1.into()
         });
@@ -1880,9 +1939,9 @@ mod tests {
         aliased_outer.checkpoint_codec_identity = NATIVE_DAG_STATE_CODEC_V1.into();
         aliased_outer.state_payload.as_mut().unwrap().codec_identity =
             NATIVE_DAG_STATE_CODEC_V1.into();
-        assert!(NativeDagRuntime::restore(aliased_outer).is_err());
+        expect_restore_err(aliased_outer, "aliased_outer");
         let internal_wrong = repack(&checkpoint, |saved| saved.state_codec_id = "unknown".into());
-        assert!(NativeDagRuntime::restore(internal_wrong).is_err());
+        expect_restore_err(internal_wrong, "internal_wrong");
         let plan_codec_wrong = repack(&checkpoint, |saved| {
             saved
                 .logical_plan
@@ -1891,36 +1950,36 @@ mod tests {
                 .unwrap()
                 .state_codec_id = "unknown".into()
         });
-        assert!(NativeDagRuntime::restore(plan_codec_wrong).is_err());
+        expect_restore_err(plan_codec_wrong, "plan_codec_wrong");
         let missing_engine = repack(&checkpoint, |saved| saved.engine.clear());
-        assert!(NativeDagRuntime::restore(missing_engine).is_err());
+        expect_restore_err(missing_engine, "missing_engine");
         let corrupt_engine = repack(&checkpoint, |saved| {
             saved.engine = ArrowState::from_serializable(&"not an engine state").unwrap()
         });
-        assert!(NativeDagRuntime::restore(corrupt_engine).is_err());
+        expect_restore_err(corrupt_engine, "corrupt_engine");
         let unknown_version = repack(&checkpoint, |saved| saved.schema_version = 99);
-        assert!(NativeDagRuntime::restore(unknown_version).is_err());
+        expect_restore_err(unknown_version, "unknown_version");
         let plan_wrong = repack(&checkpoint, |saved| {
             saved.logical_plan.view_sql = "SELECT COUNT(value) AS n FROM t".into()
         });
-        assert!(NativeDagRuntime::restore(plan_wrong).is_err());
+        expect_restore_err(plan_wrong, "plan_wrong");
         let output_wrong = repack(&checkpoint, |saved| {
             saved.output_schema.columns[0].nullable = true
         });
-        assert!(NativeDagRuntime::restore(output_wrong).is_err());
+        expect_restore_err(output_wrong, "output_wrong");
         let catalogs_wrong = repack(&checkpoint, |saved| {
             saved.catalogs[0].datafusion_registration.name = "different".into()
         });
-        assert!(NativeDagRuntime::restore(catalogs_wrong).is_err());
+        expect_restore_err(catalogs_wrong, "catalogs_wrong");
         let mut identity_wrong = checkpoint.clone();
         identity_wrong.identity.tenant_id = "other".into();
-        assert!(NativeDagRuntime::restore(identity_wrong).is_err());
+        expect_restore_err(identity_wrong, "identity_wrong");
         let mut frontier_wrong = checkpoint.clone();
         frontier_wrong.output_frontiers[0].committed_epoch = 1;
-        assert!(NativeDagRuntime::restore(frontier_wrong).is_err());
+        expect_restore_err(frontier_wrong, "frontier_wrong");
         let mut hash_wrong = checkpoint;
         hash_wrong.state_root.content_hash = stable_bytes_hash(b"wrong");
-        assert!(NativeDagRuntime::restore(hash_wrong).is_err());
+        expect_restore_err(hash_wrong, "hash_wrong");
     }
 
     #[test]
@@ -1950,7 +2009,12 @@ mod tests {
         let checkpoint = runtime.checkpoint().unwrap();
         let mut frontier_wrong = checkpoint.clone();
         frontier_wrong.input_frontiers[0].committed_offset_exclusive += 1;
-        assert!(NativeDagRuntime::restore(frontier_wrong).is_err());
+        assert!(matches!(
+            NativeDagRuntime::restore(frontier_wrong),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+                | StandingProgramRuntimeError::ExternalRuntime { .. })
+        ));
         let mut cut_wrong = checkpoint.clone();
         cut_wrong.input_coverage = Some(RuntimeCheckpointInputCoverageV1 {
             schema_version: 1,
@@ -1972,12 +2036,20 @@ mod tests {
                 }],
             }],
         });
-        assert!(NativeDagRuntime::restore(cut_wrong).is_err());
+        assert!(matches!(
+            NativeDagRuntime::restore(cut_wrong),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
         let wrong_limits = RuntimeResourceLimits {
             max_checkpoint_bytes: checkpoint.state_payload.as_ref().unwrap().payload.len() - 1,
             ..RuntimeResourceLimits::default()
         };
-        assert!(NativeDagRuntime::restore_with_limits(checkpoint.clone(), wrong_limits).is_err());
+        assert!(matches!(
+            NativeDagRuntime::restore_with_limits(checkpoint.clone(), wrong_limits),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
         assert_eq!(runtime.checkpoint().unwrap(), checkpoint);
     }
 
