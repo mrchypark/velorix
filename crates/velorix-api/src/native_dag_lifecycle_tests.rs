@@ -1,14 +1,32 @@
 use super::*;
 
-#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq)]
-enum CountCell {
-    Signed(i64),
+struct RawBytes(Vec<u8>);
+
+impl<'de> serde::Deserialize<'de> for RawBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = RawBytes;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("raw IPC bytes")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(RawBytes(v.to_vec()))
+            }
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(RawBytes(v))
+            }
+        }
+        deserializer.deserialize_byte_buf(Visitor)
+    }
 }
 
-#[derive(Debug, serde::Deserialize, PartialEq)]
-struct CountRow {
-    cells: Vec<CountCell>,
-    count: i64,
+#[derive(serde::Deserialize)]
+struct OutputIpc {
+    ipc: RawBytes,
+    rows: u64,
+    #[allow(dead_code)]
+    uncompressed_bytes: u64,
 }
 
 pub(super) async fn demand_rows(router: &Router, view: &str, phase: &str) -> Value {
@@ -397,15 +415,32 @@ async fn native_dag_four_sources_late_event_retry_and_same_store_recovery() {
         .field::<velorix_core::arrow_state::ArrowState>("engine")
         .unwrap()
         .unwrap();
-    let output = engine.field::<Vec<CountRow>>("output").unwrap().unwrap();
     assert_eq!(
-        output,
-        vec![CountRow {
-            cells: vec![CountCell::Signed(5)],
-            count: 1
-        }]
+        engine.field::<u32>("state_format_version").unwrap(),
+        Some(2)
     );
-    let CountCell::Signed(count) = output[0].cells[0];
+    let output_ipc = engine.field::<OutputIpc>("output_ipc").unwrap().unwrap();
+    assert_eq!(output_ipc.rows, 1);
+    let mut ipc_reader =
+        arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(&output_ipc.ipc.0), None)
+            .unwrap();
+    let ipc_batch = ipc_reader.next().unwrap().unwrap();
+    assert!(ipc_reader.next().is_none());
+    assert_eq!(ipc_batch.num_rows(), 1);
+    assert_eq!(ipc_batch.schema().field(1).name(), "__velorix_weight_v1");
+    let count = ipc_batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::Int64Array>()
+        .unwrap()
+        .value(0);
+    let weight = ipc_batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<arrow::array::Int64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!((count, weight), (5, 1));
     assert_eq!(expected, json!([{"n":count}]));
 }
 

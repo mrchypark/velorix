@@ -64,9 +64,10 @@ fn codec_spec(codec: &str) -> Option<&'static CodecSpec> {
     }
 }
 const PAGE_ROWS: usize = 512;
-// Reuse the API state-body byte budget for the compact index; a conservative
-// 1KiB/ref preflight bounds page expansion before any page bodies are allocated.
-const MAX_INDEX_BYTES: usize = DEFAULT_MAX_STANDING_RUNTIME_STATE_PAYLOAD_BYTES;
+// Keep the compact page index bounded at 8 MiB independent of the 64 MiB
+// checkpoint payload default; a conservative 1 KiB/ref preflight bounds page
+// expansion before any page bodies are allocated.
+const MAX_INDEX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PAGES: usize = MAX_INDEX_BYTES / 1024;
 pub(super) fn fits_page_index(output: &DeltaBatch) -> Result<bool, ApiError> {
     let total = output
