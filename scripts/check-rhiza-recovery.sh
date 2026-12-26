@@ -9,8 +9,8 @@ set -eu
 # no Kubernetes at all. It proves the Rhiza-level guarantees below (quorum loss
 # fails closed, an emptied working directory fails closed, a cold restart
 # recovers from the original disks plus the shared object store) and nothing
-# about a deployment shape. The emptyDir/no-PVC Kubernetes proof belongs to
-# scripts/run-rhiza-kv-k8s-fixture.sh and scripts/run-rhiza-kv-k8s-gate.sh;
+# about a deployment shape. Operator-managed Kubernetes deployments use the
+# `v1alpha2 RhizaCluster` contract documented in deploy/rhiza-k8s/managed/README.md;
 # this evidence kind must never be cited as it. The suite also probes a true
 # one-voter native cluster: retained-directory restart must preserve values,
 # while empty-directory startup either proves native restore or records the

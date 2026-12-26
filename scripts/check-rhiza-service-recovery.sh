@@ -230,7 +230,7 @@ done
 [ "$ready" -eq 1 ] || { echo 'VersityGW did not become ready' >&2; exit 1; }
 s3 --fail -X PUT "$endpoint/$bucket" >"$evidence_dir/bucket-create.log" 2>&1
 
-# Generate loopback-only mTLS credentials following run-rhiza-kv-k8s-fixture.sh.
+# Generate loopback-only mTLS credentials for the local recovery drill.
 cat >"$private_dir/server.ext" <<'EOF'
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature,keyEncipherment

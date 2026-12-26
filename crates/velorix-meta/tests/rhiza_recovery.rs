@@ -660,7 +660,7 @@ async fn rhiza_three_node_kv_meta_quorum_loss_and_restart_recovery() {
     // Startup recovery replays the certified log through QuePaxa, so a voter
     // cannot finish opening alone: it waits for a quorum that does not exist
     // yet and fails closed on `quorum_unavailable`. Open all three together,
-    // the way a three-voter cluster and the Kubernetes StatefulSet do.
+    // the way a three-voter cluster and an Operator-managed RhizaCluster do.
     let (first, second, third) = tokio::join!(
         open_restarted_node(&root, 0),
         open_restarted_node(&root, 1),
