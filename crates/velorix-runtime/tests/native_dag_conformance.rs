@@ -2326,3 +2326,636 @@ async fn phase3_event_time_tumble_hop_and_window_join_match_oracle_and_restore()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn right_and_full_outer_join_left_match_transitions_match_oracle_and_restore() -> TestResult {
+    use velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view;
+
+    let customers = df_dag_catalog(
+        "customers",
+        &[
+            ("cid", ArrowPhysicalTypeV1::Int64, true),
+            ("region", ArrowPhysicalTypeV1::Utf8, false),
+        ],
+    );
+    let orders = df_dag_catalog(
+        "orders",
+        &[
+            ("cid", ArrowPhysicalTypeV1::Int64, true),
+            ("amount", ArrowPhysicalTypeV1::Int64, false),
+        ],
+    );
+    let mk_cust_batch = |rows: &[(Option<i64>, &str, i64)]| -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("cid", DataType::Int64, true),
+            Field::new("region", DataType::Utf8, false),
+            Field::new("velorix_weight", DataType::Int64, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let mk_ord_batch = |rows: &[(Option<i64>, i64, i64)]| -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("cid", DataType::Int64, true),
+            Field::new("amount", DataType::Int64, false),
+            Field::new("velorix_weight", DataType::Int64, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let catalogs = vec![customers.clone(), orders.clone()];
+    let input_schemas = vec![
+        catalog_input_relation_schema(&customers)?,
+        catalog_input_relation_schema(&orders)?,
+    ];
+
+    for (name, sql) in [
+        (
+            "right_join_left_transitions",
+            "SELECT c.cid, c.region, o.cid AS ocid, o.amount FROM customers c RIGHT JOIN orders o ON c.cid = o.cid",
+        ),
+        (
+            "full_join_left_transitions",
+            "SELECT c.cid, c.region, o.cid AS ocid, o.amount FROM customers c FULL OUTER JOIN orders o ON c.cid = o.cid",
+        ),
+    ] {
+        let planned =
+            try_plan_datafusion_generic_dag_view(sql, &catalogs, name, Default::default())
+                .await?
+                .unwrap_or_else(|| panic!("{name} must lower to NativeDag"));
+        let output_schema = match &planned.execution {
+            velorix_core::view_plan::VelorixLogicalViewExecutionV1::NativeDag { plan, .. } => {
+                plan.output_schema.clone()
+            }
+            _ => panic!("expected NativeDag"),
+        };
+        let identity = StandingProgramIdentity {
+            tenant_id: "tenant".to_owned(),
+            program_id: format!("lr_{name}"),
+            view_ids: vec![name.to_owned()],
+            sql_hash: stable_bytes_hash(sql.as_bytes()),
+            input_catalog_hash: stable_bytes_hash(&serde_json::to_vec(&input_schemas).unwrap()),
+            output_schema_hash: stable_bytes_hash(
+                &serde_json::to_vec(std::slice::from_ref(&output_schema)).unwrap(),
+            ),
+            planner_identity: "velorix-logical-view-planner@1".to_owned(),
+            builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+                name: CRATE_NAME.to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+            }],
+            runtime_capabilities: vec!["materialized-view-runtime-v1".to_owned()],
+            runtime_compatibility: "velorix-materialized-view-runtime-v1".to_owned(),
+            checkpoint_codec_identity: "velorix-materialized-view-state-v1".to_owned(),
+            native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+        };
+        let mut runtime = create_standing_runtime_with_logical_plan_and_catalogs(
+            &identity,
+            &catalogs,
+            planned,
+            &input_schemas,
+            std::slice::from_ref(&output_schema),
+        )?;
+
+        // Epoch 1: right rows arrive first (no matching left rows yet).
+        runtime.apply_changes(
+            1,
+            EpochIdempotencyKey::new("e1").unwrap(),
+            vec![RelationInputBatch {
+                encoding: velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+                relation_id: "orders".to_owned(),
+                relation_version: "v1".to_owned(),
+                stream_id: "ord".to_owned(),
+                partition_id: 0,
+                schema_fingerprint: orders.schema_fingerprint.to_string(),
+                start_offset_inclusive: 0,
+                end_offset_exclusive: 2,
+                event_time_watermark: None,
+                batches: vec![mk_ord_batch(&[(Some(1), 50, 1), (Some(2), 75, 1)])],
+            }],
+        )?;
+
+        // Epoch 2: matching left row cid=1 arrives after right row (0->1 transition must retract (NULL, order)!).
+        let mut rt2 = restore_standing_runtime(runtime.checkpoint()?)?;
+        rt2.apply_changes(
+            2,
+            EpochIdempotencyKey::new("e2").unwrap(),
+            vec![RelationInputBatch {
+                encoding: velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+                relation_id: "customers".to_owned(),
+                relation_version: "v1".to_owned(),
+                stream_id: "cust".to_owned(),
+                partition_id: 0,
+                schema_fingerprint: customers.schema_fingerprint.to_string(),
+                start_offset_inclusive: 0,
+                end_offset_exclusive: 2,
+                event_time_watermark: None,
+                batches: vec![mk_cust_batch(&[(Some(1), "north", 1), (Some(9), "east", 1)])],
+            }],
+        )?;
+
+        // Epoch 3: retract left row cid=1 back to zero (1->0 transition must re-emit (NULL, order)!).
+        let mut rt3 = restore_standing_runtime(rt2.checkpoint()?)?;
+        rt3.apply_changes(
+            3,
+            EpochIdempotencyKey::new("e3").unwrap(),
+            vec![RelationInputBatch {
+                encoding: velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+                relation_id: "customers".to_owned(),
+                relation_version: "v1".to_owned(),
+                stream_id: "cust".to_owned(),
+                partition_id: 0,
+                schema_fingerprint: customers.schema_fingerprint.to_string(),
+                start_offset_inclusive: 2,
+                end_offset_exclusive: 3,
+                event_time_watermark: None,
+                batches: vec![mk_cust_batch(&[(Some(1), "north", -1)])],
+            }],
+        )?;
+
+        let check_oracle = |rt: &dyn velorix_core::standing_program::StandingProgramRuntime,
+                            c_rows: &[(Option<i64>, &str, i64)],
+                            o_rows: &[(Option<i64>, i64, i64)],
+                            label: &str| {
+            let c_batch = mk_cust_batch(c_rows).project(&[0, 1]).unwrap();
+            let o_batch = mk_ord_batch(o_rows).project(&[0, 1]).unwrap();
+            let actual = rt
+                .materialized_view_page(
+                    ScopedViewId {
+                        tenant_id: "tenant".to_owned(),
+                        program_id: format!("lr_{name}"),
+                        view_id: name.to_owned(),
+                    },
+                    SnapshotPageRequest::default(),
+                )
+                .unwrap();
+            let actual_bag = bag(&actual.batches, false);
+            (c_batch, o_batch, actual_bag, label.to_owned())
+        };
+
+        for (c_batch, o_batch, actual_bag, label) in [
+            check_oracle(
+                rt2.as_ref(),
+                &[(Some(1), "north", 1), (Some(9), "east", 1)],
+                &[(Some(1), 50, 1), (Some(2), 75, 1)],
+                "epoch2_match",
+            ),
+            check_oracle(
+                rt3.as_ref(),
+                &[(Some(9), "east", 1)],
+                &[(Some(1), 50, 1), (Some(2), 75, 1)],
+                "epoch3_unmatch",
+            ),
+        ] {
+            let ctx = SessionContext::new();
+            ctx.register_table(
+                "customers",
+                Arc::new(MemTable::try_new(c_batch.schema(), vec![vec![c_batch]])?),
+            )?;
+            ctx.register_table(
+                "orders",
+                Arc::new(MemTable::try_new(o_batch.schema(), vec![vec![o_batch]])?),
+            )?;
+            let expected = ctx.sql(sql).await?.collect().await?;
+            assert_eq!(
+                actual_bag,
+                bag(&expected, false),
+                "{name} {label} mismatch vs DataFusion oracle"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn analytic_window_decimal_avg_scale_and_exact_integer_avg_match_oracle() -> TestResult {
+    use arrow::array::Decimal128Array;
+    use velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view;
+
+    let metrics = df_dag_catalog(
+        "metrics",
+        &[
+            ("id", ArrowPhysicalTypeV1::Int64, false),
+            ("grp", ArrowPhysicalTypeV1::Utf8, false),
+            (
+                "dec_val",
+                ArrowPhysicalTypeV1::Decimal128 {
+                    precision: 18,
+                    scale: 2,
+                },
+                true,
+            ),
+            ("big_i", ArrowPhysicalTypeV1::Int64, true),
+        ],
+    );
+    type MetricRow<'a> = (i64, &'a str, Option<i128>, Option<i64>, i64);
+    let mk_metrics = |rows: &[MetricRow<'_>]| -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("grp", DataType::Utf8, false),
+            Field::new("dec_val", DataType::Decimal128(18, 2), true),
+            Field::new("big_i", DataType::Int64, true),
+            Field::new("velorix_weight", DataType::Int64, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+                Arc::new(
+                    Decimal128Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())
+                        .with_precision_and_scale(18, 2)
+                        .unwrap(),
+                ),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.3).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.4).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let rows = vec![
+        (1, "a", Some(1000), Some(9_007_199_254_740_992), 1),
+        (2, "a", Some(2001), Some(1), 1),
+        (3, "a", Some(3000), Some(-9_007_199_254_740_992), 1),
+        (4, "b", None, None, 1),
+    ];
+    let sql = "SELECT id, AVG(dec_val) OVER (PARTITION BY grp) AS dec_avg, AVG(big_i) OVER (PARTITION BY grp) AS int_avg FROM metrics";
+    let catalogs = vec![metrics.clone()];
+    let input_schemas = vec![catalog_input_relation_schema(&metrics)?];
+    let planned =
+        try_plan_datafusion_generic_dag_view(sql, &catalogs, "aw_avg", Default::default())
+            .await?
+            .expect("aw_avg must lower to NativeDag");
+    let output_schema = match &planned.execution {
+        velorix_core::view_plan::VelorixLogicalViewExecutionV1::NativeDag { plan, .. } => {
+            plan.output_schema.clone()
+        }
+        _ => panic!("expected NativeDag"),
+    };
+    let identity = StandingProgramIdentity {
+        tenant_id: "tenant".to_owned(),
+        program_id: "aw_dec_int_avg".to_owned(),
+        view_ids: vec!["aw_avg".to_owned()],
+        sql_hash: stable_bytes_hash(sql.as_bytes()),
+        input_catalog_hash: metrics.schema_fingerprint.to_string(),
+        output_schema_hash: stable_bytes_hash(
+            &serde_json::to_vec(std::slice::from_ref(&output_schema)).unwrap(),
+        ),
+        planner_identity: "velorix-logical-view-planner@1".to_owned(),
+        builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+            name: CRATE_NAME.to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        }],
+        runtime_capabilities: vec!["materialized-view-runtime-v1".to_owned()],
+        runtime_compatibility: "velorix-materialized-view-runtime-v1".to_owned(),
+        checkpoint_codec_identity: "velorix-materialized-view-state-v1".to_owned(),
+        native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+    };
+    let mut runtime = create_standing_runtime_with_logical_plan_and_catalogs(
+        &identity,
+        &catalogs,
+        planned,
+        &input_schemas,
+        std::slice::from_ref(&output_schema),
+    )?;
+    runtime.apply_changes(
+        1,
+        EpochIdempotencyKey::new("e1").unwrap(),
+        vec![RelationInputBatch {
+            encoding: velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+            relation_id: "metrics".to_owned(),
+            relation_version: "v1".to_owned(),
+            stream_id: "m".to_owned(),
+            partition_id: 0,
+            schema_fingerprint: metrics.schema_fingerprint.to_string(),
+            start_offset_inclusive: 0,
+            end_offset_exclusive: rows.len() as u64,
+            event_time_watermark: None,
+            batches: vec![mk_metrics(&rows)],
+        }],
+    )?;
+    let restored = restore_standing_runtime(runtime.checkpoint()?)?;
+    let actual_page = restored.materialized_view_page(
+        ScopedViewId {
+            tenant_id: "tenant".to_owned(),
+            program_id: "aw_dec_int_avg".to_owned(),
+            view_id: "aw_avg".to_owned(),
+        },
+        SnapshotPageRequest::default(),
+    )?;
+
+    let ctx = SessionContext::new();
+    let plain = mk_metrics(&rows).project(&[0, 1, 2, 3])?;
+    ctx.register_table(
+        "metrics",
+        Arc::new(MemTable::try_new(plain.schema(), vec![vec![plain]])?),
+    )?;
+    let expected = ctx.sql(sql).await?.collect().await?;
+    assert_eq!(bag(&actual_page.batches, false), bag(&expected, false));
+
+    // Confirm exact rational AVG([2^53, 1, -2^53]) = 1/3 (not 0.0 from lossy f64 sum).
+    let actual_batch = &actual_page.batches[0];
+    let ids = actual_batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let int_avgs = actual_batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    let row_1 = (0..actual_batch.num_rows())
+        .find(|&i| ids.value(i) == 1)
+        .unwrap();
+    assert_eq!(
+        int_avgs.value(row_1).to_bits(),
+        (1.0_f64 / 3.0_f64).to_bits()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn watermark_gate_multi_partition_retractions_null_ts_and_output_deltas_match_oracle(
+) -> TestResult {
+    use velorix_core::standing_program::InputEventTimeWatermark;
+    use velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view;
+
+    let events = df_event_time_catalog(
+        "wm_events",
+        "ts",
+        &[
+            ("k", ArrowPhysicalTypeV1::Utf8, false),
+            ("ts", ArrowPhysicalTypeV1::Int64, true),
+            ("v", ArrowPhysicalTypeV1::Int64, false),
+        ],
+    );
+    let mk_events = |rows: &[(&str, Option<i64>, i64, i64)]| -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Utf8, false),
+                Field::new("ts", DataType::Int64, true),
+                Field::new("v", DataType::Int64, false),
+                Field::new("velorix_weight", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.3).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+
+    let sql = "SELECT k, window_start, window_end, SUM(v) AS total, COUNT(*) AS cnt FROM TUMBLE(wm_events, ts, INTERVAL '60 seconds') GROUP BY k, window_start, window_end";
+    let planned = try_plan_datafusion_generic_dag_view(
+        sql,
+        std::slice::from_ref(&events),
+        "wm_multi_part",
+        Default::default(),
+    )
+    .await?
+    .expect("TUMBLE with nullable event time must lower to NativeDag");
+    let output_schema = match &planned.execution {
+        velorix_core::view_plan::VelorixLogicalViewExecutionV1::NativeDag { plan, .. } => {
+            plan.output_schema.clone()
+        }
+        _ => panic!("expected NativeDag"),
+    };
+    let identity = StandingProgramIdentity {
+        tenant_id: "tenant".to_owned(),
+        program_id: "wm_multi_part_prog".to_owned(),
+        view_ids: vec!["wm_multi_part".to_owned()],
+        sql_hash: stable_bytes_hash(sql.as_bytes()),
+        input_catalog_hash: events.schema_fingerprint.to_string(),
+        output_schema_hash: stable_bytes_hash(
+            &serde_json::to_vec(std::slice::from_ref(&output_schema)).unwrap(),
+        ),
+        planner_identity: "velorix-logical-view-planner@1".to_owned(),
+        builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+            name: CRATE_NAME.to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        }],
+        runtime_capabilities: vec!["materialized-view-runtime-v1".to_owned()],
+        runtime_compatibility: "velorix-materialized-view-runtime-v1".to_owned(),
+        checkpoint_codec_identity: "velorix-materialized-view-state-v1".to_owned(),
+        native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+    };
+    let scoped = ScopedViewId {
+        tenant_id: "tenant".to_owned(),
+        program_id: "wm_multi_part_prog".to_owned(),
+        view_id: "wm_multi_part".to_owned(),
+    };
+    let mut rt = create_standing_runtime_with_logical_plan_and_catalogs(
+        &identity,
+        std::slice::from_ref(&events),
+        planned,
+        &[catalog_input_relation_schema(&events)?],
+        std::slice::from_ref(&output_schema),
+    )?;
+    let s = 1_000_000_000_i64;
+    let wm = |partition_id: u32, t: i64| {
+        Some(InputEventTimeWatermark {
+            stream_id: "wm".to_owned(),
+            partition_id,
+            event_time_column_id: "ts".to_owned(),
+            max_observed_event_time_ns: t,
+            watermark_ns: t,
+        })
+    };
+
+    // Epoch 1: Partition 0 advances past window_end=60s (wm=70s), partition 1 is still at wm=10s.
+    // Includes a NULL timestamp row (skipped cleanly) and a row that will be retracted while held.
+    let e1_p0 = vec![
+        ("a", Some(10 * s), 10, 1),
+        ("a", Some(15 * s), 5, 1),
+        ("null_k", None, 999, 1),
+    ];
+    let e1_p1 = vec![("b", Some(20 * s), 30, 1)];
+    let d1 = rt.apply_changes(
+        1,
+        EpochIdempotencyKey::new("wm-e1").unwrap(),
+        vec![
+            RelationInputBatch {
+                encoding: velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+                relation_id: "wm_events".to_owned(),
+                relation_version: "v1".to_owned(),
+                stream_id: "wm".to_owned(),
+                partition_id: 0,
+                schema_fingerprint: events.schema_fingerprint.to_string(),
+                start_offset_inclusive: 0,
+                end_offset_exclusive: e1_p0.len() as u64,
+                event_time_watermark: wm(0, 70 * s),
+                batches: vec![mk_events(&e1_p0)],
+            },
+            RelationInputBatch {
+                encoding: velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+                relation_id: "wm_events".to_owned(),
+                relation_version: "v1".to_owned(),
+                stream_id: "wm".to_owned(),
+                partition_id: 1,
+                schema_fingerprint: events.schema_fingerprint.to_string(),
+                start_offset_inclusive: 0,
+                end_offset_exclusive: e1_p1.len() as u64,
+                event_time_watermark: wm(1, 10 * s),
+                batches: vec![mk_events(&e1_p1)],
+            },
+        ],
+    )?;
+    assert_eq!(
+        rt.materialized_view_page(scoped.clone(), SnapshotPageRequest::default())?
+            .batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        0,
+        "window [0s, 60s) must stay held while partition 1 watermark is only 10s"
+    );
+    assert!(
+        d1.output_deltas
+            .iter()
+            .all(|d| d.delta.records().is_empty()),
+        "no output_deltas may be emitted while window is held"
+    );
+
+    // Epoch 2: Retract ("a", 15s, 5) while held, and advance partition 1 to 70s -> releases [0s, 60s).
+    let e2_p0 = vec![("a", Some(15 * s), 5, -1)];
+    let d2 = rt.apply_changes(
+        2,
+        EpochIdempotencyKey::new("wm-e2").unwrap(),
+        vec![
+            RelationInputBatch {
+                encoding: velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+                relation_id: "wm_events".to_owned(),
+                relation_version: "v1".to_owned(),
+                stream_id: "wm".to_owned(),
+                partition_id: 0,
+                schema_fingerprint: events.schema_fingerprint.to_string(),
+                start_offset_inclusive: e1_p0.len() as u64,
+                end_offset_exclusive: (e1_p0.len() + e2_p0.len()) as u64,
+                event_time_watermark: wm(0, 70 * s),
+                batches: vec![mk_events(&e2_p0)],
+            },
+            RelationInputBatch {
+                encoding: velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+                relation_id: "wm_events".to_owned(),
+                relation_version: "v1".to_owned(),
+                stream_id: "wm".to_owned(),
+                partition_id: 1,
+                schema_fingerprint: events.schema_fingerprint.to_string(),
+                start_offset_inclusive: e1_p1.len() as u64,
+                end_offset_exclusive: e1_p1.len() as u64,
+                event_time_watermark: wm(1, 70 * s),
+                batches: Vec::new(),
+            },
+        ],
+    )?;
+    assert!(
+        d2.output_deltas
+            .iter()
+            .any(|d| !d.delta.records().is_empty()),
+        "releasing [0s, 60s) must emit non-empty output_deltas"
+    );
+
+    // Epoch 3: Late correction after release (add ("b", 25s, 7) and retract ("a", 10s, 10)).
+    let e3_p0 = vec![("a", Some(10 * s), 10, -1)];
+    let e3_p1 = vec![("b", Some(25 * s), 7, 1)];
+    let d3 = rt.apply_changes(
+        3,
+        EpochIdempotencyKey::new("wm-e3").unwrap(),
+        vec![
+            RelationInputBatch {
+                encoding: velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+                relation_id: "wm_events".to_owned(),
+                relation_version: "v1".to_owned(),
+                stream_id: "wm".to_owned(),
+                partition_id: 0,
+                schema_fingerprint: events.schema_fingerprint.to_string(),
+                start_offset_inclusive: (e1_p0.len() + e2_p0.len()) as u64,
+                end_offset_exclusive: (e1_p0.len() + e2_p0.len() + e3_p0.len()) as u64,
+                event_time_watermark: wm(0, 80 * s),
+                batches: vec![mk_events(&e3_p0)],
+            },
+            RelationInputBatch {
+                encoding: velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+                relation_id: "wm_events".to_owned(),
+                relation_version: "v1".to_owned(),
+                stream_id: "wm".to_owned(),
+                partition_id: 1,
+                schema_fingerprint: events.schema_fingerprint.to_string(),
+                start_offset_inclusive: e1_p1.len() as u64,
+                end_offset_exclusive: (e1_p1.len() + e3_p1.len()) as u64,
+                event_time_watermark: wm(1, 80 * s),
+                batches: vec![mk_events(&e3_p1)],
+            },
+        ],
+    )?;
+    assert!(
+        d3.output_deltas
+            .iter()
+            .any(|d| !d.delta.records().is_empty()),
+        "post-release late row and retraction must emit output_deltas"
+    );
+
+    // Checkpoint restore must validate and produce the exact DataFusion oracle result.
+    let restored = restore_standing_runtime(rt.checkpoint()?)?;
+    let page = restored.materialized_view_page(scoped, SnapshotPageRequest::default())?;
+
+    // Net multiset after epochs 1-3: only ("b", 20s, 30) and ("b", 25s, 7) (null_k skipped).
+    let oracle_rows = vec![("b", Some(20 * s), 30, 1), ("b", Some(25 * s), 7, 1)];
+    let plain = mk_events(&oracle_rows).project(&[0, 1, 2])?;
+    let ctx = SessionContext::new();
+    ctx.register_table(
+        "wm_events",
+        Arc::new(MemTable::try_new(plain.schema(), vec![vec![plain]])?),
+    )?;
+    let expected = ctx
+        .sql("SELECT k, CAST(0 AS BIGINT) AS window_start, CAST(60000000000 AS BIGINT) AS window_end, SUM(v) AS total, COUNT(*) AS cnt FROM wm_events GROUP BY k")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(bag(&page.batches, false), bag(&expected, false));
+    Ok(())
+}

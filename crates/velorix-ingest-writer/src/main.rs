@@ -3431,4 +3431,91 @@ mod tests {
         assert_eq!(artifact.verified_current_owner.owner_id, "writer-b");
         assert_eq!(artifact.best_effort_release_owner_b.status, "released");
     }
+
+    #[tokio::test]
+    async fn partition_authority_session_acquire_rejects_invalid_inputs_and_non_production_meta() {
+        let store = Arc::new(velorix_meta::InMemoryMetaStore::default());
+        let key = PartitionAuthorityKey {
+            namespace: "tenant-a".to_string(),
+            view_id: "scores-view".to_string(),
+            stream_id: "scores".to_string(),
+            partition_id: 0,
+        };
+
+        let ttl_err = match PartitionAuthoritySession::acquire(
+            Arc::clone(&store) as Arc<dyn MetaStore>,
+            key.clone(),
+            "writer-a".to_string(),
+            2,
+        )
+        .await
+        {
+            Ok(_) => panic!("ttl < 3 must fail"),
+            Err(err) => err,
+        };
+        assert!(ttl_err.to_string().contains("ttl-ms must be at least 3"));
+
+        let cap_err = match PartitionAuthoritySession::acquire(
+            Arc::clone(&store) as Arc<dyn MetaStore>,
+            key,
+            "writer-a".to_string(),
+            60_000,
+        )
+        .await
+        {
+            Ok(_) => panic!("InMemoryMetaStore must be rejected as not production_safe"),
+            Err(err) => err,
+        };
+        assert!(
+            cap_err.to_string().contains("not production_safe"),
+            "unexpected acquire error: {cap_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn partition_authority_session_renew_once_inner_updates_token_and_fences_on_expired_deadline(
+    ) {
+        let store = Arc::new(velorix_meta::InMemoryMetaStore::default());
+        store.set_partition_authority_clock_for_test(100).await;
+        let key = PartitionAuthorityKey {
+            namespace: "tenant-renew".to_string(),
+            view_id: "scores-view".to_string(),
+            stream_id: "scores".to_string(),
+            partition_id: 0,
+        };
+        let AcquirePartitionAuthorityOutcome::Acquired(initial_token) = store
+            .acquire_partition_authority(AcquirePartitionAuthorityRequest {
+                key: key.clone(),
+                owner_id: "writer-a".to_string(),
+                current_token: None,
+                ttl_ms: 60_000,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("writer-a should acquire authority");
+        };
+        let session = test_partition_authority_session_for_token(
+            Arc::clone(&store) as Arc<dyn MetaStore>,
+            key,
+            "writer-a",
+            initial_token.clone(),
+        );
+
+        store.set_partition_authority_clock_for_test(200).await;
+        session.renew_once_inner().await.unwrap();
+        let renewed_token = session.token.read().await.clone();
+        assert_eq!(renewed_token.owner_epoch, initial_token.owner_epoch);
+        assert!(
+            renewed_token.expires_at_unix_ms > initial_token.expires_at_unix_ms,
+            "renew_once_inner must advance expires_at_unix_ms"
+        );
+        assert!(!session.fenced.load(Ordering::SeqCst));
+
+        // Force local safety deadline expiration and confirm renewal fails closed and fences.
+        *session.safety_deadline.write().await = Instant::now() - Duration::from_secs(1);
+        let err = session.renew_once_inner().await.unwrap_err();
+        assert!(err.contains("safety deadline elapsed"), "{err}");
+        assert!(session.fenced.load(Ordering::SeqCst));
+    }
 }

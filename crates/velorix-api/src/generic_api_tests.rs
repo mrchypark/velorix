@@ -2127,7 +2127,7 @@ fn public_integer_catalogs_bind_all_eight_arrow_widths() {
 }
 
 #[tokio::test]
-async fn public_grouped_uint64_avg_uses_float64_arrow_and_rejects_sum() {
+async fn public_grouped_uint64_avg_uses_float64_arrow_and_admits_sum() {
     use arrow::array::{Array, Float64Array};
     use arrow::datatypes::DataType;
     use tower::ServiceExt;
@@ -2316,6 +2316,28 @@ async fn public_grouped_uint64_avg_uses_float64_arrow_and_rejects_sum() {
         let admitted = post(&router, "/v1/views", json!({"view_id":"uint64_sum", "input_relation_id":"scores",
             "input_relation_version":version, "sql":"SELECT user_id, SUM(score) AS total FROM scores GROUP BY user_id"}), true).await;
         assert_eq!(admitted.status(), StatusCode::CREATED);
+        // Query admitted uint64_sum view to verify it actually materializes.
+        let mut sum_ok = false;
+        for _ in 0..40 {
+            let response = post(&router, "/v1/views/uint64_sum/query", json!({}), true).await;
+            let status = response.status();
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if status == StatusCode::ACCEPTED {
+                continue;
+            }
+            assert_eq!(status, StatusCode::OK, "uint64_sum: {body}");
+            let rows = body["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].get("total").is_some(), "missing total in {body}");
+            sum_ok = true;
+            break;
+        }
+        assert!(sum_ok, "uint64_sum demand did not complete");
     }
 }
 

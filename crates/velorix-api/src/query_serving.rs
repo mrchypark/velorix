@@ -408,7 +408,11 @@ pub(super) async fn query_multi_view_post(
         let (active, registry_snapshot) = ActiveViewReadSnapshot::load_one(&state, view_name)
             .await
             .map_err(|err| {
-                if err.status == StatusCode::NOT_FOUND {
+                if err.status == StatusCode::NOT_FOUND
+                    || (err.status == StatusCode::BAD_REQUEST
+                        && err.message.contains("active view")
+                        && err.message.contains("not found"))
+                {
                     ApiError::bad_request(format!(
                         "table `{view_name}` is not an admitted materialized view"
                     ))

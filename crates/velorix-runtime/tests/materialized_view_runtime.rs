@@ -30495,8 +30495,144 @@ fn ordered_window_full_sql_functions_frames_multi_spec_qualify_and_restart() {
         )
         .unwrap();
     let b1 = &page1.batches[0];
-    // alice(rnk=1), bob(rnk=1), carol(rnk=3); dave filtered by WHERE, eve(rnk=4) filtered by QUALIFY.
+    // alice(rnk=1), bob(rnk=2), carol(rnk=3); dave filtered by WHERE, eve(rnk=4) filtered by QUALIFY.
     assert_eq!(b1.num_rows(), 3);
+    assert_eq!(b1.num_columns(), 16);
+    type ExpectedOrderedRow<'a> = (
+        &'a str,
+        i64,
+        i64,
+        i64,
+        f64,
+        f64,
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        i64,
+        i64,
+        f64,
+        i64,
+        i64,
+    );
+    let check_ordered_rows = |b: &RecordBatch, expected: &[ExpectedOrderedRow<'_>]| {
+        let uids = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+        let mut order: Vec<usize> = (0..b.num_rows()).collect();
+        order.sort_by_key(|&i| uids.value(i).to_owned());
+        assert_eq!(order.len(), expected.len());
+        let col_i64 = |idx: usize, row: usize| {
+            b.column(idx)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(row)
+        };
+        let col_opt_i64 = |idx: usize, row: usize| {
+            let arr = b.column(idx).as_any().downcast_ref::<Int64Array>().unwrap();
+            (!arr.is_null(row)).then(|| arr.value(row))
+        };
+        let col_f64 = |idx: usize, row: usize| {
+            b.column(idx)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .value(row)
+        };
+        for (pos, exp) in expected.iter().enumerate() {
+            let r = order[pos];
+            assert_eq!(uids.value(r), exp.0, "col 0 user_id row {pos}");
+            assert_eq!(col_i64(1, r), exp.1, "col 1 rnk row {pos}");
+            assert_eq!(col_i64(2, r), exp.2, "col 2 drnk row {pos}");
+            assert_eq!(col_i64(3, r), exp.3, "col 3 tile row {pos}");
+            assert!(
+                (col_f64(4, r) - exp.4).abs() < 1e-12,
+                "col 4 prnk row {pos}: {} vs {}",
+                col_f64(4, r),
+                exp.4
+            );
+            assert!(
+                (col_f64(5, r) - exp.5).abs() < 1e-12,
+                "col 5 cdist row {pos}: {} vs {}",
+                col_f64(5, r),
+                exp.5
+            );
+            assert_eq!(col_i64(6, r), exp.6, "col 6 prev_s row {pos}");
+            assert_eq!(col_i64(7, r), exp.7, "col 7 next_s row {pos}");
+            assert_eq!(col_i64(8, r), exp.8, "col 8 fv row {pos}");
+            assert_eq!(col_i64(9, r), exp.9, "col 9 lv row {pos}");
+            assert_eq!(col_opt_i64(10, r), exp.10, "col 10 nthv row {pos}");
+            assert_eq!(col_i64(11, r), exp.11, "col 11 rsum row {pos}");
+            assert_eq!(col_i64(12, r), exp.12, "col 12 rcnt row {pos}");
+            assert!(
+                (col_f64(13, r) - exp.13).abs() < 1e-12,
+                "col 13 ravg row {pos}: {} vs {}",
+                col_f64(13, r),
+                exp.13
+            );
+            assert_eq!(col_i64(14, r), exp.14, "col 14 rmin row {pos}");
+            assert_eq!(col_i64(15, r), exp.15, "col 15 rmax row {pos}");
+        }
+    };
+    check_ordered_rows(
+        b1,
+        &[
+            (
+                "alice",
+                1,
+                1,
+                1,
+                0.0,
+                0.25,
+                -99,
+                10,
+                10,
+                10,
+                Some(10),
+                10,
+                1,
+                17.5,
+                10,
+                10,
+            ),
+            (
+                "bob",
+                2,
+                2,
+                1,
+                1.0 / 3.0,
+                0.5,
+                10,
+                20,
+                10,
+                10,
+                Some(10),
+                20,
+                2,
+                20.0,
+                10,
+                20,
+            ),
+            (
+                "carol",
+                3,
+                3,
+                2,
+                2.0 / 3.0,
+                0.75,
+                10,
+                30,
+                20,
+                20,
+                None,
+                30,
+                3,
+                25.0,
+                10,
+                30,
+            ),
+        ],
+    );
 
     // Checkpoint & restore, then retract bob(10) so carol becomes rnk=2 and eve becomes rnk=3!
     let cp = runtime.checkpoint().unwrap();
@@ -30532,12 +30668,50 @@ fn ordered_window_full_sql_functions_frames_multi_spec_qualify_and_restart() {
     let b2 = &page2.batches[0];
     // Now remaining >= 0 are alice(10, rnk=1), carol(20, rnk=2), eve(30, rnk=3) -> all 3 qualify!
     assert_eq!(b2.num_rows(), 3);
-    let uids = b2.column(0).as_any().downcast_ref::<StringArray>().unwrap();
-    let mut out_users: Vec<String> = (0..b2.num_rows())
-        .map(|i| uids.value(i).to_string())
-        .collect();
-    out_users.sort();
-    assert_eq!(out_users, vec!["alice", "carol", "eve"]);
+    check_ordered_rows(
+        b2,
+        &[
+            (
+                "alice",
+                1,
+                1,
+                1,
+                0.0,
+                1.0 / 3.0,
+                -99,
+                20,
+                10,
+                10,
+                None,
+                10,
+                1,
+                20.0,
+                10,
+                20,
+            ),
+            (
+                "carol",
+                2,
+                2,
+                1,
+                0.5,
+                2.0 / 3.0,
+                10,
+                30,
+                20,
+                20,
+                None,
+                30,
+                2,
+                25.0,
+                10,
+                30,
+            ),
+            (
+                "eve", 3, 3, 2, 1.0, 1.0, 20, -1, 30, 30, None, 50, 3, 30.0, 20, 30,
+            ),
+        ],
+    );
 }
 
 #[test]

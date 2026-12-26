@@ -1,6 +1,6 @@
-# Embedded Velorix Meta — Rhiza 0.54.0
+# Embedded Velorix Meta — Rhiza 0.55.0
 
-`velorix-meta` targets **`rhizadb = "=0.54.0"`** (`rhiza-backend`) and leans
+`velorix-meta` targets **`rhizadb = "=0.55.0"`** (`rhiza-backend`) and leans
 directly on Rhiza's native engines:
 - **Indexed scoped SQL** (`velorix_meta_clock` + `velorix_meta_entries` with
   `scope_key` secondary index, per-row `rev` optimistic CAS, absent-key

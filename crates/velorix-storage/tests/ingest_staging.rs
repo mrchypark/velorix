@@ -175,6 +175,81 @@ async fn staging_is_invisible_to_committed_listing_and_replay() {
     assert_eq!(log.replay_from(&[]).await.unwrap(), vec![committed]);
 }
 
+#[derive(Debug)]
+struct PanicOnGetObjectStore {
+    inner: Arc<dyn ObjectStore>,
+    get_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl std::fmt::Display for PanicOnGetObjectStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PanicOnGetObjectStore({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for PanicOnGetObjectStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> ObjectStoreResult<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        _location: &Path,
+        _options: GetOptions,
+    ) -> ObjectStoreResult<GetResult> {
+        self.get_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("list_ingest_staging_candidates must be metadata-only and must not call get()");
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> ObjectStoreResult<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, ObjectStoreResult<Path>>,
+    ) -> BoxStream<'static, ObjectStoreResult<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> ObjectStoreResult<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: RenameOptions,
+    ) -> ObjectStoreResult<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
+}
+
 #[tokio::test]
 async fn staging_candidates_are_age_and_limit_bounded_and_metadata_only() {
     let (_temp_dir, store) = temp_store();
@@ -189,8 +264,28 @@ async fn staging_candidates_are_age_and_limit_bounded_and_metadata_only() {
         keys.push(key);
     }
 
+    let get_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let metadata_only_store: Arc<dyn ObjectStore> = Arc::new(PanicOnGetObjectStore {
+        inner: Arc::clone(&store),
+        get_calls: Arc::clone(&get_calls),
+    });
+    let metadata_only_log = IngestLog::new(metadata_only_store);
+
+    // Non-zero min_age must exclude freshly staged objects.
+    let too_fresh = metadata_only_log
+        .list_ingest_staging_candidates(IngestStagingCleanupPolicy::new(
+            std::time::Duration::from_secs(3600),
+            10,
+        ))
+        .await
+        .unwrap();
+    assert!(too_fresh.is_empty());
+
     let policy = IngestStagingCleanupPolicy::new(std::time::Duration::ZERO, 2);
-    let candidates = log.list_ingest_staging_candidates(policy).await.unwrap();
+    let candidates = metadata_only_log
+        .list_ingest_staging_candidates(policy)
+        .await
+        .unwrap();
     assert_eq!(candidates.len(), 2);
     assert_eq!(
         candidates
@@ -204,6 +299,7 @@ async fn staging_candidates_are_age_and_limit_bounded_and_metadata_only() {
     assert!(candidates
         .iter()
         .all(|candidate| candidate.last_modified_unix_nanos > 0));
+    assert_eq!(get_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 async fn assert_concurrent_create_is_idempotent(store: Arc<dyn ObjectStore>) {

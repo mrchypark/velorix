@@ -2583,17 +2583,22 @@ async fn phase2_rollup_filtered_exists_except_distinct_api_and_multiview_query()
             .await
             .unwrap()
         {
-            let _ = meta
+            let _renewed = meta
                 .renew_standing_runtime_owner(standing_runtime_owner_token_from_claim(&claim), 1)
-                .await;
-            while meta
-                .read_standing_runtime_owner(&identity.tenant_id, &identity.program_id, view_id)
                 .await
-                .unwrap()
-                .is_some()
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while meta
+                    .read_standing_runtime_owner(&identity.tenant_id, &identity.program_id, view_id)
+                    .await
+                    .unwrap()
+                    .is_some()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("standing runtime owner did not expire before timeout");
         }
     }
     drop(router);

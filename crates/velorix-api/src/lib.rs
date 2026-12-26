@@ -9976,16 +9976,23 @@ fn parse_optional_bearer_token(
     }
 }
 
-fn parse_bool_env(name: &str, default: bool) -> anyhow::Result<bool> {
-    match env::var(name) {
-        Ok(value) => match value.trim() {
+fn parse_bool_env_value(name: &str, raw: Option<&str>, default: bool) -> anyhow::Result<bool> {
+    match raw {
+        Some(value) => match value.trim() {
             "1" | "true" => Ok(true),
             "0" | "false" => Ok(false),
             other => Err(anyhow!(
                 "{name} must be 0, 1, true, or false; got `{other}`"
             )),
         },
-        Err(env::VarError::NotPresent) => Ok(default),
+        None => Ok(default),
+    }
+}
+
+fn parse_bool_env(name: &str, default: bool) -> anyhow::Result<bool> {
+    match env::var(name) {
+        Ok(value) => parse_bool_env_value(name, Some(&value), default),
+        Err(env::VarError::NotPresent) => parse_bool_env_value(name, None, default),
         Err(error) => Err(anyhow!("invalid {name}: {error}")),
     }
 }

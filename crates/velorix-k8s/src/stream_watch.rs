@@ -222,28 +222,34 @@ impl RelationCatalogSnapshotProvider {
                         &stream.spec.relation,
                     )
                 {
-                    return match publisher
+                    match publisher
                         .read_checkpoint_lifecycle_record(manifest.checkpoint_version)
                         .await
                     {
                         Ok(record) if record.manifest_digest == digest_manifest(&manifest)? => {
-                            Ok(Some(CheckpointRef {
+                            return Ok(Some(CheckpointRef {
                                 checkpoint_version: manifest.checkpoint_version,
                                 manifest_digest: record.manifest_digest,
-                            }))
+                            }));
                         }
-                        Ok(_) => Ok(None),
-                        Err(CheckpointPublishError::ObjectStore(
+                        Ok(_)
+                        | Err(CheckpointPublishError::ObjectStore(
                             object_store::Error::NotFound { .. },
-                        )) => Ok(None),
-                        Err(error) => Err(snapshot_error(error)),
-                    };
+                        )) => {
+                            // Latest marker lacks a valid lifecycle record; fall
+                            // through to the slow scan so an earlier valid
+                            // checkpoint is still discovered.
+                        }
+                        Err(error) => return Err(snapshot_error(error)),
+                    }
                 }
             }
         }
 
-        // Slow path: full LIST+GET scan of all checkpoint manifests.
-        let selected_manifest = publisher
+        // Slow path: full LIST+GET scan of all checkpoint manifests ordered
+        // newest-first so an earlier valid checkpoint is still selected if the
+        // newest manifest lacks a matching lifecycle record.
+        let mut candidates: Vec<_> = publisher
             .list_published_manifests()
             .await
             .map_err(snapshot_error)?
@@ -255,26 +261,29 @@ impl RelationCatalogSnapshotProvider {
                     .any(|range| range.stream_id == stream.spec.stream_id)
                     && checkpoint_manifest_proves_relation_identity(manifest, &stream.spec.relation)
             })
-            .max_by_key(|manifest| manifest.checkpoint_version);
+            .collect();
+        candidates.sort_by_key(|manifest| std::cmp::Reverse(manifest.checkpoint_version));
 
-        let Some(manifest) = selected_manifest else {
-            return Ok(None);
-        };
-
-        match publisher
-            .read_checkpoint_lifecycle_record(manifest.checkpoint_version)
-            .await
-        {
-            Ok(record) if record.manifest_digest != digest_manifest(&manifest)? => Ok(None),
-            Ok(record) => Ok(Some(CheckpointRef {
-                checkpoint_version: manifest.checkpoint_version,
-                manifest_digest: record.manifest_digest,
-            })),
-            Err(CheckpointPublishError::ObjectStore(object_store::Error::NotFound { .. })) => {
-                Ok(None)
+        for manifest in candidates {
+            match publisher
+                .read_checkpoint_lifecycle_record(manifest.checkpoint_version)
+                .await
+            {
+                Ok(record) if record.manifest_digest != digest_manifest(&manifest)? => continue,
+                Ok(record) => {
+                    return Ok(Some(CheckpointRef {
+                        checkpoint_version: manifest.checkpoint_version,
+                        manifest_digest: record.manifest_digest,
+                    }));
+                }
+                Err(CheckpointPublishError::ObjectStore(object_store::Error::NotFound {
+                    ..
+                })) => continue,
+                Err(error) => return Err(snapshot_error(error)),
             }
-            Err(error) => Err(snapshot_error(error)),
         }
+
+        Ok(None)
     }
 }
 

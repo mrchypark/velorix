@@ -14,16 +14,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::rhiza_kv::{RhizaKvError, RhizaKvStore};
-use crate::InMemoryMetaState;
+use crate::{
+    ActiveViewRecordVersionV1, ActiveViewRegistryScopeV1, ActiveViewRegistryStateV1,
+    InMemoryMetaState,
+};
 
 pub const VELORIX_META_CLOCK_TABLE: &str = "velorix_meta_clock";
 pub const VELORIX_META_ENTRIES_TABLE: &str = "velorix_meta_entries";
+
+pub const ACTIVE_VIEW_REGISTRY_HEADS_SECTION: &str = "active_view_registry_heads";
+pub const ACTIVE_VIEW_RECORDS_SECTION: &str = "active_view_records";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct ActiveViewRegistryHeadV1 {
+    initialized: bool,
+    snapshot_revision: u64,
+}
 
 pub type RowMap = BTreeMap<(String, String), String>;
 
@@ -214,7 +226,8 @@ impl RhizaSqlStateStore {
                      'relation_authority_reservation_keys', \
                      'relation_reservation_publications', \
                      'authoritative_ingest_publications', \
-                     'authoritative_ingest_reservation_keys'\
+                     'authoritative_ingest_reservation_keys', \
+                     'active_view_records'\
                  )",
                 json!([]),
                 true,
@@ -272,6 +285,112 @@ impl RhizaSqlStateStore {
                 if !ok {
                     return Err(SqlStoreError::Invalid(
                         "metadata scope_key backfill was unexpectedly rejected".into(),
+                    ));
+                }
+            }
+        }
+
+        // Migrate legacy monolithic `active_view_registries` rows into
+        // normalized head + per-view rows so multi-view namespaces stay far
+        // below Rhiza's 128 KiB replicated mutation limit.
+        let legacy_registries = self
+            .kv
+            .sql_query(
+                "SELECT entry_key, value_json FROM velorix_meta_entries \
+                 WHERE section = 'active_view_registries'",
+                json!([]),
+                true,
+            )
+            .await?;
+        for row in legacy_registries.rows {
+            if row.len() != 2 {
+                return Err(SqlStoreError::Invalid(format!(
+                    "expected 2 legacy active_view_registries columns, got {}",
+                    row.len()
+                )));
+            }
+            let scope_key_json = parse_str(&row[0], "entry_key")?;
+            let val_json = parse_str(&row[1], "value_json")?;
+            let scope: ActiveViewRegistryScopeV1 = serde_json::from_str(&scope_key_json)
+                .map_err(|e| SqlStoreError::Invalid(format!("invalid legacy scope key: {e}")))?;
+            let registry: ActiveViewRegistryStateV1 = serde_json::from_str(&val_json)
+                .map_err(|e| SqlStoreError::Invalid(format!("invalid legacy registry: {e}")))?;
+            let head_json = serde_json::to_string(&ActiveViewRegistryHeadV1 {
+                initialized: registry.initialized,
+                snapshot_revision: registry.snapshot_revision,
+            })
+            .map_err(|e| SqlStoreError::Invalid(e.to_string()))?;
+            let idx_scope = active_view_scope_key(&scope);
+
+            let mut mig_stmts = Vec::new();
+            let mut head_stmt = rhizadb::ManagedSqlStatement::new(
+                "INSERT OR IGNORE INTO velorix_meta_entries \
+                 (section, entry_key, value_json, scope_key, rev) \
+                 VALUES (?, ?, ?, '', 1)",
+            );
+            head_stmt.args = vec![
+                json!(ACTIVE_VIEW_REGISTRY_HEADS_SECTION),
+                json!(scope_key_json),
+                json!(head_json),
+            ];
+            mig_stmts.push(head_stmt);
+
+            for (view_id, version) in &registry.records {
+                let rec_key_json = entry_key(&(scope.clone(), view_id.clone()))?;
+                let rec_val_json = serde_json::to_string(version)
+                    .map_err(|e| SqlStoreError::Invalid(e.to_string()))?;
+                let mut rec_stmt = rhizadb::ManagedSqlStatement::new(
+                    "INSERT OR IGNORE INTO velorix_meta_entries \
+                     (section, entry_key, value_json, scope_key, rev) \
+                     VALUES (?, ?, ?, ?, 1)",
+                );
+                rec_stmt.args = vec![
+                    json!(ACTIVE_VIEW_RECORDS_SECTION),
+                    json!(rec_key_json),
+                    json!(rec_val_json),
+                    json!(idx_scope),
+                ];
+                mig_stmts.push(rec_stmt);
+            }
+
+            let mut idx = 0usize;
+            while idx < mig_stmts.len() {
+                let mut chunk = Vec::new();
+                let mut chunk_bytes = 0usize;
+                while idx < mig_stmts.len() {
+                    let est = mig_stmts[idx].sql.len()
+                        + mig_stmts[idx]
+                            .args
+                            .iter()
+                            .map(|v| v.to_string().len() + 2)
+                            .sum::<usize>()
+                        + 64;
+                    if !chunk.is_empty() && chunk_bytes + est > MAX_BACKFILL_BATCH_BYTES {
+                        break;
+                    }
+                    chunk_bytes += est;
+                    chunk.push(mig_stmts[idx].clone());
+                    idx += 1;
+                }
+                if idx == mig_stmts.len() {
+                    let mut del_stmt = rhizadb::ManagedSqlStatement::new(
+                        "DELETE FROM velorix_meta_entries \
+                         WHERE section = 'active_view_registries' AND entry_key = ?",
+                    );
+                    del_stmt.args = vec![json!(scope_key_json)];
+                    chunk.push(del_stmt);
+                }
+                let ok = self
+                    .kv
+                    .sql_execute_batch(
+                        format!("velorix-meta-avr-mig-{}", Uuid::now_v7()),
+                        chunk,
+                        None,
+                    )
+                    .await?;
+                if !ok {
+                    return Err(SqlStoreError::Invalid(
+                        "legacy active_view_registries migration was unexpectedly rejected".into(),
                     ));
                 }
             }
@@ -368,43 +487,6 @@ impl RhizaSqlStateStore {
                 if message.contains("no such table") =>
             {
                 Ok(None)
-            }
-            Err(err) => Err(err.into()),
-        }
-    }
-
-    /// Loads all normalized metadata rows using a zero-consensus local SQL
-    /// query immediately after a linearizable [`Self::clock`] read.
-    pub async fn load_entries(&self) -> Result<RowMap, SqlStoreError> {
-        let result = self
-            .kv
-            .sql_query(
-                "SELECT section, entry_key, value_json FROM velorix_meta_entries",
-                json!([]),
-                false,
-            )
-            .await;
-        match result {
-            Ok(qr) => {
-                let mut rows = BTreeMap::new();
-                for row in qr.rows {
-                    if row.len() != 3 {
-                        return Err(SqlStoreError::Invalid(format!(
-                            "expected 3 entry columns, got {}",
-                            row.len()
-                        )));
-                    }
-                    let section = parse_str(&row[0], "section")?;
-                    let entry_key = parse_str(&row[1], "entry_key")?;
-                    let value_json = parse_str(&row[2], "value_json")?;
-                    rows.insert((section, entry_key), value_json);
-                }
-                Ok(rows)
-            }
-            Err(RhizaKvError::Operation { ref message, .. })
-                if message.contains("no such table") =>
-            {
-                Ok(BTreeMap::new())
             }
             Err(err) => Err(err.into()),
         }
@@ -753,101 +835,6 @@ impl RhizaSqlStateStore {
             Ok(SqlCommitOutcome::Conflict)
         }
     }
-
-    /// Atomically commits a per-mutation row diff guarded by an optimistic CAS
-    /// on `velorix_meta_clock.generation`.
-    pub async fn commit_diff(
-        &self,
-        expected_generation: u64,
-        new_logical_tick: u64,
-        new_ingest_catalog_epoch: u64,
-        before_rows: &RowMap,
-        after_rows: &RowMap,
-        request_id: impl Into<String> + Send + 'static,
-    ) -> Result<SqlCommitOutcome, SqlStoreError> {
-        self.ensure_schema().await?;
-        let next_generation = expected_generation
-            .checked_add(1)
-            .ok_or_else(|| SqlStoreError::Invalid("generation overflow".into()))?;
-        let next_gen_i64 = i64::try_from(next_generation)
-            .map_err(|_| SqlStoreError::Invalid("generation exceeds i64".into()))?;
-        let tick_i64 = i64::try_from(new_logical_tick)
-            .map_err(|_| SqlStoreError::Invalid("logical_tick exceeds i64".into()))?;
-        let epoch_i64 = i64::try_from(new_ingest_catalog_epoch)
-            .map_err(|_| SqlStoreError::Invalid("ingest_catalog_epoch exceeds i64".into()))?;
-
-        let mut statements = Vec::new();
-        let mut guard = if expected_generation == 0 {
-            let mut stmt = rhizadb::ManagedSqlStatement::new(
-                "INSERT OR IGNORE INTO velorix_meta_clock \
-                 (id, generation, logical_tick, ingest_catalog_epoch) \
-                 VALUES (1, ?, ?, ?)",
-            );
-            stmt.args = vec![json!(next_gen_i64), json!(tick_i64), json!(epoch_i64)];
-            stmt
-        } else {
-            let expected_gen_i64 = i64::try_from(expected_generation)
-                .map_err(|_| SqlStoreError::Invalid("expected_generation exceeds i64".into()))?;
-            let mut stmt = rhizadb::ManagedSqlStatement::new(
-                "UPDATE velorix_meta_clock \
-                 SET generation = ?, logical_tick = ?, ingest_catalog_epoch = ? \
-                 WHERE id = 1 AND generation = ?",
-            );
-            stmt.args = vec![
-                json!(next_gen_i64),
-                json!(tick_i64),
-                json!(epoch_i64),
-                json!(expected_gen_i64),
-            ];
-            stmt
-        };
-        guard.expected_rows_affected = Some(1);
-        statements.push(guard);
-
-        for (key, after_val) in after_rows {
-            if before_rows.get(key) != Some(after_val) {
-                let scope_key = scope_key_for_entry(&key.0, &key.1, after_val)?;
-                let mut stmt = rhizadb::ManagedSqlStatement::new(
-                    "INSERT INTO velorix_meta_entries \
-                     (section, entry_key, value_json, scope_key, rev) VALUES (?, ?, ?, ?, 1) \
-                     ON CONFLICT(section, entry_key) DO UPDATE SET \
-                         value_json = excluded.value_json, \
-                         scope_key = excluded.scope_key, \
-                         rev = velorix_meta_entries.rev + 1",
-                );
-                stmt.args = vec![
-                    json!(key.0),
-                    json!(key.1),
-                    json!(after_val),
-                    json!(scope_key),
-                ];
-                statements.push(stmt);
-            }
-        }
-        for key in before_rows.keys() {
-            if !after_rows.contains_key(key) {
-                let mut stmt = rhizadb::ManagedSqlStatement::new(
-                    "DELETE FROM velorix_meta_entries WHERE section = ? AND entry_key = ?",
-                );
-                stmt.args = vec![json!(key.0), json!(key.1)];
-                statements.push(stmt);
-            }
-        }
-
-        let applied = self
-            .kv
-            .sql_execute_batch(request_id, statements, None)
-            .await?;
-        if applied {
-            Ok(SqlCommitOutcome::Applied(MetaClockRow {
-                generation: next_generation,
-                logical_tick: new_logical_tick,
-                ingest_catalog_epoch: new_ingest_catalog_epoch,
-            }))
-        } else {
-            Ok(SqlCommitOutcome::Conflict)
-        }
-    }
 }
 
 fn parse_u64(value: &Value, field: &str) -> Result<u64, SqlStoreError> {
@@ -924,11 +911,24 @@ pub(crate) fn state_to_rows(state: &InMemoryMetaState) -> Result<RowMap, SqlStor
         &state.authoritative_ingest_publications,
     )?;
     insert_map(&mut rows, "view_bootstraps", &state.view_bootstraps)?;
-    insert_map(
-        &mut rows,
-        "active_view_registries",
-        &state.active_view_registries,
-    )?;
+    for (scope, registry) in &state.active_view_registries {
+        let head_key = entry_key(scope)?;
+        let head_val = serde_json::to_string(&ActiveViewRegistryHeadV1 {
+            initialized: registry.initialized,
+            snapshot_revision: registry.snapshot_revision,
+        })
+        .map_err(|e| SqlStoreError::Invalid(e.to_string()))?;
+        rows.insert(
+            (ACTIVE_VIEW_REGISTRY_HEADS_SECTION.to_string(), head_key),
+            head_val,
+        );
+        for (view_id, version) in &registry.records {
+            let rec_key = entry_key(&(scope.clone(), view_id.clone()))?;
+            let rec_val = serde_json::to_string(version)
+                .map_err(|e| SqlStoreError::Invalid(e.to_string()))?;
+            rows.insert((ACTIVE_VIEW_RECORDS_SECTION.to_string(), rec_key), rec_val);
+        }
+    }
     insert_map(
         &mut rows,
         "view_dependency_graph_revisions",
@@ -987,6 +987,10 @@ pub(crate) fn entry_key<K: Serialize>(key: &K) -> Result<String, SqlStoreError> 
     serde_json::to_string(key).map_err(|e| SqlStoreError::Invalid(e.to_string()))
 }
 
+pub(crate) fn active_view_scope_key(scope: &ActiveViewRegistryScopeV1) -> String {
+    format!("{}\u{1f}{}", scope.authority_store_id, scope.namespace)
+}
+
 pub(crate) fn relation_pub_scope(namespace: &str, relation_id: &str) -> String {
     format!("{namespace}\u{1f}{relation_id}")
 }
@@ -1012,6 +1016,12 @@ pub(crate) fn scope_key_for_entry(
     value_json: &str,
 ) -> Result<String, SqlStoreError> {
     match section {
+        ACTIVE_VIEW_RECORDS_SECTION => {
+            let (scope, _view_id): (ActiveViewRegistryScopeV1, String) =
+                serde_json::from_str(key_json)
+                    .map_err(|e| SqlStoreError::Invalid(e.to_string()))?;
+            Ok(active_view_scope_key(&scope))
+        }
         "relation_authoritative_ingest_publications" => {
             let v: Value = serde_json::from_str(value_json)
                 .map_err(|e| SqlStoreError::Invalid(e.to_string()))?;
@@ -1135,6 +1145,28 @@ fn decode_section_entry(
             val_json,
         )?,
         "view_bootstraps" => decode_entry(&mut state.view_bootstraps, key_json, val_json)?,
+        ACTIVE_VIEW_REGISTRY_HEADS_SECTION => {
+            let scope: ActiveViewRegistryScopeV1 = serde_json::from_str(key_json)
+                .map_err(|e| SqlStoreError::Invalid(e.to_string()))?;
+            let head: ActiveViewRegistryHeadV1 = serde_json::from_str(val_json)
+                .map_err(|e| SqlStoreError::Invalid(e.to_string()))?;
+            let entry = state.active_view_registries.entry(scope).or_default();
+            entry.initialized = head.initialized;
+            entry.snapshot_revision = head.snapshot_revision;
+        }
+        ACTIVE_VIEW_RECORDS_SECTION => {
+            let (scope, view_id): (ActiveViewRegistryScopeV1, String) =
+                serde_json::from_str(key_json)
+                    .map_err(|e| SqlStoreError::Invalid(e.to_string()))?;
+            let version: ActiveViewRecordVersionV1 = serde_json::from_str(val_json)
+                .map_err(|e| SqlStoreError::Invalid(e.to_string()))?;
+            state
+                .active_view_registries
+                .entry(scope)
+                .or_default()
+                .records
+                .insert(view_id, version);
+        }
         "active_view_registries" => {
             decode_entry(&mut state.active_view_registries, key_json, val_json)?
         }

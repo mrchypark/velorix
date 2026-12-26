@@ -690,6 +690,7 @@ pub(crate) enum NodeOp {
         window_end_ordinal: usize,
         watermark_sources: Vec<String>,
         lateness_allowance_ns: i64,
+        correction_horizon_ns: Option<i64>,
     },
 }
 
@@ -1155,12 +1156,14 @@ impl ArrowSchedule {
                     window_end_ordinal,
                     watermark_sources,
                     lateness_allowance_ns,
+                    correction_horizon_ns,
                     ..
                 } => NodeOp::WatermarkGate {
                     input: input.clone(),
                     window_end_ordinal: *window_end_ordinal,
                     watermark_sources: watermark_sources.clone(),
                     lateness_allowance_ns: *lateness_allowance_ns,
+                    correction_horizon_ns: *correction_horizon_ns,
                 },
                 GenericDagNodeKindV1::Output { input } => NodeOp::Project {
                     input: input.clone(),
@@ -1714,6 +1717,7 @@ impl ArrowSchedule {
                     window_end_ordinal,
                     watermark_sources,
                     lateness_allowance_ns,
+                    correction_horizon_ns,
                 } => {
                     let wm_state = watermark_states.entry(id.clone()).or_default();
                     let effective_wm = effective_gate_watermark(
@@ -1725,6 +1729,7 @@ impl ArrowSchedule {
                         &staged[input],
                         *window_end_ordinal,
                         effective_wm,
+                        *correction_horizon_ns,
                         &node.schema,
                         wm_state,
                         limits,
@@ -8410,6 +8415,7 @@ impl<'a> SnapshotReplay<'a> {
                         NodeOp::WatermarkGate {
                             watermark_sources,
                             lateness_allowance_ns,
+                            correction_horizon_ns,
                             ..
                         } => {
                             let effective_wm = effective_gate_watermark(
@@ -8421,6 +8427,7 @@ impl<'a> SnapshotReplay<'a> {
                                 let out = release_watermark_gate_windows(
                                     ws,
                                     effective_wm,
+                                    *correction_horizon_ns,
                                     &operator.schema,
                                 )?;
                                 if out.rows.num_rows() != 0 {
@@ -8695,11 +8702,13 @@ fn stage_join_node(
 
     for (l_rk, l_cells, dw_l) in &left_net {
         if let Some(jk) = join_key_from_cells(l_cells, left_keys) {
+            let l_old_total = state.left_by_key.get(&jk).map_or(Ok(0), bag_total_weight)?;
             let bag = state.left_by_key.entry(jk.clone()).or_default();
             update_join_bag(bag, l_rk.clone(), l_cells, *dw_l)?;
             if bag.is_empty() {
                 state.left_by_key.remove(&jk);
             }
+            let l_new_total = state.left_by_key.get(&jk).map_or(Ok(0), bag_total_weight)?;
             let r_bag = state.right_by_key.get(&jk);
             let r_total = r_bag.map_or(Ok(0), bag_total_weight)?;
             match join_kind {
@@ -8725,6 +8734,30 @@ fn stage_join_node(
                         combined.extend_from_slice(l_cells);
                         combined.resize(left_len + right_len, StoredCell::Null);
                         push_out(combined, *dw_l)?;
+                    }
+                    if matches!(
+                        join_kind,
+                        GenericDagJoinKindV1::Right | GenericDagJoinKindV1::Full
+                    ) {
+                        if let Some(rb) = r_bag {
+                            if l_old_total == 0 && l_new_total > 0 {
+                                for r_row in rb.values() {
+                                    let w = r_row
+                                        .count
+                                        .checked_neg()
+                                        .ok_or_else(|| "join weight overflow".to_string())?;
+                                    let mut combined = vec![StoredCell::Null; left_len + right_len];
+                                    combined[left_len..].clone_from_slice(&r_row.cells);
+                                    push_out(combined, w)?;
+                                }
+                            } else if l_old_total > 0 && l_new_total == 0 {
+                                for r_row in rb.values() {
+                                    let mut combined = vec![StoredCell::Null; left_len + right_len];
+                                    combined[left_len..].clone_from_slice(&r_row.cells);
+                                    push_out(combined, r_row.count)?;
+                                }
+                            }
+                        }
                     }
                 }
                 GenericDagJoinKindV1::LeftSemi => {
@@ -9175,6 +9208,7 @@ fn eval_window_agg_slice(
     func: &velorix_core::view_plan::generic_dag::GenericDagAnalyticFuncV1,
     rows: &[(&Vec<u8>, &Vec<StoredCell>)],
     slice: Option<(usize, usize)>,
+    input_schema: &SchemaRef,
     output_type: &DataType,
 ) -> Result<StoredCell, String> {
     use arrow::datatypes::i256;
@@ -9341,8 +9375,13 @@ fn eval_window_agg_slice(
         }
         F::Avg { input } => {
             let mut count = 0_i128;
+            let input_type = input_schema.field(*input).data_type();
             match output_type {
                 DataType::Decimal128(_, out_scale) => {
+                    let in_scale = match input_type {
+                        DataType::Decimal128(_, s) => *s,
+                        _ => *out_scale,
+                    };
                     let mut sum = i256::ZERO;
                     for (_, cells) in range {
                         let c = &cells[*input];
@@ -9359,13 +9398,58 @@ fn eval_window_agg_slice(
                     if count == 0 {
                         return Ok(StoredCell::Null);
                     }
-                    // Preserve scale if input is already scaled; DataFusion widens scale by 4 on AVG(Decimal).
-                    let _ = out_scale;
-                    let avg = sum
+                    let scale_delta = i32::from(*out_scale) - i32::from(in_scale);
+                    let scaled = if scale_delta > 0 {
+                        let factor = 10_i128
+                            .checked_pow(scale_delta as u32)
+                            .ok_or("analytic decimal AVG scale overflow")?;
+                        sum.checked_mul(i256::from_i128(factor))
+                            .ok_or("analytic decimal AVG scale overflow")?
+                    } else if scale_delta < 0 {
+                        let factor = 10_i128
+                            .checked_pow((-scale_delta) as u32)
+                            .ok_or("analytic decimal AVG scale overflow")?;
+                        sum.checked_div(i256::from_i128(factor))
+                            .ok_or("analytic decimal AVG scale overflow")?
+                    } else {
+                        sum
+                    };
+                    let avg = scaled
                         .checked_div(i256::from_i128(count))
                         .and_then(|v| v.to_i128())
                         .ok_or("analytic decimal AVG overflow")?;
                     Ok(StoredCell::Decimal(avg))
+                }
+                _ if matches!(
+                    input_type,
+                    DataType::Int8
+                        | DataType::Int16
+                        | DataType::Int32
+                        | DataType::Int64
+                        | DataType::UInt8
+                        | DataType::UInt16
+                        | DataType::UInt32
+                        | DataType::UInt64
+                ) =>
+                {
+                    let mut sum = 0_i128;
+                    for (_, cells) in range {
+                        let c = &cells[*input];
+                        if matches!(c, StoredCell::Null) {
+                            continue;
+                        }
+                        let v = stored_cell_as_i128(c)
+                            .ok_or("invalid integer input for analytic AVG")?;
+                        sum = sum.checked_add(v).ok_or("analytic integer AVG overflow")?;
+                        count += 1;
+                    }
+                    if count == 0 {
+                        Ok(StoredCell::Null)
+                    } else {
+                        Ok(StoredCell::Float64(
+                            super::exact_integer_avg::exact_integer_avg(sum, count).to_bits(),
+                        ))
+                    }
                 }
                 _ => {
                     let mut sum = 0.0_f64;
@@ -9535,7 +9619,13 @@ fn eval_analytic_window_bag(
                     _ => {
                         let slice =
                             window_frame_slice(pos, p_len, &window.frame, &peer_starts, &peer_ends);
-                        eval_window_agg_slice(&window.func, &p_rows, slice, out_field.data_type())?
+                        eval_window_agg_slice(
+                            &window.func,
+                            &p_rows,
+                            slice,
+                            input_schema,
+                            out_field.data_type(),
+                        )?
                     }
                 };
                 results[order[pos]] = val;
@@ -9849,12 +9939,30 @@ fn apply_row_to_bag(
     Ok(())
 }
 
+fn watermark_gate_row_count(state: &WatermarkGateState) -> usize {
+    let held: usize = state.held_by_end.values().map(BTreeMap::len).sum();
+    let released: usize = state.released_by_end.values().map(BTreeMap::len).sum();
+    held.saturating_add(released)
+}
+
+fn prune_watermark_gate_released(
+    state: &mut WatermarkGateState,
+    effective_wm: Option<i64>,
+    correction_horizon_ns: Option<i64>,
+) {
+    let (Some(wm), Some(horizon)) = (effective_wm, correction_horizon_ns) else {
+        return;
+    };
+    let cutoff = wm.saturating_sub(horizon.max(0));
+    state.released_by_end.retain(|&end, _| end > cutoff);
+}
+
 fn stage_watermark_gate_insert(
     incoming: &[ChangeBatch],
     window_end_ordinal: usize,
     effective_wm: Option<i64>,
     state: &mut WatermarkGateState,
-    _limits: super::RuntimeResourceLimits,
+    limits: super::RuntimeResourceLimits,
 ) -> Result<Vec<(Vec<StoredCell>, i64)>, String> {
     let mut emitted = Vec::new();
     for batch in incoming {
@@ -9889,6 +9997,9 @@ fn stage_watermark_gate_insert(
                     state.held_by_end.remove(&end);
                 }
             }
+            if watermark_gate_row_count(state) > limits.max_expansion_rows {
+                return Err("watermark gate state row limit exceeded".into());
+            }
         }
     }
     Ok(emitted)
@@ -9897,6 +10008,7 @@ fn stage_watermark_gate_insert(
 fn release_watermark_gate_windows(
     state: &mut WatermarkGateState,
     effective_wm: Option<i64>,
+    correction_horizon_ns: Option<i64>,
     output_schema: &SchemaRef,
 ) -> Result<ChangeBatch, String> {
     let Some(wm) = effective_wm else {
@@ -9923,6 +10035,7 @@ fn release_watermark_gate_windows(
             }
         }
     }
+    prune_watermark_gate_released(state, effective_wm, correction_horizon_ns);
     if emitted.is_empty() {
         return ChangeBatch::new(
             RecordBatch::new_empty(output_schema.clone()),
@@ -9946,12 +10059,16 @@ fn stage_watermark_gate_node(
     incoming: &[ChangeBatch],
     window_end_ordinal: usize,
     effective_wm: Option<i64>,
+    correction_horizon_ns: Option<i64>,
     output_schema: &SchemaRef,
     state: &mut WatermarkGateState,
     limits: super::RuntimeResourceLimits,
 ) -> Result<ChangeBatch, String> {
-    let mut emitted =
-        stage_watermark_gate_insert(incoming, window_end_ordinal, effective_wm, state, limits)?;
+    let mut emitted = Vec::new();
+    // Release newly eligible held buckets *before* applying incoming deltas so
+    // a retraction arriving in the same epoch that advances the watermark past
+    // window_end finds its held positive row in `released_by_end` instead of
+    // underflowing.
     if let Some(wm) = effective_wm {
         let ready: Vec<i64> = state
             .held_by_end
@@ -9971,6 +10088,14 @@ fn stage_watermark_gate_node(
             }
         }
     }
+    emitted.extend(stage_watermark_gate_insert(
+        incoming,
+        window_end_ordinal,
+        effective_wm,
+        state,
+        limits,
+    )?);
+    prune_watermark_gate_released(state, effective_wm, correction_horizon_ns);
     if emitted.is_empty() {
         return ChangeBatch::new(
             RecordBatch::new_empty(output_schema.clone()),
@@ -9988,4 +10113,155 @@ fn stage_watermark_gate_node(
     let weights: Vec<i64> = emitted.iter().map(|(_, w)| *w).collect();
     let batch = RecordBatch::try_new(output_schema.clone(), columns).map_err(|e| e.to_string())?;
     ChangeBatch::new(batch, Int64Array::from(weights))
+}
+
+#[cfg(test)]
+mod watermark_gate_tests {
+    use super::*;
+    use arrow::datatypes::{Field, Schema};
+
+    fn gate_batch(rows: &[(i64, i64, i64)]) -> ChangeBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("window_end", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap();
+        ChangeBatch::new(
+            batch,
+            Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn watermark_gate_enforces_max_expansion_rows_limit() {
+        let mut state = WatermarkGateState::default();
+        let limits = super::super::RuntimeResourceLimits {
+            max_expansion_rows: 2,
+            ..Default::default()
+        };
+        let b = gate_batch(&[(1, 60, 1), (2, 120, 1), (3, 180, 1)]);
+        let schema = b.rows.schema();
+        let err = stage_watermark_gate_node(&[b], 1, None, None, &schema, &mut state, limits)
+            .unwrap_err();
+        assert!(
+            err.contains("watermark gate state row limit exceeded"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn watermark_gate_prunes_released_buckets_beyond_correction_horizon() {
+        let mut state = WatermarkGateState::default();
+        let limits = super::super::RuntimeResourceLimits::default();
+        let b = gate_batch(&[(1, 60, 1), (2, 120, 1), (3, 240, 1)]);
+        let schema = b.rows.schema();
+
+        // Advance watermark to 150 with correction_horizon=60 -> cutoff=90.
+        // Bucket 60 is released and pruned; bucket 120 stays in released_by_end; bucket 240 stays held.
+        let out =
+            stage_watermark_gate_node(&[b], 1, Some(150), Some(60), &schema, &mut state, limits)
+                .unwrap();
+        assert_eq!(out.rows.num_rows(), 2);
+        assert!(
+            !state.released_by_end.contains_key(&60),
+            "bucket <= wm - horizon must be pruned"
+        );
+        assert!(
+            state.released_by_end.contains_key(&120),
+            "bucket > wm - horizon must remain for retractions"
+        );
+        assert!(
+            state.held_by_end.contains_key(&240),
+            "bucket > wm must stay held"
+        );
+    }
+
+    #[test]
+    fn watermark_gate_handles_held_and_post_release_retractions() {
+        let mut state = WatermarkGateState::default();
+        let limits = super::super::RuntimeResourceLimits::default();
+        let b1 = gate_batch(&[(1, 60, 1), (2, 120, 1)]);
+        let schema = b1.rows.schema();
+
+        // Insert two rows while watermark is below both.
+        let out1 =
+            stage_watermark_gate_node(&[b1], 1, Some(30), Some(100), &schema, &mut state, limits)
+                .unwrap();
+        assert_eq!(out1.rows.num_rows(), 0);
+
+        // Retract row 2 while still held -> cancelled before release.
+        let r_held = gate_batch(&[(2, 120, -1)]);
+        let out_cancel = stage_watermark_gate_node(
+            &[r_held],
+            1,
+            Some(30),
+            Some(100),
+            &schema,
+            &mut state,
+            limits,
+        )
+        .unwrap();
+        assert_eq!(out_cancel.rows.num_rows(), 0);
+        assert!(!state.held_by_end.contains_key(&120));
+
+        // Insert row 3 held at end=120, then retract it in the SAME epoch that
+        // advances watermark to 150 -> must not underflow and nets to zero.
+        let b3 = gate_batch(&[(3, 120, 1)]);
+        let _ =
+            stage_watermark_gate_node(&[b3], 1, Some(30), Some(100), &schema, &mut state, limits)
+                .unwrap();
+        let r_same_epoch = gate_batch(&[(3, 120, -1)]);
+        let out2 = stage_watermark_gate_node(
+            &[r_same_epoch],
+            1,
+            Some(150),
+            Some(100),
+            &schema,
+            &mut state,
+            limits,
+        )
+        .unwrap();
+        let mut net_weights: BTreeMap<i64, i64> = BTreeMap::new();
+        let ids = out2
+            .rows
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for i in 0..out2.rows.num_rows() {
+            *net_weights.entry(ids.value(i)).or_default() += out2.weights.value(i);
+        }
+        net_weights.retain(|_, w| *w != 0);
+        assert_eq!(net_weights, BTreeMap::from([(1, 1)]));
+        assert!(!state.released_by_end.contains_key(&120));
+
+        // Retract row 1 after release (still within correction horizon) -> emits -1 delta.
+        let r_rel = gate_batch(&[(1, 60, -1)]);
+        let out3 = stage_watermark_gate_node(
+            &[r_rel],
+            1,
+            Some(155),
+            Some(100),
+            &schema,
+            &mut state,
+            limits,
+        )
+        .unwrap();
+        assert_eq!(out3.rows.num_rows(), 1);
+        assert_eq!(out3.weights.value(0), -1);
+        assert!(state.released_by_end.is_empty());
+        assert!(state.held_by_end.is_empty());
+    }
 }
