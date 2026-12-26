@@ -398,8 +398,10 @@ impl NativeDagRuntime {
             .ok_or_else(invalid)?;
         ArrowState::metadata(&encoded.0, limits.max_checkpoint_bytes).map_err(|_| invalid())?;
         drop(encoded);
-        let saved: State =
-            velorix_core::arrow_state::from_state(&payload.payload).map_err(|_| invalid())?;
+        let saved: State = payload
+            .payload
+            .decode_with_nested_limit(limits.max_checkpoint_bytes)
+            .map_err(|_| invalid())?;
         if saved.schema_version != 1
             || saved.runtime_kind != RUNTIME_KIND
             || saved.state_codec_id != NATIVE_DAG_STATE_CODEC_V1
@@ -809,6 +811,17 @@ impl NativeDagRuntime {
         };
         Ok((batches, next_page_token))
     }
+
+    fn runtime_binding(&self) -> Result<String, StandingProgramRuntimeError> {
+        metadata_hash(&(
+            &self.identity,
+            &self.catalogs,
+            &self.inputs,
+            &self.output,
+            &self.logical,
+            "native_dag_cold_v1",
+        ))
+    }
 }
 
 impl StandingProgramRuntime for NativeDagRuntime {
@@ -890,6 +903,55 @@ impl StandingProgramRuntime for NativeDagRuntime {
     }
     fn checkpoint(&self) -> Result<RuntimeCheckpoint, StandingProgramRuntimeError> {
         Ok(self.committed.clone())
+    }
+    fn event_time_state_requests(
+        &self,
+        inputs: &[RelationInputBatch],
+    ) -> Result<Vec<EventTimeStateRequest>, StandingProgramRuntimeError> {
+        self.engine.cold_state_requests(&self.state, inputs)
+    }
+    fn hydrate_event_time_state(
+        &mut self,
+        request: &EventTimeStateRequest,
+        payload: &ArrowState,
+    ) -> Result<(), StandingProgramRuntimeError> {
+        let binding = self.runtime_binding()?;
+        self.engine
+            .hydrate_cold_chunk(&binding, &mut self.state, request, payload)
+    }
+    fn export_event_time_state(
+        &self,
+    ) -> Result<Vec<EventTimeStateObject>, StandingProgramRuntimeError> {
+        let binding = self.runtime_binding()?;
+        self.engine.export_cold_chunks(&binding, &self.state)
+    }
+    fn stage_event_time_state(
+        &mut self,
+        references: &[EventTimeStateRef],
+    ) -> Result<(), StandingProgramRuntimeError> {
+        let binding = self.runtime_binding()?;
+        let mut next = self.state.clone();
+        self.engine
+            .stage_cold_chunks(&binding, &mut next, references)?;
+        let checkpoint = Self::encode_checkpoint(
+            &self.identity,
+            &self.catalogs,
+            (&self.inputs, &self.output),
+            &self.logical,
+            &self.engine,
+            &next,
+            self.limits,
+        )?;
+        self.state = next;
+        self.committed = checkpoint;
+        Ok(())
+    }
+    fn acknowledge_event_time_state(
+        &mut self,
+        references: &[EventTimeStateRef],
+    ) -> Result<(), StandingProgramRuntimeError> {
+        self.engine
+            .acknowledge_cold_chunks(&mut self.state, references)
     }
     fn restore(checkpoint: RuntimeCheckpoint) -> Result<Self, StandingProgramRuntimeError> {
         Self::restore_with_limits(checkpoint, RuntimeResourceLimits::default())
@@ -1717,25 +1779,7 @@ mod tests {
         }
         // Matching hashes bind a snapshot; source/output equivalence remains a restore check.
         let inconsistent_source = repack(&checkpoint, |saved| {
-            let mut body = saved
-                .engine
-                .project(&[
-                    "codec",
-                    "plan_hash",
-                    "physical_hash",
-                    "epoch",
-                    "applied",
-                    "sources",
-                    "counts",
-                    "groups",
-                    "output",
-                    "frontiers",
-                    "event_frontiers",
-                ])
-                .unwrap();
-            assert!(body.get("groups").is_some_and(|value| !value.is_null()));
-            body["sources"] = serde_json::json!([]);
-            saved.engine = ArrowState::from_serializable(&body).unwrap();
+            saved.engine = ArrowDag::clear_sources_for_test(&saved.engine);
         });
         assert!(native_dag_checkpoint_publication_output_with_limits(
             &inconsistent_source,

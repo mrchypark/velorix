@@ -32,6 +32,21 @@ mod value;
 const FORMAT: &str = "velorix-runtime-arrow-v2";
 const MAX_DEPTH: usize = 128;
 const EXPANDED_NODE_BYTES: usize = 48;
+pub const DEFAULT_MAX_ARROW_STATE_BYTES: usize = 64 * 1024 * 1024;
+
+thread_local! {
+    static NESTED_DECODE_LIMIT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(DEFAULT_MAX_ARROW_STATE_BYTES) };
+}
+
+struct NestedDecodeLimitGuard(usize);
+
+impl Drop for NestedDecodeLimitGuard {
+    fn drop(&mut self) {
+        let prev = self.0;
+        NESTED_DECODE_LIMIT.with(|cell| cell.set(prev));
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct ArrowState(Option<Arc<Inner>>);
@@ -74,7 +89,8 @@ impl<'de> Deserialize<'de> for ArrowState {
                 if v.is_empty() {
                     Ok(ArrowState::default())
                 } else {
-                    ArrowState::from_ipc(v, 64 * 1024 * 1024).map_err(E::custom)
+                    let limit = NESTED_DECODE_LIMIT.with(std::cell::Cell::get);
+                    ArrowState::from_ipc(v, limit).map_err(E::custom)
                 }
             }
             fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<ArrowState, E> {
@@ -84,9 +100,10 @@ impl<'de> Deserialize<'de> for ArrowState {
                 self,
                 mut a: A,
             ) -> Result<ArrowState, A::Error> {
+                let limit = NESTED_DECODE_LIMIT.with(std::cell::Cell::get);
                 let mut v = Vec::new();
                 while let Some(b) = a.next_element::<u8>()? {
-                    if v.len() >= 64 * 1024 * 1024 {
+                    if v.len() >= limit {
                         return Err(serde::de::Error::custom("nested state exceeds limit"));
                     }
                     v.push(b);
@@ -326,7 +343,20 @@ impl ArrowState {
         Ok(serde_json::Value::Object(object))
     }
     pub fn from_serializable<T: Serialize + ?Sized>(value: &T) -> Result<Self, StateError> {
-        Self::from_serializable_bounded(value, 64 * 1024 * 1024)
+        Self::from_serializable_bounded(value, DEFAULT_MAX_ARROW_STATE_BYTES)
+    }
+
+    pub fn decode_with_nested_limit<T: DeserializeOwned>(
+        &self,
+        limit: usize,
+    ) -> Result<T, StateError> {
+        let prev = NESTED_DECODE_LIMIT.with(|cell| {
+            let old = cell.get();
+            cell.set(limit);
+            old
+        });
+        let _guard = NestedDecodeLimitGuard(prev);
+        self.decode()
     }
     pub fn from_serializable_bounded<T: Serialize + ?Sized>(
         value: &T,
@@ -839,6 +869,34 @@ mod tests {
         let (a, b): (ArrowState, ArrowState) = nested.decode().unwrap();
         assert_eq!(a, state);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn decode_with_nested_limit_applies_custom_bound_and_restores_on_error() {
+        let inner = to_state(&fixture(4)).unwrap();
+        let outer = to_state(&(inner.clone(),)).unwrap();
+        let too_small = inner.len().saturating_sub(1);
+        let err = outer
+            .decode_with_nested_limit::<(ArrowState,)>(too_small)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("runtime_checkpoint_bytes")
+                || err.to_string().contains("expanded byte limit")
+                || err.to_string().contains("nested state exceeds limit"),
+            "unexpected error: {err}"
+        );
+        // Guard must have restored default limit after failure.
+        let (decoded,): (ArrowState,) = outer.decode().unwrap();
+        assert_eq!(decoded, inner);
+        // Limit above default must also succeed and restore afterwards.
+        let (decoded,): (ArrowState,) = outer
+            .decode_with_nested_limit(DEFAULT_MAX_ARROW_STATE_BYTES + 1024)
+            .unwrap();
+        assert_eq!(decoded, inner);
+        assert_eq!(
+            NESTED_DECODE_LIMIT.with(std::cell::Cell::get),
+            DEFAULT_MAX_ARROW_STATE_BYTES
+        );
     }
     #[test]
     fn structs_enums_and_numeric_map_keys_use_direct_arrow_deserialization() {

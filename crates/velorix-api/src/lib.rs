@@ -214,7 +214,9 @@ use view_dependencies::*;
 const PUBLIC_1_0_MAX_JOIN_INPUT_RELATIONS: usize = 3;
 const PUBLIC_1_0_MAX_TOP_K_LIMIT: usize = 1_000;
 const DEFAULT_MAX_STANDING_RUNTIME_OUTPUT_DELTA_RECORDS: usize = 100_000;
-const DEFAULT_MAX_STANDING_RUNTIME_STATE_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_MAX_STANDING_RUNTIME_STATE_PAYLOAD_BYTES: usize =
+    velorix_core::arrow_state::DEFAULT_MAX_ARROW_STATE_BYTES;
+const DEFAULT_MAX_STANDING_RUNTIME_HOT_STATE_BYTES: usize = 16 * 1024 * 1024;
 const NATIVE_FAMILY_SPEC_PATH_ENV: &str = "VELORIX_NATIVE_FAMILY_SPEC_PATH";
 
 fn validate_native_family_spec_config(path: Option<&std::ffi::OsStr>) -> anyhow::Result<()> {
@@ -273,6 +275,7 @@ pub struct ApiState {
     max_ingest_rows: usize,
     max_standing_runtime_output_delta_records: usize,
     max_standing_runtime_state_payload_bytes: usize,
+    max_standing_runtime_hot_state_bytes: usize,
     max_standing_runtime_state_fragment_bytes: usize,
     max_standing_runtime_expansion_bytes: usize,
     max_standing_runtime_snapshot_bytes: usize,
@@ -1119,6 +1122,7 @@ impl ApiState {
             max_expansion_bytes: self.max_standing_runtime_expansion_bytes,
             max_expansion_rows: self.max_standing_runtime_output_delta_records,
             max_snapshot_bytes: self.max_standing_runtime_snapshot_bytes,
+            max_hot_state_bytes: self.max_standing_runtime_hot_state_bytes,
         }
     }
 
@@ -1181,6 +1185,7 @@ impl ApiState {
                 DEFAULT_MAX_STANDING_RUNTIME_OUTPUT_DELTA_RECORDS,
             max_standing_runtime_state_payload_bytes:
                 DEFAULT_MAX_STANDING_RUNTIME_STATE_PAYLOAD_BYTES,
+            max_standing_runtime_hot_state_bytes: DEFAULT_MAX_STANDING_RUNTIME_HOT_STATE_BYTES,
             max_standing_runtime_state_fragment_bytes: 4 * 1024 * 1024,
             max_standing_runtime_expansion_bytes: 16 * 1024 * 1024,
             max_standing_runtime_snapshot_bytes: 16 * 1024 * 1024,
@@ -1448,6 +1453,16 @@ impl ApiState {
             ));
         }
         self.max_standing_runtime_state_fragment_bytes = bytes;
+        Ok(self)
+    }
+
+    pub fn with_standing_runtime_hot_state_bytes(mut self, bytes: usize) -> Result<Self, ApiError> {
+        if bytes == 0 {
+            return Err(ApiError::bad_request(
+                "runtime hot state byte limit must be positive",
+            ));
+        }
+        self.max_standing_runtime_hot_state_bytes = bytes;
         Ok(self)
     }
 
@@ -2371,10 +2386,16 @@ pub async fn run_from_env() -> anyhow::Result<()> {
             "VELORIX_STANDING_RUNTIME_MAX_STATE_FRAGMENT_BYTES",
             4 * 1024 * 1024,
         )?)?
+        .with_standing_runtime_hot_state_bytes(parse_positive_usize_env(
+            "VELORIX_STANDING_RUNTIME_HOT_STATE_BYTES",
+            DEFAULT_MAX_STANDING_RUNTIME_HOT_STATE_BYTES,
+        )?)?
         .with_standing_runtime_work_byte_limits(
             parse_positive_usize_env(
                 "VELORIX_STANDING_RUNTIME_MAX_EXPANSION_BYTES",
-                16 * 1024 * 1024,
+                config
+                    .max_standing_runtime_state_payload_bytes
+                    .max(16 * 1024 * 1024),
             )?,
             parse_positive_usize_env(
                 "VELORIX_STANDING_RUNTIME_MAX_SNAPSHOT_BYTES",

@@ -7,13 +7,20 @@ use crate::compiled_expression::CompiledTypedExpr;
 use crate::materialized_view_runtime::expression_eval::RuntimeScalarValue;
 use arrow::array::{Array, BooleanArray, Int64Array};
 use arrow::compute::{filter, filter_record_batch};
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::ipc::{
+    reader::StreamReader,
+    writer::{IpcWriteOptions, StreamWriter},
+    CompressionType,
+};
 use arrow::record_batch::RecordBatch;
+use velorix_core::engine::LogicalEpoch;
 use velorix_core::relation::{
     validate_record_batch_matches_catalog, VelorixRelationCatalogV1, VelorixRelationSourceV1,
 };
 use velorix_core::standing_program::{
-    EpochIdempotencyKey, InputEventTimeFrontier, RelationFrontier, RelationInputBatch,
+    DurableStateRoot, EpochIdempotencyKey, EventTimeStateObject, EventTimeStateRef,
+    EventTimeStateRequest, InputEventTimeFrontier, RelationFrontier, RelationInputBatch,
     RelationInputEncodingV1,
 };
 use velorix_core::view_plan::{RuntimeScalarTypeV1, TypedExprProgramV1};
@@ -1592,6 +1599,38 @@ impl ArrowSchedule {
         limits: super::RuntimeResourceLimits,
         emit_values: bool,
     ) -> Result<(Vec<ChangeBatch>, BTreeMap<String, i64>), String> {
+        let mut touched = BTreeSet::new();
+        let mut pruned = BTreeSet::new();
+        self.stage_counts_with_values_tracking(
+            inputs,
+            previous_counts,
+            group_states,
+            join_states,
+            analytic_states,
+            watermark_states,
+            event_frontiers,
+            limits,
+            emit_values,
+            &mut touched,
+            &mut pruned,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_counts_with_values_tracking(
+        &self,
+        inputs: &BTreeMap<SourceId, Vec<ChangeBatch>>,
+        previous_counts: &BTreeMap<String, i64>,
+        group_states: &mut BTreeMap<String, GroupState>,
+        join_states: &mut BTreeMap<String, JoinState>,
+        analytic_states: &mut BTreeMap<String, RowBag>,
+        watermark_states: &mut BTreeMap<String, WatermarkGateState>,
+        event_frontiers: &[InputEventTimeFrontier],
+        limits: super::RuntimeResourceLimits,
+        emit_values: bool,
+        touched_cold_keys: &mut BTreeSet<String>,
+        pruned_cold_keys: &mut BTreeSet<String>,
+    ) -> Result<(Vec<ChangeBatch>, BTreeMap<String, i64>), String> {
         if previous_counts.iter().any(|(id, count)| {
             *count < 0
                 || !matches!(
@@ -1672,6 +1711,32 @@ impl ArrowSchedule {
                     left_schema,
                     right_schema,
                 } => {
+                    for batch in &staged[left] {
+                        for row in 0..batch.rows.num_rows() {
+                            let cells: Vec<StoredCell> = batch
+                                .rows
+                                .columns()
+                                .iter()
+                                .map(|a| arrow_scalar(a.as_ref(), row).map(store_cell))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let bucket = join_key_from_cells(&cells, left_keys)
+                                .map_or(0, |jk| state_bucket_for_key(&jk));
+                            touched_cold_keys.insert(join_bucket_cold_key(id, bucket));
+                        }
+                    }
+                    for batch in &staged[right] {
+                        for row in 0..batch.rows.num_rows() {
+                            let cells: Vec<StoredCell> = batch
+                                .rows
+                                .columns()
+                                .iter()
+                                .map(|a| arrow_scalar(a.as_ref(), row).map(store_cell))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let bucket = join_key_from_cells(&cells, right_keys)
+                                .map_or(0, |jk| state_bucket_for_key(&jk));
+                            touched_cold_keys.insert(join_bucket_cold_key(id, bucket));
+                        }
+                    }
                     let join_state = join_states.entry(id.clone()).or_default();
                     let batch = stage_join_node(
                         &staged[left],
@@ -1725,6 +1790,30 @@ impl ArrowSchedule {
                         watermark_sources,
                         *lateness_allowance_ns,
                     );
+                    if let Some(wm) = effective_wm {
+                        for &end in wm_state.held_by_end.range(..=wm).map(|(end, _)| end) {
+                            touched_cold_keys.insert(watermark_gate_cold_key(id, end));
+                        }
+                    }
+                    if let (Some(wm), Some(horizon)) = (effective_wm, *correction_horizon_ns) {
+                        let cutoff = wm.saturating_sub(horizon.max(0));
+                        pruned_cold_keys.extend(
+                            wm_state
+                                .released_by_end
+                                .range(..=cutoff)
+                                .map(|(&end, _)| watermark_gate_cold_key(id, end)),
+                        );
+                    }
+                    for batch in &staged[input] {
+                        for row in 0..batch.rows.num_rows() {
+                            if let Ok(RuntimeScalarValue::TimestampNanosecond(end))
+                            | Ok(RuntimeScalarValue::Int64(end)) =
+                                arrow_scalar(batch.rows.column(*window_end_ordinal).as_ref(), row)
+                            {
+                                touched_cold_keys.insert(watermark_gate_cold_key(id, end));
+                            }
+                        }
+                    }
                     let batch = stage_watermark_gate_node(
                         &staged[input],
                         *window_end_ordinal,
@@ -1783,25 +1872,42 @@ impl ArrowSchedule {
                     outputs,
                     bindings,
                     ..
-                } => stage_group_aggregate(
-                    id,
-                    &GroupPlan {
-                        input_schema: &self.nodes[input].schema,
-                        output_schema: &node.schema,
-                        group_ordinals,
-                        aggregates,
-                        outputs,
-                        bindings,
-                    },
-                    &staged[input],
-                    group_states,
-                    &mut GroupBudget {
-                        total_rows: &mut total_rows,
-                        remaining_bytes: &mut remaining_bytes,
-                        limits,
-                        snapshot: false,
-                    },
-                )?,
+                } => {
+                    for batch in &staged[input] {
+                        if group_ordinals.is_empty() {
+                            touched_cold_keys
+                                .insert(group_bucket_cold_key(id, state_bucket_for_key(&[])));
+                        } else if let Ok(keys_batch) = batch.rows.project(group_ordinals) {
+                            for row in 0..keys_batch.num_rows() {
+                                if let Ok(g_key) = group_row_key(&keys_batch, row) {
+                                    touched_cold_keys.insert(group_bucket_cold_key(
+                                        id,
+                                        state_bucket_for_key(&g_key),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    stage_group_aggregate(
+                        id,
+                        &GroupPlan {
+                            input_schema: &self.nodes[input].schema,
+                            output_schema: &node.schema,
+                            group_ordinals,
+                            aggregates,
+                            outputs,
+                            bindings,
+                        },
+                        &staged[input],
+                        group_states,
+                        &mut GroupBudget {
+                            total_rows: &mut total_rows,
+                            remaining_bytes: &mut remaining_bytes,
+                            limits,
+                            snapshot: false,
+                        },
+                    )?
+                }
                 NodeOp::GlobalCount {
                     input,
                     count_column,
@@ -3534,6 +3640,396 @@ struct StoredJoinState {
     right: Vec<StoredRow>,
 }
 
+const BAG_WEIGHT_COLUMN: &str = "__velorix_weight_v1";
+const STATE_FORMAT_VERSION_V2: u32 = 2;
+pub(super) const STATE_BUCKET_COUNT: u16 = 64;
+const MAX_SPILL_BUCKETS_PER_EXPORT: usize = 16;
+const MAX_COLD_EXPORT_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_COLD_EXPORT_OBJECTS: usize = 64;
+
+/// Newtype wrapper that forces Serde `serialize_bytes` / `visit_bytes` instead
+/// of `Vec<u8>`'s default `serialize_seq` (which would create one 48 B ArrowState
+/// tree node per byte).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct IpcBytes(Vec<u8>);
+
+impl serde::Serialize for IpcBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for IpcBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = IpcBytes;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("raw IPC bytes")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(IpcBytes(v.to_vec()))
+            }
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(IpcBytes(v))
+            }
+        }
+        deserializer.deserialize_byte_buf(Visitor)
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ColumnarBagV2 {
+    ipc: IpcBytes,
+    rows: u64,
+    uncompressed_bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredGroupMetaV2 {
+    key: IpcBytes,
+    row_count: u64,
+    extrema: Vec<BTreeMap<i64, i128>>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredGroupStateV2 {
+    rows: ColumnarBagV2,
+    groups: Vec<StoredGroupMetaV2>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredJoinStateV2 {
+    left: ColumnarBagV2,
+    right: ColumnarBagV2,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredWatermarkGateStateV2 {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    held_by_end: BTreeMap<i64, ColumnarBagV2>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    released_by_end: BTreeMap<i64, ColumnarBagV2>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ColdChunkKindV1 {
+    WatermarkGateReleased { node_id: String, window_end_ns: i64 },
+    GroupBucket { node_id: String, bucket: u16 },
+    JoinBucket { node_id: String, bucket: u16 },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ColdNativeDagChunkV1 {
+    schema_version: u32,
+    runtime_binding: String,
+    window_key: String,
+    logical_epoch: LogicalEpoch,
+    kind: ColdChunkKindV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    watermark_rows: Option<ColumnarBagV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_bucket: Option<StoredGroupStateV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    join_bucket: Option<StoredJoinStateV2>,
+}
+
+pub(super) fn state_bucket_for_key(key: &[u8]) -> u16 {
+    let hash = super::stable_bytes_hash(key);
+    let hex = hash.strip_prefix("sha256:").unwrap_or(&hash);
+    let prefix = u16::from_str_radix(hex.get(..4).unwrap_or("0"), 16).unwrap_or(0);
+    prefix % STATE_BUCKET_COUNT
+}
+
+fn watermark_gate_cold_key(node_id: &str, window_end_ns: i64) -> String {
+    format!("wg:{node_id}:{window_end_ns}")
+}
+
+fn group_bucket_cold_key(node_id: &str, bucket: u16) -> String {
+    format!("grp:{node_id}:b{bucket:02}")
+}
+
+fn join_bucket_cold_key(node_id: &str, bucket: u16) -> String {
+    format!("join:{node_id}:b{bucket:02}")
+}
+
+fn parse_cold_chunk_key(key: &str) -> Option<ColdChunkKindV1> {
+    if let Some(rest) = key.strip_prefix("wg:") {
+        let (node_id, end_str) = rest.rsplit_once(':')?;
+        let window_end_ns = end_str.parse::<i64>().ok()?;
+        return Some(ColdChunkKindV1::WatermarkGateReleased {
+            node_id: node_id.to_owned(),
+            window_end_ns,
+        });
+    }
+    if let Some(rest) = key.strip_prefix("grp:") {
+        let (node_id, bucket_str) = rest.rsplit_once(":b")?;
+        let bucket = bucket_str.parse::<u16>().ok()?;
+        if bucket < STATE_BUCKET_COUNT {
+            return Some(ColdChunkKindV1::GroupBucket {
+                node_id: node_id.to_owned(),
+                bucket,
+            });
+        }
+    }
+    if let Some(rest) = key.strip_prefix("join:") {
+        let (node_id, bucket_str) = rest.rsplit_once(":b")?;
+        let bucket = bucket_str.parse::<u16>().ok()?;
+        if bucket < STATE_BUCKET_COUNT {
+            return Some(ColdChunkKindV1::JoinBucket {
+                node_id: node_id.to_owned(),
+                bucket,
+            });
+        }
+    }
+    None
+}
+
+fn encode_rows_ipc(rows: &[&StoredRow], schema: &SchemaRef) -> Result<ColumnarBagV2, String> {
+    if rows.is_empty() {
+        return Ok(ColumnarBagV2::default());
+    }
+    let row_count = rows.len();
+    let num_cols = schema.fields().len();
+    let mut fields = Vec::with_capacity(num_cols + 1);
+    let mut columns = Vec::with_capacity(num_cols + 1);
+    let mut uncompressed_bytes = 0u64;
+    for (col_idx, field) in schema.fields().iter().enumerate() {
+        let mut scalars = Vec::with_capacity(row_count);
+        for row in rows {
+            if row.cells.len() != num_cols || row.count <= 0 {
+                return Err("invalid checkpoint row".into());
+            }
+            scalars.push(load_cell(&row.cells[col_idx], field)?);
+        }
+        let array = scalar_array(&scalars, field)?;
+        uncompressed_bytes = uncompressed_bytes
+            .checked_add(array.get_array_memory_size() as u64)
+            .ok_or("checkpoint IPC byte size overflow")?;
+        fields.push(field.as_ref().clone());
+        columns.push(array);
+    }
+    let weights = Int64Array::from_iter_values(rows.iter().map(|r| r.count));
+    uncompressed_bytes = uncompressed_bytes
+        .checked_add(weights.get_array_memory_size() as u64)
+        .ok_or("checkpoint IPC byte size overflow")?;
+    fields.push(Field::new(BAG_WEIGHT_COLUMN, DataType::Int64, false));
+    columns.push(Arc::new(weights));
+    let ipc_schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(ipc_schema.clone(), columns).map_err(|e| e.to_string())?;
+    let options = IpcWriteOptions::default()
+        .try_with_compression(Some(CompressionType::ZSTD))
+        .and_then(|o| o.try_with_compression_level(Some(3)))
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new_with_options(&mut bytes, &ipc_schema, options)
+            .map_err(|e| e.to_string())?;
+        writer.write(&batch).map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())?;
+    }
+    Ok(ColumnarBagV2 {
+        ipc: IpcBytes(bytes),
+        rows: row_count as u64,
+        uncompressed_bytes,
+    })
+}
+
+fn encode_row_bag_ipc(bag: &RowBag, schema: &SchemaRef) -> Result<ColumnarBagV2, String> {
+    let rows: Vec<&StoredRow> = bag.values().collect();
+    encode_rows_ipc(&rows, schema)
+}
+
+fn decode_rows_ipc(
+    encoded: &ColumnarBagV2,
+    schema: &SchemaRef,
+    max_bytes: usize,
+) -> Result<Vec<(Vec<u8>, StoredRow)>, String> {
+    if encoded.rows == 0 && encoded.ipc.0.is_empty() && encoded.uncompressed_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    if encoded.ipc.0.is_empty() || encoded.rows == 0 {
+        return Err("invalid empty columnar IPC bag".into());
+    }
+    if encoded.uncompressed_bytes > max_bytes as u64 {
+        return Err("runtime_checkpoint_bytes: columnar IPC exceeds limit".into());
+    }
+    let mut reader = StreamReader::try_new(std::io::Cursor::new(&encoded.ipc.0), None)
+        .map_err(|e| format!("invalid columnar IPC stream: {e}"))?;
+    let ipc_schema = reader.schema();
+    let num_cols = schema.fields().len();
+    if ipc_schema.fields().len() != num_cols + 1 {
+        return Err("columnar IPC field count mismatch".into());
+    }
+    for (actual, expected) in ipc_schema.fields().iter().zip(schema.fields().iter()) {
+        if actual.name() != expected.name()
+            || actual.data_type() != expected.data_type()
+            || actual.is_nullable() != expected.is_nullable()
+        {
+            return Err("columnar IPC schema mismatch".into());
+        }
+    }
+    let weight_field = ipc_schema.field(num_cols);
+    if weight_field.name() != BAG_WEIGHT_COLUMN
+        || weight_field.data_type() != &DataType::Int64
+        || weight_field.is_nullable()
+    {
+        return Err("columnar IPC weight field mismatch".into());
+    }
+    let batch = reader
+        .next()
+        .transpose()
+        .map_err(|e| format!("invalid columnar IPC batch: {e}"))?
+        .ok_or("missing columnar IPC batch")?;
+    if reader.next().is_some() {
+        return Err("extra columnar IPC batch".into());
+    }
+    if batch.num_rows() as u64 != encoded.rows {
+        return Err("columnar IPC row count mismatch".into());
+    }
+    let actual_bytes = batch
+        .columns()
+        .iter()
+        .try_fold(0usize, |acc, col| {
+            acc.checked_add(col.get_array_memory_size())
+        })
+        .ok_or("columnar IPC memory size overflow")?;
+    if actual_bytes > max_bytes {
+        return Err("runtime_checkpoint_bytes: decoded columnar IPC exceeds limit".into());
+    }
+    let weights = batch
+        .column(num_cols)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("columnar IPC weight array type mismatch")?;
+    let data_columns: Vec<arrow::array::ArrayRef> = batch.columns()[..num_cols].to_vec();
+    let data_batch =
+        RecordBatch::try_new(schema.clone(), data_columns).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(batch.num_rows());
+    for row_idx in 0..batch.num_rows() {
+        let count = weights.value(row_idx);
+        if count <= 0 {
+            return Err("invalid checkpoint row".into());
+        }
+        let mut cells = Vec::with_capacity(num_cols);
+        for col in data_batch.columns() {
+            cells.push(store_cell(arrow_scalar(col.as_ref(), row_idx)?));
+        }
+        let key = row_key(&data_batch, row_idx)?;
+        out.push((key, StoredRow { cells, count }));
+    }
+    Ok(out)
+}
+
+fn decode_row_bag_ipc(
+    encoded: &ColumnarBagV2,
+    schema: &SchemaRef,
+    max_bytes: usize,
+) -> Result<RowBag, String> {
+    let decoded = decode_rows_ipc(encoded, schema, max_bytes)?;
+    let mut bag = RowBag::new();
+    for (key, row) in decoded {
+        if bag.insert(key, row).is_some() {
+            return Err("duplicate checkpoint row".into());
+        }
+    }
+    Ok(bag)
+}
+
+fn encode_group_state_v2<'a>(
+    groups: impl Iterator<Item = (&'a Vec<u8>, &'a GroupBag)>,
+    input_schema: &SchemaRef,
+) -> Result<StoredGroupStateV2, String> {
+    let mut rows: Vec<&'a StoredRow> = Vec::new();
+    let mut meta = Vec::new();
+    for (key, bag) in groups {
+        rows.extend(bag.rows.values());
+        meta.push(StoredGroupMetaV2 {
+            key: IpcBytes(key.clone()),
+            row_count: bag.rows.len() as u64,
+            extrema: bag.extrema.clone(),
+        });
+    }
+    Ok(StoredGroupStateV2 {
+        rows: encode_rows_ipc(&rows, input_schema)?,
+        groups: meta,
+    })
+}
+
+fn decode_group_state_v2(
+    encoded: &StoredGroupStateV2,
+    input_schema: &SchemaRef,
+    max_bytes: usize,
+) -> Result<GroupState, String> {
+    let decoded_rows = decode_rows_ipc(&encoded.rows, input_schema, max_bytes)?;
+    let mut cursor = 0usize;
+    let mut groups = GroupState::new();
+    for meta in &encoded.groups {
+        let count = usize::try_from(meta.row_count).map_err(|_| "group row count overflow")?;
+        let end = cursor
+            .checked_add(count)
+            .filter(|e| *e <= decoded_rows.len())
+            .ok_or("group row slice out of bounds")?;
+        let mut bag = RowBag::new();
+        for (rk, row) in &decoded_rows[cursor..end] {
+            if bag.insert(rk.clone(), row.clone()).is_some() {
+                return Err("duplicate checkpoint group row".into());
+            }
+        }
+        cursor = end;
+        if groups
+            .insert(
+                meta.key.0.clone(),
+                GroupBag {
+                    rows: bag,
+                    extrema: meta.extrema.clone(),
+                },
+            )
+            .is_some()
+        {
+            return Err("duplicate checkpoint group key".into());
+        }
+    }
+    if cursor != decoded_rows.len() {
+        return Err("trailing group rows in checkpoint".into());
+    }
+    Ok(groups)
+}
+
+fn estimate_cell_bytes(cell: &StoredCell) -> usize {
+    std::mem::size_of::<StoredCell>().saturating_add(match cell {
+        StoredCell::Text(s) => s.len(),
+        _ => 0,
+    })
+}
+
+fn estimate_row_bytes(row: &StoredRow) -> usize {
+    std::mem::size_of::<StoredRow>()
+        .saturating_add(row.cells.iter().map(estimate_cell_bytes).sum::<usize>())
+}
+
+fn estimate_bag_bytes(bag: &RowBag) -> usize {
+    bag.iter()
+        .map(|(k, r)| k.len().saturating_add(estimate_row_bytes(r)))
+        .sum()
+}
+
+fn estimate_group_bag_bytes(bag: &GroupBag) -> usize {
+    let extrema_bytes: usize = bag
+        .extrema
+        .iter()
+        .map(|m| m.len().saturating_mul(std::mem::size_of::<(i64, i128)>()))
+        .sum();
+    estimate_bag_bytes(&bag.rows).saturating_add(extrema_bytes)
+}
+
 #[derive(Clone)]
 pub(super) struct EngineState {
     epoch: u64,
@@ -3541,13 +4037,15 @@ pub(super) struct EngineState {
     sources: BTreeMap<SourceId, RowBag>,
     counts: BTreeMap<String, i64>,
     groups: BTreeMap<String, GroupState>,
-    #[allow(dead_code)]
     joins: BTreeMap<String, JoinState>,
     analytic_windows: BTreeMap<String, RowBag>,
     watermark_gates: BTreeMap<String, WatermarkGateState>,
     output: RowBag,
     frontiers: Vec<RelationFrontier>,
     event_frontiers: Vec<InputEventTimeFrontier>,
+    cold_state_refs: BTreeMap<String, EventTimeStateRef>,
+    bucket_last_epoch: BTreeMap<String, u64>,
+    hydrated_cold_keys: BTreeSet<String>,
 }
 
 impl EngineState {
@@ -3559,6 +4057,49 @@ impl EngineState {
     }
     pub(super) fn input_event_time_frontiers(&self) -> &[InputEventTimeFrontier] {
         &self.event_frontiers
+    }
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn cold_state_ref_count(&self) -> usize {
+        self.cold_state_refs.len()
+    }
+    pub(super) fn hot_resident_state_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for (id, groups) in &self.groups {
+            for (g_key, bag) in groups {
+                let bkey = group_bucket_cold_key(id, state_bucket_for_key(g_key));
+                if !self.cold_state_refs.contains_key(&bkey) {
+                    total = total
+                        .saturating_add(g_key.len())
+                        .saturating_add(estimate_group_bag_bytes(bag));
+                }
+            }
+        }
+        for (id, js) in &self.joins {
+            for (jk, bag) in &js.left_by_key {
+                let bkey = join_bucket_cold_key(id, state_bucket_for_key(jk));
+                if !self.cold_state_refs.contains_key(&bkey) {
+                    total = total
+                        .saturating_add(jk.len())
+                        .saturating_add(estimate_bag_bytes(bag));
+                }
+            }
+            for (jk, bag) in &js.right_by_key {
+                let bkey = join_bucket_cold_key(id, state_bucket_for_key(jk));
+                if !self.cold_state_refs.contains_key(&bkey) {
+                    total = total
+                        .saturating_add(jk.len())
+                        .saturating_add(estimate_bag_bytes(bag));
+                }
+            }
+            let b0 = join_bucket_cold_key(id, 0);
+            if !self.cold_state_refs.contains_key(&b0) {
+                total = total
+                    .saturating_add(estimate_bag_bytes(&js.null_left))
+                    .saturating_add(estimate_bag_bytes(&js.null_right));
+            }
+        }
+        total
     }
 }
 
@@ -3594,9 +4135,30 @@ struct StoredState {
     analytic_windows: BTreeMap<String, Vec<StoredRow>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     watermark_gates: BTreeMap<String, StoredWatermarkGateState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     output: Vec<StoredRow>,
     frontiers: Vec<RelationFrontier>,
     event_frontiers: Vec<InputEventTimeFrontier>,
+    #[serde(default)]
+    state_format_version: u32,
+    #[serde(default)]
+    sources_omitted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_ipc: Option<ColumnarBagV2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sources_ipc: Vec<(SourceId, ColumnarBagV2)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    groups_ipc: BTreeMap<String, StoredGroupStateV2>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    joins_ipc: BTreeMap<String, StoredJoinStateV2>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    analytic_windows_ipc: BTreeMap<String, ColumnarBagV2>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    watermark_gates_ipc: BTreeMap<String, StoredWatermarkGateStateV2>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cold_state_refs: BTreeMap<String, EventTimeStateRef>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    bucket_last_epoch: BTreeMap<String, u64>,
 }
 
 pub(super) struct ArrowDag {
@@ -3661,6 +4223,18 @@ impl ArrowDag {
         })
     }
 
+    pub(super) fn retains_sources(&self) -> bool {
+        !self.schedule.nodes.values().any(|node| {
+            matches!(
+                node.op,
+                NodeOp::GroupAggregate { .. }
+                    | NodeOp::Join { .. }
+                    | NodeOp::WatermarkGate { .. }
+                    | NodeOp::AnalyticWindow { .. }
+            )
+        })
+    }
+
     pub(super) fn initial_state(
         &self,
     ) -> Result<EngineState, velorix_core::standing_program::StandingProgramRuntimeError> {
@@ -3696,6 +4270,9 @@ impl ArrowDag {
             output,
             frontiers: Vec::new(),
             event_frontiers: Vec::new(),
+            cold_state_refs: BTreeMap::new(),
+            bucket_last_epoch: BTreeMap::new(),
+            hydrated_cold_keys: BTreeSet::new(),
         };
         self.encode_state(&state)?;
         Ok(state)
@@ -3796,20 +4373,30 @@ impl ArrowDag {
             work.insert(id.clone(), count);
         }
         let mut next = state.clone();
-        for (source, batches) in &roots.inputs {
-            if !self.schedule.sources.contains_key(source) {
-                return Err(engine_error("unknown source"));
+        if self.retains_sources() {
+            for (source, batches) in &roots.inputs {
+                if !self.schedule.sources.contains_key(source) {
+                    return Err(engine_error("unknown source"));
+                }
+                apply_bag(
+                    next.sources.entry(source.clone()).or_default(),
+                    batches,
+                    self.limits,
+                )
+                .map_err(engine_error)?;
             }
-            apply_bag(
-                next.sources.entry(source.clone()).or_default(),
-                batches,
-                self.limits,
-            )
-            .map_err(engine_error)?;
+        } else {
+            for source in roots.inputs.keys() {
+                if !self.schedule.sources.contains_key(source) {
+                    return Err(engine_error("unknown source"));
+                }
+            }
         }
+        let mut touched_cold_keys = BTreeSet::new();
+        let mut pruned_cold_keys = BTreeSet::new();
         let (delta, counts) = self
             .schedule
-            .stage_counts_with_values(
+            .stage_counts_with_values_tracking(
                 &roots.inputs,
                 &state.counts,
                 &mut next.groups,
@@ -3819,8 +4406,49 @@ impl ArrowDag {
                 &roots.event_frontiers,
                 self.limits,
                 state.epoch == 0,
+                &mut touched_cold_keys,
+                &mut pruned_cold_keys,
             )
             .map_err(engine_error)?;
+        // Also prune any cold-only WatermarkGate keys that aged past the correction horizon.
+        for (id, node) in &self.schedule.nodes {
+            if let NodeOp::WatermarkGate {
+                watermark_sources,
+                lateness_allowance_ns,
+                correction_horizon_ns: Some(horizon),
+                ..
+            } = &node.op
+            {
+                if let Some(wm) = effective_gate_watermark(
+                    &roots.event_frontiers,
+                    watermark_sources,
+                    *lateness_allowance_ns,
+                ) {
+                    let cutoff = wm.saturating_sub((*horizon).max(0));
+                    for key in next.cold_state_refs.keys() {
+                        if let Some(ColdChunkKindV1::WatermarkGateReleased {
+                            node_id,
+                            window_end_ns,
+                        }) = parse_cold_chunk_key(key)
+                        {
+                            if node_id == *id && window_end_ns <= cutoff {
+                                pruned_cold_keys.insert(key.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for key in touched_cold_keys {
+            next.bucket_last_epoch.insert(key.clone(), epoch);
+            next.cold_state_refs.remove(&key);
+            next.hydrated_cold_keys.remove(&key);
+        }
+        for key in pruned_cold_keys {
+            next.cold_state_refs.remove(&key);
+            next.bucket_last_epoch.remove(&key);
+            next.hydrated_cold_keys.remove(&key);
+        }
         apply_bag(&mut next.output, &delta, self.limits).map_err(engine_error)?;
         next.counts = counts;
         next.epoch = epoch;
@@ -3872,6 +4500,16 @@ impl ArrowDag {
         ])
     }
 
+    #[cfg(test)]
+    pub(super) fn clear_sources_for_test(
+        payload: &velorix_core::arrow_state::ArrowState,
+    ) -> velorix_core::arrow_state::ArrowState {
+        let mut body: StoredState = velorix_core::arrow_state::from_state(payload).unwrap();
+        body.sources.clear();
+        body.sources_ipc.clear();
+        velorix_core::arrow_state::to_state(&body).unwrap()
+    }
+
     /// Extract checkpoint-bound output without reconstructing source state.
     pub(super) fn checkpoint_output(
         &self,
@@ -3919,11 +4557,33 @@ impl ArrowDag {
         {
             return Err(engine_error("native DAG checkpoint identity mismatch"));
         }
-        let rows: Vec<StoredRow> = payload
-            .field_bounded("output", self.limits.max_snapshot_bytes)
-            .map_err(|_| field("output"))?
-            .ok_or_else(|| field("output"))?;
+        let state_format_version: u32 = payload
+            .field("state_format_version")
+            .map_err(|_| field("state_format_version"))?
+            .unwrap_or(0);
+        if state_format_version != 0 && state_format_version != STATE_FORMAT_VERSION_V2 {
+            return Err(engine_error("unsupported native DAG state format version"));
+        }
         let schema = &self.schedule.nodes[&self.schedule.output].schema;
+        let rows: Vec<StoredRow> = if payload.has_non_null_field("output_ipc") {
+            let encoded: ColumnarBagV2 = payload
+                .field_bounded(
+                    "output_ipc",
+                    self.limits.max_snapshot_bytes.saturating_add(4096),
+                )
+                .map_err(|_| field("output_ipc"))?
+                .ok_or_else(|| field("output_ipc"))?;
+            decode_rows_ipc(&encoded, schema, self.limits.max_snapshot_bytes)
+                .map_err(engine_error)?
+                .into_iter()
+                .map(|(_, row)| row)
+                .collect()
+        } else {
+            payload
+                .field_bounded("output", self.limits.max_snapshot_bytes)
+                .map_err(|_| field("output"))?
+                .ok_or_else(|| field("output"))?
+        };
         let mut output = BTreeMap::new();
         let mut bytes = 0usize;
         for row in rows {
@@ -3951,67 +4611,183 @@ impl ArrowDag {
         velorix_core::arrow_state::ArrowState,
         velorix_core::standing_program::StandingProgramRuntimeError,
     > {
+        let retains_sources = self.retains_sources();
+        let output_schema = &self.schedule.nodes[&self.schedule.output].schema;
+        let output_ipc =
+            Some(encode_row_bag_ipc(&state.output, output_schema).map_err(engine_error)?);
+        let mut sources_ipc = Vec::new();
+        if retains_sources {
+            for (source, bag) in &state.sources {
+                let schema = self
+                    .schedule
+                    .sources
+                    .get(source)
+                    .ok_or_else(|| engine_error("unknown source schema in encode_state"))?;
+                sources_ipc.push((
+                    source.clone(),
+                    encode_row_bag_ipc(bag, schema).map_err(engine_error)?,
+                ));
+            }
+        }
+        let mut groups_ipc = BTreeMap::new();
+        for (id, group_state) in &state.groups {
+            let input_schema = match &self
+                .schedule
+                .nodes
+                .get(id)
+                .ok_or_else(|| engine_error("unknown group node in encode_state"))?
+                .op
+            {
+                NodeOp::GroupAggregate { input, .. } => &self.schedule.nodes[input].schema,
+                _ => return Err(engine_error("group state node kind mismatch")),
+            };
+            let encoded = encode_group_state_v2(
+                group_state.iter().filter(|(g_key, _)| {
+                    !state
+                        .cold_state_refs
+                        .contains_key(&group_bucket_cold_key(id, state_bucket_for_key(g_key)))
+                }),
+                input_schema,
+            )
+            .map_err(engine_error)?;
+            if !encoded.groups.is_empty() {
+                groups_ipc.insert(id.clone(), encoded);
+            }
+        }
+        let mut joins_ipc = BTreeMap::new();
+        for (id, js) in &state.joins {
+            let NodeOp::Join {
+                left_schema,
+                right_schema,
+                ..
+            } = &self
+                .schedule
+                .nodes
+                .get(id)
+                .ok_or_else(|| engine_error("unknown join node in encode_state"))?
+                .op
+            else {
+                return Err(engine_error("join state node kind mismatch"));
+            };
+            let mut left_rows: Vec<&StoredRow> = Vec::new();
+            for (jk, bag) in &js.left_by_key {
+                if !state
+                    .cold_state_refs
+                    .contains_key(&join_bucket_cold_key(id, state_bucket_for_key(jk)))
+                {
+                    left_rows.extend(bag.values());
+                }
+            }
+            if !state
+                .cold_state_refs
+                .contains_key(&join_bucket_cold_key(id, 0))
+            {
+                left_rows.extend(js.null_left.values());
+            }
+            let mut right_rows: Vec<&StoredRow> = Vec::new();
+            for (jk, bag) in &js.right_by_key {
+                if !state
+                    .cold_state_refs
+                    .contains_key(&join_bucket_cold_key(id, state_bucket_for_key(jk)))
+                {
+                    right_rows.extend(bag.values());
+                }
+            }
+            if !state
+                .cold_state_refs
+                .contains_key(&join_bucket_cold_key(id, 0))
+            {
+                right_rows.extend(js.null_right.values());
+            }
+            if !left_rows.is_empty() || !right_rows.is_empty() {
+                joins_ipc.insert(
+                    id.clone(),
+                    StoredJoinStateV2 {
+                        left: encode_rows_ipc(&left_rows, left_schema).map_err(engine_error)?,
+                        right: encode_rows_ipc(&right_rows, right_schema).map_err(engine_error)?,
+                    },
+                );
+            }
+        }
+        let mut analytic_windows_ipc = BTreeMap::new();
+        for (id, bag) in &state.analytic_windows {
+            if bag.is_empty() {
+                continue;
+            }
+            let NodeOp::AnalyticWindow { input_schema, .. } = &self
+                .schedule
+                .nodes
+                .get(id)
+                .ok_or_else(|| engine_error("unknown analytic window node in encode_state"))?
+                .op
+            else {
+                return Err(engine_error("analytic window state node kind mismatch"));
+            };
+            analytic_windows_ipc.insert(
+                id.clone(),
+                encode_row_bag_ipc(bag, input_schema).map_err(engine_error)?,
+            );
+        }
+        let mut watermark_gates_ipc = BTreeMap::new();
+        for (id, ws) in &state.watermark_gates {
+            let schema = &self
+                .schedule
+                .nodes
+                .get(id)
+                .ok_or_else(|| engine_error("unknown watermark gate node in encode_state"))?
+                .schema;
+            let mut held_by_end = BTreeMap::new();
+            for (&end, bag) in &ws.held_by_end {
+                if !bag.is_empty() {
+                    held_by_end.insert(end, encode_row_bag_ipc(bag, schema).map_err(engine_error)?);
+                }
+            }
+            let mut released_by_end = BTreeMap::new();
+            for (&end, bag) in &ws.released_by_end {
+                if !bag.is_empty()
+                    && !state
+                        .cold_state_refs
+                        .contains_key(&watermark_gate_cold_key(id, end))
+                {
+                    released_by_end
+                        .insert(end, encode_row_bag_ipc(bag, schema).map_err(engine_error)?);
+                }
+            }
+            if !held_by_end.is_empty() || !released_by_end.is_empty() {
+                watermark_gates_ipc.insert(
+                    id.clone(),
+                    StoredWatermarkGateStateV2 {
+                        held_by_end,
+                        released_by_end,
+                    },
+                );
+            }
+        }
         let body = StoredState {
             codec: velorix_core::view_plan::NATIVE_DAG_STATE_CODEC_V1.to_owned(),
             plan_hash: self.plan_hash.clone(),
             physical_hash: self.physical_hash.clone(),
             epoch: state.epoch,
             applied: state.applied.clone(),
-            sources: state
-                .sources
-                .iter()
-                .map(|(source, bag)| (source.clone(), bag.values().cloned().collect()))
-                .collect(),
+            sources: Vec::new(),
             counts: state.counts.clone(),
-            groups: state.groups.clone(),
-            joins: state
-                .joins
-                .iter()
-                .map(|(id, js)| {
-                    let left = js
-                        .left_by_key
-                        .values()
-                        .flat_map(|bag| bag.values().cloned())
-                        .chain(js.null_left.values().cloned())
-                        .collect();
-                    let right = js
-                        .right_by_key
-                        .values()
-                        .flat_map(|bag| bag.values().cloned())
-                        .chain(js.null_right.values().cloned())
-                        .collect();
-                    (id.clone(), StoredJoinState { left, right })
-                })
-                .collect(),
-            analytic_windows: state
-                .analytic_windows
-                .iter()
-                .map(|(id, bag)| (id.clone(), bag.values().cloned().collect()))
-                .collect(),
-            watermark_gates: state
-                .watermark_gates
-                .iter()
-                .map(|(id, ws)| {
-                    (
-                        id.clone(),
-                        StoredWatermarkGateState {
-                            held_by_end: ws
-                                .held_by_end
-                                .iter()
-                                .map(|(end, bag)| (*end, bag.values().cloned().collect()))
-                                .collect(),
-                            released_by_end: ws
-                                .released_by_end
-                                .iter()
-                                .map(|(end, bag)| (*end, bag.values().cloned().collect()))
-                                .collect(),
-                        },
-                    )
-                })
-                .collect(),
-            output: state.output.values().cloned().collect(),
+            groups: BTreeMap::new(),
+            joins: BTreeMap::new(),
+            analytic_windows: BTreeMap::new(),
+            watermark_gates: BTreeMap::new(),
+            output: Vec::new(),
             frontiers: state.frontiers.clone(),
             event_frontiers: state.event_frontiers.clone(),
+            state_format_version: STATE_FORMAT_VERSION_V2,
+            sources_omitted: !retains_sources,
+            output_ipc,
+            sources_ipc,
+            groups_ipc,
+            joins_ipc,
+            analytic_windows_ipc,
+            watermark_gates_ipc,
+            cold_state_refs: state.cold_state_refs.clone(),
+            bucket_last_epoch: state.bucket_last_epoch.clone(),
         };
         self.limits.checkpoint_arrow(&body)
     }
@@ -4029,34 +4805,92 @@ impl ArrowDag {
         {
             return Err(engine_error("native DAG checkpoint identity mismatch"));
         }
+        if body.state_format_version != 0 && body.state_format_version != STATE_FORMAT_VERSION_V2 {
+            return Err(engine_error("unsupported native DAG state format version"));
+        }
+        let is_v2 = body.state_format_version == STATE_FORMAT_VERSION_V2;
+        if is_v2 {
+            if !body.sources.is_empty()
+                || !body.groups.is_empty()
+                || !body.joins.is_empty()
+                || !body.analytic_windows.is_empty()
+                || !body.watermark_gates.is_empty()
+                || !body.output.is_empty()
+            {
+                return Err(engine_error("mixed v1/v2 checkpoint state fields"));
+            }
+        } else if body.sources_omitted
+            || body.output_ipc.is_some()
+            || !body.sources_ipc.is_empty()
+            || !body.groups_ipc.is_empty()
+            || !body.joins_ipc.is_empty()
+            || !body.analytic_windows_ipc.is_empty()
+            || !body.watermark_gates_ipc.is_empty()
+        {
+            return Err(engine_error("mixed v1/v2 checkpoint state fields"));
+        }
+        if body.sources_omitted && (!body.sources.is_empty() || !body.sources_ipc.is_empty()) {
+            return Err(engine_error("sources present when sources_omitted is true"));
+        }
+        let max_bytes = self.limits.max_checkpoint_bytes;
         let mut sources = BTreeMap::new();
-        for (id, rows) in body.sources {
-            let schema = self
-                .schedule
-                .sources
-                .get(&id)
-                .ok_or_else(|| engine_error("checkpoint source mismatch"))?;
-            let mut bag = RowBag::new();
-            for row in rows {
-                let batch = row_batch(&row, schema).map_err(engine_error)?;
-                let key = row_key(&batch, 0).map_err(engine_error)?;
-                if bag.insert(key, row).is_some() {
-                    return Err(engine_error("duplicate checkpoint row"));
+        if is_v2 {
+            for (id, encoded) in body.sources_ipc {
+                let schema = self
+                    .schedule
+                    .sources
+                    .get(&id)
+                    .ok_or_else(|| engine_error("checkpoint source mismatch"))?;
+                let bag = decode_row_bag_ipc(&encoded, schema, max_bytes).map_err(engine_error)?;
+                if sources.insert(id, bag).is_some() {
+                    return Err(engine_error("duplicate checkpoint source"));
                 }
             }
-            if sources.insert(id, bag).is_some() {
-                return Err(engine_error("duplicate checkpoint source"));
+        } else {
+            for (id, rows) in body.sources {
+                let schema = self
+                    .schedule
+                    .sources
+                    .get(&id)
+                    .ok_or_else(|| engine_error("checkpoint source mismatch"))?;
+                let mut bag = RowBag::new();
+                for row in rows {
+                    let batch = row_batch(&row, schema).map_err(engine_error)?;
+                    let key = row_key(&batch, 0).map_err(engine_error)?;
+                    if bag.insert(key, row).is_some() {
+                        return Err(engine_error("duplicate checkpoint row"));
+                    }
+                }
+                if sources.insert(id, bag).is_some() {
+                    return Err(engine_error("duplicate checkpoint source"));
+                }
             }
         }
         let schema = &self.schedule.nodes[&self.schedule.output].schema;
-        let mut output = RowBag::new();
-        for row in body.output {
-            let batch = row_batch(&row, schema).map_err(engine_error)?;
-            let key = row_key(&batch, 0).map_err(engine_error)?;
-            if output.insert(key, row).is_some() {
-                return Err(engine_error("duplicate checkpoint output"));
+        let output = if is_v2 {
+            let encoded = body
+                .output_ipc
+                .as_ref()
+                .ok_or_else(|| engine_error("missing v2 output_ipc"))?;
+            let decoded = decode_rows_ipc(encoded, schema, max_bytes).map_err(engine_error)?;
+            let mut bag = RowBag::new();
+            for (key, row) in decoded {
+                if bag.insert(key, row).is_some() {
+                    return Err(engine_error("duplicate checkpoint output"));
+                }
             }
-        }
+            bag
+        } else {
+            let mut bag = RowBag::new();
+            for row in body.output {
+                let batch = row_batch(&row, schema).map_err(engine_error)?;
+                let key = row_key(&batch, 0).map_err(engine_error)?;
+                if bag.insert(key, row).is_some() {
+                    return Err(engine_error("duplicate checkpoint output"));
+                }
+            }
+            bag
+        };
         let mut applied_epochs = BTreeSet::new();
         if body.applied.len() > 1024
             || body.applied.iter().any(|(key, epoch)| {
@@ -4143,139 +4977,1203 @@ impl ArrowDag {
                 return Err(engine_error("checkpoint source has no frontier"));
             }
         }
+        let mut groups = BTreeMap::new();
+        if is_v2 {
+            for (id, encoded) in body.groups_ipc {
+                let input_schema = match &self
+                    .schedule
+                    .nodes
+                    .get(&id)
+                    .ok_or_else(|| engine_error("unknown group node in checkpoint"))?
+                    .op
+                {
+                    NodeOp::GroupAggregate { input, .. } => &self.schedule.nodes[input].schema,
+                    _ => return Err(engine_error("checkpoint group state node kind mismatch")),
+                };
+                let decoded = decode_group_state_v2(&encoded, input_schema, max_bytes)
+                    .map_err(engine_error)?;
+                groups.insert(id, decoded);
+            }
+        } else {
+            groups = body.groups;
+        }
         let mut joins = BTreeMap::new();
-        for (id, stored_join) in body.joins {
-            let Some(node) = self.schedule.nodes.get(&id) else {
-                return Err(engine_error("unknown join node in checkpoint"));
-            };
-            let NodeOp::Join {
-                left_keys,
-                right_keys,
-                left_schema,
-                right_schema,
-                ..
-            } = &node.op
-            else {
-                return Err(engine_error("checkpoint join state node kind mismatch"));
-            };
-            let mut js = JoinState::default();
-            for row in stored_join.left {
-                let batch = row_batch(&row, left_schema).map_err(engine_error)?;
-                let rk = row_key(&batch, 0).map_err(engine_error)?;
-                if let Some(jk) = join_key_from_cells(&row.cells, left_keys) {
-                    if js
-                        .left_by_key
-                        .entry(jk)
-                        .or_default()
-                        .insert(rk, row)
-                        .is_some()
-                    {
-                        return Err(engine_error("duplicate checkpoint join left row"));
+        if is_v2 {
+            for (id, stored_join) in body.joins_ipc {
+                let Some(node) = self.schedule.nodes.get(&id) else {
+                    return Err(engine_error("unknown join node in checkpoint"));
+                };
+                let NodeOp::Join {
+                    left_keys,
+                    right_keys,
+                    left_schema,
+                    right_schema,
+                    ..
+                } = &node.op
+                else {
+                    return Err(engine_error("checkpoint join state node kind mismatch"));
+                };
+                let mut js = JoinState::default();
+                for (rk, row) in decode_rows_ipc(&stored_join.left, left_schema, max_bytes)
+                    .map_err(engine_error)?
+                {
+                    if let Some(jk) = join_key_from_cells(&row.cells, left_keys) {
+                        if js
+                            .left_by_key
+                            .entry(jk)
+                            .or_default()
+                            .insert(rk, row)
+                            .is_some()
+                        {
+                            return Err(engine_error("duplicate checkpoint join left row"));
+                        }
+                    } else if js.null_left.insert(rk, row).is_some() {
+                        return Err(engine_error("duplicate checkpoint join null left row"));
                     }
-                } else if js.null_left.insert(rk, row).is_some() {
-                    return Err(engine_error("duplicate checkpoint join null left row"));
                 }
-            }
-            for row in stored_join.right {
-                let batch = row_batch(&row, right_schema).map_err(engine_error)?;
-                let rk = row_key(&batch, 0).map_err(engine_error)?;
-                if let Some(jk) = join_key_from_cells(&row.cells, right_keys) {
-                    if js
-                        .right_by_key
-                        .entry(jk)
-                        .or_default()
-                        .insert(rk, row)
-                        .is_some()
-                    {
-                        return Err(engine_error("duplicate checkpoint join right row"));
+                for (rk, row) in decode_rows_ipc(&stored_join.right, right_schema, max_bytes)
+                    .map_err(engine_error)?
+                {
+                    if let Some(jk) = join_key_from_cells(&row.cells, right_keys) {
+                        if js
+                            .right_by_key
+                            .entry(jk)
+                            .or_default()
+                            .insert(rk, row)
+                            .is_some()
+                        {
+                            return Err(engine_error("duplicate checkpoint join right row"));
+                        }
+                    } else if js.null_right.insert(rk, row).is_some() {
+                        return Err(engine_error("duplicate checkpoint join null right row"));
                     }
-                } else if js.null_right.insert(rk, row).is_some() {
-                    return Err(engine_error("duplicate checkpoint join null right row"));
                 }
+                joins.insert(id, js);
             }
-            joins.insert(id, js);
+        } else {
+            for (id, stored_join) in body.joins {
+                let Some(node) = self.schedule.nodes.get(&id) else {
+                    return Err(engine_error("unknown join node in checkpoint"));
+                };
+                let NodeOp::Join {
+                    left_keys,
+                    right_keys,
+                    left_schema,
+                    right_schema,
+                    ..
+                } = &node.op
+                else {
+                    return Err(engine_error("checkpoint join state node kind mismatch"));
+                };
+                let mut js = JoinState::default();
+                for row in stored_join.left {
+                    let batch = row_batch(&row, left_schema).map_err(engine_error)?;
+                    let rk = row_key(&batch, 0).map_err(engine_error)?;
+                    if let Some(jk) = join_key_from_cells(&row.cells, left_keys) {
+                        if js
+                            .left_by_key
+                            .entry(jk)
+                            .or_default()
+                            .insert(rk, row)
+                            .is_some()
+                        {
+                            return Err(engine_error("duplicate checkpoint join left row"));
+                        }
+                    } else if js.null_left.insert(rk, row).is_some() {
+                        return Err(engine_error("duplicate checkpoint join null left row"));
+                    }
+                }
+                for row in stored_join.right {
+                    let batch = row_batch(&row, right_schema).map_err(engine_error)?;
+                    let rk = row_key(&batch, 0).map_err(engine_error)?;
+                    if let Some(jk) = join_key_from_cells(&row.cells, right_keys) {
+                        if js
+                            .right_by_key
+                            .entry(jk)
+                            .or_default()
+                            .insert(rk, row)
+                            .is_some()
+                        {
+                            return Err(engine_error("duplicate checkpoint join right row"));
+                        }
+                    } else if js.null_right.insert(rk, row).is_some() {
+                        return Err(engine_error("duplicate checkpoint join null right row"));
+                    }
+                }
+                joins.insert(id, js);
+            }
         }
         let mut analytic_windows = BTreeMap::new();
-        for (id, rows) in body.analytic_windows {
-            let Some(node) = self.schedule.nodes.get(&id) else {
-                return Err(engine_error("unknown analytic window node in checkpoint"));
-            };
-            let NodeOp::AnalyticWindow { input_schema, .. } = &node.op else {
-                return Err(engine_error(
-                    "checkpoint analytic window state node kind mismatch",
-                ));
-            };
-            let mut bag = RowBag::new();
-            for row in rows {
-                let batch = row_batch(&row, input_schema).map_err(engine_error)?;
-                let rk = row_key(&batch, 0).map_err(engine_error)?;
-                if bag.insert(rk, row).is_some() {
-                    return Err(engine_error("duplicate checkpoint analytic window row"));
-                }
+        if is_v2 {
+            for (id, encoded) in body.analytic_windows_ipc {
+                let Some(node) = self.schedule.nodes.get(&id) else {
+                    return Err(engine_error("unknown analytic window node in checkpoint"));
+                };
+                let NodeOp::AnalyticWindow { input_schema, .. } = &node.op else {
+                    return Err(engine_error(
+                        "checkpoint analytic window state node kind mismatch",
+                    ));
+                };
+                let bag =
+                    decode_row_bag_ipc(&encoded, input_schema, max_bytes).map_err(engine_error)?;
+                analytic_windows.insert(id, bag);
             }
-            analytic_windows.insert(id, bag);
+        } else {
+            for (id, rows) in body.analytic_windows {
+                let Some(node) = self.schedule.nodes.get(&id) else {
+                    return Err(engine_error("unknown analytic window node in checkpoint"));
+                };
+                let NodeOp::AnalyticWindow { input_schema, .. } = &node.op else {
+                    return Err(engine_error(
+                        "checkpoint analytic window state node kind mismatch",
+                    ));
+                };
+                let mut bag = RowBag::new();
+                for row in rows {
+                    let batch = row_batch(&row, input_schema).map_err(engine_error)?;
+                    let rk = row_key(&batch, 0).map_err(engine_error)?;
+                    if bag.insert(rk, row).is_some() {
+                        return Err(engine_error("duplicate checkpoint analytic window row"));
+                    }
+                }
+                analytic_windows.insert(id, bag);
+            }
         }
         let mut watermark_gates = BTreeMap::new();
-        for (id, stored) in body.watermark_gates {
-            let Some(node) = self.schedule.nodes.get(&id) else {
-                return Err(engine_error("unknown watermark gate node in checkpoint"));
-            };
-            if !matches!(&node.op, NodeOp::WatermarkGate { .. }) {
-                return Err(engine_error(
-                    "checkpoint watermark gate state node kind mismatch",
-                ));
-            }
-            let decode_map = |m: BTreeMap<i64, Vec<StoredRow>>| -> Result<
-                BTreeMap<i64, RowBag>,
-                velorix_core::standing_program::StandingProgramRuntimeError,
-            > {
-                let mut out = BTreeMap::new();
-                for (end, rows) in m {
-                    let mut bag = RowBag::new();
-                    for row in rows {
-                        let batch = row_batch(&row, &node.schema).map_err(engine_error)?;
-                        let rk = row_key(&batch, 0).map_err(engine_error)?;
-                        if bag.insert(rk, row).is_some() {
-                            return Err(engine_error("duplicate checkpoint watermark gate row"));
+        if is_v2 {
+            for (id, stored) in body.watermark_gates_ipc {
+                let Some(node) = self.schedule.nodes.get(&id) else {
+                    return Err(engine_error("unknown watermark gate node in checkpoint"));
+                };
+                if !matches!(&node.op, NodeOp::WatermarkGate { .. }) {
+                    return Err(engine_error(
+                        "checkpoint watermark gate state node kind mismatch",
+                    ));
+                }
+                let decode_map = |m: BTreeMap<i64, ColumnarBagV2>| -> Result<
+                    BTreeMap<i64, RowBag>,
+                    velorix_core::standing_program::StandingProgramRuntimeError,
+                > {
+                    let mut out = BTreeMap::new();
+                    for (end, encoded) in m {
+                        let bag = decode_row_bag_ipc(&encoded, &node.schema, max_bytes)
+                            .map_err(engine_error)?;
+                        if !bag.is_empty() {
+                            out.insert(end, bag);
                         }
                     }
-                    if !bag.is_empty() {
-                        out.insert(end, bag);
+                    Ok(out)
+                };
+                watermark_gates.insert(
+                    id,
+                    WatermarkGateState {
+                        held_by_end: decode_map(stored.held_by_end)?,
+                        released_by_end: decode_map(stored.released_by_end)?,
+                    },
+                );
+            }
+        } else {
+            for (id, stored) in body.watermark_gates {
+                let Some(node) = self.schedule.nodes.get(&id) else {
+                    return Err(engine_error("unknown watermark gate node in checkpoint"));
+                };
+                if !matches!(&node.op, NodeOp::WatermarkGate { .. }) {
+                    return Err(engine_error(
+                        "checkpoint watermark gate state node kind mismatch",
+                    ));
+                }
+                let decode_map = |m: BTreeMap<i64, Vec<StoredRow>>| -> Result<
+                    BTreeMap<i64, RowBag>,
+                    velorix_core::standing_program::StandingProgramRuntimeError,
+                > {
+                    let mut out = BTreeMap::new();
+                    for (end, rows) in m {
+                        let mut bag = RowBag::new();
+                        for row in rows {
+                            let batch = row_batch(&row, &node.schema).map_err(engine_error)?;
+                            let rk = row_key(&batch, 0).map_err(engine_error)?;
+                            if bag.insert(rk, row).is_some() {
+                                return Err(engine_error(
+                                    "duplicate checkpoint watermark gate row",
+                                ));
+                            }
+                        }
+                        if !bag.is_empty() {
+                            out.insert(end, bag);
+                        }
+                    }
+                    Ok(out)
+                };
+                watermark_gates.insert(
+                    id,
+                    WatermarkGateState {
+                        held_by_end: decode_map(stored.held_by_end)?,
+                        released_by_end: decode_map(stored.released_by_end)?,
+                    },
+                );
+            }
+        }
+        // Validate cold_state_refs integrity and ensure no hot/cold overlap.
+        for (key, reference) in &body.cold_state_refs {
+            if reference.window_key != *key
+                || !reference.state_root.object_key.ends_with(".arrow")
+                || !reference
+                    .state_root
+                    .content_hash
+                    .strip_prefix("sha256:")
+                    .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(engine_error("invalid cold_state_ref in checkpoint"));
+            }
+            match parse_cold_chunk_key(key) {
+                Some(ColdChunkKindV1::WatermarkGateReleased {
+                    node_id,
+                    window_end_ns,
+                }) => {
+                    if !matches!(
+                        self.schedule.nodes.get(&node_id).map(|n| &n.op),
+                        Some(NodeOp::WatermarkGate { .. })
+                    ) {
+                        return Err(engine_error("cold watermark ref node mismatch"));
+                    }
+                    if watermark_gates
+                        .get(&node_id)
+                        .and_then(|ws| ws.released_by_end.get(&window_end_ns))
+                        .is_some_and(|bag| !bag.is_empty())
+                    {
+                        return Err(engine_error("overlapping hot and cold watermark window"));
                     }
                 }
-                Ok(out)
-            };
-            watermark_gates.insert(
-                id,
-                WatermarkGateState {
-                    held_by_end: decode_map(stored.held_by_end)?,
-                    released_by_end: decode_map(stored.released_by_end)?,
-                },
-            );
+                Some(ColdChunkKindV1::GroupBucket { node_id, bucket }) => {
+                    if !matches!(
+                        self.schedule.nodes.get(&node_id).map(|n| &n.op),
+                        Some(NodeOp::GroupAggregate { .. })
+                    ) {
+                        return Err(engine_error("cold group ref node mismatch"));
+                    }
+                    if groups
+                        .get(&node_id)
+                        .is_some_and(|gs| gs.keys().any(|k| state_bucket_for_key(k) == bucket))
+                    {
+                        return Err(engine_error("overlapping hot and cold group bucket"));
+                    }
+                }
+                Some(ColdChunkKindV1::JoinBucket { node_id, bucket }) => {
+                    if !matches!(
+                        self.schedule.nodes.get(&node_id).map(|n| &n.op),
+                        Some(NodeOp::Join { .. })
+                    ) {
+                        return Err(engine_error("cold join ref node mismatch"));
+                    }
+                    if joins.get(&node_id).is_some_and(|js| {
+                        js.left_by_key
+                            .keys()
+                            .chain(js.right_by_key.keys())
+                            .any(|k| state_bucket_for_key(k) == bucket)
+                            || (bucket == 0
+                                && (!js.null_left.is_empty() || !js.null_right.is_empty()))
+                    }) {
+                        return Err(engine_error("overlapping hot and cold join bucket"));
+                    }
+                }
+                None => return Err(engine_error("unrecognized cold_state_ref key")),
+            }
         }
-        self.validate_restored_bags(
-            &sources,
-            &body.counts,
-            &body.groups,
-            &analytic_windows,
-            &watermark_gates,
-            &body.event_frontiers,
-            &output,
-            body.epoch > 0,
-        )?;
+        if body.sources_omitted {
+            self.validate_restored_structural(&groups, &watermark_gates)?;
+        } else {
+            self.validate_restored_bags(
+                &sources,
+                &body.counts,
+                &groups,
+                &analytic_windows,
+                &watermark_gates,
+                &body.event_frontiers,
+                &output,
+                body.epoch > 0,
+            )?;
+        }
         Ok(EngineState {
             epoch: body.epoch,
             applied: body.applied,
             sources,
             counts: body.counts,
-            groups: body.groups,
+            groups,
             joins,
             analytic_windows,
             watermark_gates,
             output,
             frontiers: body.frontiers,
             event_frontiers: body.event_frontiers,
+            cold_state_refs: body.cold_state_refs,
+            bucket_last_epoch: body.bucket_last_epoch,
+            hydrated_cold_keys: BTreeSet::new(),
         })
+    }
+
+    /// Structural integrity validation used when raw `sources` are omitted
+    /// (stateful DAGs with compact columnar IPC checkpoints).
+    fn validate_restored_structural(
+        &self,
+        groups: &BTreeMap<String, GroupState>,
+        watermark_gates: &BTreeMap<String, WatermarkGateState>,
+    ) -> Result<(), velorix_core::standing_program::StandingProgramRuntimeError> {
+        for (id, gs) in groups {
+            let Some(node) = self.schedule.nodes.get(id) else {
+                return Err(engine_error("unknown group node in checkpoint"));
+            };
+            let NodeOp::GroupAggregate {
+                input,
+                group_ordinals,
+                aggregates,
+                outputs,
+                bindings,
+                ..
+            } = &node.op
+            else {
+                return Err(engine_error("checkpoint group state node kind mismatch"));
+            };
+            let plan = GroupPlan {
+                input_schema: &self.schedule.nodes[input].schema,
+                output_schema: &node.schema,
+                group_ordinals,
+                aggregates,
+                outputs,
+                bindings,
+            };
+            for bag in gs.values() {
+                if bag.rows.is_empty() && !group_ordinals.is_empty() {
+                    return Err(engine_error(
+                        "checkpoint source, aggregate, or output mismatch",
+                    ));
+                }
+                let mut total_rows = 0usize;
+                let mut remaining_bytes = self.limits.max_expansion_bytes;
+                let (_, extrema) = integer_group_row(
+                    &bag.rows,
+                    &plan,
+                    &mut GroupBudget {
+                        total_rows: &mut total_rows,
+                        remaining_bytes: &mut remaining_bytes,
+                        limits: self.limits,
+                        snapshot: true,
+                    },
+                )
+                .map_err(engine_error)?;
+                if extrema != bag.extrema {
+                    return Err(engine_error(
+                        "checkpoint source, aggregate, or output mismatch",
+                    ));
+                }
+            }
+        }
+        for (id, ws) in watermark_gates {
+            let Some(node) = self.schedule.nodes.get(id) else {
+                return Err(engine_error("unknown watermark gate node in checkpoint"));
+            };
+            let NodeOp::WatermarkGate {
+                window_end_ordinal, ..
+            } = &node.op
+            else {
+                return Err(engine_error(
+                    "checkpoint watermark gate state node kind mismatch",
+                ));
+            };
+            for (end, bag) in ws.held_by_end.iter().chain(ws.released_by_end.iter()) {
+                for row in bag.values() {
+                    if row.cells.get(*window_end_ordinal) != Some(&StoredCell::Signed(*end)) {
+                        return Err(engine_error(
+                            "checkpoint watermark gate window_end mismatch",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn cold_chunk_object_key(binding: &str, reference: &EventTimeStateRef) -> String {
+        format!(
+            "v1/state/materialized-view-runtime/{binding}/native-dag/{}/{}/{}.arrow",
+            super::stable_bytes_hash(reference.window_key.as_bytes()),
+            reference.logical_epoch,
+            reference.state_root.content_hash,
+        )
+    }
+
+    fn build_cold_chunk_object(
+        &self,
+        binding: &str,
+        state: &EngineState,
+        kind: ColdChunkKindV1,
+        logical_epoch: LogicalEpoch,
+    ) -> Result<EventTimeStateObject, velorix_core::standing_program::StandingProgramRuntimeError>
+    {
+        let (window_key, watermark_rows, group_bucket, join_bucket) = match &kind {
+            ColdChunkKindV1::WatermarkGateReleased {
+                node_id,
+                window_end_ns,
+            } => {
+                let node = self
+                    .schedule
+                    .nodes
+                    .get(node_id)
+                    .ok_or_else(|| engine_error("unknown watermark gate node"))?;
+                let bag = state
+                    .watermark_gates
+                    .get(node_id)
+                    .and_then(|ws| ws.released_by_end.get(window_end_ns))
+                    .ok_or_else(|| engine_error("missing released watermark window"))?;
+                (
+                    watermark_gate_cold_key(node_id, *window_end_ns),
+                    Some(encode_row_bag_ipc(bag, &node.schema).map_err(engine_error)?),
+                    None,
+                    None,
+                )
+            }
+            ColdChunkKindV1::GroupBucket { node_id, bucket } => {
+                let node = self
+                    .schedule
+                    .nodes
+                    .get(node_id)
+                    .ok_or_else(|| engine_error("unknown group node"))?;
+                let NodeOp::GroupAggregate { input, .. } = &node.op else {
+                    return Err(engine_error("cold group chunk node kind mismatch"));
+                };
+                let gs = state
+                    .groups
+                    .get(node_id)
+                    .ok_or_else(|| engine_error("missing group state"))?;
+                let encoded = encode_group_state_v2(
+                    gs.iter()
+                        .filter(|(g_key, _)| state_bucket_for_key(g_key) == *bucket),
+                    &self.schedule.nodes[input].schema,
+                )
+                .map_err(engine_error)?;
+                if encoded.groups.is_empty() {
+                    return Err(engine_error("empty group bucket export"));
+                }
+                (
+                    group_bucket_cold_key(node_id, *bucket),
+                    None,
+                    Some(encoded),
+                    None,
+                )
+            }
+            ColdChunkKindV1::JoinBucket { node_id, bucket } => {
+                let node = self
+                    .schedule
+                    .nodes
+                    .get(node_id)
+                    .ok_or_else(|| engine_error("unknown join node"))?;
+                let NodeOp::Join {
+                    left_schema,
+                    right_schema,
+                    ..
+                } = &node.op
+                else {
+                    return Err(engine_error("cold join chunk node kind mismatch"));
+                };
+                let js = state
+                    .joins
+                    .get(node_id)
+                    .ok_or_else(|| engine_error("missing join state"))?;
+                let mut left_rows: Vec<&StoredRow> = Vec::new();
+                for (jk, bag) in &js.left_by_key {
+                    if state_bucket_for_key(jk) == *bucket {
+                        left_rows.extend(bag.values());
+                    }
+                }
+                if *bucket == 0 {
+                    left_rows.extend(js.null_left.values());
+                }
+                let mut right_rows: Vec<&StoredRow> = Vec::new();
+                for (jk, bag) in &js.right_by_key {
+                    if state_bucket_for_key(jk) == *bucket {
+                        right_rows.extend(bag.values());
+                    }
+                }
+                if *bucket == 0 {
+                    right_rows.extend(js.null_right.values());
+                }
+                if left_rows.is_empty() && right_rows.is_empty() {
+                    return Err(engine_error("empty join bucket export"));
+                }
+                (
+                    join_bucket_cold_key(node_id, *bucket),
+                    None,
+                    None,
+                    Some(StoredJoinStateV2 {
+                        left: encode_rows_ipc(&left_rows, left_schema).map_err(engine_error)?,
+                        right: encode_rows_ipc(&right_rows, right_schema).map_err(engine_error)?,
+                    }),
+                )
+            }
+        };
+        let chunk = ColdNativeDagChunkV1 {
+            schema_version: 1,
+            runtime_binding: binding.to_owned(),
+            window_key: window_key.clone(),
+            logical_epoch,
+            kind,
+            watermark_rows,
+            group_bucket,
+            join_bucket,
+        };
+        let payload = self.limits.checkpoint_arrow(&chunk)?;
+        let content_hash = super::stable_bytes_hash(payload.as_bytes());
+        let mut reference = EventTimeStateRef {
+            window_key,
+            logical_epoch,
+            state_root: DurableStateRoot {
+                object_key: String::new(),
+                content_hash,
+            },
+        };
+        reference.state_root.object_key = Self::cold_chunk_object_key(binding, &reference);
+        Ok(EventTimeStateObject { reference, payload })
+    }
+
+    pub(super) fn export_cold_chunks(
+        &self,
+        binding: &str,
+        state: &EngineState,
+    ) -> Result<
+        Vec<EventTimeStateObject>,
+        velorix_core::standing_program::StandingProgramRuntimeError,
+    > {
+        let mut objects = Vec::new();
+        let mut batch_bytes = 0usize;
+        // Phase 2: offload closed WatermarkGate released windows.
+        for (id, node) in &self.schedule.nodes {
+            let NodeOp::WatermarkGate {
+                watermark_sources,
+                lateness_allowance_ns,
+                ..
+            } = &node.op
+            else {
+                continue;
+            };
+            let Some(wm) = effective_gate_watermark(
+                &state.event_frontiers,
+                watermark_sources,
+                *lateness_allowance_ns,
+            ) else {
+                continue;
+            };
+            let Some(ws) = state.watermark_gates.get(id) else {
+                continue;
+            };
+            for (&end, bag) in ws.released_by_end.range(..=wm) {
+                if bag.is_empty() {
+                    continue;
+                }
+                let key = watermark_gate_cold_key(id, end);
+                if state.cold_state_refs.contains_key(&key) {
+                    continue;
+                }
+                let object = self.build_cold_chunk_object(
+                    binding,
+                    state,
+                    ColdChunkKindV1::WatermarkGateReleased {
+                        node_id: id.clone(),
+                        window_end_ns: end,
+                    },
+                    state.epoch,
+                )?;
+                if !objects.is_empty()
+                    && batch_bytes.saturating_add(object.payload.len())
+                        > MAX_COLD_EXPORT_BATCH_BYTES
+                {
+                    return Ok(objects);
+                }
+                batch_bytes = batch_bytes.saturating_add(object.payload.len());
+                objects.push(object);
+                if objects.len() >= MAX_COLD_EXPORT_OBJECTS {
+                    return Ok(objects);
+                }
+            }
+        }
+        // Phase 3: spill coldest GroupBucket / JoinBucket chunks when hot bytes exceed budget.
+        let mut hot_bytes = state.hot_resident_state_bytes();
+        if hot_bytes > self.limits.max_hot_state_bytes {
+            let mut bucket_bytes: BTreeMap<String, (usize, ColdChunkKindV1)> = BTreeMap::new();
+            for (id, gs) in &state.groups {
+                for (g_key, bag) in gs {
+                    let bucket = state_bucket_for_key(g_key);
+                    let key = group_bucket_cold_key(id, bucket);
+                    if state.cold_state_refs.contains_key(&key) {
+                        continue;
+                    }
+                    let entry = bucket_bytes.entry(key).or_insert_with(|| {
+                        (
+                            0,
+                            ColdChunkKindV1::GroupBucket {
+                                node_id: id.clone(),
+                                bucket,
+                            },
+                        )
+                    });
+                    entry.0 = entry
+                        .0
+                        .saturating_add(g_key.len())
+                        .saturating_add(estimate_group_bag_bytes(bag));
+                }
+            }
+            for (id, js) in &state.joins {
+                for (jk, bag) in &js.left_by_key {
+                    let bucket = state_bucket_for_key(jk);
+                    let key = join_bucket_cold_key(id, bucket);
+                    if state.cold_state_refs.contains_key(&key) {
+                        continue;
+                    }
+                    let entry = bucket_bytes.entry(key).or_insert_with(|| {
+                        (
+                            0,
+                            ColdChunkKindV1::JoinBucket {
+                                node_id: id.clone(),
+                                bucket,
+                            },
+                        )
+                    });
+                    entry.0 = entry
+                        .0
+                        .saturating_add(jk.len())
+                        .saturating_add(estimate_bag_bytes(bag));
+                }
+                for (jk, bag) in &js.right_by_key {
+                    let bucket = state_bucket_for_key(jk);
+                    let key = join_bucket_cold_key(id, bucket);
+                    if state.cold_state_refs.contains_key(&key) {
+                        continue;
+                    }
+                    let entry = bucket_bytes.entry(key).or_insert_with(|| {
+                        (
+                            0,
+                            ColdChunkKindV1::JoinBucket {
+                                node_id: id.clone(),
+                                bucket,
+                            },
+                        )
+                    });
+                    entry.0 = entry
+                        .0
+                        .saturating_add(jk.len())
+                        .saturating_add(estimate_bag_bytes(bag));
+                }
+                if !js.null_left.is_empty() || !js.null_right.is_empty() {
+                    let key = join_bucket_cold_key(id, 0);
+                    if !state.cold_state_refs.contains_key(&key) {
+                        let entry = bucket_bytes.entry(key).or_insert_with(|| {
+                            (
+                                0,
+                                ColdChunkKindV1::JoinBucket {
+                                    node_id: id.clone(),
+                                    bucket: 0,
+                                },
+                            )
+                        });
+                        entry.0 = entry
+                            .0
+                            .saturating_add(estimate_bag_bytes(&js.null_left))
+                            .saturating_add(estimate_bag_bytes(&js.null_right));
+                    }
+                }
+            }
+            let mut ranked: Vec<(u64, String, usize, ColdChunkKindV1)> = bucket_bytes
+                .into_iter()
+                .map(|(key, (sz, kind))| {
+                    let last_epoch = state.bucket_last_epoch.get(&key).copied().unwrap_or(0);
+                    (last_epoch, key, sz, kind)
+                })
+                .collect();
+            ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (spilled, (_, _, sz, kind)) in ranked.into_iter().enumerate() {
+                if hot_bytes <= self.limits.max_hot_state_bytes
+                    || spilled >= MAX_SPILL_BUCKETS_PER_EXPORT
+                    || objects.len() >= MAX_COLD_EXPORT_OBJECTS
+                {
+                    break;
+                }
+                let object = self.build_cold_chunk_object(binding, state, kind, state.epoch)?;
+                if !objects.is_empty()
+                    && batch_bytes.saturating_add(object.payload.len())
+                        > MAX_COLD_EXPORT_BATCH_BYTES
+                {
+                    break;
+                }
+                batch_bytes = batch_bytes.saturating_add(object.payload.len());
+                hot_bytes = hot_bytes.saturating_sub(sz);
+                objects.push(object);
+            }
+        }
+        Ok(objects)
+    }
+
+    pub(super) fn stage_cold_chunks(
+        &self,
+        binding: &str,
+        state: &mut EngineState,
+        references: &[EventTimeStateRef],
+    ) -> Result<(), velorix_core::standing_program::StandingProgramRuntimeError> {
+        let mut seen = BTreeSet::new();
+        for reference in references {
+            if !seen.insert(&reference.window_key)
+                || state.cold_state_refs.contains_key(&reference.window_key)
+            {
+                return Err(engine_error("event_time_state_stale_export"));
+            }
+            let kind = parse_cold_chunk_key(&reference.window_key)
+                .ok_or_else(|| engine_error("event_time_state_stale_export"))?;
+            let expected = self.build_cold_chunk_object(binding, state, kind, state.epoch)?;
+            if expected.reference != *reference {
+                return Err(engine_error("event_time_state_stale_export"));
+            }
+        }
+        for reference in references {
+            state
+                .cold_state_refs
+                .insert(reference.window_key.clone(), reference.clone());
+        }
+        Ok(())
+    }
+
+    pub(super) fn acknowledge_cold_chunks(
+        &self,
+        state: &mut EngineState,
+        references: &[EventTimeStateRef],
+    ) -> Result<(), velorix_core::standing_program::StandingProgramRuntimeError> {
+        let mut seen = BTreeSet::new();
+        for reference in references {
+            if !seen.insert(&reference.window_key)
+                || state.cold_state_refs.get(&reference.window_key) != Some(reference)
+            {
+                return Err(engine_error("event_time_state_stale_export"));
+            }
+        }
+        for reference in references {
+            state.hydrated_cold_keys.remove(&reference.window_key);
+            if let Some(kind) = parse_cold_chunk_key(&reference.window_key) {
+                match kind {
+                    ColdChunkKindV1::WatermarkGateReleased {
+                        node_id,
+                        window_end_ns,
+                    } => {
+                        if let Some(ws) = state.watermark_gates.get_mut(&node_id) {
+                            ws.released_by_end.remove(&window_end_ns);
+                        }
+                    }
+                    ColdChunkKindV1::GroupBucket { node_id, bucket } => {
+                        if let Some(gs) = state.groups.get_mut(&node_id) {
+                            gs.retain(|g_key, _| state_bucket_for_key(g_key) != bucket);
+                        }
+                    }
+                    ColdChunkKindV1::JoinBucket { node_id, bucket } => {
+                        if let Some(js) = state.joins.get_mut(&node_id) {
+                            js.left_by_key
+                                .retain(|jk, _| state_bucket_for_key(jk) != bucket);
+                            js.right_by_key
+                                .retain(|jk, _| state_bucket_for_key(jk) != bucket);
+                            if bucket == 0 {
+                                js.null_left.clear();
+                                js.null_right.clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_direct_scan_ordinals(
+        &self,
+        node_id: &str,
+        ordinals: &[usize],
+    ) -> Option<(SourceId, Vec<usize>)> {
+        let mut current = node_id;
+        let mut mapped = ordinals.to_vec();
+        loop {
+            let node = self.schedule.nodes.get(current)?;
+            match &node.op {
+                NodeOp::Scan(source_id) => return Some((source_id.clone(), mapped)),
+                NodeOp::Project { input, columns } => {
+                    mapped = mapped
+                        .into_iter()
+                        .map(|o| columns.get(o).copied())
+                        .collect::<Option<Vec<_>>>()?;
+                    current = input;
+                }
+                NodeOp::TypedFilter { input, .. }
+                | NodeOp::DataFusionFilter { input, .. }
+                | NodeOp::WatermarkGate { input, .. } => {
+                    current = input;
+                }
+                NodeOp::EventTimeWindowAssign { input, .. } => {
+                    let in_cols = self.schedule.nodes.get(input)?.schema.fields().len();
+                    if mapped.iter().any(|&o| o >= in_cols) {
+                        return None;
+                    }
+                    current = input;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn resolve_direct_window_assign(
+        &self,
+        node_id: &str,
+    ) -> Option<(
+        SourceId,
+        usize,
+        velorix_core::view_plan::generic_dag::GenericDagWindowKindV1,
+    )> {
+        let node = self.schedule.nodes.get(node_id)?;
+        let NodeOp::WatermarkGate { input, .. } = &node.op else {
+            return None;
+        };
+        let mut current = input.as_str();
+        loop {
+            let cur_node = self.schedule.nodes.get(current)?;
+            match &cur_node.op {
+                NodeOp::EventTimeWindowAssign {
+                    input: assign_input,
+                    time_ordinal,
+                    kind,
+                } => {
+                    let (source_id, mapped) =
+                        self.resolve_direct_scan_ordinals(assign_input, &[*time_ordinal])?;
+                    return Some((source_id, mapped[0], *kind));
+                }
+                NodeOp::GroupAggregate { input, .. }
+                | NodeOp::Project { input, .. }
+                | NodeOp::TypedFilter { input, .. }
+                | NodeOp::DataFusionFilter { input, .. }
+                | NodeOp::TypedProject { input, .. }
+                | NodeOp::DataFusionProject { input, .. } => {
+                    current = input.as_str();
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    pub(super) fn cold_state_requests(
+        &self,
+        state: &EngineState,
+        inputs: &[RelationInputBatch],
+    ) -> Result<
+        Vec<EventTimeStateRequest>,
+        velorix_core::standing_program::StandingProgramRuntimeError,
+    > {
+        if state.cold_state_refs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let staged = stage_real_roots(
+            &self.catalogs,
+            inputs,
+            &state.frontiers,
+            &state.event_frontiers,
+        )
+        .map_err(engine_error)?;
+        let mut needed: BTreeMap<String, EventTimeStateRef> = BTreeMap::new();
+        for (key, reference) in &state.cold_state_refs {
+            if state.hydrated_cold_keys.contains(key) {
+                continue;
+            }
+            let Some(kind) = parse_cold_chunk_key(key) else {
+                continue;
+            };
+            let include = match kind {
+                ColdChunkKindV1::WatermarkGateReleased {
+                    node_id,
+                    window_end_ns,
+                } => {
+                    let mut hit = false;
+                    if let Some(NodeOp::WatermarkGate {
+                        watermark_sources,
+                        lateness_allowance_ns,
+                        ..
+                    }) = self.schedule.nodes.get(&node_id).map(|n| &n.op)
+                    {
+                        if let Some(wm) = effective_gate_watermark(
+                            &staged.event_frontiers,
+                            watermark_sources,
+                            *lateness_allowance_ns,
+                        ) {
+                            if window_end_ns <= wm
+                                && state
+                                    .watermark_gates
+                                    .get(&node_id)
+                                    .is_some_and(|ws| ws.held_by_end.contains_key(&window_end_ns))
+                            {
+                                hit = true;
+                            }
+                        }
+                    }
+                    if !hit {
+                        if let Some((source_id, ts_ord, win_kind)) =
+                            self.resolve_direct_window_assign(&node_id)
+                        {
+                            if let Some(batches) = staged.inputs.get(&source_id) {
+                                let size_ns = match win_kind {
+                                    velorix_core::view_plan::generic_dag::GenericDagWindowKindV1::Tumble { size_ns }
+                                    | velorix_core::view_plan::generic_dag::GenericDagWindowKindV1::Hop { size_ns, .. } => i128::from(size_ns),
+                                };
+                                let slide_ns = match win_kind {
+                                    velorix_core::view_plan::generic_dag::GenericDagWindowKindV1::Tumble { size_ns } => i128::from(size_ns),
+                                    velorix_core::view_plan::generic_dag::GenericDagWindowKindV1::Hop { slide_ns, .. } => i128::from(slide_ns),
+                                };
+                                let end_i128 = i128::from(window_end_ns);
+                                'outer: for batch in batches {
+                                    for r in 0..batch.rows.num_rows() {
+                                        if let Ok(RuntimeScalarValue::TimestampNanosecond(ts))
+                                        | Ok(RuntimeScalarValue::Int64(ts)) =
+                                            arrow_scalar(batch.rows.column(ts_ord).as_ref(), r)
+                                        {
+                                            let ts_i = i128::from(ts);
+                                            if ts_i >= end_i128 - size_ns
+                                                && ts_i < end_i128
+                                                && end_i128.rem_euclid(slide_ns) == 0
+                                            {
+                                                hit = true;
+                                                break 'outer;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            hit = !staged.inputs.is_empty();
+                        }
+                    }
+                    hit
+                }
+                ColdChunkKindV1::GroupBucket { node_id, bucket } => {
+                    let Some(NodeOp::GroupAggregate {
+                        input,
+                        group_ordinals,
+                        ..
+                    }) = self.schedule.nodes.get(&node_id).map(|n| &n.op)
+                    else {
+                        continue;
+                    };
+                    if group_ordinals.is_empty() {
+                        !staged.inputs.is_empty() && bucket == state_bucket_for_key(&[])
+                    } else if let Some((source_id, mapped)) =
+                        self.resolve_direct_scan_ordinals(input, group_ordinals)
+                    {
+                        let mut hit = false;
+                        if let Some(batches) = staged.inputs.get(&source_id) {
+                            'grp: for batch in batches {
+                                if let Ok(proj) = batch.rows.project(&mapped) {
+                                    for r in 0..proj.num_rows() {
+                                        if let Ok(g_key) = group_row_key(&proj, r) {
+                                            if state_bucket_for_key(&g_key) == bucket {
+                                                hit = true;
+                                                break 'grp;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        hit
+                    } else {
+                        !staged.inputs.is_empty()
+                    }
+                }
+                ColdChunkKindV1::JoinBucket { node_id, bucket } => {
+                    let Some(NodeOp::Join {
+                        left,
+                        right,
+                        left_keys,
+                        right_keys,
+                        ..
+                    }) = self.schedule.nodes.get(&node_id).map(|n| &n.op)
+                    else {
+                        continue;
+                    };
+                    let check_side = |side_node: &str, keys: &[usize]| -> bool {
+                        if let Some((source_id, mapped)) =
+                            self.resolve_direct_scan_ordinals(side_node, keys)
+                        {
+                            if let Some(batches) = staged.inputs.get(&source_id) {
+                                for batch in batches {
+                                    for r in 0..batch.rows.num_rows() {
+                                        let cells: Result<Vec<StoredCell>, String> = mapped
+                                            .iter()
+                                            .map(|&ord| {
+                                                arrow_scalar(batch.rows.column(ord).as_ref(), r)
+                                                    .map(store_cell)
+                                            })
+                                            .collect();
+                                        if let Ok(cells) = cells {
+                                            let key_ords: Vec<usize> = (0..cells.len()).collect();
+                                            let b = join_key_from_cells(&cells, &key_ords)
+                                                .map_or(0, |jk| state_bucket_for_key(&jk));
+                                            if b == bucket {
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            false
+                        } else {
+                            !staged.inputs.is_empty()
+                        }
+                    };
+                    check_side(left, left_keys) || check_side(right, right_keys)
+                }
+            };
+            if include {
+                needed.insert(key.clone(), reference.clone());
+            }
+        }
+        Ok(needed
+            .into_iter()
+            .map(|(window_key, reference)| EventTimeStateRequest {
+                window_key,
+                logical_epoch: state.epoch,
+                reference: Some(reference),
+            })
+            .collect())
+    }
+
+    pub(super) fn hydrate_cold_chunk(
+        &self,
+        binding: &str,
+        state: &mut EngineState,
+        request: &EventTimeStateRequest,
+        payload: &velorix_core::arrow_state::ArrowState,
+    ) -> Result<(), velorix_core::standing_program::StandingProgramRuntimeError> {
+        let reference = request
+            .reference
+            .as_ref()
+            .ok_or_else(|| engine_error("event_time_state_requires_source_replay"))?;
+        if state.cold_state_refs.get(&request.window_key) != Some(reference) {
+            return Err(engine_error("event_time_state_stale_request"));
+        }
+        if super::stable_bytes_hash(payload.as_bytes()) != reference.state_root.content_hash {
+            return Err(engine_error("event_time_state_content_hash"));
+        }
+        if reference.state_root.object_key != Self::cold_chunk_object_key(binding, reference) {
+            return Err(engine_error("event_time_state_identity"));
+        }
+        let chunk: ColdNativeDagChunkV1 = payload
+            .decode_with_nested_limit(self.limits.max_checkpoint_bytes)
+            .map_err(engine_error)?;
+        if chunk.schema_version != 1
+            || chunk.runtime_binding != binding
+            || chunk.window_key != request.window_key
+            || chunk.logical_epoch != reference.logical_epoch
+        {
+            return Err(engine_error("event_time_state_identity"));
+        }
+        let max_bytes = self.limits.max_checkpoint_bytes;
+        match chunk.kind {
+            ColdChunkKindV1::WatermarkGateReleased {
+                node_id,
+                window_end_ns,
+            } => {
+                let node = self
+                    .schedule
+                    .nodes
+                    .get(&node_id)
+                    .ok_or_else(|| engine_error("event_time_state_identity"))?;
+                let encoded = chunk
+                    .watermark_rows
+                    .as_ref()
+                    .ok_or_else(|| engine_error("missing cold watermark rows"))?;
+                let bag =
+                    decode_row_bag_ipc(encoded, &node.schema, max_bytes).map_err(engine_error)?;
+                let ws = state.watermark_gates.entry(node_id).or_default();
+                ws.released_by_end.insert(window_end_ns, bag);
+            }
+            ColdChunkKindV1::GroupBucket { node_id, bucket } => {
+                let node = self
+                    .schedule
+                    .nodes
+                    .get(&node_id)
+                    .ok_or_else(|| engine_error("event_time_state_identity"))?;
+                let NodeOp::GroupAggregate { input, .. } = &node.op else {
+                    return Err(engine_error("event_time_state_identity"));
+                };
+                let encoded = chunk
+                    .group_bucket
+                    .as_ref()
+                    .ok_or_else(|| engine_error("missing cold group bucket"))?;
+                let decoded =
+                    decode_group_state_v2(encoded, &self.schedule.nodes[input].schema, max_bytes)
+                        .map_err(engine_error)?;
+                if decoded
+                    .keys()
+                    .any(|g_key| state_bucket_for_key(g_key) != bucket)
+                {
+                    return Err(engine_error("cold group bucket key mismatch"));
+                }
+                let gs = state.groups.entry(node_id).or_default();
+                for (g_key, bag) in decoded {
+                    gs.insert(g_key, bag);
+                }
+            }
+            ColdChunkKindV1::JoinBucket { node_id, bucket } => {
+                let node = self
+                    .schedule
+                    .nodes
+                    .get(&node_id)
+                    .ok_or_else(|| engine_error("event_time_state_identity"))?;
+                let NodeOp::Join {
+                    left_keys,
+                    right_keys,
+                    left_schema,
+                    right_schema,
+                    ..
+                } = &node.op
+                else {
+                    return Err(engine_error("event_time_state_identity"));
+                };
+                let encoded = chunk
+                    .join_bucket
+                    .as_ref()
+                    .ok_or_else(|| engine_error("missing cold join bucket"))?;
+                let js = state.joins.entry(node_id).or_default();
+                for (rk, row) in
+                    decode_rows_ipc(&encoded.left, left_schema, max_bytes).map_err(engine_error)?
+                {
+                    if let Some(jk) = join_key_from_cells(&row.cells, left_keys) {
+                        if state_bucket_for_key(&jk) != bucket {
+                            return Err(engine_error("cold join left bucket key mismatch"));
+                        }
+                        js.left_by_key.entry(jk).or_default().insert(rk, row);
+                    } else {
+                        if bucket != 0 {
+                            return Err(engine_error("cold join null row bucket mismatch"));
+                        }
+                        js.null_left.insert(rk, row);
+                    }
+                }
+                for (rk, row) in decode_rows_ipc(&encoded.right, right_schema, max_bytes)
+                    .map_err(engine_error)?
+                {
+                    if let Some(jk) = join_key_from_cells(&row.cells, right_keys) {
+                        if state_bucket_for_key(&jk) != bucket {
+                            return Err(engine_error("cold join right bucket key mismatch"));
+                        }
+                        js.right_by_key.entry(jk).or_default().insert(rk, row);
+                    } else {
+                        if bucket != 0 {
+                            return Err(engine_error("cold join null row bucket mismatch"));
+                        }
+                        js.null_right.insert(rk, row);
+                    }
+                }
+            }
+        }
+        state.hydrated_cold_keys.insert(request.window_key.clone());
+        Ok(())
     }
 
     /// Reconstruct only at restart, one retained typed row at a time.
@@ -5170,7 +7068,11 @@ mod restore_consistency_tests {
         assert_eq!(next.output.values().map(|row| row.count).sum::<i64>(), 4);
         let mut corrupt: StoredState =
             velorix_core::arrow_state::from_state(&engine.encode_state(&next).unwrap()).unwrap();
-        corrupt.output[0].count += 1;
+        let output_schema = &engine.schedule.nodes[&engine.schedule.output].schema;
+        let encoded = corrupt.output_ipc.take().unwrap();
+        let mut bag = decode_row_bag_ipc(&encoded, output_schema, usize::MAX).unwrap();
+        bag.values_mut().next().unwrap().count += 1;
+        corrupt.output_ipc = Some(encode_row_bag_ipc(&bag, output_schema).unwrap());
         assert!(engine
             .restore_state(&engine.limits.checkpoint_arrow(&corrupt).unwrap())
             .is_err());
@@ -5229,7 +7131,13 @@ mod restore_consistency_tests {
     fn rejects_source_only_corruption() {
         let (engine, catalog) = fixture();
         let state = insert(&engine, &catalog);
-        let payload = mutated(&engine, &state, |body| body.sources[0].1[0].count = 2);
+        let payload = mutated(&engine, &state, |body| {
+            let (source_id, encoded) = &mut body.sources_ipc[0];
+            let schema = &engine.schedule.sources[source_id];
+            let mut bag = decode_row_bag_ipc(encoded, schema, usize::MAX).unwrap();
+            bag.values_mut().next().unwrap().count = 2;
+            *encoded = encode_row_bag_ipc(&bag, schema).unwrap();
+        });
         let err = engine
             .restore_state(&payload)
             .err()
@@ -5270,7 +7178,12 @@ mod restore_consistency_tests {
         let (engine, catalog) = fixture();
         let state = insert(&engine, &catalog);
         let payload = mutated(&engine, &state, |body| {
-            body.output[0].cells[0] = StoredCell::Signed(3)
+            let output_schema = &engine.schedule.nodes[&engine.schedule.output].schema;
+            let encoded = body.output_ipc.take().unwrap();
+            let mut rows = decode_rows_ipc(&encoded, output_schema, usize::MAX).unwrap();
+            rows[0].1.cells[0] = StoredCell::Signed(3);
+            let refs: Vec<&StoredRow> = rows.iter().map(|(_, r)| r).collect();
+            body.output_ipc = Some(encode_rows_ipc(&refs, output_schema).unwrap());
         });
         let err = engine
             .restore_state(&payload)
@@ -6691,10 +8604,14 @@ mod generic_aggregate_red_tests {
         let payload = engine.encode_state(&state).unwrap();
         for corrupt_extrema in [false, true] {
             let mut body: StoredState = velorix_core::arrow_state::from_state(&payload).unwrap();
-            let group = body
-                .groups
+            let (node_id, encoded) = body.groups_ipc.iter_mut().next().unwrap();
+            let input_schema = match &engine.schedule.nodes[node_id].op {
+                NodeOp::GroupAggregate { input, .. } => &engine.schedule.nodes[input].schema,
+                _ => panic!("expected group node"),
+            };
+            let mut gs = decode_group_state_v2(encoded, input_schema, usize::MAX).unwrap();
+            let group = gs
                 .values_mut()
-                .flat_map(|groups| groups.values_mut())
                 .find(|group| !group.rows.is_empty())
                 .unwrap();
             if corrupt_extrema {
@@ -6706,6 +8623,7 @@ mod generic_aggregate_red_tests {
             } else {
                 group.rows.values_mut().next().unwrap().count += 1;
             }
+            *encoded = encode_group_state_v2(gs.iter(), input_schema).unwrap();
             let corrupt = engine.limits.checkpoint_arrow(&body).unwrap();
             let err = engine
                 .restore_state(&corrupt)
@@ -6741,12 +8659,23 @@ mod generic_aggregate_red_tests {
         );
         let mut body: StoredState =
             velorix_core::arrow_state::from_state(&engine.encode_state(&state).unwrap()).unwrap();
-        let row = body.sources[0]
-            .1
-            .iter_mut()
-            .find(|row| matches!(&row.cells[1], StoredCell::Signed(-1)))
-            .unwrap();
-        row.cells[1] = StoredCell::Signed(1);
+        let (node_id, encoded) = body.groups_ipc.iter_mut().next().unwrap();
+        let input_schema = match &engine.schedule.nodes[node_id].op {
+            NodeOp::GroupAggregate { input, .. } => &engine.schedule.nodes[input].schema,
+            _ => panic!("expected group node"),
+        };
+        let mut gs = decode_group_state_v2(encoded, input_schema, usize::MAX).unwrap();
+        let mut patched = false;
+        for group in gs.values_mut() {
+            for row in group.rows.values_mut() {
+                if matches!(&row.cells[1], StoredCell::Signed(-1)) {
+                    row.cells[1] = StoredCell::Signed(1);
+                    patched = true;
+                }
+            }
+        }
+        assert!(patched);
+        *encoded = encode_group_state_v2(gs.iter(), input_schema).unwrap();
         let corrupt = engine.limits.checkpoint_arrow(&body).unwrap();
         let error = match engine.restore_state(&corrupt) {
             Ok(_) => panic!("final SUM beyond i64 must fail"),
