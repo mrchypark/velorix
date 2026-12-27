@@ -155,14 +155,21 @@ async fn create(router: &Router, view: &str, sql: &str, join: bool) {
 }
 
 async fn activate(router: &Router, view: &str) {
-    let activated = call_json(
-        router,
-        Method::POST,
-        &format!("/v1/views/{view}/backfill"),
-        json!({}),
-    )
-    .await;
-    assert_eq!(activated.0, StatusCode::OK, "{}", activated.1);
+    for _ in 0..32 {
+        let activated = call_json(
+            router,
+            Method::POST,
+            &format!("/v1/views/{view}/backfill"),
+            json!({}),
+        )
+        .await;
+        if activated.0 == StatusCode::ACCEPTED {
+            continue;
+        }
+        assert_eq!(activated.0, StatusCode::OK, "{}", activated.1);
+        return;
+    }
+    panic!("backfill did not complete for {view}");
 }
 
 fn data_page_reads(counts: &ObjectStoreAccessCounts) -> usize {
@@ -177,7 +184,9 @@ fn data_page_reads(counts: &ObjectStoreAccessCounts) -> usize {
 async fn materialized_public_runtime_normalizes_filter_projection_group_and_two_schema_join() {
     let state = tests::with_initialized_active_view_meta_store(
         test_api_state().await,
-        Arc::new(InMemoryMetaStore::default()),
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            InMemoryMetaStore::default(),
+        )),
     )
     .await;
     let router = app(state);
@@ -210,7 +219,10 @@ async fn materialized_public_runtime_normalizes_filter_projection_group_and_two_
     create(&router, "joined_output", "select i.key_col, sum(o.amount) as sum, count(*) as count from left_table o join right_table i on o.key_col = i.key_col group by i.key_col", true).await;
     let result = call_json(&router, Method::POST, "/v1/relations/ingest", json!({"batches":[
         {"relation_id":"left_table","relation_version":"2026-08-14.v1","stream_id":"left_table-stream","partition_id":0,"start_offset_inclusive":0,
-         "rows":[{"key_col":"k1","amount":10},{"key_col":"k1","amount":6},{"key_col":"k2","amount":2}]},
+         "rows":[{"key_col":"k1","amount":10},{"key_col":"k1","amount":6},{"key_col":"k2","amount":2}]}
+    ]})).await;
+    assert_eq!(result.0, StatusCode::CREATED, "{}", result.1);
+    let result = call_json(&router, Method::POST, "/v1/relations/ingest", json!({"batches":[
         {"relation_id":"right_table","relation_version":"2026-08-14.v1","stream_id":"right_table-stream","partition_id":0,"start_offset_inclusive":0,
          "rows":[{"key_col":"k1","value_col":3}]}
     ]})).await;
@@ -543,7 +555,9 @@ fn materialized_predicate_ast_rejects_nested_reads_and_preserves_unknown_coercio
 async fn materialized_public_cursor_preserves_rows_and_rejects_old_epoch_after_signed_update() {
     let state = tests::with_initialized_active_view_meta_store(
         test_api_state().await,
-        Arc::new(InMemoryMetaStore::default()),
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            InMemoryMetaStore::default(),
+        )),
     )
     .await;
     let router = app(state);
@@ -614,7 +628,24 @@ async fn materialized_public_cursor_preserves_rows_and_rejects_old_epoch_after_s
         vec![json!({"count":3,"sum":42})]
     );
     let stale = call_json(&router, Method::POST, uri, request).await;
-    assert_eq!(stale.0, StatusCode::BAD_REQUEST, "{}", stale.1);
+    assert_eq!(stale.0, StatusCode::OK, "{}", stale.1);
+    assert_eq!(stale.1["logical_epoch"], first.1["logical_epoch"]);
+    assert_eq!(
+        stale.1["rows"],
+        json!([{"key_col":"k1_other","amount":10},{"key_col":"k2","amount":20}])
+    );
+    let mismatched = call_json(
+        &router,
+        Method::POST,
+        uri,
+        json!({
+            "max_rows": 2,
+            "page_token": first.1["next_page_token"],
+            "epoch": first.1["logical_epoch"].as_u64().unwrap() + 1,
+        }),
+    )
+    .await;
+    assert_eq!(mismatched.0, StatusCode::BAD_REQUEST, "{}", mismatched.1);
 }
 
 // Standalone synthetic fixtures; these do not load external harnesses or workloads.

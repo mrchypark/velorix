@@ -406,12 +406,14 @@ async fn two_producer_dag(join: bool) {
     let meta = Arc::new(crate::tests::DurableCapabilityMetaStore::new(
         velorix_control::meta_admin::InMemoryMetaStore::default(),
     ));
-    let state = crate::tests::with_initialized_active_view_meta_store(
+    // PHASE-C2-RETIRE-LEGACY: tests legacy eager push-to-consumer publication failure and MATERIALIZATION_LAG.
+    let mut state = crate::tests::with_initialized_active_view_meta_store(
         crate::tests::test_api_state_with_store(store.clone(), "dag-owner-a", false).await,
         meta.clone(),
     )
     .await
     .with_standing_runtime_owner_ttl_ms(OWNER_TTL_MS);
+    state.relation_ingest_mode = RelationIngestMode::Legacy;
     let router = app(state.clone());
     for (source, producer) in [
         ("left_source", "left_stage"),
@@ -444,6 +446,13 @@ async fn two_producer_dag(join: bool) {
         StatusCode::CREATED,
     )
     .await;
+    post(
+        &router,
+        "/v1/views/left_stage/backfill",
+        json!({"batch_limit":10}),
+        StatusCode::OK,
+    )
+    .await;
     ingest(
         &router,
         "left_source",
@@ -452,12 +461,26 @@ async fn two_producer_dag(join: bool) {
         StatusCode::CREATED,
     )
     .await;
+    post(
+        &router,
+        "/v1/views/left_stage/backfill",
+        json!({"batch_limit":10}),
+        StatusCode::OK,
+    )
+    .await;
     ingest(
         &router,
         "right_source",
         0,
         json!([{"item":1,"reading":20}]),
         StatusCode::CREATED,
+    )
+    .await;
+    post(
+        &router,
+        "/v1/views/right_stage/backfill",
+        json!({"batch_limit":10}),
+        StatusCode::OK,
     )
     .await;
     let (_, left_head) = checkpoint(&state, "left_stage").await;
@@ -727,12 +750,13 @@ async fn two_producer_dag(join: bool) {
     })
     .await
     .expect("previous owner must expire after its renewal worker stops");
-    let restarted = crate::tests::with_initialized_active_view_meta_store(
+    let mut restarted = crate::tests::with_initialized_active_view_meta_store(
         crate::tests::test_api_state_with_store(store, "dag-owner-b", true).await,
         meta,
     )
     .await
     .with_standing_runtime_owner_ttl_ms(OWNER_TTL_MS);
+    restarted.relation_ingest_mode = RelationIngestMode::Legacy;
     assert_eq!(
         restarted
             .restore_standing_program_runtimes_from_active_views()

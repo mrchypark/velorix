@@ -158,7 +158,9 @@ mod tests {
         let state =
             crate::tests::test_api_state_with_store(store.clone(), "residency-owner", false)
                 .await
-                .with_meta_store(meta.clone())
+                .with_meta_store(Arc::new(crate::tests::DurableCapabilityMetaStore::new(
+                    (*meta).clone(),
+                )))
                 .with_standing_runtime_resident_limit(2);
         let router = app(state.clone());
         let catalog = VelorixRelationCatalogV1::from_relation_schema(
@@ -223,6 +225,30 @@ mod tests {
             json!([{"item":1,"reading":10},{"item":1,"reading":10}]),
         )
         .await;
+        for view in ["a_stage", "b_stage", "z_stage"] {
+            for _ in 0..16 {
+                let response = router
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method(axum::http::Method::POST)
+                            .uri(format!("/v1/views/{view}/backfill"))
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(r#"{"budget":{"batch_limit":10}}"#))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let st = response.status();
+                let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                if st != StatusCode::ACCEPTED {
+                    assert_eq!(st, StatusCode::OK, "backfill {view} failed: {st}");
+                    break;
+                }
+            }
+        }
         (state, router, store, meta)
     }
 
@@ -273,12 +299,21 @@ mod tests {
             .await
             .with_owner_endpoint("http://owner-b.example:8080")
             .unwrap()
-            .with_meta_store(meta.clone());
+            .with_meta_store(Arc::new(crate::tests::DurableCapabilityMetaStore::new(
+                (*meta).clone(),
+            )));
         let b_router = app(b_state.clone());
         ingest(
             &b_router,
             2,
             json!([{"item":2,"reading":20},{"item":2,"reading":20}]),
+        )
+        .await;
+        post(
+            &b_router,
+            "/v1/views/a_stage/backfill",
+            json!({"budget":{"batch_limit":10}}),
+            StatusCode::OK,
         )
         .await;
         let latest = read_latest_standing_runtime_checkpoint(&b_state, identity, view_id)
@@ -628,14 +663,10 @@ mod tests {
             json!({"item":1,"reading":11}),
             json!({"item":2,"reading":20}),
         ];
-        let result = post(
-            &router,
-            "/v1/views/z_stage/query",
-            json!({}),
-            StatusCode::OK,
-        )
-        .await;
-        let mut rows = result["rows"].as_array().unwrap().clone();
+        let result =
+            crate::tests::call_query_until_ok(&router, "/v1/views/z_stage/query", json!({})).await;
+        assert_eq!(result.0, StatusCode::OK, "{}", result.1);
+        let mut rows = result.1["rows"].as_array().unwrap().clone();
         rows.sort_by_key(Value::to_string);
         assert_eq!(rows, expected);
         drop(router);

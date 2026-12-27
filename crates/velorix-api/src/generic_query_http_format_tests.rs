@@ -63,7 +63,9 @@ async fn generic_fixture() -> (ApiState, Router, ObjectStoreAccessCounts) {
     ));
     let state = tests::with_initialized_active_view_meta_store(
         test_api_state_with_store(store, "generic-format-owner", false).await,
-        Arc::new(InMemoryMetaStore::default()),
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            InMemoryMetaStore::default(),
+        )),
     )
     .await;
     let policy = QueryPolicy {
@@ -151,7 +153,10 @@ async fn generic_fixture() -> (ApiState, Router, ObjectStoreAccessCounts) {
         {"relation_id":"left_table","relation_version":"2026-08-14.v1","stream_id":"format-left_table",
          "partition_id":0,"start_offset_inclusive":0,"rows":[
              {"key_col":"k1","amount":10},{"key_col":"k1","amount":7},
-             {"key_col":"k2","amount":5},{"key_col":"k3","amount":2}]},
+             {"key_col":"k2","amount":5},{"key_col":"k3","amount":2}]}
+    ]})).await;
+    assert_eq!(result.0, StatusCode::CREATED, "{}", result.1);
+    let result = call_json(&router, Method::POST, "/v1/relations/ingest", json!({"batches":[
         {"relation_id":"right_table","relation_version":"2026-08-14.v1","stream_id":"format-right_table",
          "partition_id":0,"start_offset_inclusive":0,"rows":[
              {"key_col":"k1","value_col":100,"category":"cat_a"},
@@ -171,14 +176,21 @@ async fn generic_fixture() -> (ApiState, Router, ObjectStoreAccessCounts) {
 }
 
 async fn activate_fixture_view(router: &Router, view: &str) {
-    let result = call_json(
-        router,
-        Method::POST,
-        &format!("/v1/views/{view}/backfill"),
-        json!({}),
-    )
-    .await;
-    assert_eq!(result.0, StatusCode::OK, "{view}: {}", result.1);
+    for _ in 0..32 {
+        let result = call_json(
+            router,
+            Method::POST,
+            &format!("/v1/views/{view}/backfill"),
+            json!({}),
+        )
+        .await;
+        if result.0 == StatusCode::ACCEPTED {
+            continue;
+        }
+        assert_eq!(result.0, StatusCode::OK, "{view}: {}", result.1);
+        return;
+    }
+    panic!("backfill did not complete for {view}");
 }
 
 #[tokio::test]
@@ -538,7 +550,9 @@ async fn generic_sql_count_and_cte_read_all_materialized_rows_above_output_cap()
         )
         .await
         .with_standing_runtime_budget_limits(100_000, 16 * 1024 * 1024),
-        Arc::new(InMemoryMetaStore::default()),
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            InMemoryMetaStore::default(),
+        )),
     )
     .await;
     let router = app(state.clone());
@@ -1012,7 +1026,9 @@ async fn generic_no_meta_discovery_is_bounded_and_detects_concurrent_new_head() 
 async fn advanced_single_view_and_multi_view_query_endpoint_matrix() {
     let state = tests::with_initialized_active_view_meta_store(
         test_api_state_with_store(Arc::new(InMemory::new()), "multi-view-query-owner", false).await,
-        Arc::new(InMemoryMetaStore::default()),
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            InMemoryMetaStore::default(),
+        )),
     )
     .await;
     let router = app(state);

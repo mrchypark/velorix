@@ -255,7 +255,10 @@ async fn eager_fixture() -> (
     String,
 ) {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let state = crate::tests::test_api_state_with_store(store.clone(), "eager-owner", false).await;
+    let mut state =
+        crate::tests::test_api_state_with_store(store.clone(), "eager-owner", false).await;
+    // PHASE-C2-RETIRE-LEGACY: isolates legacy/eager worker_role tests until Phase C2 deletion.
+    state.relation_ingest_mode = RelationIngestMode::Legacy;
     let catalog = crate::example_fixtures::default_scores_relation_catalog().unwrap();
     let (status, _) = create_relation(
         State(state.clone()),

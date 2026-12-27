@@ -455,7 +455,7 @@ pub(super) async fn prepare_page(
     );
     let limit = request
         .max_rows
-        .unwrap_or(1000)
+        .unwrap_or(10_000)
         .min(policy.max_output_rows.unwrap_or(usize::MAX));
     if limit == 0 {
         return Err(ApiError::bad_request("page max_rows must be positive"));
