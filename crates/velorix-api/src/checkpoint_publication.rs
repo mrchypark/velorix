@@ -353,6 +353,7 @@ async fn persist_standing_runtime_checkpoint_inner(
     write_summary.state_payload_writes =
         persist_standing_runtime_state_payload(state, &state_payload_key, &state_payload_record)
             .await?;
+    drop(state_payload_record);
     if let Some(timer) = timer.as_mut() {
         timer.mark("checkpoint_state_payload");
     }
@@ -368,17 +369,51 @@ async fn persist_standing_runtime_checkpoint_inner(
             && materialized_output_pages::supports_checkpoint(checkpoint);
         let mut has_bag_output = false;
         if can_stream_bag {
+            let is_native_dag = checkpoint.state_payload.as_ref().is_some_and(|payload| {
+                payload
+                    .payload
+                    .field::<String>("runtime_kind")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|kind| kind == "native_dag_v1")
+            });
             let snapshot_checkpoint = checkpoint.clone();
             let limits = state.runtime_resource_limits();
-            let maybe_bag = tokio::task::spawn_blocking(move || {
-                standing_runtime_checkpoint_bag_output(&snapshot_checkpoint, limits)
-            })
-            .await
-            .map_err(ApiError::internal)??;
-            if let Some(bag) = maybe_bag {
+            let streamed = if is_native_dag {
+                let (schema, batches) = tokio::task::spawn_blocking(move || {
+                    velorix_runtime::materialized_view_runtime::native_dag_checkpoint_output_batches_with_limits(
+                        &snapshot_checkpoint,
+                        limits,
+                    )
+                    .map_err(|error| ApiError::internal(error.to_string()))
+                })
+                .await
+                .map_err(ApiError::internal)??;
                 has_bag_output = true;
-                if materialized_output_pages::fits_bag_page_index(&bag)? {
-                    match Box::pin(materialized_output_pages::publish_bag_output_pages(
+                Box::pin(
+                    materialized_output_pages::publish_bag_output_pages_from_batches(
+                        state,
+                        checkpoint,
+                        view_id,
+                        &checkpoint_key,
+                        schema,
+                        batches,
+                    ),
+                )
+                .await
+            } else {
+                let maybe_bag = tokio::task::spawn_blocking(move || {
+                    velorix_runtime::materialized_view_runtime::bag_checkpoint_published_output_with_limits(
+                        &snapshot_checkpoint,
+                        limits,
+                    )
+                    .map_err(|error| ApiError::internal(error.to_string()))
+                })
+                .await
+                .map_err(ApiError::internal)??;
+                if let Some(bag) = maybe_bag {
+                    has_bag_output = true;
+                    Box::pin(materialized_output_pages::publish_bag_output_pages(
                         state,
                         checkpoint,
                         view_id,
@@ -386,14 +421,17 @@ async fn persist_standing_runtime_checkpoint_inner(
                         bag,
                     ))
                     .await
-                    {
-                        Ok((manifest_key, _)) => {
-                            streamed_manifest_key = Some(manifest_key);
-                        }
-                        Err(error) if generic && error.status == StatusCode::BAD_REQUEST => {}
-                        Err(error) => return Err(error),
-                    }
+                } else {
+                    Ok(None)
                 }
+            };
+            match streamed {
+                Ok(Some((manifest_key, _))) => {
+                    streamed_manifest_key = Some(manifest_key);
+                }
+                Ok(None) => {}
+                Err(error) if generic && error.status == StatusCode::BAD_REQUEST => {}
+                Err(error) => return Err(error),
             }
         }
         if streamed_manifest_key.is_some() {
@@ -1791,33 +1829,6 @@ fn standing_runtime_output_manifest_record_for_new_runtime_checkpoint(
         allow_generic_native,
         output,
     )
-}
-
-fn standing_runtime_checkpoint_bag_output(
-    checkpoint: &RuntimeCheckpoint,
-    limits: velorix_runtime::materialized_view_runtime::RuntimeResourceLimits,
-) -> Result<Option<DeltaBatch>, ApiError> {
-    let is_native_dag = checkpoint.state_payload.as_ref().is_some_and(|payload| {
-        payload
-            .payload
-            .field::<String>("runtime_kind")
-            .ok()
-            .flatten()
-            .is_some_and(|kind| kind == "native_dag_v1")
-    });
-    if is_native_dag {
-        Ok(Some(
-            velorix_runtime::materialized_view_runtime::native_dag_checkpoint_publication_output_with_limits(
-                checkpoint, limits,
-            )
-            .map_err(|error| ApiError::internal(error.to_string()))?,
-        ))
-    } else {
-        velorix_runtime::materialized_view_runtime::bag_checkpoint_published_output_with_limits(
-            checkpoint, limits,
-        )
-        .map_err(|error| ApiError::internal(error.to_string()))
-    }
 }
 
 fn standing_runtime_output_manifest_record_inner(

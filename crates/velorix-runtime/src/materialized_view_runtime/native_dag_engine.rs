@@ -3966,6 +3966,8 @@ fn parse_cold_chunk_key(key: &str, bucket_count: u16) -> Option<ColdChunkKindV1>
     None
 }
 
+const OUTPUT_IPC_CHUNK_ROWS: usize = 8_192;
+
 fn encode_rows_ipc(rows: &[&StoredRow], schema: &SchemaRef) -> Result<ColumnarBagV2, String> {
     if rows.is_empty() {
         return Ok(ColumnarBagV2::default());
@@ -3973,40 +3975,46 @@ fn encode_rows_ipc(rows: &[&StoredRow], schema: &SchemaRef) -> Result<ColumnarBa
     let row_count = rows.len();
     let num_cols = schema.fields().len();
     let mut fields = Vec::with_capacity(num_cols + 1);
-    let mut columns = Vec::with_capacity(num_cols + 1);
-    let mut uncompressed_bytes = 0u64;
-    for (col_idx, field) in schema.fields().iter().enumerate() {
-        let mut scalars = Vec::with_capacity(row_count);
-        for row in rows {
-            if row.cells.len() != num_cols || row.count <= 0 {
-                return Err("invalid checkpoint row".into());
-            }
-            scalars.push(load_cell(&row.cells[col_idx], field)?);
-        }
-        let array = scalar_array(&scalars, field)?;
-        uncompressed_bytes = uncompressed_bytes
-            .checked_add(array.get_array_memory_size() as u64)
-            .ok_or("checkpoint IPC byte size overflow")?;
+    for field in schema.fields() {
         fields.push(field.as_ref().clone());
-        columns.push(array);
     }
-    let weights = Int64Array::from_iter_values(rows.iter().map(|r| r.count));
-    uncompressed_bytes = uncompressed_bytes
-        .checked_add(weights.get_array_memory_size() as u64)
-        .ok_or("checkpoint IPC byte size overflow")?;
     fields.push(Field::new(BAG_WEIGHT_COLUMN, DataType::Int64, false));
-    columns.push(Arc::new(weights));
     let ipc_schema = Arc::new(Schema::new(fields));
-    let batch = RecordBatch::try_new(ipc_schema.clone(), columns).map_err(|e| e.to_string())?;
     let options = IpcWriteOptions::default()
         .try_with_compression(Some(CompressionType::ZSTD))
         .and_then(|o| o.try_with_compression_level(Some(3)))
         .map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
+    let mut uncompressed_bytes = 0u64;
     {
         let mut writer = StreamWriter::try_new_with_options(&mut bytes, &ipc_schema, options)
             .map_err(|e| e.to_string())?;
-        writer.write(&batch).map_err(|e| e.to_string())?;
+        for chunk in rows.chunks(OUTPUT_IPC_CHUNK_ROWS) {
+            let chunk_len = chunk.len();
+            let mut columns = Vec::with_capacity(num_cols + 1);
+            for (col_idx, field) in schema.fields().iter().enumerate() {
+                let mut scalars = Vec::with_capacity(chunk_len);
+                for row in chunk {
+                    if row.cells.len() != num_cols || row.count <= 0 {
+                        return Err("invalid checkpoint row".into());
+                    }
+                    scalars.push(load_cell(&row.cells[col_idx], field)?);
+                }
+                let array = scalar_array(&scalars, field)?;
+                uncompressed_bytes = uncompressed_bytes
+                    .checked_add(array.get_array_memory_size() as u64)
+                    .ok_or("checkpoint IPC byte size overflow")?;
+                columns.push(array);
+            }
+            let weights = Int64Array::from_iter_values(chunk.iter().map(|r| r.count));
+            uncompressed_bytes = uncompressed_bytes
+                .checked_add(weights.get_array_memory_size() as u64)
+                .ok_or("checkpoint IPC byte size overflow")?;
+            columns.push(Arc::new(weights));
+            let batch =
+                RecordBatch::try_new(ipc_schema.clone(), columns).map_err(|e| e.to_string())?;
+            writer.write(&batch).map_err(|e| e.to_string())?;
+        }
         writer.finish().map_err(|e| e.to_string())?;
     }
     Ok(ColumnarBagV2 {
@@ -4021,13 +4029,13 @@ fn encode_row_bag_ipc(bag: &RowBag, schema: &SchemaRef) -> Result<ColumnarBagV2,
     encode_rows_ipc(&rows, schema)
 }
 
-fn decode_rows_ipc(
-    encoded: &ColumnarBagV2,
+fn open_rows_ipc_reader<'a>(
+    encoded: &'a ColumnarBagV2,
     schema: &SchemaRef,
     max_bytes: usize,
-) -> Result<Vec<(Vec<u8>, StoredRow)>, String> {
+) -> Result<Option<StreamReader<std::io::Cursor<&'a [u8]>>>, String> {
     if encoded.rows == 0 && encoded.ipc.0.is_empty() && encoded.uncompressed_bytes == 0 {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     if encoded.ipc.0.is_empty() || encoded.rows == 0 {
         return Err("invalid empty columnar IPC bag".into());
@@ -4035,7 +4043,7 @@ fn decode_rows_ipc(
     if encoded.uncompressed_bytes > max_bytes as u64 {
         return Err("runtime_checkpoint_bytes: columnar IPC exceeds limit".into());
     }
-    let mut reader = StreamReader::try_new(std::io::Cursor::new(&encoded.ipc.0), None)
+    let reader = StreamReader::try_new(std::io::Cursor::new(encoded.ipc.0.as_slice()), None)
         .map_err(|e| format!("invalid columnar IPC stream: {e}"))?;
     let ipc_schema = reader.schema();
     let num_cols = schema.fields().len();
@@ -4057,49 +4065,142 @@ fn decode_rows_ipc(
     {
         return Err("columnar IPC weight field mismatch".into());
     }
-    let batch = reader
+    Ok(Some(reader))
+}
+
+fn decode_rows_ipc(
+    encoded: &ColumnarBagV2,
+    schema: &SchemaRef,
+    max_bytes: usize,
+) -> Result<Vec<(Vec<u8>, StoredRow)>, String> {
+    let Some(mut reader) = open_rows_ipc_reader(encoded, schema, max_bytes)? else {
+        return Ok(Vec::new());
+    };
+    let num_cols = schema.fields().len();
+    let mut out = Vec::with_capacity(usize::try_from(encoded.rows).unwrap_or(0));
+    let mut total_rows = 0u64;
+    let mut total_bytes = 0usize;
+    let mut seen_batch = false;
+    while let Some(batch) = reader
         .next()
         .transpose()
         .map_err(|e| format!("invalid columnar IPC batch: {e}"))?
-        .ok_or("missing columnar IPC batch")?;
-    if reader.next().is_some() {
-        return Err("extra columnar IPC batch".into());
-    }
-    if batch.num_rows() as u64 != encoded.rows {
-        return Err("columnar IPC row count mismatch".into());
-    }
-    let actual_bytes = batch
-        .columns()
-        .iter()
-        .try_fold(0usize, |acc, col| {
-            acc.checked_add(col.get_array_memory_size())
-        })
-        .ok_or("columnar IPC memory size overflow")?;
-    if actual_bytes > max_bytes {
-        return Err("runtime_checkpoint_bytes: decoded columnar IPC exceeds limit".into());
-    }
-    let weights = batch
-        .column(num_cols)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .ok_or("columnar IPC weight array type mismatch")?;
-    let data_columns: Vec<arrow::array::ArrayRef> = batch.columns()[..num_cols].to_vec();
-    let data_batch =
-        RecordBatch::try_new(schema.clone(), data_columns).map_err(|e| e.to_string())?;
-    let mut out = Vec::with_capacity(batch.num_rows());
-    for row_idx in 0..batch.num_rows() {
-        let count = weights.value(row_idx);
-        if count <= 0 {
+    {
+        seen_batch = true;
+        let batch_bytes = batch
+            .columns()
+            .iter()
+            .try_fold(0usize, |acc, col| {
+                acc.checked_add(col.get_array_memory_size())
+            })
+            .ok_or("columnar IPC memory size overflow")?;
+        total_bytes = total_bytes
+            .checked_add(batch_bytes)
+            .ok_or("columnar IPC memory size overflow")?;
+        if total_bytes > max_bytes {
+            return Err("runtime_checkpoint_bytes: decoded columnar IPC exceeds limit".into());
+        }
+        total_rows = total_rows
+            .checked_add(batch.num_rows() as u64)
+            .ok_or("columnar IPC row count overflow")?;
+        let weights = batch
+            .column(num_cols)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or("columnar IPC weight array type mismatch")?;
+        if weights.null_count() != 0 {
             return Err("invalid checkpoint row".into());
         }
-        let mut cells = Vec::with_capacity(num_cols);
-        for col in data_batch.columns() {
-            cells.push(store_cell(arrow_scalar(col.as_ref(), row_idx)?));
+        let data_columns: Vec<arrow::array::ArrayRef> = batch.columns()[..num_cols].to_vec();
+        let data_batch =
+            RecordBatch::try_new(schema.clone(), data_columns).map_err(|e| e.to_string())?;
+        for row_idx in 0..batch.num_rows() {
+            let count = weights.value(row_idx);
+            if count <= 0 {
+                return Err("invalid checkpoint row".into());
+            }
+            let mut cells = Vec::with_capacity(num_cols);
+            for col in data_batch.columns() {
+                cells.push(store_cell(arrow_scalar(col.as_ref(), row_idx)?));
+            }
+            let key = row_key(&data_batch, row_idx)?;
+            out.push((key, StoredRow { cells, count }));
         }
-        let key = row_key(&data_batch, row_idx)?;
-        out.push((key, StoredRow { cells, count }));
+    }
+    if !seen_batch {
+        return Err("missing columnar IPC batch".into());
+    }
+    if total_rows != encoded.rows {
+        return Err("columnar IPC row count mismatch".into());
     }
     Ok(out)
+}
+
+fn decode_change_batches_ipc(
+    encoded: &ColumnarBagV2,
+    schema: &SchemaRef,
+    max_bytes: usize,
+) -> Result<Vec<ChangeBatch>, String> {
+    let Some(mut reader) = open_rows_ipc_reader(encoded, schema, max_bytes)? else {
+        return Ok(Vec::new());
+    };
+    let num_cols = schema.fields().len();
+    let mut batches = Vec::new();
+    let mut seen_keys =
+        std::collections::HashSet::with_capacity(usize::try_from(encoded.rows).unwrap_or(0));
+    let mut total_rows = 0u64;
+    let mut total_bytes = 0usize;
+    let mut seen_batch = false;
+    while let Some(batch) = reader
+        .next()
+        .transpose()
+        .map_err(|e| format!("invalid columnar IPC batch: {e}"))?
+    {
+        seen_batch = true;
+        let batch_bytes = batch
+            .columns()
+            .iter()
+            .try_fold(0usize, |acc, col| {
+                acc.checked_add(col.get_array_memory_size())
+            })
+            .ok_or("columnar IPC memory size overflow")?;
+        total_bytes = total_bytes
+            .checked_add(batch_bytes)
+            .ok_or("columnar IPC memory size overflow")?;
+        if total_bytes > max_bytes {
+            return Err("runtime_checkpoint_bytes: decoded columnar IPC exceeds limit".into());
+        }
+        total_rows = total_rows
+            .checked_add(batch.num_rows() as u64)
+            .ok_or("columnar IPC row count overflow")?;
+        let weights = batch
+            .column(num_cols)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or("columnar IPC weight array type mismatch")?
+            .clone();
+        if weights.null_count() != 0 || weights.values().iter().any(|&w| w <= 0) {
+            return Err("invalid checkpoint row".into());
+        }
+        let data_columns: Vec<arrow::array::ArrayRef> = batch.columns()[..num_cols].to_vec();
+        let data_batch =
+            RecordBatch::try_new(schema.clone(), data_columns).map_err(|e| e.to_string())?;
+        for row_idx in 0..data_batch.num_rows() {
+            let key = row_key(&data_batch, row_idx)?;
+            let digest = velorix_core::view_contract::stable_bytes_sha256(&key);
+            if !seen_keys.insert(digest) {
+                return Err("duplicate checkpoint output".into());
+            }
+        }
+        batches.push(ChangeBatch::new(data_batch, weights)?);
+    }
+    if !seen_batch {
+        return Err("missing columnar IPC batch".into());
+    }
+    if total_rows != encoded.rows {
+        return Err("columnar IPC row count mismatch".into());
+    }
+    Ok(batches)
 }
 
 fn decode_row_bag_ipc(
@@ -5292,7 +5393,6 @@ impl ArrowDag {
             return Err(engine_error("unsupported native DAG state format version"));
         }
         let schema = &self.schedule.nodes[&self.schedule.output].schema;
-        let mut output = BTreeMap::new();
         if payload.has_non_null_field("output_ipc") {
             let encoded: ColumnarBagV2 = payload
                 .field_bounded(
@@ -5301,24 +5401,19 @@ impl ArrowDag {
                 )
                 .map_err(|_| field("output_ipc"))?
                 .ok_or_else(|| field("output_ipc"))?;
-            for (key, row) in decode_rows_ipc(&encoded, schema, self.limits.max_snapshot_bytes)
-                .map_err(engine_error)?
-            {
-                if output.insert(key, row).is_some() {
-                    return Err(engine_error("duplicate checkpoint output"));
-                }
-            }
-        } else {
-            let rows: Vec<StoredRow> = payload
-                .field_bounded("output", self.limits.max_snapshot_bytes)
-                .map_err(|_| field("output"))?
-                .ok_or_else(|| field("output"))?;
-            for row in rows {
-                let batch = row_batch(&row, schema).map_err(engine_error)?;
-                let key = row_key(&batch, 0).map_err(engine_error)?;
-                if output.insert(key, row).is_some() {
-                    return Err(engine_error("duplicate checkpoint output"));
-                }
+            return decode_change_batches_ipc(&encoded, schema, self.limits.max_snapshot_bytes)
+                .map_err(engine_error);
+        }
+        let mut output = BTreeMap::new();
+        let rows: Vec<StoredRow> = payload
+            .field_bounded("output", self.limits.max_snapshot_bytes)
+            .map_err(|_| field("output"))?
+            .ok_or_else(|| field("output"))?;
+        for row in rows {
+            let batch = row_batch(&row, schema).map_err(engine_error)?;
+            let key = row_key(&batch, 0).map_err(engine_error)?;
+            if output.insert(key, row).is_some() {
+                return Err(engine_error("duplicate checkpoint output"));
             }
         }
         let row_refs: Vec<&StoredRow> = output.values().collect();
@@ -14795,5 +14890,48 @@ mod watermark_gate_tests {
         assert_eq!(out3.weights.value(0), -1);
         assert!(state.released_by_end.is_empty());
         assert!(state.held_by_end.is_empty());
+    }
+
+    #[test]
+    fn chunked_rows_ipc_roundtrips_and_rejects_duplicate_keys() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let total = OUTPUT_IPC_CHUNK_ROWS + 808;
+        let stored: Vec<StoredRow> = (0..total as i64)
+            .map(|i| StoredRow {
+                cells: vec![
+                    store_cell(RuntimeScalarValue::Int64(i)),
+                    store_cell(RuntimeScalarValue::Int64(i * 3)),
+                ],
+                count: 1,
+            })
+            .collect();
+        let refs: Vec<&StoredRow> = stored.iter().collect();
+        let encoded = encode_rows_ipc(&refs, &schema).expect("encode chunked IPC");
+        assert_eq!(encoded.rows, total as u64);
+
+        let reader = StreamReader::try_new(std::io::Cursor::new(&encoded.ipc.0), None).unwrap();
+        let batch_count = reader.count();
+        assert!(
+            batch_count >= 2,
+            "expected multiple IPC batches, got {batch_count}"
+        );
+
+        let rows = decode_rows_ipc(&encoded, &schema, 64 * 1024 * 1024).unwrap();
+        assert_eq!(rows.len(), total);
+
+        let batches = decode_change_batches_ipc(&encoded, &schema, 64 * 1024 * 1024).unwrap();
+        assert!(batches.len() >= 2);
+        let decoded_total: usize = batches.iter().map(|b| b.rows.num_rows()).sum();
+        assert_eq!(decoded_total, total);
+
+        let mut dup_refs = refs;
+        dup_refs.push(&stored[0]);
+        let dup_encoded = encode_rows_ipc(&dup_refs, &schema).unwrap();
+        let err = decode_change_batches_ipc(&dup_encoded, &schema, 64 * 1024 * 1024)
+            .expect_err("duplicate key must fail closed");
+        assert!(err.contains("duplicate checkpoint output"), "{err}");
     }
 }

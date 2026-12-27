@@ -144,10 +144,10 @@ impl NativeDagRuntime {
         Ok(proof)
     }
     /// Reads attested output only. Restart still checks source/output consistency.
-    pub(super) fn checkpoint_published_output(
+    pub(super) fn checkpoint_published_output_batches(
         checkpoint: &RuntimeCheckpoint,
         limits: RuntimeResourceLimits,
-    ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
+    ) -> Result<(RelationSchema, Vec<ChangeBatch>), StandingProgramRuntimeError> {
         limits.validate()?;
         checkpoint.validate_identity(&checkpoint.identity)?;
         let payload = &checkpoint
@@ -205,7 +205,33 @@ impl NativeDagRuntime {
         let engine = ArrowDag::from_attested_logical_plan(&logical, &catalogs, &output, limits)?;
         let changes = engine.checkpoint_output(&saved_engine, checkpoint)?;
         Self::validate_output_for(&output, &changes, true)?;
+        Ok((output, changes))
+    }
+
+    pub(super) fn checkpoint_published_output(
+        checkpoint: &RuntimeCheckpoint,
+        limits: RuntimeResourceLimits,
+    ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
+        let (output, changes) = Self::checkpoint_published_output_batches(checkpoint, limits)?;
         Self::delta_for(&output, limits, &changes)
+    }
+
+    pub(super) fn output_slice_to_delta(
+        output: &RelationSchema,
+        batch: &RecordBatch,
+        weights: &Int64Array,
+        start_row: usize,
+        row_count: usize,
+    ) -> Result<Vec<DeltaRecord>, StandingProgramRuntimeError> {
+        let end_row = start_row.checked_add(row_count).ok_or_else(invalid)?;
+        if end_row > batch.num_rows() || batch.num_rows() != weights.len() {
+            return Err(invalid());
+        }
+        let mut records = Vec::with_capacity(row_count);
+        for row in start_row..end_row {
+            records.push(output_record(output, batch, row, weights.value(row))?);
+        }
+        Ok(records)
     }
 
     pub(super) fn new_with_limits(
