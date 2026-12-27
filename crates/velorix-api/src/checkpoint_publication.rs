@@ -378,13 +378,13 @@ async fn persist_standing_runtime_checkpoint_inner(
             if let Some(bag) = maybe_bag {
                 has_bag_output = true;
                 if materialized_output_pages::fits_bag_page_index(&bag)? {
-                    match materialized_output_pages::publish_bag_output_pages(
+                    match Box::pin(materialized_output_pages::publish_bag_output_pages(
                         state,
                         checkpoint,
                         view_id,
                         &checkpoint_key,
                         bag,
-                    )
+                    ))
                     .await
                     {
                         Ok((manifest_key, _)) => {

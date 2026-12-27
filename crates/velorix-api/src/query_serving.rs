@@ -207,7 +207,7 @@ async fn execute_view_query(
         .await?)
         && uses_demand_query(request.epoch, request.page_token.as_deref())
     {
-        return query_physical_demand(
+        return Box::pin(query_physical_demand(
             state,
             active,
             request,
@@ -217,7 +217,7 @@ async fn execute_view_query(
             registry_snapshot,
             warm_key,
             pre_read_gen,
-        )
+        ))
         .await;
     }
     if allow_certified_page_token && output_id.is_none() && request.page_token.is_some() {
@@ -235,7 +235,7 @@ async fn execute_view_query(
                     .as_ref()
                     .is_some_and(|progress| progress.full_complete)
             }) {
-                let response = query_active_view_output_batches_certified(
+                let response = Box::pin(query_active_view_output_batches_certified(
                     state.clone(),
                     active,
                     None,
@@ -251,7 +251,7 @@ async fn execute_view_query(
                         admitted: None,
                     },
                     apply_api_response_schema,
-                )
+                ))
                 .await?;
                 return finish_http_with_warm_cache(
                     &state,
@@ -263,7 +263,7 @@ async fn execute_view_query(
             }
         }
     }
-    let response = query_active_view_output_batches_impl(
+    let response = Box::pin(query_active_view_output_batches_impl(
         state.clone(),
         active,
         output_id,
@@ -275,7 +275,7 @@ async fn execute_view_query(
             max_rows: request.max_rows,
         },
         apply_api_response_schema,
-    )
+    ))
     .await?;
     finish_http_with_warm_cache(&state, warm_key, pre_read_gen, response, format)
 }
@@ -294,7 +294,7 @@ pub(super) async fn query_view_rows_get(
         .into_iter()
         .map(|(name, value)| (name, Value::String(value)))
         .collect();
-    execute_view_query(
+    Box::pin(execute_view_query(
         state,
         ViewQueryInvocation {
             view_id,
@@ -313,7 +313,7 @@ pub(super) async fn query_view_rows_get(
             allow_certified_page_token: false,
             apply_api_response_schema: true,
         },
-    )
+    ))
     .await
 }
 
@@ -331,7 +331,7 @@ pub(super) async fn query_view_output_rows_get(
         .into_iter()
         .map(|(name, value)| (name, Value::String(value)))
         .collect();
-    execute_view_query(
+    Box::pin(execute_view_query(
         state,
         ViewQueryInvocation {
             view_id,
@@ -350,7 +350,7 @@ pub(super) async fn query_view_output_rows_get(
             allow_certified_page_token: false,
             apply_api_response_schema: false,
         },
-    )
+    ))
     .await
 }
 
@@ -664,7 +664,7 @@ pub(super) async fn query_view_rows_post(
         serde_json::from_value(body).map_err(ApiError::bad_request)?;
     let format = QueryResponseFormat::negotiate(&headers)?;
     let validate_param_sources = envelope.query.sql.is_none();
-    execute_view_query(
+    Box::pin(execute_view_query(
         state,
         ViewQueryInvocation {
             view_id,
@@ -677,7 +677,7 @@ pub(super) async fn query_view_rows_post(
             allow_certified_page_token: true,
             apply_api_response_schema: true,
         },
-    )
+    ))
     .await
 }
 
@@ -815,14 +815,14 @@ async fn query_physical_demand(
         let foreground = state.demand_scheduler.foreground_guard();
         let foreground_timer = DemandStageTimer::start("foreground_hold");
         let materialization_timer = DemandStageTimer::start("demand_materialization");
-        let outcome = demand_materialization::materialize_demand_with_snapshot(
+        let outcome = Box::pin(demand_materialization::materialize_demand_with_snapshot(
             &state,
             &active,
             &demand,
             demand_materialization::DemandOrder::Forward,
             true,
             Some(registry_snapshot.clone()),
-        )
+        ))
         .await?;
         drop(materialization_timer);
         if !outcome.complete {
@@ -972,7 +972,7 @@ pub(super) async fn query_view_output_rows_post(
     let envelope: demand_materialization::DemandQueryRequest =
         serde_json::from_value(body).map_err(ApiError::bad_request)?;
     let format = QueryResponseFormat::negotiate(&headers)?;
-    execute_view_query(
+    Box::pin(execute_view_query(
         state,
         ViewQueryInvocation {
             view_id,
@@ -985,7 +985,7 @@ pub(super) async fn query_view_output_rows_post(
             allow_certified_page_token: false,
             apply_api_response_schema: false,
         },
-    )
+    ))
     .await
 }
 

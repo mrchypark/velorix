@@ -29,12 +29,12 @@ pub(super) async fn create_view(
                     == SqlSourceKind::StandingView =>
         {
             let scalar_opt = if request.correction_horizon_ns.is_none() && catalogs.len() == 1 {
-                match velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_scalar_view(
+                match Box::pin(velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_scalar_view(
                     &request.sql,
                     &catalogs[0],
                     &request.view_id,
                     state.runtime_resource_limits(),
-                )
+                ))
                 .await
                 {
                     Ok(v) => v,
@@ -61,13 +61,13 @@ pub(super) async fn create_view(
                 };
                 (spec, Some(DataFusionFallbackPlan::Scalar(planned)))
             } else {
-                match velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view_with_correction_horizon(
+                match Box::pin(velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view_with_correction_horizon(
                     &request.sql,
                     &catalogs,
                     &request.view_id,
                     state.runtime_resource_limits(),
                     request.correction_horizon_ns,
-                )
+                ))
                 .await
                 {
                     Ok(Some(logical_plan)) => {
