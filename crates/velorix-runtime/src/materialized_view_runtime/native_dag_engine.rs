@@ -7,13 +7,20 @@ use crate::compiled_expression::CompiledTypedExpr;
 use crate::materialized_view_runtime::expression_eval::RuntimeScalarValue;
 use arrow::array::{Array, BooleanArray, Int64Array};
 use arrow::compute::{filter, filter_record_batch};
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::ipc::{
+    reader::StreamReader,
+    writer::{IpcWriteOptions, StreamWriter},
+    CompressionType,
+};
 use arrow::record_batch::RecordBatch;
+use velorix_core::engine::LogicalEpoch;
 use velorix_core::relation::{
     validate_record_batch_matches_catalog, VelorixRelationCatalogV1, VelorixRelationSourceV1,
 };
 use velorix_core::standing_program::{
-    EpochIdempotencyKey, InputEventTimeFrontier, RelationFrontier, RelationInputBatch,
+    DurableStateRoot, EpochIdempotencyKey, EventTimeStateObject, EventTimeStateRef,
+    EventTimeStateRequest, InputEventTimeFrontier, RelationFrontier, RelationInputBatch,
     RelationInputEncodingV1,
 };
 use velorix_core::view_plan::{RuntimeScalarTypeV1, TypedExprProgramV1};
@@ -658,6 +665,7 @@ pub(crate) enum NodeOp {
         right_keys: Vec<usize>,
         left_schema: SchemaRef,
         right_schema: SchemaRef,
+        filter: Option<Arc<super::datafusion_scalar_expr::CompiledStatelessFilter>>,
     },
     UnionAll {
         left: String,
@@ -690,6 +698,7 @@ pub(crate) enum NodeOp {
         window_end_ordinal: usize,
         watermark_sources: Vec<String>,
         lateness_allowance_ns: i64,
+        correction_horizon_ns: Option<i64>,
     },
 }
 
@@ -977,6 +986,8 @@ impl ArrowSchedule {
                     join_kind,
                     left_keys,
                     right_keys,
+                    filter_sql,
+                    filter_backend_id,
                 } => {
                     let left_schema = nodes
                         .iter()
@@ -990,6 +1001,45 @@ impl ArrowSchedule {
                         .ok_or_else(|| format!("missing join right node `{right}`"))?
                         .schema
                         .clone();
+                    let filter = match (filter_sql.as_deref(), filter_backend_id.as_deref()) {
+                        (None, None) => None,
+                        (Some(sql), Some(backend_id)) => {
+                            use super::datafusion_scalar_expr::{
+                                CompiledStatelessFilter, DataFusionStatelessRuntime,
+                                StatelessExprPolicy, DATAFUSION_SCALAR_BACKEND_ID,
+                            };
+                            if backend_id != DATAFUSION_SCALAR_BACKEND_ID {
+                                return Err(format!(
+                                    "DataFusion join filter backend mismatch: expected {DATAFUSION_SCALAR_BACKEND_ID}, got {backend_id}"
+                                ));
+                            }
+                            let combined_fields: Vec<Field> = left_schema
+                                .fields()
+                                .iter()
+                                .chain(right_schema.fields().iter())
+                                .map(|f| f.as_ref().clone())
+                                .collect();
+                            let combined_schema = Arc::new(Schema::new(combined_fields));
+                            let policy = StatelessExprPolicy::default();
+                            let compiled = DataFusionStatelessRuntime::compile_sync(async {
+                                CompiledStatelessFilter::compile_async(combined_schema, sql, policy)
+                                    .await
+                                    .map_err(|e| {
+                                        velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+                                            reason: e.to_string(),
+                                        }
+                                    })
+                            })
+                            .map_err(|e| e.to_string())?;
+                            Some(Arc::new(compiled))
+                        }
+                        _ => {
+                            return Err(
+                                "join filter_sql and filter_backend_id must both be set or unset"
+                                    .into(),
+                            );
+                        }
+                    };
                     NodeOp::Join {
                         left: left.clone(),
                         right: right.clone(),
@@ -998,6 +1048,7 @@ impl ArrowSchedule {
                         right_keys: right_keys.clone(),
                         left_schema,
                         right_schema,
+                        filter,
                     }
                 }
                 GenericDagNodeKindV1::UnionAll { inputs } => {
@@ -1081,7 +1132,11 @@ impl ArrowSchedule {
                                 exprs.push(expr);
                             }
                             GenericDagAggregateV1::Sum { input: expr, .. }
-                            | GenericDagAggregateV1::Avg { input: expr, .. } => {
+                            | GenericDagAggregateV1::Avg { input: expr, .. }
+                            | GenericDagAggregateV1::VarPop { input: expr, .. }
+                            | GenericDagAggregateV1::VarSamp { input: expr, .. }
+                            | GenericDagAggregateV1::StddevPop { input: expr, .. }
+                            | GenericDagAggregateV1::StddevSamp { input: expr, .. } => {
                                 if !matches!(
                                     expr.program.root.result_type,
                                     RuntimeScalarTypeV1::Int8
@@ -1100,8 +1155,42 @@ impl ArrowSchedule {
                                 }
                                 exprs.push(expr);
                             }
+                            GenericDagAggregateV1::BoolAnd { input: expr, .. }
+                            | GenericDagAggregateV1::BoolOr { input: expr, .. } => {
+                                if expr.program.root.result_type != RuntimeScalarTypeV1::Boolean {
+                                    return Err("BOOL_AND/BOOL_OR require Boolean input".into());
+                                }
+                                exprs.push(expr);
+                            }
+                            GenericDagAggregateV1::BitAnd { input: expr, .. }
+                            | GenericDagAggregateV1::BitOr { input: expr, .. }
+                            | GenericDagAggregateV1::BitXor { input: expr, .. } => {
+                                if !matches!(
+                                    expr.program.root.result_type,
+                                    RuntimeScalarTypeV1::Int8
+                                        | RuntimeScalarTypeV1::Int16
+                                        | RuntimeScalarTypeV1::Int32
+                                        | RuntimeScalarTypeV1::Int64
+                                        | RuntimeScalarTypeV1::UInt8
+                                        | RuntimeScalarTypeV1::UInt16
+                                        | RuntimeScalarTypeV1::UInt32
+                                        | RuntimeScalarTypeV1::UInt64
+                                ) {
+                                    return Err(
+                                        "BIT_AND/BIT_OR/BIT_XOR require integer input".into()
+                                    );
+                                }
+                                exprs.push(expr);
+                            }
+                            GenericDagAggregateV1::StringAgg { input: expr, .. } => {
+                                if expr.program.root.result_type != RuntimeScalarTypeV1::Utf8 {
+                                    return Err("STRING_AGG requires Utf8 input".into());
+                                }
+                                exprs.push(expr);
+                            }
                             GenericDagAggregateV1::Min { input: expr, .. }
-                            | GenericDagAggregateV1::Max { input: expr, .. } => {
+                            | GenericDagAggregateV1::Max { input: expr, .. }
+                            | GenericDagAggregateV1::AnyValue { input: expr } => {
                                 exprs.push(expr);
                             }
                         }
@@ -1155,12 +1244,14 @@ impl ArrowSchedule {
                     window_end_ordinal,
                     watermark_sources,
                     lateness_allowance_ns,
+                    correction_horizon_ns,
                     ..
                 } => NodeOp::WatermarkGate {
                     input: input.clone(),
                     window_end_ordinal: *window_end_ordinal,
                     watermark_sources: watermark_sources.clone(),
                     lateness_allowance_ns: *lateness_allowance_ns,
+                    correction_horizon_ns: *correction_horizon_ns,
                 },
                 GenericDagNodeKindV1::Output { input } => NodeOp::Project {
                     input: input.clone(),
@@ -1414,6 +1505,12 @@ impl ArrowSchedule {
                                 .map(|f| (f.data_type(), f.is_nullable()))
                                 .collect()
                         }
+                        GenericDagJoinKindV1::LeftMark => left_schema
+                            .fields()
+                            .iter()
+                            .map(|f| (f.data_type(), f.is_nullable()))
+                            .chain(std::iter::once((&DataType::Boolean, false)))
+                            .collect(),
                     };
                     if node.schema.fields().len() != expected_fields.len()
                         || node.schema.fields().iter().zip(expected_fields).any(
@@ -1486,7 +1583,18 @@ impl ArrowSchedule {
                             | A::Max { input: expr, .. }
                             | A::Avg { input: expr, .. }
                             | A::Median { input: expr }
-                            | A::PercentileCont { input: expr, .. } => programs.push(&expr.program),
+                            | A::PercentileCont { input: expr, .. }
+                            | A::BoolAnd { input: expr, .. }
+                            | A::BoolOr { input: expr, .. }
+                            | A::BitAnd { input: expr, .. }
+                            | A::BitOr { input: expr, .. }
+                            | A::BitXor { input: expr, .. }
+                            | A::VarPop { input: expr, .. }
+                            | A::VarSamp { input: expr, .. }
+                            | A::StddevPop { input: expr, .. }
+                            | A::StddevSamp { input: expr, .. }
+                            | A::StringAgg { input: expr, .. }
+                            | A::AnyValue { input: expr } => programs.push(&expr.program),
                         }
                     }
                     validate_expression_bindings(&by_id[input].schema, &programs, bindings)?;
@@ -1557,7 +1665,7 @@ impl ArrowSchedule {
         &self,
         inputs: &BTreeMap<SourceId, Vec<ChangeBatch>>,
         previous_counts: &BTreeMap<String, i64>,
-        group_states: &mut BTreeMap<String, GroupState>,
+        group_states: &mut BTreeMap<String, BucketedGroupState>,
         join_states: &mut BTreeMap<String, JoinState>,
         limits: super::RuntimeResourceLimits,
     ) -> Result<(Vec<ChangeBatch>, BTreeMap<String, i64>), String> {
@@ -1571,6 +1679,7 @@ impl ArrowSchedule {
             &mut analytic_states,
             &mut watermark_states,
             &[],
+            STATE_BUCKET_COUNT,
             limits,
             false,
         )
@@ -1581,13 +1690,68 @@ impl ArrowSchedule {
         &self,
         inputs: &BTreeMap<SourceId, Vec<ChangeBatch>>,
         previous_counts: &BTreeMap<String, i64>,
-        group_states: &mut BTreeMap<String, GroupState>,
+        group_states: &mut BTreeMap<String, BucketedGroupState>,
         join_states: &mut BTreeMap<String, JoinState>,
         analytic_states: &mut BTreeMap<String, RowBag>,
         watermark_states: &mut BTreeMap<String, WatermarkGateState>,
         event_frontiers: &[InputEventTimeFrontier],
+        bucket_count: u16,
         limits: super::RuntimeResourceLimits,
         emit_values: bool,
+    ) -> Result<(Vec<ChangeBatch>, BTreeMap<String, i64>), String> {
+        let mut touched = BTreeSet::new();
+        let mut pruned = BTreeSet::new();
+        self.stage_counts_with_values_tracking(
+            inputs,
+            previous_counts,
+            group_states,
+            join_states,
+            analytic_states,
+            watermark_states,
+            event_frontiers,
+            bucket_count,
+            limits,
+            emit_values,
+            &mut touched,
+            &mut pruned,
+        )
+    }
+
+    fn has_upstream_window_assign(&self, node_id: &str) -> bool {
+        let mut current = node_id;
+        for _ in 0..=self.nodes.len() {
+            let Some(node) = self.nodes.get(current) else {
+                return false;
+            };
+            match &node.op {
+                NodeOp::EventTimeWindowAssign { .. } => return true,
+                NodeOp::Project { input, .. }
+                | NodeOp::TypedFilter { input, .. }
+                | NodeOp::TypedProject { input, .. }
+                | NodeOp::DataFusionFilter { input, .. }
+                | NodeOp::DataFusionProject { input, .. }
+                | NodeOp::WatermarkGate { input, .. } => current = input,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_counts_with_values_tracking(
+        &self,
+        inputs: &BTreeMap<SourceId, Vec<ChangeBatch>>,
+        previous_counts: &BTreeMap<String, i64>,
+        group_states: &mut BTreeMap<String, BucketedGroupState>,
+        join_states: &mut BTreeMap<String, JoinState>,
+        analytic_states: &mut BTreeMap<String, RowBag>,
+        watermark_states: &mut BTreeMap<String, WatermarkGateState>,
+        event_frontiers: &[InputEventTimeFrontier],
+        bucket_count: u16,
+        limits: super::RuntimeResourceLimits,
+        emit_values: bool,
+        touched_cold_keys: &mut BTreeSet<String>,
+        pruned_cold_keys: &mut BTreeSet<String>,
     ) -> Result<(Vec<ChangeBatch>, BTreeMap<String, i64>), String> {
         if previous_counts.iter().any(|(id, count)| {
             *count < 0
@@ -1668,7 +1832,34 @@ impl ArrowSchedule {
                     right_keys,
                     left_schema,
                     right_schema,
+                    filter,
                 } => {
+                    for batch in &staged[left] {
+                        for row in 0..batch.rows.num_rows() {
+                            let cells: Vec<StoredCell> = batch
+                                .rows
+                                .columns()
+                                .iter()
+                                .map(|a| arrow_scalar(a.as_ref(), row).map(store_cell))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let bucket = join_key_from_cells(&cells, left_keys)
+                                .map_or(0, |jk| state_bucket_for_key_with_count(&jk, bucket_count));
+                            touched_cold_keys.insert(join_bucket_cold_key(id, bucket));
+                        }
+                    }
+                    for batch in &staged[right] {
+                        for row in 0..batch.rows.num_rows() {
+                            let cells: Vec<StoredCell> = batch
+                                .rows
+                                .columns()
+                                .iter()
+                                .map(|a| arrow_scalar(a.as_ref(), row).map(store_cell))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let bucket = join_key_from_cells(&cells, right_keys)
+                                .map_or(0, |jk| state_bucket_for_key_with_count(&jk, bucket_count));
+                            touched_cold_keys.insert(join_bucket_cold_key(id, bucket));
+                        }
+                    }
                     let join_state = join_states.entry(id.clone()).or_default();
                     let batch = stage_join_node(
                         &staged[left],
@@ -1679,6 +1870,7 @@ impl ArrowSchedule {
                         left_schema,
                         right_schema,
                         &node.schema,
+                        filter.as_deref(),
                         join_state,
                         &mut GroupBudget {
                             total_rows: &mut total_rows,
@@ -1714,6 +1906,7 @@ impl ArrowSchedule {
                     window_end_ordinal,
                     watermark_sources,
                     lateness_allowance_ns,
+                    correction_horizon_ns,
                 } => {
                     let wm_state = watermark_states.entry(id.clone()).or_default();
                     let effective_wm = effective_gate_watermark(
@@ -1721,10 +1914,41 @@ impl ArrowSchedule {
                         watermark_sources,
                         *lateness_allowance_ns,
                     );
+                    let horizon_cutoff = effective_wm
+                        .zip(*correction_horizon_ns)
+                        .map(|(wm, horizon)| wm.saturating_sub(horizon.max(0)));
+                    if let Some(wm) = effective_wm {
+                        for &end in wm_state.held_by_end.range(..=wm).map(|(end, _)| end) {
+                            if horizon_cutoff.is_none_or(|cutoff| end > cutoff) {
+                                touched_cold_keys.insert(watermark_gate_cold_key(id, end));
+                            }
+                        }
+                    }
+                    if let Some(cutoff) = horizon_cutoff {
+                        pruned_cold_keys.extend(
+                            wm_state
+                                .released_by_end
+                                .range(..=cutoff)
+                                .map(|(&end, _)| watermark_gate_cold_key(id, end)),
+                        );
+                    }
+                    for batch in &staged[input] {
+                        for row in 0..batch.rows.num_rows() {
+                            if let Ok(RuntimeScalarValue::TimestampNanosecond(end))
+                            | Ok(RuntimeScalarValue::Int64(end)) =
+                                arrow_scalar(batch.rows.column(*window_end_ordinal).as_ref(), row)
+                            {
+                                if horizon_cutoff.is_none_or(|cutoff| end > cutoff) {
+                                    touched_cold_keys.insert(watermark_gate_cold_key(id, end));
+                                }
+                            }
+                        }
+                    }
                     let batch = stage_watermark_gate_node(
                         &staged[input],
                         *window_end_ordinal,
                         effective_wm,
+                        *correction_horizon_ns,
                         &node.schema,
                         wm_state,
                         limits,
@@ -1778,25 +2002,46 @@ impl ArrowSchedule {
                     outputs,
                     bindings,
                     ..
-                } => stage_group_aggregate(
-                    id,
-                    &GroupPlan {
-                        input_schema: &self.nodes[input].schema,
-                        output_schema: &node.schema,
-                        group_ordinals,
-                        aggregates,
-                        outputs,
-                        bindings,
-                    },
-                    &staged[input],
-                    group_states,
-                    &mut GroupBudget {
-                        total_rows: &mut total_rows,
-                        remaining_bytes: &mut remaining_bytes,
-                        limits,
-                        snapshot: false,
-                    },
-                )?,
+                } => {
+                    for batch in &staged[input] {
+                        if group_ordinals.is_empty() {
+                            touched_cold_keys.insert(group_bucket_cold_key(
+                                id,
+                                state_bucket_for_key_with_count(&[], bucket_count),
+                            ));
+                        } else if let Ok(keys_batch) = batch.rows.project(group_ordinals) {
+                            for row in 0..keys_batch.num_rows() {
+                                if let Ok(g_key) = group_row_key(&keys_batch, row) {
+                                    touched_cold_keys.insert(group_bucket_cold_key(
+                                        id,
+                                        state_bucket_for_key_with_count(&g_key, bucket_count),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    stage_group_aggregate(
+                        id,
+                        &GroupPlan {
+                            input_schema: &self.nodes[input].schema,
+                            output_schema: &node.schema,
+                            group_ordinals,
+                            aggregates,
+                            outputs,
+                            bindings,
+                            allow_algebraic: self.has_upstream_window_assign(input),
+                        },
+                        &staged[input],
+                        group_states,
+                        bucket_count,
+                        &mut GroupBudget {
+                            total_rows: &mut total_rows,
+                            remaining_bytes: &mut remaining_bytes,
+                            limits,
+                            snapshot: false,
+                        },
+                    )?
+                }
                 NodeOp::GlobalCount {
                     input,
                     count_column,
@@ -1987,7 +2232,15 @@ mod tests {
             Field::new("text", DataType::Utf8, true),
         ]);
         assert_eq!(fixed_project_bytes(&schema, 3).unwrap(), 60);
-        assert!(fixed_project_bytes(&schema, usize::MAX).is_err());
+        let err = fixed_project_bytes(&schema, usize::MAX)
+            .expect_err("usize::MAX rows must overflow fixed_project_bytes");
+        assert!(
+            err.contains("overflow")
+                || err.contains("byte")
+                || err.contains("budget")
+                || err.contains("size"),
+            "unexpected: {err}"
+        );
     }
 
     #[test]
@@ -2228,7 +2481,18 @@ mod tests {
                 2,
             )
         };
-        assert!(build(false).is_err());
+        let err = build(false)
+            .err()
+            .expect("cycle/invalid DAG must fail build");
+        assert!(
+            err.contains("invalid")
+                || err.contains("node")
+                || err.contains("type")
+                || err.contains("column")
+                || err.contains("order")
+                || err.contains("input"),
+            "unexpected: {err}"
+        );
         assert!(build(true)
             .unwrap()
             .stage(&BTreeMap::new())
@@ -2427,7 +2691,13 @@ mod tests {
             source(),
             vec![ChangeBatch::new(wrong, Int64Array::from(vec![1])).unwrap()],
         )]);
-        assert!(graph.stage(&inputs).is_err());
+        let err = graph
+            .stage(&inputs)
+            .expect_err("mismatched schema batch must fail stage");
+        assert!(
+            err.contains("schema") || err.contains("type") || err.contains("input"),
+            "unexpected: {err}"
+        );
         assert!(graph.stage(&BTreeMap::new()).unwrap().is_empty());
         assert!(ArrowSchedule::new(
             vec![Node {
@@ -2653,7 +2923,13 @@ mod tests {
                 .value(1),
             0
         );
-        assert!(graph.stage_counts(&changes(-1), &state2).is_err());
+        let err = graph
+            .stage_counts(&changes(-1), &state2)
+            .expect_err("negative count must fail stage_counts");
+        assert!(
+            err.contains("count") || err.contains("negative") || err.contains("underflow"),
+            "unexpected: {err}"
+        );
         assert_eq!(state2["count"], 0);
     }
 
@@ -3326,12 +3602,62 @@ struct StoredRow {
 }
 
 type RowBag = BTreeMap<Vec<u8>, StoredRow>;
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct AlgebraicGroupAcc {
+    key_cells: Vec<StoredCell>,
+    total_rows: i128,
+    nonnull: Vec<i128>,
+    sums: Vec<i128>,
+    extrema: Vec<BTreeMap<i64, i128>>,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 struct GroupBag {
     rows: RowBag,
     extrema: Vec<BTreeMap<i64, i128>>,
+    #[serde(skip)]
+    algebraic: Option<AlgebraicGroupAcc>,
 }
 type GroupState = BTreeMap<Vec<u8>, GroupBag>;
+type BucketedGroupState = BTreeMap<u16, Arc<GroupState>>;
+type BucketedRowBag = BTreeMap<u16, Arc<RowBag>>;
+
+const OUTPUT_BATCH_CHUNK_ROWS: usize = 4_096;
+
+fn rows_to_change_batches(
+    rows: &[&StoredRow],
+    schema: &SchemaRef,
+    max_bytes: usize,
+) -> Result<Vec<ChangeBatch>, String> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let num_cols = schema.fields().len();
+    let mut batches = Vec::with_capacity(rows.len().div_ceil(OUTPUT_BATCH_CHUNK_ROWS));
+    let mut total_bytes = 0usize;
+    for chunk in rows.chunks(OUTPUT_BATCH_CHUNK_ROWS) {
+        let mut columns = Vec::with_capacity(num_cols);
+        for (col_idx, field) in schema.fields().iter().enumerate() {
+            let mut scalars = Vec::with_capacity(chunk.len());
+            for row in chunk {
+                if row.cells.len() != num_cols || row.count <= 0 {
+                    return Err("invalid checkpoint row".into());
+                }
+                scalars.push(load_cell(&row.cells[col_idx], field)?);
+            }
+            let array = scalar_array(&scalars, field)?;
+            total_bytes = total_bytes
+                .checked_add(array.get_array_memory_size())
+                .filter(|n| *n <= max_bytes)
+                .ok_or("snapshot byte limit")?;
+            columns.push(array);
+        }
+        let weights: Vec<i64> = chunk.iter().map(|r| r.count).collect();
+        let batch = RecordBatch::try_new(schema.clone(), columns).map_err(|e| e.to_string())?;
+        batches.push(ChangeBatch::new(batch, Int64Array::from(weights))?);
+    }
+    Ok(batches)
+}
 
 fn row_batch(row: &StoredRow, schema: &SchemaRef) -> Result<RecordBatch, String> {
     if row.cells.len() != schema.fields().len() || row.count <= 0 {
@@ -3498,20 +3824,972 @@ struct StoredJoinState {
     right: Vec<StoredRow>,
 }
 
+const BAG_WEIGHT_COLUMN: &str = "__velorix_weight_v1";
+const STATE_FORMAT_VERSION_V2: u32 = 2;
+pub(super) const STATE_BUCKET_COUNT: u16 = 1024;
+const LEGACY_STATE_BUCKET_COUNT: u16 = 64;
+const MAX_SPILL_BUCKETS_PER_EXPORT: usize = 256;
+const MAX_COLD_EXPORT_BATCH_BYTES: usize = 16 * 1024 * 1024;
+const MAX_COLD_EXPORT_OBJECTS: usize = 256;
+
+fn default_legacy_state_bucket_count() -> u16 {
+    LEGACY_STATE_BUCKET_COUNT
+}
+
+/// Newtype wrapper that forces Serde `serialize_bytes` / `visit_bytes` instead
+/// of `Vec<u8>`'s default `serialize_seq` (which would create one 48 B ArrowState
+/// tree node per byte).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct IpcBytes(Vec<u8>);
+
+impl serde::Serialize for IpcBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for IpcBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = IpcBytes;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("raw IPC bytes")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(IpcBytes(v.to_vec()))
+            }
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(IpcBytes(v))
+            }
+        }
+        deserializer.deserialize_byte_buf(Visitor)
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ColumnarBagV2 {
+    ipc: IpcBytes,
+    rows: u64,
+    uncompressed_bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredGroupMetaV2 {
+    key: IpcBytes,
+    row_count: u64,
+    extrema: Vec<BTreeMap<i64, i128>>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredGroupStateV2 {
+    rows: ColumnarBagV2,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<StoredGroupMetaV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meta_ipc: Option<ColumnarBagV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extrema_ipc: Option<ColumnarBagV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    algebraic_ipc: Option<ColumnarBagV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alg_extrema_ipc: Option<ColumnarBagV2>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredJoinStateV2 {
+    left: ColumnarBagV2,
+    right: ColumnarBagV2,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredWatermarkGateStateV2 {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    held_by_end: BTreeMap<i64, ColumnarBagV2>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    released_by_end: BTreeMap<i64, ColumnarBagV2>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ColdChunkKindV1 {
+    WatermarkGateReleased { node_id: String, window_end_ns: i64 },
+    GroupBucket { node_id: String, bucket: u16 },
+    JoinBucket { node_id: String, bucket: u16 },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ColdNativeDagChunkV1 {
+    schema_version: u32,
+    runtime_binding: String,
+    window_key: String,
+    logical_epoch: LogicalEpoch,
+    kind: ColdChunkKindV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    watermark_rows: Option<ColumnarBagV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_bucket: Option<StoredGroupStateV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    join_bucket: Option<StoredJoinStateV2>,
+}
+
+pub(super) fn state_bucket_for_key_with_count(key: &[u8], bucket_count: u16) -> u16 {
+    let digest = velorix_core::view_contract::stable_bytes_sha256(key);
+    u16::from_be_bytes([digest[0], digest[1]]) % bucket_count.max(1)
+}
+
+fn watermark_gate_cold_key(node_id: &str, window_end_ns: i64) -> String {
+    format!("wg:{node_id}:{window_end_ns}")
+}
+
+fn group_bucket_cold_key(node_id: &str, bucket: u16) -> String {
+    format!("grp:{node_id}:b{bucket:02}")
+}
+
+fn join_bucket_cold_key(node_id: &str, bucket: u16) -> String {
+    format!("join:{node_id}:b{bucket:02}")
+}
+
+fn parse_cold_chunk_key(key: &str, bucket_count: u16) -> Option<ColdChunkKindV1> {
+    if let Some(rest) = key.strip_prefix("wg:") {
+        let (node_id, end_str) = rest.rsplit_once(':')?;
+        let window_end_ns = end_str.parse::<i64>().ok()?;
+        return Some(ColdChunkKindV1::WatermarkGateReleased {
+            node_id: node_id.to_owned(),
+            window_end_ns,
+        });
+    }
+    if let Some(rest) = key.strip_prefix("grp:") {
+        let (node_id, bucket_str) = rest.rsplit_once(":b")?;
+        let bucket = bucket_str.parse::<u16>().ok()?;
+        if bucket < bucket_count {
+            return Some(ColdChunkKindV1::GroupBucket {
+                node_id: node_id.to_owned(),
+                bucket,
+            });
+        }
+    }
+    if let Some(rest) = key.strip_prefix("join:") {
+        let (node_id, bucket_str) = rest.rsplit_once(":b")?;
+        let bucket = bucket_str.parse::<u16>().ok()?;
+        if bucket < bucket_count {
+            return Some(ColdChunkKindV1::JoinBucket {
+                node_id: node_id.to_owned(),
+                bucket,
+            });
+        }
+    }
+    None
+}
+
+fn encode_rows_ipc(rows: &[&StoredRow], schema: &SchemaRef) -> Result<ColumnarBagV2, String> {
+    if rows.is_empty() {
+        return Ok(ColumnarBagV2::default());
+    }
+    let row_count = rows.len();
+    let num_cols = schema.fields().len();
+    let mut fields = Vec::with_capacity(num_cols + 1);
+    let mut columns = Vec::with_capacity(num_cols + 1);
+    let mut uncompressed_bytes = 0u64;
+    for (col_idx, field) in schema.fields().iter().enumerate() {
+        let mut scalars = Vec::with_capacity(row_count);
+        for row in rows {
+            if row.cells.len() != num_cols || row.count <= 0 {
+                return Err("invalid checkpoint row".into());
+            }
+            scalars.push(load_cell(&row.cells[col_idx], field)?);
+        }
+        let array = scalar_array(&scalars, field)?;
+        uncompressed_bytes = uncompressed_bytes
+            .checked_add(array.get_array_memory_size() as u64)
+            .ok_or("checkpoint IPC byte size overflow")?;
+        fields.push(field.as_ref().clone());
+        columns.push(array);
+    }
+    let weights = Int64Array::from_iter_values(rows.iter().map(|r| r.count));
+    uncompressed_bytes = uncompressed_bytes
+        .checked_add(weights.get_array_memory_size() as u64)
+        .ok_or("checkpoint IPC byte size overflow")?;
+    fields.push(Field::new(BAG_WEIGHT_COLUMN, DataType::Int64, false));
+    columns.push(Arc::new(weights));
+    let ipc_schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(ipc_schema.clone(), columns).map_err(|e| e.to_string())?;
+    let options = IpcWriteOptions::default()
+        .try_with_compression(Some(CompressionType::ZSTD))
+        .and_then(|o| o.try_with_compression_level(Some(3)))
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new_with_options(&mut bytes, &ipc_schema, options)
+            .map_err(|e| e.to_string())?;
+        writer.write(&batch).map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())?;
+    }
+    Ok(ColumnarBagV2 {
+        ipc: IpcBytes(bytes),
+        rows: row_count as u64,
+        uncompressed_bytes,
+    })
+}
+
+fn encode_row_bag_ipc(bag: &RowBag, schema: &SchemaRef) -> Result<ColumnarBagV2, String> {
+    let rows: Vec<&StoredRow> = bag.values().collect();
+    encode_rows_ipc(&rows, schema)
+}
+
+fn decode_rows_ipc(
+    encoded: &ColumnarBagV2,
+    schema: &SchemaRef,
+    max_bytes: usize,
+) -> Result<Vec<(Vec<u8>, StoredRow)>, String> {
+    if encoded.rows == 0 && encoded.ipc.0.is_empty() && encoded.uncompressed_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    if encoded.ipc.0.is_empty() || encoded.rows == 0 {
+        return Err("invalid empty columnar IPC bag".into());
+    }
+    if encoded.uncompressed_bytes > max_bytes as u64 {
+        return Err("runtime_checkpoint_bytes: columnar IPC exceeds limit".into());
+    }
+    let mut reader = StreamReader::try_new(std::io::Cursor::new(&encoded.ipc.0), None)
+        .map_err(|e| format!("invalid columnar IPC stream: {e}"))?;
+    let ipc_schema = reader.schema();
+    let num_cols = schema.fields().len();
+    if ipc_schema.fields().len() != num_cols + 1 {
+        return Err("columnar IPC field count mismatch".into());
+    }
+    for (actual, expected) in ipc_schema.fields().iter().zip(schema.fields().iter()) {
+        if actual.name() != expected.name()
+            || actual.data_type() != expected.data_type()
+            || actual.is_nullable() != expected.is_nullable()
+        {
+            return Err("columnar IPC schema mismatch".into());
+        }
+    }
+    let weight_field = ipc_schema.field(num_cols);
+    if weight_field.name() != BAG_WEIGHT_COLUMN
+        || weight_field.data_type() != &DataType::Int64
+        || weight_field.is_nullable()
+    {
+        return Err("columnar IPC weight field mismatch".into());
+    }
+    let batch = reader
+        .next()
+        .transpose()
+        .map_err(|e| format!("invalid columnar IPC batch: {e}"))?
+        .ok_or("missing columnar IPC batch")?;
+    if reader.next().is_some() {
+        return Err("extra columnar IPC batch".into());
+    }
+    if batch.num_rows() as u64 != encoded.rows {
+        return Err("columnar IPC row count mismatch".into());
+    }
+    let actual_bytes = batch
+        .columns()
+        .iter()
+        .try_fold(0usize, |acc, col| {
+            acc.checked_add(col.get_array_memory_size())
+        })
+        .ok_or("columnar IPC memory size overflow")?;
+    if actual_bytes > max_bytes {
+        return Err("runtime_checkpoint_bytes: decoded columnar IPC exceeds limit".into());
+    }
+    let weights = batch
+        .column(num_cols)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("columnar IPC weight array type mismatch")?;
+    let data_columns: Vec<arrow::array::ArrayRef> = batch.columns()[..num_cols].to_vec();
+    let data_batch =
+        RecordBatch::try_new(schema.clone(), data_columns).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(batch.num_rows());
+    for row_idx in 0..batch.num_rows() {
+        let count = weights.value(row_idx);
+        if count <= 0 {
+            return Err("invalid checkpoint row".into());
+        }
+        let mut cells = Vec::with_capacity(num_cols);
+        for col in data_batch.columns() {
+            cells.push(store_cell(arrow_scalar(col.as_ref(), row_idx)?));
+        }
+        let key = row_key(&data_batch, row_idx)?;
+        out.push((key, StoredRow { cells, count }));
+    }
+    Ok(out)
+}
+
+fn decode_row_bag_ipc(
+    encoded: &ColumnarBagV2,
+    schema: &SchemaRef,
+    max_bytes: usize,
+) -> Result<RowBag, String> {
+    let decoded = decode_rows_ipc(encoded, schema, max_bytes)?;
+    let mut bag = RowBag::new();
+    for (key, row) in decoded {
+        if bag.insert(key, row).is_some() {
+            return Err("duplicate checkpoint row".into());
+        }
+    }
+    Ok(bag)
+}
+
+fn encode_group_state_v2<'a>(
+    groups: impl Iterator<Item = (&'a Vec<u8>, &'a GroupBag)>,
+    input_schema: &SchemaRef,
+) -> Result<StoredGroupStateV2, String> {
+    let mut rows: Vec<&'a StoredRow> = Vec::new();
+    let mut keys: Vec<&'a [u8]> = Vec::new();
+    let mut row_counts: Vec<u64> = Vec::new();
+    let mut extrema_lens: Vec<u32> = Vec::new();
+    let mut ext_group_idx: Vec<u32> = Vec::new();
+    let mut ext_agg_idx: Vec<u32> = Vec::new();
+    let mut ext_val: Vec<i64> = Vec::new();
+    let mut ext_count_le: Vec<[u8; 16]> = Vec::new();
+
+    let mut alg_keys: Vec<&'a [u8]> = Vec::new();
+    let mut alg_key_cells: Vec<Vec<u8>> = Vec::new();
+    let mut alg_totals: Vec<[u8; 16]> = Vec::new();
+    let mut alg_nonnull: Vec<Vec<u8>> = Vec::new();
+    let mut alg_sums: Vec<Vec<u8>> = Vec::new();
+    let mut alg_ext_lens: Vec<u32> = Vec::new();
+    let mut alg_ext_g_idx: Vec<u32> = Vec::new();
+    let mut alg_ext_a_idx: Vec<u16> = Vec::new();
+    let mut alg_ext_val: Vec<i64> = Vec::new();
+    let mut alg_ext_count: Vec<i64> = Vec::new();
+
+    for (key, bag) in groups {
+        if let Some(acc) = &bag.algebraic {
+            let g_u32 = u32::try_from(alg_keys.len()).map_err(|_| "group index overflow")?;
+            alg_keys.push(key.as_slice());
+            alg_key_cells.push(encode_stored_cells(&acc.key_cells));
+            alg_totals.push(acc.total_rows.to_le_bytes());
+            let mut nn_bytes = Vec::with_capacity(acc.nonnull.len() * 16);
+            for &v in &acc.nonnull {
+                nn_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            alg_nonnull.push(nn_bytes);
+            let mut sum_bytes = Vec::with_capacity(acc.sums.len() * 16);
+            for &v in &acc.sums {
+                sum_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            alg_sums.push(sum_bytes);
+            let ext_len =
+                u32::try_from(acc.extrema.len()).map_err(|_| "group extrema len overflow")?;
+            alg_ext_lens.push(ext_len);
+            for (a_idx, map) in acc.extrema.iter().enumerate() {
+                let a_u16 = u16::try_from(a_idx).map_err(|_| "group agg index overflow")?;
+                for (&val, &cnt) in map {
+                    alg_ext_g_idx.push(g_u32);
+                    alg_ext_a_idx.push(a_u16);
+                    alg_ext_val.push(val);
+                    alg_ext_count.push(
+                        i64::try_from(cnt).map_err(|_| "group alg_extrema_ipc count overflow")?,
+                    );
+                }
+            }
+            continue;
+        }
+        let g_u32 = u32::try_from(keys.len()).map_err(|_| "group index overflow")?;
+        rows.extend(bag.rows.values());
+        keys.push(key.as_slice());
+        row_counts.push(bag.rows.len() as u64);
+        let ext_len = u32::try_from(bag.extrema.len()).map_err(|_| "group extrema len overflow")?;
+        extrema_lens.push(ext_len);
+        for (a_idx, map) in bag.extrema.iter().enumerate() {
+            let a_u32 = u32::try_from(a_idx).map_err(|_| "group agg index overflow")?;
+            for (&val, &cnt) in map {
+                ext_group_idx.push(g_u32);
+                ext_agg_idx.push(a_u32);
+                ext_val.push(val);
+                ext_count_le.push(cnt.to_le_bytes());
+            }
+        }
+    }
+
+    let encode_batch_zstd = |batch: &RecordBatch| -> Result<ColumnarBagV2, String> {
+        let uncompressed_bytes = batch.columns().iter().try_fold(0u64, |acc, col| {
+            acc.checked_add(col.get_array_memory_size() as u64)
+                .ok_or("checkpoint IPC byte size overflow")
+        })?;
+        let options = IpcWriteOptions::default()
+            .try_with_compression(Some(CompressionType::ZSTD))
+            .and_then(|o| o.try_with_compression_level(Some(3)))
+            .map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        {
+            let mut writer =
+                StreamWriter::try_new_with_options(&mut bytes, &batch.schema(), options)
+                    .map_err(|e| e.to_string())?;
+            writer.write(batch).map_err(|e| e.to_string())?;
+            writer.finish().map_err(|e| e.to_string())?;
+        }
+        Ok(ColumnarBagV2 {
+            ipc: IpcBytes(bytes),
+            rows: batch.num_rows() as u64,
+            uncompressed_bytes,
+        })
+    };
+
+    let meta_ipc = if keys.is_empty() {
+        None
+    } else {
+        let meta_schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Binary, false),
+            Field::new("row_count", DataType::UInt64, false),
+            Field::new("extrema_len", DataType::UInt32, false),
+        ]));
+        let meta_batch = RecordBatch::try_new(
+            meta_schema,
+            vec![
+                Arc::new(arrow::array::BinaryArray::from_vec(keys)),
+                Arc::new(arrow::array::UInt64Array::from(row_counts)),
+                Arc::new(arrow::array::UInt32Array::from(extrema_lens)),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Some(encode_batch_zstd(&meta_batch)?)
+    };
+
+    let extrema_ipc = if ext_group_idx.is_empty() {
+        None
+    } else {
+        let ext_schema = Arc::new(Schema::new(vec![
+            Field::new("group_idx", DataType::UInt32, false),
+            Field::new("agg_idx", DataType::UInt32, false),
+            Field::new("val", DataType::Int64, false),
+            Field::new("count_le", DataType::Binary, false),
+        ]));
+        let count_refs: Vec<&[u8]> = ext_count_le.iter().map(|b| b.as_slice()).collect();
+        let ext_batch = RecordBatch::try_new(
+            ext_schema,
+            vec![
+                Arc::new(arrow::array::UInt32Array::from(ext_group_idx)),
+                Arc::new(arrow::array::UInt32Array::from(ext_agg_idx)),
+                Arc::new(Int64Array::from(ext_val)),
+                Arc::new(arrow::array::BinaryArray::from_vec(count_refs)),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Some(encode_batch_zstd(&ext_batch)?)
+    };
+
+    let algebraic_ipc = if alg_keys.is_empty() {
+        None
+    } else {
+        let alg_schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Binary, false),
+            Field::new("key_cells", DataType::Binary, false),
+            Field::new("total_le", DataType::Binary, false),
+            Field::new("nonnull_le", DataType::Binary, false),
+            Field::new("sums_le", DataType::Binary, false),
+            Field::new("extrema_len", DataType::UInt32, false),
+        ]));
+        let kc_refs: Vec<&[u8]> = alg_key_cells.iter().map(|b| b.as_slice()).collect();
+        let tot_refs: Vec<&[u8]> = alg_totals.iter().map(|b| b.as_slice()).collect();
+        let nn_refs: Vec<&[u8]> = alg_nonnull.iter().map(|b| b.as_slice()).collect();
+        let sum_refs: Vec<&[u8]> = alg_sums.iter().map(|b| b.as_slice()).collect();
+        let alg_batch = RecordBatch::try_new(
+            alg_schema,
+            vec![
+                Arc::new(arrow::array::BinaryArray::from_vec(alg_keys)),
+                Arc::new(arrow::array::BinaryArray::from_vec(kc_refs)),
+                Arc::new(arrow::array::BinaryArray::from_vec(tot_refs)),
+                Arc::new(arrow::array::BinaryArray::from_vec(nn_refs)),
+                Arc::new(arrow::array::BinaryArray::from_vec(sum_refs)),
+                Arc::new(arrow::array::UInt32Array::from(alg_ext_lens)),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Some(encode_batch_zstd(&alg_batch)?)
+    };
+
+    let alg_extrema_ipc = if alg_ext_g_idx.is_empty() {
+        None
+    } else {
+        let ext_schema = Arc::new(Schema::new(vec![
+            Field::new("group_idx", DataType::UInt32, false),
+            Field::new("agg_idx", DataType::UInt16, false),
+            Field::new("val", DataType::Int64, false),
+            Field::new("count", DataType::Int64, false),
+        ]));
+        let ext_batch = RecordBatch::try_new(
+            ext_schema,
+            vec![
+                Arc::new(arrow::array::UInt32Array::from(alg_ext_g_idx)),
+                Arc::new(arrow::array::UInt16Array::from(alg_ext_a_idx)),
+                Arc::new(Int64Array::from(alg_ext_val)),
+                Arc::new(Int64Array::from(alg_ext_count)),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Some(encode_batch_zstd(&ext_batch)?)
+    };
+
+    Ok(StoredGroupStateV2 {
+        rows: encode_rows_ipc(&rows, input_schema)?,
+        groups: Vec::new(),
+        meta_ipc,
+        extrema_ipc,
+        algebraic_ipc,
+        alg_extrema_ipc,
+    })
+}
+
+fn decode_group_state_v2(
+    encoded: &StoredGroupStateV2,
+    input_schema: &SchemaRef,
+    max_bytes: usize,
+) -> Result<GroupState, String> {
+    let decoded_rows = decode_rows_ipc(&encoded.rows, input_schema, max_bytes)?;
+    let mut groups = GroupState::new();
+    let decode_batch_checked = |bag: &ColumnarBagV2, label: &str| -> Result<RecordBatch, String> {
+        if bag.uncompressed_bytes > max_bytes as u64 {
+            return Err(format!("runtime_checkpoint_bytes: {label} exceeds limit"));
+        }
+        if bag.ipc.0.is_empty() || bag.rows == 0 {
+            return Err(format!("invalid empty {label}"));
+        }
+        let mut reader = StreamReader::try_new(std::io::Cursor::new(&bag.ipc.0), None)
+            .map_err(|e| format!("invalid {label} IPC stream: {e}"))?;
+        let batch = reader
+            .next()
+            .transpose()
+            .map_err(|e| format!("invalid {label} IPC batch: {e}"))?
+            .ok_or_else(|| format!("missing {label} IPC batch"))?;
+        if reader.next().is_some() {
+            return Err(format!("extra {label} IPC batch"));
+        }
+        if batch.num_rows() as u64 != bag.rows {
+            return Err(format!("{label} row count mismatch"));
+        }
+        let actual_bytes = batch.columns().iter().try_fold(0usize, |acc, col| {
+            acc.checked_add(col.get_array_memory_size())
+                .ok_or("columnar IPC memory size overflow")
+        })?;
+        if actual_bytes > max_bytes {
+            return Err(format!(
+                "runtime_checkpoint_bytes: decoded {label} exceeds limit"
+            ));
+        }
+        Ok(batch)
+    };
+
+    if let Some(alg_bag) = &encoded.algebraic_ipc {
+        let alg_batch = decode_batch_checked(alg_bag, "group algebraic_ipc")?;
+        let expected_alg = Schema::new(vec![
+            Field::new("key", DataType::Binary, false),
+            Field::new("key_cells", DataType::Binary, false),
+            Field::new("total_le", DataType::Binary, false),
+            Field::new("nonnull_le", DataType::Binary, false),
+            Field::new("sums_le", DataType::Binary, false),
+            Field::new("extrema_len", DataType::UInt32, false),
+        ]);
+        if alg_batch.schema().fields() != expected_alg.fields() {
+            return Err("group algebraic_ipc schema mismatch".into());
+        }
+        let key_col = alg_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::BinaryArray>()
+            .ok_or("group algebraic_ipc key type mismatch")?;
+        let kc_col = alg_batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::BinaryArray>()
+            .ok_or("group algebraic_ipc key_cells type mismatch")?;
+        let tot_col = alg_batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow::array::BinaryArray>()
+            .ok_or("group algebraic_ipc total_le type mismatch")?;
+        let nn_col = alg_batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<arrow::array::BinaryArray>()
+            .ok_or("group algebraic_ipc nonnull_le type mismatch")?;
+        let sum_col = alg_batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<arrow::array::BinaryArray>()
+            .ok_or("group algebraic_ipc sums_le type mismatch")?;
+        let ext_len_col = alg_batch
+            .column(5)
+            .as_any()
+            .downcast_ref::<arrow::array::UInt32Array>()
+            .ok_or("group algebraic_ipc extrema_len type mismatch")?;
+        let mut alg_ext_vecs: Vec<Vec<BTreeMap<i64, i128>>> = (0..alg_batch.num_rows())
+            .map(|i| vec![BTreeMap::new(); ext_len_col.value(i) as usize])
+            .collect();
+        if let Some(ext_bag) = &encoded.alg_extrema_ipc {
+            let ext_batch = decode_batch_checked(ext_bag, "group alg_extrema_ipc")?;
+            let expected_ext = Schema::new(vec![
+                Field::new("group_idx", DataType::UInt32, false),
+                Field::new("agg_idx", DataType::UInt16, false),
+                Field::new("val", DataType::Int64, false),
+                Field::new("count", DataType::Int64, false),
+            ]);
+            if ext_batch.schema().fields() != expected_ext.fields() {
+                return Err("group alg_extrema_ipc schema mismatch".into());
+            }
+            let g_col = ext_batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt32Array>()
+                .ok_or("group alg_extrema_ipc group_idx type mismatch")?;
+            let a_col = ext_batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt16Array>()
+                .ok_or("group alg_extrema_ipc agg_idx type mismatch")?;
+            let v_col = ext_batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or("group alg_extrema_ipc val type mismatch")?;
+            let c_col = ext_batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or("group alg_extrema_ipc count type mismatch")?;
+            for i in 0..ext_batch.num_rows() {
+                let g_idx = g_col.value(i) as usize;
+                let a_idx = a_col.value(i) as usize;
+                let val = v_col.value(i);
+                let cnt = i128::from(c_col.value(i));
+                let slot = alg_ext_vecs
+                    .get_mut(g_idx)
+                    .and_then(|v| v.get_mut(a_idx))
+                    .ok_or("group alg_extrema_ipc index out of bounds")?;
+                if slot.insert(val, cnt).is_some() {
+                    return Err("duplicate group alg_extrema_ipc entry".into());
+                }
+            }
+        }
+        let decode_i128_vec = |raw: &[u8]| -> Result<Vec<i128>, String> {
+            let (chunks, rem) = raw.as_chunks::<16>();
+            if !rem.is_empty() {
+                return Err("group algebraic_ipc i128 slice width mismatch".into());
+            }
+            Ok(chunks.iter().map(|&arr| i128::from_le_bytes(arr)).collect())
+        };
+        for (idx, extrema) in alg_ext_vecs.into_iter().enumerate() {
+            let total_arr: [u8; 16] = tot_col
+                .value(idx)
+                .try_into()
+                .map_err(|_| "group algebraic_ipc total_le width mismatch")?;
+            let acc = AlgebraicGroupAcc {
+                key_cells: decode_stored_cells(kc_col.value(idx))?,
+                total_rows: i128::from_le_bytes(total_arr),
+                nonnull: decode_i128_vec(nn_col.value(idx))?,
+                sums: decode_i128_vec(sum_col.value(idx))?,
+                extrema,
+            };
+            if groups
+                .insert(
+                    key_col.value(idx).to_vec(),
+                    GroupBag {
+                        rows: RowBag::new(),
+                        extrema: Vec::new(),
+                        algebraic: Some(acc),
+                    },
+                )
+                .is_some()
+            {
+                return Err("duplicate checkpoint group key".into());
+            }
+        }
+    } else if encoded.alg_extrema_ipc.is_some() {
+        return Err("group alg_extrema_ipc present without algebraic_ipc".into());
+    }
+
+    if let Some(meta_bag) = &encoded.meta_ipc {
+        if !encoded.groups.is_empty() {
+            return Err("mixed legacy and columnar group metadata".into());
+        }
+        let meta_batch = decode_batch_checked(meta_bag, "group meta_ipc")?;
+        let expected_meta = Schema::new(vec![
+            Field::new("key", DataType::Binary, false),
+            Field::new("row_count", DataType::UInt64, false),
+            Field::new("extrema_len", DataType::UInt32, false),
+        ]);
+        if meta_batch.schema().fields() != expected_meta.fields() {
+            return Err("group meta_ipc schema mismatch".into());
+        }
+        let key_col = meta_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::BinaryArray>()
+            .ok_or("group meta_ipc key type mismatch")?;
+        let row_count_col = meta_batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::UInt64Array>()
+            .ok_or("group meta_ipc row_count type mismatch")?;
+        let ext_len_col = meta_batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow::array::UInt32Array>()
+            .ok_or("group meta_ipc extrema_len type mismatch")?;
+
+        let n_groups = meta_batch.num_rows();
+        let mut extrema_vecs: Vec<Vec<BTreeMap<i64, i128>>> = (0..n_groups)
+            .map(|i| vec![BTreeMap::new(); ext_len_col.value(i) as usize])
+            .collect();
+
+        if let Some(ext_bag) = &encoded.extrema_ipc {
+            let ext_batch = decode_batch_checked(ext_bag, "group extrema_ipc")?;
+            let expected_ext = Schema::new(vec![
+                Field::new("group_idx", DataType::UInt32, false),
+                Field::new("agg_idx", DataType::UInt32, false),
+                Field::new("val", DataType::Int64, false),
+                Field::new("count_le", DataType::Binary, false),
+            ]);
+            if ext_batch.schema().fields() != expected_ext.fields() {
+                return Err("group extrema_ipc schema mismatch".into());
+            }
+            let g_col = ext_batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt32Array>()
+                .ok_or("group extrema_ipc group_idx type mismatch")?;
+            let a_col = ext_batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt32Array>()
+                .ok_or("group extrema_ipc agg_idx type mismatch")?;
+            let v_col = ext_batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or("group extrema_ipc val type mismatch")?;
+            let c_col = ext_batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<arrow::array::BinaryArray>()
+                .ok_or("group extrema_ipc count_le type mismatch")?;
+            for i in 0..ext_batch.num_rows() {
+                let g_idx = g_col.value(i) as usize;
+                let a_idx = a_col.value(i) as usize;
+                let val = v_col.value(i);
+                let bytes: [u8; 16] = c_col
+                    .value(i)
+                    .try_into()
+                    .map_err(|_| "group extrema_ipc count_le width mismatch")?;
+                let cnt = i128::from_le_bytes(bytes);
+                let slot = extrema_vecs
+                    .get_mut(g_idx)
+                    .and_then(|v| v.get_mut(a_idx))
+                    .ok_or("group extrema_ipc index out of bounds")?;
+                if slot.insert(val, cnt).is_some() {
+                    return Err("duplicate group extrema_ipc entry".into());
+                }
+            }
+        }
+
+        let mut cursor = 0usize;
+        for (idx, extrema) in extrema_vecs.into_iter().enumerate() {
+            let count = usize::try_from(row_count_col.value(idx))
+                .map_err(|_| "group row count overflow")?;
+            let end = cursor
+                .checked_add(count)
+                .filter(|e| *e <= decoded_rows.len())
+                .ok_or("group row slice out of bounds")?;
+            let mut bag = RowBag::new();
+            for (rk, row) in &decoded_rows[cursor..end] {
+                if bag.insert(rk.clone(), row.clone()).is_some() {
+                    return Err("duplicate checkpoint group row".into());
+                }
+            }
+            cursor = end;
+            if groups
+                .insert(
+                    key_col.value(idx).to_vec(),
+                    GroupBag {
+                        rows: bag,
+                        extrema,
+                        algebraic: None,
+                    },
+                )
+                .is_some()
+            {
+                return Err("duplicate checkpoint group key".into());
+            }
+        }
+        if cursor != decoded_rows.len() {
+            return Err("trailing group rows in checkpoint".into());
+        }
+        return Ok(groups);
+    }
+
+    if encoded.extrema_ipc.is_some() {
+        return Err("group extrema_ipc present without meta_ipc".into());
+    }
+    let mut cursor = 0usize;
+    for meta in &encoded.groups {
+        let count = usize::try_from(meta.row_count).map_err(|_| "group row count overflow")?;
+        let end = cursor
+            .checked_add(count)
+            .filter(|e| *e <= decoded_rows.len())
+            .ok_or("group row slice out of bounds")?;
+        let mut bag = RowBag::new();
+        for (rk, row) in &decoded_rows[cursor..end] {
+            if bag.insert(rk.clone(), row.clone()).is_some() {
+                return Err("duplicate checkpoint group row".into());
+            }
+        }
+        cursor = end;
+        if groups
+            .insert(
+                meta.key.0.clone(),
+                GroupBag {
+                    rows: bag,
+                    extrema: meta.extrema.clone(),
+                    algebraic: None,
+                },
+            )
+            .is_some()
+        {
+            return Err("duplicate checkpoint group key".into());
+        }
+    }
+    if cursor != decoded_rows.len() {
+        return Err("trailing group rows in checkpoint".into());
+    }
+    Ok(groups)
+}
+
+fn estimate_cell_bytes(cell: &StoredCell) -> usize {
+    std::mem::size_of::<StoredCell>().saturating_add(match cell {
+        StoredCell::Text(s) => s.len(),
+        _ => 0,
+    })
+}
+
+fn estimate_row_bytes(row: &StoredRow) -> usize {
+    std::mem::size_of::<StoredRow>()
+        .saturating_add(row.cells.iter().map(estimate_cell_bytes).sum::<usize>())
+}
+
+fn estimate_bag_bytes(bag: &RowBag) -> usize {
+    bag.iter()
+        .map(|(k, r)| k.len().saturating_add(estimate_row_bytes(r)))
+        .sum()
+}
+
+fn group_state_has_non_empty_payload(encoded: &StoredGroupStateV2) -> bool {
+    !encoded.groups.is_empty()
+        || encoded.meta_ipc.as_ref().is_some_and(|m| m.rows > 0)
+        || encoded.algebraic_ipc.as_ref().is_some_and(|m| m.rows > 0)
+}
+
+fn estimate_group_bag_bytes(bag: &GroupBag) -> usize {
+    if let Some(acc) = &bag.algebraic {
+        let key_bytes: usize = acc.key_cells.iter().map(estimate_cell_bytes).sum();
+        let vec_bytes =
+            (acc.nonnull.len() + acc.sums.len() + 1).saturating_mul(std::mem::size_of::<i128>());
+        let ext_bytes: usize = acc
+            .extrema
+            .iter()
+            .map(|m| m.len().saturating_mul(std::mem::size_of::<(i64, i128)>()))
+            .sum();
+        return std::mem::size_of::<AlgebraicGroupAcc>()
+            .saturating_add(key_bytes)
+            .saturating_add(vec_bytes)
+            .saturating_add(ext_bytes);
+    }
+    let extrema_bytes: usize = bag
+        .extrema
+        .iter()
+        .map(|m| m.len().saturating_mul(std::mem::size_of::<(i64, i128)>()))
+        .sum();
+    estimate_bag_bytes(&bag.rows).saturating_add(extrema_bytes)
+}
+
 #[derive(Clone)]
 pub(super) struct EngineState {
     epoch: u64,
+    bucket_count: u16,
     applied: BTreeMap<String, u64>,
     sources: BTreeMap<SourceId, RowBag>,
     counts: BTreeMap<String, i64>,
-    groups: BTreeMap<String, GroupState>,
-    #[allow(dead_code)]
+    groups: BTreeMap<String, BucketedGroupState>,
     joins: BTreeMap<String, JoinState>,
     analytic_windows: BTreeMap<String, RowBag>,
     watermark_gates: BTreeMap<String, WatermarkGateState>,
-    output: RowBag,
+    output: BucketedRowBag,
     frontiers: Vec<RelationFrontier>,
     event_frontiers: Vec<InputEventTimeFrontier>,
+    cold_state_refs: BTreeMap<String, EventTimeStateRef>,
+    bucket_last_epoch: BTreeMap<String, u64>,
+    hydrated_cold_keys: BTreeSet<String>,
+}
+
+fn apply_bucketed_bag(
+    output: &mut BucketedRowBag,
+    batches: &[ChangeBatch],
+    bucket_count: u16,
+    limits: super::RuntimeResourceLimits,
+) -> Result<(), String> {
+    type BucketDeltas = BTreeMap<u16, BTreeMap<Vec<u8>, (i128, Vec<StoredCell>)>>;
+    let mut by_bucket: BucketDeltas = BTreeMap::new();
+    let mut rows = 0usize;
+    let mut bytes = 0usize;
+    for batch in batches {
+        ChangeBatch::new(batch.rows.clone(), batch.weights.clone())?;
+        rows = rows
+            .checked_add(batch.rows.num_rows())
+            .ok_or("row limit overflow")?;
+        for array in batch.rows.columns() {
+            bytes = bytes
+                .checked_add(array.get_array_memory_size())
+                .ok_or("byte limit overflow")?;
+        }
+        if rows > limits.max_expansion_rows || bytes > limits.max_expansion_bytes {
+            return Err("expansion limit exceeded".into());
+        }
+        for row in 0..batch.rows.num_rows() {
+            let key = row_key(&batch.rows, row)?;
+            let bucket = state_bucket_for_key_with_count(&key, bucket_count);
+            let delta = i128::from(batch.weights.value(row));
+            let pending = by_bucket.entry(bucket).or_default();
+            if let Some(entry) = pending.get_mut(&key) {
+                entry.0 = entry.0.checked_add(delta).ok_or("weight overflow")?;
+            } else {
+                let mut cells = Vec::with_capacity(batch.rows.num_columns());
+                for column in batch.rows.columns() {
+                    cells.push(store_cell(arrow_scalar(column.as_ref(), row)?));
+                }
+                pending.insert(key, (delta, cells));
+            }
+        }
+    }
+    for (bucket, pending) in by_bucket {
+        let arc_bag = output.entry(bucket).or_default();
+        let bag = Arc::make_mut(arc_bag);
+        for (key, (delta, cells)) in pending {
+            let current = i128::from(bag.get(&key).map_or(0, |row| row.count));
+            let next = current.checked_add(delta).ok_or("weight overflow")?;
+            if next < 0 {
+                return Err("negative output multiplicity".into());
+            }
+            if next == 0 {
+                bag.remove(&key);
+            } else {
+                let count = i64::try_from(next).map_err(|_| "weight overflow")?;
+                bag.insert(key, StoredRow { cells, count });
+            }
+        }
+        if bag.is_empty() {
+            output.remove(&bucket);
+        }
+    }
+    Ok(())
 }
 
 impl EngineState {
@@ -3523,6 +4801,57 @@ impl EngineState {
     }
     pub(super) fn input_event_time_frontiers(&self) -> &[InputEventTimeFrontier] {
         &self.event_frontiers
+    }
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn cold_state_ref_count(&self) -> usize {
+        self.cold_state_refs.len()
+    }
+    pub(super) fn hot_resident_state_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for (id, buckets) in &self.groups {
+            for (&bucket, gs) in buckets {
+                let bkey = group_bucket_cold_key(id, bucket);
+                if !self.cold_state_refs.contains_key(&bkey) {
+                    for (g_key, bag) in gs.iter() {
+                        total = total
+                            .saturating_add(g_key.len())
+                            .saturating_add(estimate_group_bag_bytes(bag));
+                    }
+                }
+            }
+        }
+        for (id, js) in &self.joins {
+            for (jk, bag) in &js.left_by_key {
+                let bkey = join_bucket_cold_key(
+                    id,
+                    state_bucket_for_key_with_count(jk, self.bucket_count),
+                );
+                if !self.cold_state_refs.contains_key(&bkey) {
+                    total = total
+                        .saturating_add(jk.len())
+                        .saturating_add(estimate_bag_bytes(bag));
+                }
+            }
+            for (jk, bag) in &js.right_by_key {
+                let bkey = join_bucket_cold_key(
+                    id,
+                    state_bucket_for_key_with_count(jk, self.bucket_count),
+                );
+                if !self.cold_state_refs.contains_key(&bkey) {
+                    total = total
+                        .saturating_add(jk.len())
+                        .saturating_add(estimate_bag_bytes(bag));
+                }
+            }
+            let b0 = join_bucket_cold_key(id, 0);
+            if !self.cold_state_refs.contains_key(&b0) {
+                total = total
+                    .saturating_add(estimate_bag_bytes(&js.null_left))
+                    .saturating_add(estimate_bag_bytes(&js.null_right));
+            }
+        }
+        total
     }
 }
 
@@ -3558,9 +4887,32 @@ struct StoredState {
     analytic_windows: BTreeMap<String, Vec<StoredRow>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     watermark_gates: BTreeMap<String, StoredWatermarkGateState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     output: Vec<StoredRow>,
     frontiers: Vec<RelationFrontier>,
     event_frontiers: Vec<InputEventTimeFrontier>,
+    #[serde(default)]
+    state_format_version: u32,
+    #[serde(default)]
+    sources_omitted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_ipc: Option<ColumnarBagV2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sources_ipc: Vec<(SourceId, ColumnarBagV2)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    groups_ipc: BTreeMap<String, StoredGroupStateV2>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    joins_ipc: BTreeMap<String, StoredJoinStateV2>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    analytic_windows_ipc: BTreeMap<String, ColumnarBagV2>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    watermark_gates_ipc: BTreeMap<String, StoredWatermarkGateStateV2>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cold_state_refs: BTreeMap<String, EventTimeStateRef>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    bucket_last_epoch: BTreeMap<String, u64>,
+    #[serde(default = "default_legacy_state_bucket_count")]
+    state_bucket_count: u16,
 }
 
 pub(super) struct ArrowDag {
@@ -3625,6 +4977,18 @@ impl ArrowDag {
         })
     }
 
+    pub(super) fn retains_sources(&self) -> bool {
+        !self.schedule.nodes.values().any(|node| {
+            matches!(
+                node.op,
+                NodeOp::GroupAggregate { .. }
+                    | NodeOp::Join { .. }
+                    | NodeOp::WatermarkGate { .. }
+                    | NodeOp::AnalyticWindow { .. }
+            )
+        })
+    }
+
     pub(super) fn initial_state(
         &self,
     ) -> Result<EngineState, velorix_core::standing_program::StandingProgramRuntimeError> {
@@ -3642,14 +5006,17 @@ impl ArrowDag {
                 &mut analytic_windows,
                 &mut watermark_gates,
                 &[],
+                STATE_BUCKET_COUNT,
                 self.limits,
                 false,
             )
             .map_err(engine_error)?;
-        let mut output = RowBag::new();
-        apply_bag(&mut output, &delta, self.limits).map_err(engine_error)?;
+        let mut output = BucketedRowBag::new();
+        apply_bucketed_bag(&mut output, &delta, STATE_BUCKET_COUNT, self.limits)
+            .map_err(engine_error)?;
         let state = EngineState {
             epoch: 0,
+            bucket_count: STATE_BUCKET_COUNT,
             applied: BTreeMap::new(),
             sources: BTreeMap::new(),
             counts,
@@ -3660,6 +5027,9 @@ impl ArrowDag {
             output,
             frontiers: Vec::new(),
             event_frontiers: Vec::new(),
+            cold_state_refs: BTreeMap::new(),
+            bucket_last_epoch: BTreeMap::new(),
+            hydrated_cold_keys: BTreeSet::new(),
         };
         self.encode_state(&state)?;
         Ok(state)
@@ -3744,6 +5114,10 @@ impl ArrowDag {
                             slide_ns,
                             size_ns,
                         } => (((i128::from(*size_ns) - 1) / i128::from(*slide_ns)) + 1) as usize,
+                        velorix_core::view_plan::generic_dag::GenericDagWindowKindV1::Cumulate {
+                            step_ns,
+                            size_ns,
+                        } => (((i128::from(*size_ns) - 1) / i128::from(*step_ns)) + 1) as usize,
                     };
                     work[input]
                         .checked_mul(mult)
@@ -3760,20 +5134,30 @@ impl ArrowDag {
             work.insert(id.clone(), count);
         }
         let mut next = state.clone();
-        for (source, batches) in &roots.inputs {
-            if !self.schedule.sources.contains_key(source) {
-                return Err(engine_error("unknown source"));
+        if self.retains_sources() {
+            for (source, batches) in &roots.inputs {
+                if !self.schedule.sources.contains_key(source) {
+                    return Err(engine_error("unknown source"));
+                }
+                apply_bag(
+                    next.sources.entry(source.clone()).or_default(),
+                    batches,
+                    self.limits,
+                )
+                .map_err(engine_error)?;
             }
-            apply_bag(
-                next.sources.entry(source.clone()).or_default(),
-                batches,
-                self.limits,
-            )
-            .map_err(engine_error)?;
+        } else {
+            for source in roots.inputs.keys() {
+                if !self.schedule.sources.contains_key(source) {
+                    return Err(engine_error("unknown source"));
+                }
+            }
         }
+        let mut touched_cold_keys = BTreeSet::new();
+        let mut pruned_cold_keys = BTreeSet::new();
         let (delta, counts) = self
             .schedule
-            .stage_counts_with_values(
+            .stage_counts_with_values_tracking(
                 &roots.inputs,
                 &state.counts,
                 &mut next.groups,
@@ -3781,11 +5165,54 @@ impl ArrowDag {
                 &mut next.analytic_windows,
                 &mut next.watermark_gates,
                 &roots.event_frontiers,
+                next.bucket_count,
                 self.limits,
                 state.epoch == 0,
+                &mut touched_cold_keys,
+                &mut pruned_cold_keys,
             )
             .map_err(engine_error)?;
-        apply_bag(&mut next.output, &delta, self.limits).map_err(engine_error)?;
+        // Also prune any cold-only WatermarkGate keys that aged past the correction horizon.
+        for (id, node) in &self.schedule.nodes {
+            if let NodeOp::WatermarkGate {
+                watermark_sources,
+                lateness_allowance_ns,
+                correction_horizon_ns: Some(horizon),
+                ..
+            } = &node.op
+            {
+                if let Some(wm) = effective_gate_watermark(
+                    &roots.event_frontiers,
+                    watermark_sources,
+                    *lateness_allowance_ns,
+                ) {
+                    let cutoff = wm.saturating_sub((*horizon).max(0));
+                    for key in next.cold_state_refs.keys() {
+                        if let Some(ColdChunkKindV1::WatermarkGateReleased {
+                            node_id,
+                            window_end_ns,
+                        }) = parse_cold_chunk_key(key, next.bucket_count)
+                        {
+                            if node_id == *id && window_end_ns <= cutoff {
+                                pruned_cold_keys.insert(key.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for key in touched_cold_keys {
+            next.bucket_last_epoch.insert(key.clone(), epoch);
+            next.cold_state_refs.remove(&key);
+            next.hydrated_cold_keys.remove(&key);
+        }
+        for key in pruned_cold_keys {
+            next.cold_state_refs.remove(&key);
+            next.bucket_last_epoch.remove(&key);
+            next.hydrated_cold_keys.remove(&key);
+        }
+        apply_bucketed_bag(&mut next.output, &delta, next.bucket_count, self.limits)
+            .map_err(engine_error)?;
         next.counts = counts;
         next.epoch = epoch;
         next.applied.insert(key.as_str().to_owned(), epoch);
@@ -3808,32 +5235,28 @@ impl ArrowDag {
         state: &EngineState,
     ) -> Result<Vec<ChangeBatch>, velorix_core::standing_program::StandingProgramRuntimeError> {
         let schema = &self.schedule.nodes[&self.schedule.output].schema;
-        if state.output.is_empty() {
+        let mut entries: Vec<(&[u8], &StoredRow)> = Vec::new();
+        for bag in state.output.values() {
+            for (k, r) in bag.iter() {
+                entries.push((k.as_slice(), r));
+            }
+        }
+        if entries.is_empty() {
             return Ok(Vec::new());
         }
-        let row_count = state.output.len();
-        let mut columns = Vec::with_capacity(schema.fields().len());
-        let mut bytes = 0usize;
-        for (col_idx, field) in schema.fields().iter().enumerate() {
-            let mut scalars = Vec::with_capacity(row_count);
-            for row in state.output.values() {
-                if row.cells.len() != schema.fields().len() || row.count <= 0 {
-                    return Err(engine_error("invalid checkpoint row"));
-                }
-                scalars.push(load_cell(&row.cells[col_idx], field).map_err(engine_error)?);
-            }
-            let array = scalar_array(&scalars, field).map_err(engine_error)?;
-            bytes = bytes
-                .checked_add(array.get_array_memory_size())
-                .filter(|n| *n <= self.limits.max_snapshot_bytes)
-                .ok_or_else(|| engine_error("snapshot byte limit"))?;
-            columns.push(array);
-        }
-        let weights: Vec<i64> = state.output.values().map(|row| row.count).collect();
-        let batch = RecordBatch::try_new(schema.clone(), columns).map_err(engine_error)?;
-        Ok(vec![
-            ChangeBatch::new(batch, Int64Array::from(weights)).map_err(engine_error)?
-        ])
+        entries.sort_unstable_by_key(|(k, _)| *k);
+        let rows: Vec<&StoredRow> = entries.into_iter().map(|(_, r)| r).collect();
+        rows_to_change_batches(&rows, schema, self.limits.max_snapshot_bytes).map_err(engine_error)
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_sources_for_test(
+        payload: &velorix_core::arrow_state::ArrowState,
+    ) -> velorix_core::arrow_state::ArrowState {
+        let mut body: StoredState = velorix_core::arrow_state::from_state(payload).unwrap();
+        body.sources.clear();
+        body.sources_ipc.clear();
+        velorix_core::arrow_state::to_state(&body).unwrap()
     }
 
     /// Extract checkpoint-bound output without reconstructing source state.
@@ -3883,29 +5306,46 @@ impl ArrowDag {
         {
             return Err(engine_error("native DAG checkpoint identity mismatch"));
         }
-        let rows: Vec<StoredRow> = payload
-            .field_bounded("output", self.limits.max_snapshot_bytes)
-            .map_err(|_| field("output"))?
-            .ok_or_else(|| field("output"))?;
+        let state_format_version: u32 = payload
+            .field("state_format_version")
+            .map_err(|_| field("state_format_version"))?
+            .unwrap_or(0);
+        if state_format_version != 0 && state_format_version != STATE_FORMAT_VERSION_V2 {
+            return Err(engine_error("unsupported native DAG state format version"));
+        }
         let schema = &self.schedule.nodes[&self.schedule.output].schema;
         let mut output = BTreeMap::new();
-        let mut bytes = 0usize;
-        for row in rows {
-            let batch = row_batch(&row, schema).map_err(engine_error)?;
-            for column in batch.columns() {
-                bytes = bytes
-                    .checked_add(column.get_array_memory_size())
-                    .filter(|n| *n <= self.limits.max_snapshot_bytes)
-                    .ok_or_else(|| engine_error("snapshot byte limit"))?;
+        if payload.has_non_null_field("output_ipc") {
+            let encoded: ColumnarBagV2 = payload
+                .field_bounded(
+                    "output_ipc",
+                    self.limits.max_snapshot_bytes.saturating_add(4096),
+                )
+                .map_err(|_| field("output_ipc"))?
+                .ok_or_else(|| field("output_ipc"))?;
+            for (key, row) in decode_rows_ipc(&encoded, schema, self.limits.max_snapshot_bytes)
+                .map_err(engine_error)?
+            {
+                if output.insert(key, row).is_some() {
+                    return Err(engine_error("duplicate checkpoint output"));
+                }
             }
-            let key = row_key(&batch, 0).map_err(engine_error)?;
-            let change =
-                ChangeBatch::new(batch, Int64Array::from(vec![row.count])).map_err(engine_error)?;
-            if output.insert(key, change).is_some() {
-                return Err(engine_error("duplicate checkpoint output"));
+        } else {
+            let rows: Vec<StoredRow> = payload
+                .field_bounded("output", self.limits.max_snapshot_bytes)
+                .map_err(|_| field("output"))?
+                .ok_or_else(|| field("output"))?;
+            for row in rows {
+                let batch = row_batch(&row, schema).map_err(engine_error)?;
+                let key = row_key(&batch, 0).map_err(engine_error)?;
+                if output.insert(key, row).is_some() {
+                    return Err(engine_error("duplicate checkpoint output"));
+                }
             }
         }
-        Ok(output.into_values().collect())
+        let row_refs: Vec<&StoredRow> = output.values().collect();
+        rows_to_change_batches(&row_refs, schema, self.limits.max_snapshot_bytes)
+            .map_err(engine_error)
     }
 
     pub(super) fn encode_state(
@@ -3915,67 +5355,190 @@ impl ArrowDag {
         velorix_core::arrow_state::ArrowState,
         velorix_core::standing_program::StandingProgramRuntimeError,
     > {
+        let retains_sources = self.retains_sources();
+        let output_schema = &self.schedule.nodes[&self.schedule.output].schema;
+        let mut out_rows: Vec<&StoredRow> = Vec::new();
+        for bag in state.output.values() {
+            out_rows.extend(bag.values());
+        }
+        let output_ipc = Some(encode_rows_ipc(&out_rows, output_schema).map_err(engine_error)?);
+        let mut sources_ipc = Vec::new();
+        if retains_sources {
+            for (source, bag) in &state.sources {
+                let schema = self
+                    .schedule
+                    .sources
+                    .get(source)
+                    .ok_or_else(|| engine_error("unknown source schema in encode_state"))?;
+                sources_ipc.push((
+                    source.clone(),
+                    encode_row_bag_ipc(bag, schema).map_err(engine_error)?,
+                ));
+            }
+        }
+        let mut groups_ipc = BTreeMap::new();
+        for (id, buckets) in &state.groups {
+            let input_schema = match &self
+                .schedule
+                .nodes
+                .get(id)
+                .ok_or_else(|| engine_error("unknown group node in encode_state"))?
+                .op
+            {
+                NodeOp::GroupAggregate { input, .. } => &self.schedule.nodes[input].schema,
+                _ => return Err(engine_error("group state node kind mismatch")),
+            };
+            let encoded = encode_group_state_v2(
+                buckets
+                    .iter()
+                    .filter(|(&bucket, _)| {
+                        !state
+                            .cold_state_refs
+                            .contains_key(&group_bucket_cold_key(id, bucket))
+                    })
+                    .flat_map(|(_, gs)| gs.iter()),
+                input_schema,
+            )
+            .map_err(engine_error)?;
+            if group_state_has_non_empty_payload(&encoded) {
+                groups_ipc.insert(id.clone(), encoded);
+            }
+        }
+        let mut joins_ipc = BTreeMap::new();
+        for (id, js) in &state.joins {
+            let NodeOp::Join {
+                left_schema,
+                right_schema,
+                ..
+            } = &self
+                .schedule
+                .nodes
+                .get(id)
+                .ok_or_else(|| engine_error("unknown join node in encode_state"))?
+                .op
+            else {
+                return Err(engine_error("join state node kind mismatch"));
+            };
+            let mut left_rows: Vec<&StoredRow> = Vec::new();
+            for (jk, bag) in &js.left_by_key {
+                if !state.cold_state_refs.contains_key(&join_bucket_cold_key(
+                    id,
+                    state_bucket_for_key_with_count(jk, state.bucket_count),
+                )) {
+                    left_rows.extend(bag.values());
+                }
+            }
+            if !state
+                .cold_state_refs
+                .contains_key(&join_bucket_cold_key(id, 0))
+            {
+                left_rows.extend(js.null_left.values());
+            }
+            let mut right_rows: Vec<&StoredRow> = Vec::new();
+            for (jk, bag) in &js.right_by_key {
+                if !state.cold_state_refs.contains_key(&join_bucket_cold_key(
+                    id,
+                    state_bucket_for_key_with_count(jk, state.bucket_count),
+                )) {
+                    right_rows.extend(bag.values());
+                }
+            }
+            if !state
+                .cold_state_refs
+                .contains_key(&join_bucket_cold_key(id, 0))
+            {
+                right_rows.extend(js.null_right.values());
+            }
+            if !left_rows.is_empty() || !right_rows.is_empty() {
+                joins_ipc.insert(
+                    id.clone(),
+                    StoredJoinStateV2 {
+                        left: encode_rows_ipc(&left_rows, left_schema).map_err(engine_error)?,
+                        right: encode_rows_ipc(&right_rows, right_schema).map_err(engine_error)?,
+                    },
+                );
+            }
+        }
+        let mut analytic_windows_ipc = BTreeMap::new();
+        for (id, bag) in &state.analytic_windows {
+            if bag.is_empty() {
+                continue;
+            }
+            let NodeOp::AnalyticWindow { input_schema, .. } = &self
+                .schedule
+                .nodes
+                .get(id)
+                .ok_or_else(|| engine_error("unknown analytic window node in encode_state"))?
+                .op
+            else {
+                return Err(engine_error("analytic window state node kind mismatch"));
+            };
+            analytic_windows_ipc.insert(
+                id.clone(),
+                encode_row_bag_ipc(bag, input_schema).map_err(engine_error)?,
+            );
+        }
+        let mut watermark_gates_ipc = BTreeMap::new();
+        for (id, ws) in &state.watermark_gates {
+            let schema = &self
+                .schedule
+                .nodes
+                .get(id)
+                .ok_or_else(|| engine_error("unknown watermark gate node in encode_state"))?
+                .schema;
+            let mut held_by_end = BTreeMap::new();
+            for (&end, bag) in &ws.held_by_end {
+                if !bag.is_empty() {
+                    held_by_end.insert(end, encode_row_bag_ipc(bag, schema).map_err(engine_error)?);
+                }
+            }
+            let mut released_by_end = BTreeMap::new();
+            for (&end, bag) in &ws.released_by_end {
+                if !bag.is_empty()
+                    && !state
+                        .cold_state_refs
+                        .contains_key(&watermark_gate_cold_key(id, end))
+                {
+                    released_by_end
+                        .insert(end, encode_row_bag_ipc(bag, schema).map_err(engine_error)?);
+                }
+            }
+            if !held_by_end.is_empty() || !released_by_end.is_empty() {
+                watermark_gates_ipc.insert(
+                    id.clone(),
+                    StoredWatermarkGateStateV2 {
+                        held_by_end,
+                        released_by_end,
+                    },
+                );
+            }
+        }
         let body = StoredState {
             codec: velorix_core::view_plan::NATIVE_DAG_STATE_CODEC_V1.to_owned(),
             plan_hash: self.plan_hash.clone(),
             physical_hash: self.physical_hash.clone(),
             epoch: state.epoch,
             applied: state.applied.clone(),
-            sources: state
-                .sources
-                .iter()
-                .map(|(source, bag)| (source.clone(), bag.values().cloned().collect()))
-                .collect(),
+            sources: Vec::new(),
             counts: state.counts.clone(),
-            groups: state.groups.clone(),
-            joins: state
-                .joins
-                .iter()
-                .map(|(id, js)| {
-                    let left = js
-                        .left_by_key
-                        .values()
-                        .flat_map(|bag| bag.values().cloned())
-                        .chain(js.null_left.values().cloned())
-                        .collect();
-                    let right = js
-                        .right_by_key
-                        .values()
-                        .flat_map(|bag| bag.values().cloned())
-                        .chain(js.null_right.values().cloned())
-                        .collect();
-                    (id.clone(), StoredJoinState { left, right })
-                })
-                .collect(),
-            analytic_windows: state
-                .analytic_windows
-                .iter()
-                .map(|(id, bag)| (id.clone(), bag.values().cloned().collect()))
-                .collect(),
-            watermark_gates: state
-                .watermark_gates
-                .iter()
-                .map(|(id, ws)| {
-                    (
-                        id.clone(),
-                        StoredWatermarkGateState {
-                            held_by_end: ws
-                                .held_by_end
-                                .iter()
-                                .map(|(end, bag)| (*end, bag.values().cloned().collect()))
-                                .collect(),
-                            released_by_end: ws
-                                .released_by_end
-                                .iter()
-                                .map(|(end, bag)| (*end, bag.values().cloned().collect()))
-                                .collect(),
-                        },
-                    )
-                })
-                .collect(),
-            output: state.output.values().cloned().collect(),
+            groups: BTreeMap::new(),
+            joins: BTreeMap::new(),
+            analytic_windows: BTreeMap::new(),
+            watermark_gates: BTreeMap::new(),
+            output: Vec::new(),
             frontiers: state.frontiers.clone(),
             event_frontiers: state.event_frontiers.clone(),
+            state_format_version: STATE_FORMAT_VERSION_V2,
+            sources_omitted: !retains_sources,
+            output_ipc,
+            sources_ipc,
+            groups_ipc,
+            joins_ipc,
+            analytic_windows_ipc,
+            watermark_gates_ipc,
+            cold_state_refs: state.cold_state_refs.clone(),
+            bucket_last_epoch: state.bucket_last_epoch.clone(),
+            state_bucket_count: state.bucket_count,
         };
         self.limits.checkpoint_arrow(&body)
     }
@@ -3993,32 +5556,96 @@ impl ArrowDag {
         {
             return Err(engine_error("native DAG checkpoint identity mismatch"));
         }
+        if body.state_format_version != 0 && body.state_format_version != STATE_FORMAT_VERSION_V2 {
+            return Err(engine_error("unsupported native DAG state format version"));
+        }
+        let is_v2 = body.state_format_version == STATE_FORMAT_VERSION_V2;
+        if is_v2 {
+            if !body.sources.is_empty()
+                || !body.groups.is_empty()
+                || !body.joins.is_empty()
+                || !body.analytic_windows.is_empty()
+                || !body.watermark_gates.is_empty()
+                || !body.output.is_empty()
+            {
+                return Err(engine_error("mixed v1/v2 checkpoint state fields"));
+            }
+        } else if body.sources_omitted
+            || body.output_ipc.is_some()
+            || !body.sources_ipc.is_empty()
+            || !body.groups_ipc.is_empty()
+            || !body.joins_ipc.is_empty()
+            || !body.analytic_windows_ipc.is_empty()
+            || !body.watermark_gates_ipc.is_empty()
+        {
+            return Err(engine_error("mixed v1/v2 checkpoint state fields"));
+        }
+        if body.sources_omitted && (!body.sources.is_empty() || !body.sources_ipc.is_empty()) {
+            return Err(engine_error("sources present when sources_omitted is true"));
+        }
+        let max_bytes = self.limits.max_checkpoint_bytes;
         let mut sources = BTreeMap::new();
-        for (id, rows) in body.sources {
-            let schema = self
-                .schedule
-                .sources
-                .get(&id)
-                .ok_or_else(|| engine_error("checkpoint source mismatch"))?;
-            let mut bag = RowBag::new();
-            for row in rows {
-                let batch = row_batch(&row, schema).map_err(engine_error)?;
-                let key = row_key(&batch, 0).map_err(engine_error)?;
-                if bag.insert(key, row).is_some() {
-                    return Err(engine_error("duplicate checkpoint row"));
+        if is_v2 {
+            for (id, encoded) in body.sources_ipc {
+                let schema = self
+                    .schedule
+                    .sources
+                    .get(&id)
+                    .ok_or_else(|| engine_error("checkpoint source mismatch"))?;
+                let bag = decode_row_bag_ipc(&encoded, schema, max_bytes).map_err(engine_error)?;
+                if sources.insert(id, bag).is_some() {
+                    return Err(engine_error("duplicate checkpoint source"));
                 }
             }
-            if sources.insert(id, bag).is_some() {
-                return Err(engine_error("duplicate checkpoint source"));
+        } else {
+            for (id, rows) in body.sources {
+                let schema = self
+                    .schedule
+                    .sources
+                    .get(&id)
+                    .ok_or_else(|| engine_error("checkpoint source mismatch"))?;
+                let mut bag = RowBag::new();
+                for row in rows {
+                    let batch = row_batch(&row, schema).map_err(engine_error)?;
+                    let key = row_key(&batch, 0).map_err(engine_error)?;
+                    if bag.insert(key, row).is_some() {
+                        return Err(engine_error("duplicate checkpoint row"));
+                    }
+                }
+                if sources.insert(id, bag).is_some() {
+                    return Err(engine_error("duplicate checkpoint source"));
+                }
             }
         }
         let schema = &self.schedule.nodes[&self.schedule.output].schema;
-        let mut output = RowBag::new();
-        for row in body.output {
-            let batch = row_batch(&row, schema).map_err(engine_error)?;
-            let key = row_key(&batch, 0).map_err(engine_error)?;
-            if output.insert(key, row).is_some() {
-                return Err(engine_error("duplicate checkpoint output"));
+        let bucket_count = if is_v2 {
+            body.state_bucket_count.max(1)
+        } else {
+            LEGACY_STATE_BUCKET_COUNT
+        };
+        let mut output = BucketedRowBag::new();
+        if is_v2 {
+            let encoded = body
+                .output_ipc
+                .as_ref()
+                .ok_or_else(|| engine_error("missing v2 output_ipc"))?;
+            let decoded = decode_rows_ipc(encoded, schema, max_bytes).map_err(engine_error)?;
+            for (key, row) in decoded {
+                let bucket = state_bucket_for_key_with_count(&key, bucket_count);
+                let bag = Arc::make_mut(output.entry(bucket).or_default());
+                if bag.insert(key, row).is_some() {
+                    return Err(engine_error("duplicate checkpoint output"));
+                }
+            }
+        } else {
+            for row in body.output {
+                let batch = row_batch(&row, schema).map_err(engine_error)?;
+                let key = row_key(&batch, 0).map_err(engine_error)?;
+                let bucket = state_bucket_for_key_with_count(&key, bucket_count);
+                let bag = Arc::make_mut(output.entry(bucket).or_default());
+                if bag.insert(key, row).is_some() {
+                    return Err(engine_error("duplicate checkpoint output"));
+                }
             }
         }
         let mut applied_epochs = BTreeSet::new();
@@ -4107,139 +5734,1459 @@ impl ArrowDag {
                 return Err(engine_error("checkpoint source has no frontier"));
             }
         }
+        let mut groups: BTreeMap<String, BucketedGroupState> = BTreeMap::new();
+        let insert_flat_groups = |flat: GroupState| -> BucketedGroupState {
+            let mut buckets: BucketedGroupState = BTreeMap::new();
+            for (g_key, bag) in flat {
+                let b = state_bucket_for_key_with_count(&g_key, bucket_count);
+                Arc::make_mut(buckets.entry(b).or_default()).insert(g_key, bag);
+            }
+            buckets
+        };
+        if is_v2 {
+            for (id, encoded) in body.groups_ipc {
+                let input_schema = match &self
+                    .schedule
+                    .nodes
+                    .get(&id)
+                    .ok_or_else(|| engine_error("unknown group node in checkpoint"))?
+                    .op
+                {
+                    NodeOp::GroupAggregate { input, .. } => &self.schedule.nodes[input].schema,
+                    _ => return Err(engine_error("checkpoint group state node kind mismatch")),
+                };
+                let decoded = decode_group_state_v2(&encoded, input_schema, max_bytes)
+                    .map_err(engine_error)?;
+                groups.insert(id, insert_flat_groups(decoded));
+            }
+        } else {
+            for (id, flat) in body.groups {
+                groups.insert(id, insert_flat_groups(flat));
+            }
+        }
         let mut joins = BTreeMap::new();
-        for (id, stored_join) in body.joins {
-            let Some(node) = self.schedule.nodes.get(&id) else {
-                return Err(engine_error("unknown join node in checkpoint"));
-            };
-            let NodeOp::Join {
-                left_keys,
-                right_keys,
-                left_schema,
-                right_schema,
-                ..
-            } = &node.op
-            else {
-                return Err(engine_error("checkpoint join state node kind mismatch"));
-            };
-            let mut js = JoinState::default();
-            for row in stored_join.left {
-                let batch = row_batch(&row, left_schema).map_err(engine_error)?;
-                let rk = row_key(&batch, 0).map_err(engine_error)?;
-                if let Some(jk) = join_key_from_cells(&row.cells, left_keys) {
-                    if js
-                        .left_by_key
-                        .entry(jk)
-                        .or_default()
-                        .insert(rk, row)
-                        .is_some()
-                    {
-                        return Err(engine_error("duplicate checkpoint join left row"));
+        if is_v2 {
+            for (id, stored_join) in body.joins_ipc {
+                let Some(node) = self.schedule.nodes.get(&id) else {
+                    return Err(engine_error("unknown join node in checkpoint"));
+                };
+                let NodeOp::Join {
+                    left_keys,
+                    right_keys,
+                    left_schema,
+                    right_schema,
+                    ..
+                } = &node.op
+                else {
+                    return Err(engine_error("checkpoint join state node kind mismatch"));
+                };
+                let mut js = JoinState::default();
+                for (rk, row) in decode_rows_ipc(&stored_join.left, left_schema, max_bytes)
+                    .map_err(engine_error)?
+                {
+                    if let Some(jk) = join_key_from_cells(&row.cells, left_keys) {
+                        if js
+                            .left_by_key
+                            .entry(jk)
+                            .or_default()
+                            .insert(rk, row)
+                            .is_some()
+                        {
+                            return Err(engine_error("duplicate checkpoint join left row"));
+                        }
+                    } else if js.null_left.insert(rk, row).is_some() {
+                        return Err(engine_error("duplicate checkpoint join null left row"));
                     }
-                } else if js.null_left.insert(rk, row).is_some() {
-                    return Err(engine_error("duplicate checkpoint join null left row"));
                 }
-            }
-            for row in stored_join.right {
-                let batch = row_batch(&row, right_schema).map_err(engine_error)?;
-                let rk = row_key(&batch, 0).map_err(engine_error)?;
-                if let Some(jk) = join_key_from_cells(&row.cells, right_keys) {
-                    if js
-                        .right_by_key
-                        .entry(jk)
-                        .or_default()
-                        .insert(rk, row)
-                        .is_some()
-                    {
-                        return Err(engine_error("duplicate checkpoint join right row"));
+                for (rk, row) in decode_rows_ipc(&stored_join.right, right_schema, max_bytes)
+                    .map_err(engine_error)?
+                {
+                    if let Some(jk) = join_key_from_cells(&row.cells, right_keys) {
+                        if js
+                            .right_by_key
+                            .entry(jk)
+                            .or_default()
+                            .insert(rk, row)
+                            .is_some()
+                        {
+                            return Err(engine_error("duplicate checkpoint join right row"));
+                        }
+                    } else if js.null_right.insert(rk, row).is_some() {
+                        return Err(engine_error("duplicate checkpoint join null right row"));
                     }
-                } else if js.null_right.insert(rk, row).is_some() {
-                    return Err(engine_error("duplicate checkpoint join null right row"));
                 }
+                joins.insert(id, js);
             }
-            joins.insert(id, js);
+        } else {
+            for (id, stored_join) in body.joins {
+                let Some(node) = self.schedule.nodes.get(&id) else {
+                    return Err(engine_error("unknown join node in checkpoint"));
+                };
+                let NodeOp::Join {
+                    left_keys,
+                    right_keys,
+                    left_schema,
+                    right_schema,
+                    ..
+                } = &node.op
+                else {
+                    return Err(engine_error("checkpoint join state node kind mismatch"));
+                };
+                let mut js = JoinState::default();
+                for row in stored_join.left {
+                    let batch = row_batch(&row, left_schema).map_err(engine_error)?;
+                    let rk = row_key(&batch, 0).map_err(engine_error)?;
+                    if let Some(jk) = join_key_from_cells(&row.cells, left_keys) {
+                        if js
+                            .left_by_key
+                            .entry(jk)
+                            .or_default()
+                            .insert(rk, row)
+                            .is_some()
+                        {
+                            return Err(engine_error("duplicate checkpoint join left row"));
+                        }
+                    } else if js.null_left.insert(rk, row).is_some() {
+                        return Err(engine_error("duplicate checkpoint join null left row"));
+                    }
+                }
+                for row in stored_join.right {
+                    let batch = row_batch(&row, right_schema).map_err(engine_error)?;
+                    let rk = row_key(&batch, 0).map_err(engine_error)?;
+                    if let Some(jk) = join_key_from_cells(&row.cells, right_keys) {
+                        if js
+                            .right_by_key
+                            .entry(jk)
+                            .or_default()
+                            .insert(rk, row)
+                            .is_some()
+                        {
+                            return Err(engine_error("duplicate checkpoint join right row"));
+                        }
+                    } else if js.null_right.insert(rk, row).is_some() {
+                        return Err(engine_error("duplicate checkpoint join null right row"));
+                    }
+                }
+                joins.insert(id, js);
+            }
         }
         let mut analytic_windows = BTreeMap::new();
-        for (id, rows) in body.analytic_windows {
-            let Some(node) = self.schedule.nodes.get(&id) else {
-                return Err(engine_error("unknown analytic window node in checkpoint"));
-            };
-            let NodeOp::AnalyticWindow { input_schema, .. } = &node.op else {
-                return Err(engine_error(
-                    "checkpoint analytic window state node kind mismatch",
-                ));
-            };
-            let mut bag = RowBag::new();
-            for row in rows {
-                let batch = row_batch(&row, input_schema).map_err(engine_error)?;
-                let rk = row_key(&batch, 0).map_err(engine_error)?;
-                if bag.insert(rk, row).is_some() {
-                    return Err(engine_error("duplicate checkpoint analytic window row"));
-                }
+        if is_v2 {
+            for (id, encoded) in body.analytic_windows_ipc {
+                let Some(node) = self.schedule.nodes.get(&id) else {
+                    return Err(engine_error("unknown analytic window node in checkpoint"));
+                };
+                let NodeOp::AnalyticWindow { input_schema, .. } = &node.op else {
+                    return Err(engine_error(
+                        "checkpoint analytic window state node kind mismatch",
+                    ));
+                };
+                let bag =
+                    decode_row_bag_ipc(&encoded, input_schema, max_bytes).map_err(engine_error)?;
+                analytic_windows.insert(id, bag);
             }
-            analytic_windows.insert(id, bag);
+        } else {
+            for (id, rows) in body.analytic_windows {
+                let Some(node) = self.schedule.nodes.get(&id) else {
+                    return Err(engine_error("unknown analytic window node in checkpoint"));
+                };
+                let NodeOp::AnalyticWindow { input_schema, .. } = &node.op else {
+                    return Err(engine_error(
+                        "checkpoint analytic window state node kind mismatch",
+                    ));
+                };
+                let mut bag = RowBag::new();
+                for row in rows {
+                    let batch = row_batch(&row, input_schema).map_err(engine_error)?;
+                    let rk = row_key(&batch, 0).map_err(engine_error)?;
+                    if bag.insert(rk, row).is_some() {
+                        return Err(engine_error("duplicate checkpoint analytic window row"));
+                    }
+                }
+                analytic_windows.insert(id, bag);
+            }
         }
         let mut watermark_gates = BTreeMap::new();
-        for (id, stored) in body.watermark_gates {
-            let Some(node) = self.schedule.nodes.get(&id) else {
-                return Err(engine_error("unknown watermark gate node in checkpoint"));
-            };
-            if !matches!(&node.op, NodeOp::WatermarkGate { .. }) {
-                return Err(engine_error(
-                    "checkpoint watermark gate state node kind mismatch",
-                ));
-            }
-            let decode_map = |m: BTreeMap<i64, Vec<StoredRow>>| -> Result<
-                BTreeMap<i64, RowBag>,
-                velorix_core::standing_program::StandingProgramRuntimeError,
-            > {
-                let mut out = BTreeMap::new();
-                for (end, rows) in m {
-                    let mut bag = RowBag::new();
-                    for row in rows {
-                        let batch = row_batch(&row, &node.schema).map_err(engine_error)?;
-                        let rk = row_key(&batch, 0).map_err(engine_error)?;
-                        if bag.insert(rk, row).is_some() {
-                            return Err(engine_error("duplicate checkpoint watermark gate row"));
+        if is_v2 {
+            for (id, stored) in body.watermark_gates_ipc {
+                let Some(node) = self.schedule.nodes.get(&id) else {
+                    return Err(engine_error("unknown watermark gate node in checkpoint"));
+                };
+                if !matches!(&node.op, NodeOp::WatermarkGate { .. }) {
+                    return Err(engine_error(
+                        "checkpoint watermark gate state node kind mismatch",
+                    ));
+                }
+                let decode_map = |m: BTreeMap<i64, ColumnarBagV2>| -> Result<
+                    BTreeMap<i64, RowBag>,
+                    velorix_core::standing_program::StandingProgramRuntimeError,
+                > {
+                    let mut out = BTreeMap::new();
+                    for (end, encoded) in m {
+                        let bag = decode_row_bag_ipc(&encoded, &node.schema, max_bytes)
+                            .map_err(engine_error)?;
+                        if !bag.is_empty() {
+                            out.insert(end, bag);
                         }
                     }
-                    if !bag.is_empty() {
-                        out.insert(end, bag);
+                    Ok(out)
+                };
+                watermark_gates.insert(
+                    id,
+                    WatermarkGateState {
+                        held_by_end: decode_map(stored.held_by_end)?,
+                        released_by_end: decode_map(stored.released_by_end)?,
+                    },
+                );
+            }
+        } else {
+            for (id, stored) in body.watermark_gates {
+                let Some(node) = self.schedule.nodes.get(&id) else {
+                    return Err(engine_error("unknown watermark gate node in checkpoint"));
+                };
+                if !matches!(&node.op, NodeOp::WatermarkGate { .. }) {
+                    return Err(engine_error(
+                        "checkpoint watermark gate state node kind mismatch",
+                    ));
+                }
+                let decode_map = |m: BTreeMap<i64, Vec<StoredRow>>| -> Result<
+                    BTreeMap<i64, RowBag>,
+                    velorix_core::standing_program::StandingProgramRuntimeError,
+                > {
+                    let mut out = BTreeMap::new();
+                    for (end, rows) in m {
+                        let mut bag = RowBag::new();
+                        for row in rows {
+                            let batch = row_batch(&row, &node.schema).map_err(engine_error)?;
+                            let rk = row_key(&batch, 0).map_err(engine_error)?;
+                            if bag.insert(rk, row).is_some() {
+                                return Err(engine_error(
+                                    "duplicate checkpoint watermark gate row",
+                                ));
+                            }
+                        }
+                        if !bag.is_empty() {
+                            out.insert(end, bag);
+                        }
+                    }
+                    Ok(out)
+                };
+                watermark_gates.insert(
+                    id,
+                    WatermarkGateState {
+                        held_by_end: decode_map(stored.held_by_end)?,
+                        released_by_end: decode_map(stored.released_by_end)?,
+                    },
+                );
+            }
+        }
+        // Validate cold_state_refs integrity and ensure no hot/cold overlap.
+        for (key, reference) in &body.cold_state_refs {
+            if reference.window_key != *key
+                || !reference.state_root.object_key.ends_with(".arrow")
+                || !reference
+                    .state_root
+                    .content_hash
+                    .strip_prefix("sha256:")
+                    .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(engine_error("invalid cold_state_ref in checkpoint"));
+            }
+            match parse_cold_chunk_key(key, bucket_count) {
+                Some(ColdChunkKindV1::WatermarkGateReleased {
+                    node_id,
+                    window_end_ns,
+                }) => {
+                    if !matches!(
+                        self.schedule.nodes.get(&node_id).map(|n| &n.op),
+                        Some(NodeOp::WatermarkGate { .. })
+                    ) {
+                        return Err(engine_error("cold watermark ref node mismatch"));
+                    }
+                    if watermark_gates
+                        .get(&node_id)
+                        .and_then(|ws| ws.released_by_end.get(&window_end_ns))
+                        .is_some_and(|bag| !bag.is_empty())
+                    {
+                        return Err(engine_error("overlapping hot and cold watermark window"));
                     }
                 }
-                Ok(out)
-            };
-            watermark_gates.insert(
-                id,
-                WatermarkGateState {
-                    held_by_end: decode_map(stored.held_by_end)?,
-                    released_by_end: decode_map(stored.released_by_end)?,
-                },
-            );
+                Some(ColdChunkKindV1::GroupBucket { node_id, bucket }) => {
+                    if !matches!(
+                        self.schedule.nodes.get(&node_id).map(|n| &n.op),
+                        Some(NodeOp::GroupAggregate { .. })
+                    ) {
+                        return Err(engine_error("cold group ref node mismatch"));
+                    }
+                    if groups
+                        .get(&node_id)
+                        .and_then(|buckets| buckets.get(&bucket))
+                        .is_some_and(|gs| !gs.is_empty())
+                    {
+                        return Err(engine_error("overlapping hot and cold group bucket"));
+                    }
+                }
+                Some(ColdChunkKindV1::JoinBucket { node_id, bucket }) => {
+                    if !matches!(
+                        self.schedule.nodes.get(&node_id).map(|n| &n.op),
+                        Some(NodeOp::Join { .. })
+                    ) {
+                        return Err(engine_error("cold join ref node mismatch"));
+                    }
+                    if joins.get(&node_id).is_some_and(|js| {
+                        js.left_by_key
+                            .keys()
+                            .chain(js.right_by_key.keys())
+                            .any(|k| state_bucket_for_key_with_count(k, bucket_count) == bucket)
+                            || (bucket == 0
+                                && (!js.null_left.is_empty() || !js.null_right.is_empty()))
+                    }) {
+                        return Err(engine_error("overlapping hot and cold join bucket"));
+                    }
+                }
+                None => return Err(engine_error("unrecognized cold_state_ref key")),
+            }
         }
-        self.validate_restored_bags(
-            &sources,
-            &body.counts,
-            &body.groups,
-            &analytic_windows,
-            &watermark_gates,
-            &body.event_frontiers,
-            &output,
-            body.epoch > 0,
-        )?;
+        if body.sources_omitted {
+            self.validate_restored_structural(&groups, &watermark_gates)?;
+        } else {
+            self.validate_restored_bags(
+                &sources,
+                &body.counts,
+                &groups,
+                &analytic_windows,
+                &watermark_gates,
+                &body.event_frontiers,
+                &output,
+                body.epoch > 0,
+            )?;
+        }
         Ok(EngineState {
             epoch: body.epoch,
+            bucket_count,
             applied: body.applied,
             sources,
             counts: body.counts,
-            groups: body.groups,
+            groups,
             joins,
             analytic_windows,
             watermark_gates,
             output,
             frontiers: body.frontiers,
             event_frontiers: body.event_frontiers,
+            cold_state_refs: body.cold_state_refs,
+            bucket_last_epoch: body.bucket_last_epoch,
+            hydrated_cold_keys: BTreeSet::new(),
         })
+    }
+
+    /// Structural integrity validation used when raw `sources` are omitted
+    /// (stateful DAGs with compact columnar IPC checkpoints).
+    fn validate_restored_structural(
+        &self,
+        groups: &BTreeMap<String, BucketedGroupState>,
+        watermark_gates: &BTreeMap<String, WatermarkGateState>,
+    ) -> Result<(), velorix_core::standing_program::StandingProgramRuntimeError> {
+        for (id, buckets) in groups {
+            let Some(node) = self.schedule.nodes.get(id) else {
+                return Err(engine_error("unknown group node in checkpoint"));
+            };
+            let NodeOp::GroupAggregate {
+                input,
+                group_ordinals,
+                aggregates,
+                outputs,
+                bindings,
+                ..
+            } = &node.op
+            else {
+                return Err(engine_error("checkpoint group state node kind mismatch"));
+            };
+            let plan = GroupPlan {
+                input_schema: &self.schedule.nodes[input].schema,
+                output_schema: &node.schema,
+                group_ordinals,
+                aggregates,
+                outputs,
+                bindings,
+                allow_algebraic: self.schedule.has_upstream_window_assign(input),
+            };
+            for gs in buckets.values() {
+                for bag in gs.values() {
+                    if let Some(acc) = &bag.algebraic {
+                        if !is_algebraic_group_plan(&plan)
+                            || acc.total_rows < 0
+                            || (acc.total_rows == 0 && !group_ordinals.is_empty())
+                            || acc.nonnull.len() != aggregates.len()
+                            || acc.sums.len() != aggregates.len()
+                            || acc.extrema.len() != aggregates.len()
+                            || acc.key_cells.len() != group_ordinals.len()
+                        {
+                            return Err(engine_error(
+                                "checkpoint source, aggregate, or output mismatch",
+                            ));
+                        }
+                        algebraic_group_output_cells(acc, &plan).map_err(engine_error)?;
+                        continue;
+                    }
+                    if bag.rows.is_empty() && !group_ordinals.is_empty() {
+                        return Err(engine_error(
+                            "checkpoint source, aggregate, or output mismatch",
+                        ));
+                    }
+                    let mut total_rows = 0usize;
+                    let mut remaining_bytes = self.limits.max_expansion_bytes;
+                    let (_, extrema) = integer_group_row(
+                        &bag.rows,
+                        &plan,
+                        &mut GroupBudget {
+                            total_rows: &mut total_rows,
+                            remaining_bytes: &mut remaining_bytes,
+                            limits: self.limits,
+                            snapshot: true,
+                        },
+                    )
+                    .map_err(engine_error)?;
+                    if extrema != bag.extrema {
+                        return Err(engine_error(
+                            "checkpoint source, aggregate, or output mismatch",
+                        ));
+                    }
+                }
+            }
+        }
+        for (id, ws) in watermark_gates {
+            let Some(node) = self.schedule.nodes.get(id) else {
+                return Err(engine_error("unknown watermark gate node in checkpoint"));
+            };
+            let NodeOp::WatermarkGate {
+                window_end_ordinal, ..
+            } = &node.op
+            else {
+                return Err(engine_error(
+                    "checkpoint watermark gate state node kind mismatch",
+                ));
+            };
+            for (end, bag) in ws.held_by_end.iter().chain(ws.released_by_end.iter()) {
+                for row in bag.values() {
+                    if row.cells.get(*window_end_ordinal) != Some(&StoredCell::Signed(*end)) {
+                        return Err(engine_error(
+                            "checkpoint watermark gate window_end mismatch",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn cold_chunk_object_key(binding: &str, reference: &EventTimeStateRef) -> String {
+        format!(
+            "v1/state/materialized-view-runtime/{binding}/native-dag/{}/{}/{}.arrow",
+            super::stable_bytes_hash(reference.window_key.as_bytes()),
+            reference.logical_epoch,
+            reference.state_root.content_hash,
+        )
+    }
+
+    fn build_cold_chunk_object(
+        &self,
+        binding: &str,
+        state: &EngineState,
+        kind: ColdChunkKindV1,
+        logical_epoch: LogicalEpoch,
+    ) -> Result<EventTimeStateObject, velorix_core::standing_program::StandingProgramRuntimeError>
+    {
+        let (window_key, watermark_rows, group_bucket, join_bucket) = match &kind {
+            ColdChunkKindV1::WatermarkGateReleased {
+                node_id,
+                window_end_ns,
+            } => {
+                let node = self
+                    .schedule
+                    .nodes
+                    .get(node_id)
+                    .ok_or_else(|| engine_error("unknown watermark gate node"))?;
+                let bag = state
+                    .watermark_gates
+                    .get(node_id)
+                    .and_then(|ws| ws.released_by_end.get(window_end_ns))
+                    .ok_or_else(|| engine_error("missing released watermark window"))?;
+                (
+                    watermark_gate_cold_key(node_id, *window_end_ns),
+                    Some(encode_row_bag_ipc(bag, &node.schema).map_err(engine_error)?),
+                    None,
+                    None,
+                )
+            }
+            ColdChunkKindV1::GroupBucket { node_id, bucket } => {
+                let node = self
+                    .schedule
+                    .nodes
+                    .get(node_id)
+                    .ok_or_else(|| engine_error("unknown group node"))?;
+                let NodeOp::GroupAggregate { input, .. } = &node.op else {
+                    return Err(engine_error("cold group chunk node kind mismatch"));
+                };
+                let gs = state
+                    .groups
+                    .get(node_id)
+                    .and_then(|buckets| buckets.get(bucket))
+                    .ok_or_else(|| engine_error("missing group state"))?;
+                let encoded = encode_group_state_v2(gs.iter(), &self.schedule.nodes[input].schema)
+                    .map_err(engine_error)?;
+                if !group_state_has_non_empty_payload(&encoded) {
+                    return Err(engine_error("empty group bucket export"));
+                }
+                (
+                    group_bucket_cold_key(node_id, *bucket),
+                    None,
+                    Some(encoded),
+                    None,
+                )
+            }
+            ColdChunkKindV1::JoinBucket { node_id, bucket } => {
+                let node = self
+                    .schedule
+                    .nodes
+                    .get(node_id)
+                    .ok_or_else(|| engine_error("unknown join node"))?;
+                let NodeOp::Join {
+                    left_schema,
+                    right_schema,
+                    ..
+                } = &node.op
+                else {
+                    return Err(engine_error("cold join chunk node kind mismatch"));
+                };
+                let js = state
+                    .joins
+                    .get(node_id)
+                    .ok_or_else(|| engine_error("missing join state"))?;
+                let mut left_rows: Vec<&StoredRow> = Vec::new();
+                for (jk, bag) in &js.left_by_key {
+                    if state_bucket_for_key_with_count(jk, state.bucket_count) == *bucket {
+                        left_rows.extend(bag.values());
+                    }
+                }
+                if *bucket == 0 {
+                    left_rows.extend(js.null_left.values());
+                }
+                let mut right_rows: Vec<&StoredRow> = Vec::new();
+                for (jk, bag) in &js.right_by_key {
+                    if state_bucket_for_key_with_count(jk, state.bucket_count) == *bucket {
+                        right_rows.extend(bag.values());
+                    }
+                }
+                if *bucket == 0 {
+                    right_rows.extend(js.null_right.values());
+                }
+                if left_rows.is_empty() && right_rows.is_empty() {
+                    return Err(engine_error("empty join bucket export"));
+                }
+                (
+                    join_bucket_cold_key(node_id, *bucket),
+                    None,
+                    None,
+                    Some(StoredJoinStateV2 {
+                        left: encode_rows_ipc(&left_rows, left_schema).map_err(engine_error)?,
+                        right: encode_rows_ipc(&right_rows, right_schema).map_err(engine_error)?,
+                    }),
+                )
+            }
+        };
+        let chunk = ColdNativeDagChunkV1 {
+            schema_version: 1,
+            runtime_binding: binding.to_owned(),
+            window_key: window_key.clone(),
+            logical_epoch,
+            kind,
+            watermark_rows,
+            group_bucket,
+            join_bucket,
+        };
+        let payload = self.limits.checkpoint_arrow(&chunk)?;
+        let content_hash = super::stable_bytes_hash(payload.as_bytes());
+        let mut reference = EventTimeStateRef {
+            window_key,
+            logical_epoch,
+            state_root: DurableStateRoot {
+                object_key: String::new(),
+                content_hash,
+            },
+        };
+        reference.state_root.object_key = Self::cold_chunk_object_key(binding, &reference);
+        Ok(EventTimeStateObject { reference, payload })
+    }
+
+    pub(super) fn export_cold_chunks(
+        &self,
+        binding: &str,
+        state: &EngineState,
+    ) -> Result<
+        Vec<EventTimeStateObject>,
+        velorix_core::standing_program::StandingProgramRuntimeError,
+    > {
+        let mut objects = Vec::new();
+        let mut batch_bytes = 0usize;
+        // Phase 2: offload closed WatermarkGate released windows.
+        for (id, node) in &self.schedule.nodes {
+            let NodeOp::WatermarkGate {
+                watermark_sources,
+                lateness_allowance_ns,
+                ..
+            } = &node.op
+            else {
+                continue;
+            };
+            let Some(wm) = effective_gate_watermark(
+                &state.event_frontiers,
+                watermark_sources,
+                *lateness_allowance_ns,
+            ) else {
+                continue;
+            };
+            let Some(ws) = state.watermark_gates.get(id) else {
+                continue;
+            };
+            for (&end, bag) in ws.released_by_end.range(..=wm) {
+                if bag.is_empty() {
+                    continue;
+                }
+                let key = watermark_gate_cold_key(id, end);
+                if state.cold_state_refs.contains_key(&key) {
+                    continue;
+                }
+                let object = self.build_cold_chunk_object(
+                    binding,
+                    state,
+                    ColdChunkKindV1::WatermarkGateReleased {
+                        node_id: id.clone(),
+                        window_end_ns: end,
+                    },
+                    state.epoch,
+                )?;
+                if !objects.is_empty()
+                    && batch_bytes.saturating_add(object.payload.len())
+                        > MAX_COLD_EXPORT_BATCH_BYTES
+                {
+                    return Ok(objects);
+                }
+                batch_bytes = batch_bytes.saturating_add(object.payload.len());
+                objects.push(object);
+                if objects.len() >= MAX_COLD_EXPORT_OBJECTS {
+                    return Ok(objects);
+                }
+            }
+        }
+        // Phase 3: spill coldest GroupBucket / JoinBucket chunks when hot bytes exceed budget.
+        let mut hot_bytes = state.hot_resident_state_bytes();
+        if hot_bytes > self.limits.max_hot_state_bytes {
+            let mut bucket_bytes: BTreeMap<String, (usize, ColdChunkKindV1)> = BTreeMap::new();
+            for (id, buckets) in &state.groups {
+                for (&bucket, gs) in buckets {
+                    if gs.is_empty() {
+                        continue;
+                    }
+                    let key = group_bucket_cold_key(id, bucket);
+                    if state.cold_state_refs.contains_key(&key) {
+                        continue;
+                    }
+                    let sz: usize = gs
+                        .iter()
+                        .map(|(g_key, bag)| {
+                            g_key.len().saturating_add(estimate_group_bag_bytes(bag))
+                        })
+                        .sum();
+                    bucket_bytes.insert(
+                        key,
+                        (
+                            sz,
+                            ColdChunkKindV1::GroupBucket {
+                                node_id: id.clone(),
+                                bucket,
+                            },
+                        ),
+                    );
+                }
+            }
+            for (id, js) in &state.joins {
+                for (jk, bag) in &js.left_by_key {
+                    let bucket = state_bucket_for_key_with_count(jk, state.bucket_count);
+                    let key = join_bucket_cold_key(id, bucket);
+                    if state.cold_state_refs.contains_key(&key) {
+                        continue;
+                    }
+                    let entry = bucket_bytes.entry(key).or_insert_with(|| {
+                        (
+                            0,
+                            ColdChunkKindV1::JoinBucket {
+                                node_id: id.clone(),
+                                bucket,
+                            },
+                        )
+                    });
+                    entry.0 = entry
+                        .0
+                        .saturating_add(jk.len())
+                        .saturating_add(estimate_bag_bytes(bag));
+                }
+                for (jk, bag) in &js.right_by_key {
+                    let bucket = state_bucket_for_key_with_count(jk, state.bucket_count);
+                    let key = join_bucket_cold_key(id, bucket);
+                    if state.cold_state_refs.contains_key(&key) {
+                        continue;
+                    }
+                    let entry = bucket_bytes.entry(key).or_insert_with(|| {
+                        (
+                            0,
+                            ColdChunkKindV1::JoinBucket {
+                                node_id: id.clone(),
+                                bucket,
+                            },
+                        )
+                    });
+                    entry.0 = entry
+                        .0
+                        .saturating_add(jk.len())
+                        .saturating_add(estimate_bag_bytes(bag));
+                }
+                if !js.null_left.is_empty() || !js.null_right.is_empty() {
+                    let key = join_bucket_cold_key(id, 0);
+                    if !state.cold_state_refs.contains_key(&key) {
+                        let entry = bucket_bytes.entry(key).or_insert_with(|| {
+                            (
+                                0,
+                                ColdChunkKindV1::JoinBucket {
+                                    node_id: id.clone(),
+                                    bucket: 0,
+                                },
+                            )
+                        });
+                        entry.0 = entry
+                            .0
+                            .saturating_add(estimate_bag_bytes(&js.null_left))
+                            .saturating_add(estimate_bag_bytes(&js.null_right));
+                    }
+                }
+            }
+            let mut ranked: Vec<(u64, String, usize, ColdChunkKindV1)> = bucket_bytes
+                .into_iter()
+                .map(|(key, (sz, kind))| {
+                    let last_epoch = state.bucket_last_epoch.get(&key).copied().unwrap_or(0);
+                    (last_epoch, key, sz, kind)
+                })
+                .collect();
+            ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (spilled, (_, _, sz, kind)) in ranked.into_iter().enumerate() {
+                if hot_bytes <= self.limits.max_hot_state_bytes
+                    || spilled >= MAX_SPILL_BUCKETS_PER_EXPORT
+                    || objects.len() >= MAX_COLD_EXPORT_OBJECTS
+                {
+                    break;
+                }
+                let object = self.build_cold_chunk_object(binding, state, kind, state.epoch)?;
+                if !objects.is_empty()
+                    && batch_bytes.saturating_add(object.payload.len())
+                        > MAX_COLD_EXPORT_BATCH_BYTES
+                {
+                    break;
+                }
+                batch_bytes = batch_bytes.saturating_add(object.payload.len());
+                hot_bytes = hot_bytes.saturating_sub(sz);
+                objects.push(object);
+            }
+        }
+        Ok(objects)
+    }
+
+    pub(super) fn stage_cold_chunks(
+        &self,
+        binding: &str,
+        state: &mut EngineState,
+        references: &[EventTimeStateRef],
+    ) -> Result<(), velorix_core::standing_program::StandingProgramRuntimeError> {
+        let mut seen = BTreeSet::new();
+        for reference in references {
+            if !seen.insert(&reference.window_key)
+                || state.cold_state_refs.contains_key(&reference.window_key)
+            {
+                return Err(engine_error("event_time_state_stale_export"));
+            }
+            let kind = parse_cold_chunk_key(&reference.window_key, state.bucket_count)
+                .ok_or_else(|| engine_error("event_time_state_stale_export"))?;
+            let expected = self.build_cold_chunk_object(binding, state, kind, state.epoch)?;
+            if expected.reference != *reference {
+                return Err(engine_error("event_time_state_stale_export"));
+            }
+        }
+        for reference in references {
+            state
+                .cold_state_refs
+                .insert(reference.window_key.clone(), reference.clone());
+        }
+        Ok(())
+    }
+
+    pub(super) fn acknowledge_cold_chunks(
+        &self,
+        state: &mut EngineState,
+        references: &[EventTimeStateRef],
+    ) -> Result<(), velorix_core::standing_program::StandingProgramRuntimeError> {
+        let mut seen = BTreeSet::new();
+        for reference in references {
+            if !seen.insert(&reference.window_key)
+                || state.cold_state_refs.get(&reference.window_key) != Some(reference)
+            {
+                return Err(engine_error("event_time_state_stale_export"));
+            }
+        }
+        for reference in references {
+            state.hydrated_cold_keys.remove(&reference.window_key);
+            if let Some(kind) = parse_cold_chunk_key(&reference.window_key, state.bucket_count) {
+                match kind {
+                    ColdChunkKindV1::WatermarkGateReleased {
+                        node_id,
+                        window_end_ns,
+                    } => {
+                        if let Some(ws) = state.watermark_gates.get_mut(&node_id) {
+                            ws.released_by_end.remove(&window_end_ns);
+                        }
+                    }
+                    ColdChunkKindV1::GroupBucket { node_id, bucket } => {
+                        if let Some(buckets) = state.groups.get_mut(&node_id) {
+                            buckets.remove(&bucket);
+                        }
+                    }
+                    ColdChunkKindV1::JoinBucket { node_id, bucket } => {
+                        if let Some(js) = state.joins.get_mut(&node_id) {
+                            js.left_by_key.retain(|jk, _| {
+                                state_bucket_for_key_with_count(jk, state.bucket_count) != bucket
+                            });
+                            js.right_by_key.retain(|jk, _| {
+                                state_bucket_for_key_with_count(jk, state.bucket_count) != bucket
+                            });
+                            if bucket == 0 {
+                                js.null_left.clear();
+                                js.null_right.clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_direct_scan_ordinals(
+        &self,
+        node_id: &str,
+        ordinals: &[usize],
+    ) -> Option<(SourceId, Vec<usize>)> {
+        let mut current = node_id;
+        let mut mapped = ordinals.to_vec();
+        loop {
+            let node = self.schedule.nodes.get(current)?;
+            match &node.op {
+                NodeOp::Scan(source_id) => return Some((source_id.clone(), mapped)),
+                NodeOp::Project { input, columns } => {
+                    mapped = mapped
+                        .into_iter()
+                        .map(|o| columns.get(o).copied())
+                        .collect::<Option<Vec<_>>>()?;
+                    current = input;
+                }
+                NodeOp::TypedFilter { input, .. }
+                | NodeOp::DataFusionFilter { input, .. }
+                | NodeOp::WatermarkGate { input, .. } => {
+                    current = input;
+                }
+                NodeOp::EventTimeWindowAssign { input, .. } => {
+                    let in_cols = self.schedule.nodes.get(input)?.schema.fields().len();
+                    if mapped.iter().any(|&o| o >= in_cols) {
+                        return None;
+                    }
+                    current = input;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn resolve_direct_window_assign(
+        &self,
+        node_id: &str,
+    ) -> Option<(
+        SourceId,
+        usize,
+        velorix_core::view_plan::generic_dag::GenericDagWindowKindV1,
+    )> {
+        let node = self.schedule.nodes.get(node_id)?;
+        let NodeOp::WatermarkGate { input, .. } = &node.op else {
+            return None;
+        };
+        let mut current = input.as_str();
+        loop {
+            let cur_node = self.schedule.nodes.get(current)?;
+            match &cur_node.op {
+                NodeOp::EventTimeWindowAssign {
+                    input: assign_input,
+                    time_ordinal,
+                    kind,
+                } => {
+                    let (source_id, mapped) =
+                        self.resolve_direct_scan_ordinals(assign_input, &[*time_ordinal])?;
+                    return Some((source_id, mapped[0], *kind));
+                }
+                NodeOp::GroupAggregate { input, .. }
+                | NodeOp::Project { input, .. }
+                | NodeOp::TypedFilter { input, .. }
+                | NodeOp::DataFusionFilter { input, .. }
+                | NodeOp::TypedProject { input, .. }
+                | NodeOp::DataFusionProject { input, .. } => {
+                    current = input.as_str();
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn resolve_windowed_group_ordinals(
+        &self,
+        node_id: &str,
+        ordinals: &[usize],
+    ) -> Option<(
+        SourceId,
+        usize,
+        velorix_core::view_plan::generic_dag::GenericDagWindowKindV1,
+        Vec<Option<usize>>,
+        Vec<Option<bool>>,
+    )> {
+        // Maps each group ordinal to either a direct scan column (`scan_ords[i] = Some(col)`)
+        // or a synthesized window boundary (`win_is_end[i] = Some(false=start | true=end)`).
+        let mut current = node_id;
+        let mut cur_ords: Vec<Option<usize>> = ordinals.iter().copied().map(Some).collect();
+        let mut win_is_end: Vec<Option<bool>> = vec![None; ordinals.len()];
+        let mut found_win: Option<(
+            usize,
+            velorix_core::view_plan::generic_dag::GenericDagWindowKindV1,
+        )> = None;
+        loop {
+            let node = self.schedule.nodes.get(current)?;
+            match &node.op {
+                NodeOp::Scan(source_id) => {
+                    let (ts_scan_ord, kind) = found_win?;
+                    let scan_ords = cur_ords;
+                    return Some((source_id.clone(), ts_scan_ord, kind, scan_ords, win_is_end));
+                }
+                NodeOp::Project { input, columns } => {
+                    for slot in &mut cur_ords {
+                        if let Some(o) = *slot {
+                            *slot = Some(*columns.get(o)?);
+                        }
+                    }
+                    current = input;
+                }
+                NodeOp::TypedFilter { input, .. }
+                | NodeOp::DataFusionFilter { input, .. }
+                | NodeOp::WatermarkGate { input, .. } => {
+                    current = input;
+                }
+                NodeOp::EventTimeWindowAssign {
+                    input,
+                    time_ordinal,
+                    kind,
+                } => {
+                    if found_win.is_some() {
+                        return None;
+                    }
+                    let in_cols = self.schedule.nodes.get(input)?.schema.fields().len();
+                    for (i, slot) in cur_ords.iter_mut().enumerate() {
+                        if let Some(o) = *slot {
+                            if o == in_cols {
+                                *slot = None;
+                                win_is_end[i] = Some(false);
+                            } else if o == in_cols + 1 {
+                                *slot = None;
+                                win_is_end[i] = Some(true);
+                            } else if o > in_cols + 1 {
+                                return None;
+                            }
+                        }
+                    }
+                    let (_, mapped_ts) =
+                        self.resolve_direct_scan_ordinals(input, &[*time_ordinal])?;
+                    found_win = Some((mapped_ts[0], *kind));
+                    current = input;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    pub(super) fn cold_state_requests(
+        &self,
+        state: &EngineState,
+        inputs: &[RelationInputBatch],
+    ) -> Result<
+        Vec<EventTimeStateRequest>,
+        velorix_core::standing_program::StandingProgramRuntimeError,
+    > {
+        if state.cold_state_refs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let staged = stage_real_roots(
+            &self.catalogs,
+            inputs,
+            &state.frontiers,
+            &state.event_frontiers,
+        )
+        .map_err(engine_error)?;
+        // Pre-compute touched group buckets ONCE per node (O(input_rows) instead
+        // of O(cold_buckets * input_rows)).
+        let mut group_touched: BTreeMap<String, Option<BTreeSet<u16>>> = BTreeMap::new();
+        for key in state.cold_state_refs.keys() {
+            if state.hydrated_cold_keys.contains(key) {
+                continue;
+            }
+            let Some(ColdChunkKindV1::GroupBucket { node_id, .. }) =
+                parse_cold_chunk_key(key, state.bucket_count)
+            else {
+                continue;
+            };
+            if group_touched.contains_key(&node_id) {
+                continue;
+            }
+            let Some(NodeOp::GroupAggregate {
+                input,
+                group_ordinals,
+                ..
+            }) = self.schedule.nodes.get(&node_id).map(|n| &n.op)
+            else {
+                group_touched.insert(node_id, None);
+                continue;
+            };
+            let touched = if group_ordinals.is_empty() {
+                if staged.inputs.is_empty() {
+                    Some(BTreeSet::new())
+                } else {
+                    Some(BTreeSet::from([state_bucket_for_key_with_count(
+                        &[],
+                        state.bucket_count,
+                    )]))
+                }
+            } else if let Some((source_id, mapped)) =
+                self.resolve_direct_scan_ordinals(input, group_ordinals)
+            {
+                let mut set = BTreeSet::new();
+                if let Some(batches) = staged.inputs.get(&source_id) {
+                    for batch in batches {
+                        if let Ok(proj) = batch.rows.project(&mapped) {
+                            for r in 0..proj.num_rows() {
+                                if let Ok(g_key) = group_row_key(&proj, r) {
+                                    set.insert(state_bucket_for_key_with_count(
+                                        &g_key,
+                                        state.bucket_count,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(set)
+            } else if let Some((source_id, ts_ord, win_kind, scan_ords, win_is_end)) =
+                self.resolve_windowed_group_ordinals(input, group_ordinals)
+            {
+                use velorix_core::view_plan::generic_dag::GenericDagWindowKindV1 as K;
+                let mut set = BTreeSet::new();
+                if let Some(batches) = staged.inputs.get(&source_id) {
+                    for batch in batches {
+                        for r in 0..batch.rows.num_rows() {
+                            let ts = match arrow_scalar(batch.rows.column(ts_ord).as_ref(), r) {
+                                Ok(RuntimeScalarValue::TimestampNanosecond(v))
+                                | Ok(RuntimeScalarValue::Int64(v)) => i128::from(v),
+                                _ => continue,
+                            };
+                            let windows: Vec<(i64, i64)> = match win_kind {
+                                K::Tumble { size_ns } => {
+                                    let size = i128::from(size_ns);
+                                    if size <= 0 {
+                                        continue;
+                                    }
+                                    let start = ts.div_euclid(size) * size;
+                                    vec![(start as i64, (start + size) as i64)]
+                                }
+                                K::Hop { slide_ns, size_ns } => {
+                                    let slide = i128::from(slide_ns);
+                                    let size = i128::from(size_ns);
+                                    if slide <= 0 || size <= 0 {
+                                        continue;
+                                    }
+                                    let last_start = ts.div_euclid(slide) * slide;
+                                    let mut ws = Vec::new();
+                                    let mut st = last_start;
+                                    while st + size > ts {
+                                        ws.push((st as i64, (st + size) as i64));
+                                        st -= slide;
+                                    }
+                                    ws
+                                }
+                                K::Cumulate { step_ns, size_ns } => {
+                                    let step = i128::from(step_ns);
+                                    let size = i128::from(size_ns);
+                                    if step <= 0 || size <= 0 || size < step {
+                                        continue;
+                                    }
+                                    let win_start = ts.div_euclid(size) * size;
+                                    let max_end = win_start + size;
+                                    let first_off = (ts - win_start).div_euclid(step) + 1;
+                                    let mut cur_end = win_start + first_off * step;
+                                    let mut ws = Vec::new();
+                                    while cur_end <= max_end {
+                                        ws.push((win_start as i64, cur_end as i64));
+                                        cur_end += step;
+                                    }
+                                    if ws.last().is_none_or(|&(_, e)| i128::from(e) < max_end) {
+                                        ws.push((win_start as i64, max_end as i64));
+                                    }
+                                    ws
+                                }
+                            };
+                            for (w_start, w_end) in windows {
+                                let mut cells = Vec::with_capacity(group_ordinals.len());
+                                let mut ok = true;
+                                for (i, sc) in scan_ords.iter().enumerate() {
+                                    if let Some(ord) = sc {
+                                        match arrow_scalar(batch.rows.column(*ord).as_ref(), r) {
+                                            Ok(v) => cells.push(store_cell(v)),
+                                            Err(_) => {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                    } else if let Some(is_end) = win_is_end[i] {
+                                        cells.push(StoredCell::Signed(if is_end {
+                                            w_end
+                                        } else {
+                                            w_start
+                                        }));
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok {
+                                    let g_key = encode_stored_cells(&cells);
+                                    set.insert(state_bucket_for_key_with_count(
+                                        &g_key,
+                                        state.bucket_count,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(set)
+            } else {
+                None
+            };
+            group_touched.insert(node_id, touched);
+        }
+        let mut needed: BTreeMap<String, EventTimeStateRef> = BTreeMap::new();
+        for (key, reference) in &state.cold_state_refs {
+            if state.hydrated_cold_keys.contains(key) {
+                continue;
+            }
+            let Some(kind) = parse_cold_chunk_key(key, state.bucket_count) else {
+                continue;
+            };
+            let include = match kind {
+                ColdChunkKindV1::WatermarkGateReleased {
+                    node_id,
+                    window_end_ns,
+                } => {
+                    let mut hit = false;
+                    let mut past_horizon = false;
+                    if let Some(NodeOp::WatermarkGate {
+                        watermark_sources,
+                        lateness_allowance_ns,
+                        correction_horizon_ns,
+                        ..
+                    }) = self.schedule.nodes.get(&node_id).map(|n| &n.op)
+                    {
+                        if let Some(wm) = effective_gate_watermark(
+                            &staged.event_frontiers,
+                            watermark_sources,
+                            *lateness_allowance_ns,
+                        ) {
+                            if correction_horizon_ns
+                                .is_some_and(|h| window_end_ns <= wm.saturating_sub(h.max(0)))
+                            {
+                                past_horizon = true;
+                            } else if window_end_ns <= wm
+                                && state
+                                    .watermark_gates
+                                    .get(&node_id)
+                                    .is_some_and(|ws| ws.held_by_end.contains_key(&window_end_ns))
+                            {
+                                hit = true;
+                            }
+                        }
+                    }
+                    if past_horizon {
+                        false
+                    } else {
+                        if !hit {
+                            if let Some((source_id, ts_ord, win_kind)) =
+                                self.resolve_direct_window_assign(&node_id)
+                            {
+                                if let Some(batches) = staged.inputs.get(&source_id) {
+                                    let size_ns = match win_kind {
+                                        velorix_core::view_plan::generic_dag::GenericDagWindowKindV1::Tumble { size_ns }
+                                        | velorix_core::view_plan::generic_dag::GenericDagWindowKindV1::Hop { size_ns, .. }
+                                        | velorix_core::view_plan::generic_dag::GenericDagWindowKindV1::Cumulate { size_ns, .. } => i128::from(size_ns),
+                                    };
+                                    let slide_ns = match win_kind {
+                                        velorix_core::view_plan::generic_dag::GenericDagWindowKindV1::Tumble { size_ns } => i128::from(size_ns),
+                                        velorix_core::view_plan::generic_dag::GenericDagWindowKindV1::Hop { slide_ns, .. } => i128::from(slide_ns),
+                                        velorix_core::view_plan::generic_dag::GenericDagWindowKindV1::Cumulate { step_ns, .. } => i128::from(step_ns),
+                                    };
+                                    let end_i128 = i128::from(window_end_ns);
+                                    'outer: for batch in batches {
+                                        for r in 0..batch.rows.num_rows() {
+                                            if let Ok(RuntimeScalarValue::TimestampNanosecond(ts))
+                                            | Ok(RuntimeScalarValue::Int64(ts)) =
+                                                arrow_scalar(batch.rows.column(ts_ord).as_ref(), r)
+                                            {
+                                                let ts_i = i128::from(ts);
+                                                if ts_i >= end_i128 - size_ns
+                                                    && ts_i < end_i128
+                                                    && end_i128.rem_euclid(slide_ns) == 0
+                                                {
+                                                    hit = true;
+                                                    break 'outer;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                hit = !staged.inputs.is_empty();
+                            }
+                        }
+                        hit
+                    }
+                }
+                ColdChunkKindV1::GroupBucket { node_id, bucket } => {
+                    match group_touched.get(&node_id) {
+                        Some(Some(set)) => set.contains(&bucket),
+                        _ => !staged.inputs.is_empty(),
+                    }
+                }
+                ColdChunkKindV1::JoinBucket { node_id, bucket } => {
+                    let Some(NodeOp::Join {
+                        left,
+                        right,
+                        left_keys,
+                        right_keys,
+                        ..
+                    }) = self.schedule.nodes.get(&node_id).map(|n| &n.op)
+                    else {
+                        continue;
+                    };
+                    let check_side = |side_node: &str, keys: &[usize]| -> bool {
+                        if let Some((source_id, mapped)) =
+                            self.resolve_direct_scan_ordinals(side_node, keys)
+                        {
+                            if let Some(batches) = staged.inputs.get(&source_id) {
+                                for batch in batches {
+                                    for r in 0..batch.rows.num_rows() {
+                                        let cells: Result<Vec<StoredCell>, String> = mapped
+                                            .iter()
+                                            .map(|&ord| {
+                                                arrow_scalar(batch.rows.column(ord).as_ref(), r)
+                                                    .map(store_cell)
+                                            })
+                                            .collect();
+                                        if let Ok(cells) = cells {
+                                            let key_ords: Vec<usize> = (0..cells.len()).collect();
+                                            let b = join_key_from_cells(&cells, &key_ords).map_or(
+                                                0,
+                                                |jk| {
+                                                    state_bucket_for_key_with_count(
+                                                        &jk,
+                                                        state.bucket_count,
+                                                    )
+                                                },
+                                            );
+                                            if b == bucket {
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            false
+                        } else {
+                            !staged.inputs.is_empty()
+                        }
+                    };
+                    check_side(left, left_keys) || check_side(right, right_keys)
+                }
+            };
+            if include {
+                needed.insert(key.clone(), reference.clone());
+            }
+        }
+        Ok(needed
+            .into_iter()
+            .map(|(window_key, reference)| EventTimeStateRequest {
+                window_key,
+                logical_epoch: state.epoch,
+                reference: Some(reference),
+            })
+            .collect())
+    }
+
+    pub(super) fn hydrate_cold_chunk(
+        &self,
+        binding: &str,
+        state: &mut EngineState,
+        request: &EventTimeStateRequest,
+        payload: &velorix_core::arrow_state::ArrowState,
+    ) -> Result<(), velorix_core::standing_program::StandingProgramRuntimeError> {
+        let reference = request
+            .reference
+            .as_ref()
+            .ok_or_else(|| engine_error("event_time_state_requires_source_replay"))?;
+        if state.cold_state_refs.get(&request.window_key) != Some(reference) {
+            return Err(engine_error("event_time_state_stale_request"));
+        }
+        if super::stable_bytes_hash(payload.as_bytes()) != reference.state_root.content_hash {
+            return Err(engine_error("event_time_state_content_hash"));
+        }
+        if reference.state_root.object_key != Self::cold_chunk_object_key(binding, reference) {
+            return Err(engine_error("event_time_state_identity"));
+        }
+        let chunk: ColdNativeDagChunkV1 = payload
+            .decode_with_nested_limit(self.limits.max_checkpoint_bytes)
+            .map_err(engine_error)?;
+        if chunk.schema_version != 1
+            || chunk.runtime_binding != binding
+            || chunk.window_key != request.window_key
+            || chunk.logical_epoch != reference.logical_epoch
+        {
+            return Err(engine_error("event_time_state_identity"));
+        }
+        let max_bytes = self.limits.max_checkpoint_bytes;
+        match chunk.kind {
+            ColdChunkKindV1::WatermarkGateReleased {
+                node_id,
+                window_end_ns,
+            } => {
+                let node = self
+                    .schedule
+                    .nodes
+                    .get(&node_id)
+                    .ok_or_else(|| engine_error("event_time_state_identity"))?;
+                let encoded = chunk
+                    .watermark_rows
+                    .as_ref()
+                    .ok_or_else(|| engine_error("missing cold watermark rows"))?;
+                let bag =
+                    decode_row_bag_ipc(encoded, &node.schema, max_bytes).map_err(engine_error)?;
+                let ws = state.watermark_gates.entry(node_id).or_default();
+                ws.released_by_end.insert(window_end_ns, bag);
+            }
+            ColdChunkKindV1::GroupBucket { node_id, bucket } => {
+                let node = self
+                    .schedule
+                    .nodes
+                    .get(&node_id)
+                    .ok_or_else(|| engine_error("event_time_state_identity"))?;
+                let NodeOp::GroupAggregate { input, .. } = &node.op else {
+                    return Err(engine_error("event_time_state_identity"));
+                };
+                let encoded = chunk
+                    .group_bucket
+                    .as_ref()
+                    .ok_or_else(|| engine_error("missing cold group bucket"))?;
+                let decoded =
+                    decode_group_state_v2(encoded, &self.schedule.nodes[input].schema, max_bytes)
+                        .map_err(engine_error)?;
+                if decoded.keys().any(|g_key| {
+                    state_bucket_for_key_with_count(g_key, state.bucket_count) != bucket
+                }) {
+                    return Err(engine_error("cold group bucket key mismatch"));
+                }
+                let gs = Arc::make_mut(
+                    state
+                        .groups
+                        .entry(node_id)
+                        .or_default()
+                        .entry(bucket)
+                        .or_default(),
+                );
+                for (g_key, bag) in decoded {
+                    gs.insert(g_key, bag);
+                }
+            }
+            ColdChunkKindV1::JoinBucket { node_id, bucket } => {
+                let node = self
+                    .schedule
+                    .nodes
+                    .get(&node_id)
+                    .ok_or_else(|| engine_error("event_time_state_identity"))?;
+                let NodeOp::Join {
+                    left_keys,
+                    right_keys,
+                    left_schema,
+                    right_schema,
+                    ..
+                } = &node.op
+                else {
+                    return Err(engine_error("event_time_state_identity"));
+                };
+                let encoded = chunk
+                    .join_bucket
+                    .as_ref()
+                    .ok_or_else(|| engine_error("missing cold join bucket"))?;
+                let js = state.joins.entry(node_id).or_default();
+                for (rk, row) in
+                    decode_rows_ipc(&encoded.left, left_schema, max_bytes).map_err(engine_error)?
+                {
+                    if let Some(jk) = join_key_from_cells(&row.cells, left_keys) {
+                        if state_bucket_for_key_with_count(&jk, state.bucket_count) != bucket {
+                            return Err(engine_error("cold join left bucket key mismatch"));
+                        }
+                        js.left_by_key.entry(jk).or_default().insert(rk, row);
+                    } else {
+                        if bucket != 0 {
+                            return Err(engine_error("cold join null row bucket mismatch"));
+                        }
+                        js.null_left.insert(rk, row);
+                    }
+                }
+                for (rk, row) in decode_rows_ipc(&encoded.right, right_schema, max_bytes)
+                    .map_err(engine_error)?
+                {
+                    if let Some(jk) = join_key_from_cells(&row.cells, right_keys) {
+                        if state_bucket_for_key_with_count(&jk, state.bucket_count) != bucket {
+                            return Err(engine_error("cold join right bucket key mismatch"));
+                        }
+                        js.right_by_key.entry(jk).or_default().insert(rk, row);
+                    } else {
+                        if bucket != 0 {
+                            return Err(engine_error("cold join null row bucket mismatch"));
+                        }
+                        js.null_right.insert(rk, row);
+                    }
+                }
+            }
+        }
+        state.hydrated_cold_keys.insert(request.window_key.clone());
+        Ok(())
     }
 
     /// Reconstruct only at restart, one retained typed row at a time.
@@ -4248,11 +7195,11 @@ impl ArrowDag {
         &self,
         sources: &BTreeMap<SourceId, RowBag>,
         counts: &BTreeMap<String, i64>,
-        groups: &BTreeMap<String, GroupState>,
+        groups: &BTreeMap<String, BucketedGroupState>,
         analytic_windows: &BTreeMap<String, RowBag>,
         watermark_gates: &BTreeMap<String, WatermarkGateState>,
         event_frontiers: &[InputEventTimeFrontier],
-        output: &RowBag,
+        output: &BucketedRowBag,
         initialized: bool,
     ) -> Result<(), velorix_core::standing_program::StandingProgramRuntimeError> {
         let rebuilt = SnapshotReplay::new(self, event_frontiers)
@@ -4264,6 +7211,21 @@ impl ArrowDag {
                     .iter()
                     .all(|(key, row)| right.get(key).is_some_and(|other| row.count == other.count))
         };
+        let mut flat_output = RowBag::new();
+        for bag in output.values() {
+            for (k, r) in bag.iter() {
+                flat_output.insert(k.clone(), r.clone());
+            }
+        }
+        let mut flat_groups: BTreeMap<String, GroupState> = BTreeMap::new();
+        for (id, buckets) in groups {
+            let entry = flat_groups.entry(id.clone()).or_default();
+            for gs in buckets.values() {
+                for (k, b) in gs.iter() {
+                    entry.insert(k.clone(), b.clone());
+                }
+            }
+        }
         let analytic_match = rebuilt.analytic_windows.len()
             == analytic_windows
                 .iter()
@@ -4299,10 +7261,10 @@ impl ArrowDag {
                 .filter(|(_, g)| !g.held_by_end.is_empty() || !g.released_by_end.is_empty())
                 .all(|(id, g)| watermark_gates.get(id).is_some_and(|o| equal_gate(g, o)));
         if rebuilt.counts != *counts
-            || rebuilt.groups != *groups
+            || rebuilt.groups != flat_groups
             || !analytic_match
             || !gates_match
-            || !equal_bag(&rebuilt.output, output)
+            || !equal_bag(&rebuilt.output, &flat_output)
             || rebuilt.sources.len() != sources.len()
             || sources.iter().any(|(id, bag)| {
                 !rebuilt
@@ -5101,11 +8063,24 @@ mod restore_consistency_tests {
             panic!("candidate")
         };
         let (first, _) = candidate.into_parts();
-        assert_eq!(first.output.values().map(|row| row.count).sum::<i64>(), 3);
+        assert_eq!(
+            first
+                .output
+                .values()
+                .flat_map(|b| b.values())
+                .map(|row| row.count)
+                .sum::<i64>(),
+            3
+        );
         let checkpoint = engine.encode_state(&first).unwrap();
         let restored = engine.restore_state(&checkpoint).unwrap();
         assert_eq!(
-            restored.output.values().map(|row| row.count).sum::<i64>(),
+            restored
+                .output
+                .values()
+                .flat_map(|b| b.values())
+                .map(|row| row.count)
+                .sum::<i64>(),
             3
         );
         assert!(matches!(
@@ -5131,10 +8106,21 @@ mod restore_consistency_tests {
             panic!("candidate")
         };
         let (next, _) = candidate.into_parts();
-        assert_eq!(next.output.values().map(|row| row.count).sum::<i64>(), 4);
+        assert_eq!(
+            next.output
+                .values()
+                .flat_map(|b| b.values())
+                .map(|row| row.count)
+                .sum::<i64>(),
+            4
+        );
         let mut corrupt: StoredState =
             velorix_core::arrow_state::from_state(&engine.encode_state(&next).unwrap()).unwrap();
-        corrupt.output[0].count += 1;
+        let output_schema = &engine.schedule.nodes[&engine.schedule.output].schema;
+        let encoded = corrupt.output_ipc.take().unwrap();
+        let mut bag = decode_row_bag_ipc(&encoded, output_schema, usize::MAX).unwrap();
+        bag.values_mut().next().unwrap().count += 1;
+        corrupt.output_ipc = Some(encode_row_bag_ipc(&bag, output_schema).unwrap());
         assert!(engine
             .restore_state(&engine.limits.checkpoint_arrow(&corrupt).unwrap())
             .is_err());
@@ -5193,8 +8179,25 @@ mod restore_consistency_tests {
     fn rejects_source_only_corruption() {
         let (engine, catalog) = fixture();
         let state = insert(&engine, &catalog);
-        let payload = mutated(&engine, &state, |body| body.sources[0].1[0].count = 2);
-        assert!(engine.restore_state(&payload).is_err());
+        let payload = mutated(&engine, &state, |body| {
+            let (source_id, encoded) = &mut body.sources_ipc[0];
+            let schema = &engine.schedule.sources[source_id];
+            let mut bag = decode_row_bag_ipc(encoded, schema, usize::MAX).unwrap();
+            bag.values_mut().next().unwrap().count = 2;
+            *encoded = encode_row_bag_ipc(&bag, schema).unwrap();
+        });
+        let err = engine
+            .restore_state(&payload)
+            .err()
+            .expect("source-only corruption must fail restore");
+        assert!(
+            matches!(
+                err,
+                velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime { ref reason }
+                    if reason.contains("checkpoint source, aggregate, or output mismatch")
+            ),
+            "unexpected: {err}"
+        );
     }
 
     #[test]
@@ -5204,7 +8207,18 @@ mod restore_consistency_tests {
         let payload = mutated(&engine, &state, |body| {
             body.counts.insert("count".into(), 3);
         });
-        assert!(engine.restore_state(&payload).is_err());
+        let err = engine
+            .restore_state(&payload)
+            .err()
+            .expect("count-only corruption must fail restore");
+        assert!(
+            matches!(
+                err,
+                velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime { ref reason }
+                    if reason.contains("checkpoint source, aggregate, or output mismatch")
+            ),
+            "unexpected: {err}"
+        );
     }
 
     #[test]
@@ -5212,9 +8226,25 @@ mod restore_consistency_tests {
         let (engine, catalog) = fixture();
         let state = insert(&engine, &catalog);
         let payload = mutated(&engine, &state, |body| {
-            body.output[0].cells[0] = StoredCell::Signed(3)
+            let output_schema = &engine.schedule.nodes[&engine.schedule.output].schema;
+            let encoded = body.output_ipc.take().unwrap();
+            let mut rows = decode_rows_ipc(&encoded, output_schema, usize::MAX).unwrap();
+            rows[0].1.cells[0] = StoredCell::Signed(3);
+            let refs: Vec<&StoredRow> = rows.iter().map(|(_, r)| r).collect();
+            body.output_ipc = Some(encode_rows_ipc(&refs, output_schema).unwrap());
         });
-        assert!(engine.restore_state(&payload).is_err());
+        let err = engine
+            .restore_state(&payload)
+            .err()
+            .expect("output-only corruption must fail restore");
+        assert!(
+            matches!(
+                err,
+                velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime { ref reason }
+                    if reason.contains("checkpoint source, aggregate, or output mismatch")
+            ),
+            "unexpected: {err}"
+        );
     }
 
     #[test]
@@ -6042,7 +9072,11 @@ mod generic_aggregate_red_tests {
         else {
             unreachable!()
         };
-        let group = state.groups[node_id].values().next().unwrap();
+        let group = state.groups[node_id]
+            .values()
+            .flat_map(|b| b.values())
+            .next()
+            .unwrap();
         assert_eq!(group.rows.len(), 5);
         let plan = GroupPlan {
             input_schema: &engine.schedule.nodes[input].schema,
@@ -6051,6 +9085,7 @@ mod generic_aggregate_red_tests {
             aggregates,
             outputs,
             bindings,
+            allow_algebraic: false,
         };
         let scratch = super::super::exact_percentile::SCRATCH_BYTES;
         let capacity_bytes = 8 * std::mem::size_of::<(u64, i128)>();
@@ -6076,7 +9111,18 @@ mod generic_aggregate_red_tests {
             assert_eq!(result.is_ok(), succeeds, "limit {limit}");
         }
         engine.limits.max_expansion_bytes = scratch + capacity_bytes + row_bytes - 1;
-        assert!(engine.restore_state(&checkpoint).is_err());
+        let err = engine
+            .restore_state(&checkpoint)
+            .err()
+            .expect("tight max_expansion_bytes must reject restore");
+        assert!(
+            matches!(
+                err,
+                velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime { ref reason }
+                    if reason.contains("DAG work byte limit")
+            ),
+            "unexpected: {err}"
+        );
         engine.limits.max_expansion_bytes = 64 * 1024;
         let restored = engine.restore_state(&checkpoint).unwrap();
         assert_output(&engine, &restored, vec![(vec![f(4.0)], 1)]);
@@ -6124,7 +9170,11 @@ mod generic_aggregate_red_tests {
         else {
             unreachable!()
         };
-        let group = state.groups[node_id].values().next().unwrap();
+        let group = state.groups[node_id]
+            .values()
+            .flat_map(|b| b.values())
+            .next()
+            .unwrap();
         assert_eq!(group.rows.len(), 5);
 
         // Repeat COUNT's output, not percentile's calculation, so output bytes exceed scratch.
@@ -6141,6 +9191,7 @@ mod generic_aggregate_red_tests {
             aggregates,
             outputs: &wide_outputs,
             bindings,
+            allow_algebraic: false,
         };
         let capacity_bytes = 8 * std::mem::size_of::<(u64, i128)>();
         let output_bytes = 8 + (1 + repeated) * 8;
@@ -6611,10 +9662,14 @@ mod generic_aggregate_red_tests {
         let payload = engine.encode_state(&state).unwrap();
         for corrupt_extrema in [false, true] {
             let mut body: StoredState = velorix_core::arrow_state::from_state(&payload).unwrap();
-            let group = body
-                .groups
+            let (node_id, encoded) = body.groups_ipc.iter_mut().next().unwrap();
+            let input_schema = match &engine.schedule.nodes[node_id].op {
+                NodeOp::GroupAggregate { input, .. } => &engine.schedule.nodes[input].schema,
+                _ => panic!("expected group node"),
+            };
+            let mut gs = decode_group_state_v2(encoded, input_schema, usize::MAX).unwrap();
+            let group = gs
                 .values_mut()
-                .flat_map(|groups| groups.values_mut())
                 .find(|group| !group.rows.is_empty())
                 .unwrap();
             if corrupt_extrema {
@@ -6626,8 +9681,20 @@ mod generic_aggregate_red_tests {
             } else {
                 group.rows.values_mut().next().unwrap().count += 1;
             }
+            *encoded = encode_group_state_v2(gs.iter(), input_schema).unwrap();
             let corrupt = engine.limits.checkpoint_arrow(&body).unwrap();
-            assert!(engine.restore_state(&corrupt).is_err());
+            let err = engine
+                .restore_state(&corrupt)
+                .err()
+                .expect("corrupt extrema/row count must fail restore");
+            assert!(
+                matches!(
+                    err,
+                    velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime { ref reason }
+                        if reason.contains("checkpoint source, aggregate, or output mismatch")
+                ),
+                "unexpected: {err}"
+            );
         }
     }
 
@@ -6650,12 +9717,23 @@ mod generic_aggregate_red_tests {
         );
         let mut body: StoredState =
             velorix_core::arrow_state::from_state(&engine.encode_state(&state).unwrap()).unwrap();
-        let row = body.sources[0]
-            .1
-            .iter_mut()
-            .find(|row| matches!(&row.cells[1], StoredCell::Signed(-1)))
-            .unwrap();
-        row.cells[1] = StoredCell::Signed(1);
+        let (node_id, encoded) = body.groups_ipc.iter_mut().next().unwrap();
+        let input_schema = match &engine.schedule.nodes[node_id].op {
+            NodeOp::GroupAggregate { input, .. } => &engine.schedule.nodes[input].schema,
+            _ => panic!("expected group node"),
+        };
+        let mut gs = decode_group_state_v2(encoded, input_schema, usize::MAX).unwrap();
+        let mut patched = false;
+        for group in gs.values_mut() {
+            for row in group.rows.values_mut() {
+                if matches!(&row.cells[1], StoredCell::Signed(-1)) {
+                    row.cells[1] = StoredCell::Signed(1);
+                    patched = true;
+                }
+            }
+        }
+        assert!(patched);
+        *encoded = encode_group_state_v2(gs.iter(), input_schema).unwrap();
         let corrupt = engine.limits.checkpoint_arrow(&body).unwrap();
         let error = match engine.restore_state(&corrupt) {
             Ok(_) => panic!("final SUM beyond i64 must fail"),
@@ -6995,6 +10073,7 @@ struct GroupPlan<'a> {
     aggregates: &'a [velorix_core::view_plan::generic_dag::GenericDagAggregateV1],
     outputs: &'a [velorix_core::view_plan::generic_dag::GenericDagAggregateOutputV1],
     bindings: &'a [(String, usize)],
+    allow_algebraic: bool,
 }
 
 struct GroupBudget<'a> {
@@ -7126,6 +10205,7 @@ fn integer_group_row(
         aggregates,
         outputs,
         bindings,
+        allow_algebraic: _,
     } = *plan;
     let total_rows = &mut *budget.total_rows;
     let remaining_bytes = &mut *budget.remaining_bytes;
@@ -7142,23 +10222,16 @@ fn integer_group_row(
     let mut medians = vec![Vec::<(u64, i128)>::new(); aggregates.len()];
     let mut median_bytes = 0_usize;
     let mut median_capacities = vec![0_usize; aggregates.len()];
+    let mut bool_ands = vec![None::<bool>; aggregates.len()];
+    let mut bool_ors = vec![None::<bool>; aggregates.len()];
+    let mut bit_ands = vec![None::<i128>; aggregates.len()];
+    let mut bit_ors = vec![None::<i128>; aggregates.len()];
+    let mut bit_xors = vec![0_i128; aggregates.len()];
+    let mut string_aggs = vec![Vec::<(String, i128)>::new(); aggregates.len()];
+    let mut any_vals = vec![None::<RuntimeScalarValue>; aggregates.len()];
     let mut distinct_seen: Vec<std::collections::HashSet<Vec<u8>>> =
         vec![std::collections::HashSet::new(); aggregates.len()];
-    let programs = aggregates
-        .iter()
-        .map(|agg| match agg {
-            A::Count { input: None, .. } => Ok(None),
-            A::Count { input: Some(e), .. }
-            | A::Sum { input: e, .. }
-            | A::Min { input: e, .. }
-            | A::Max { input: e, .. }
-            | A::Avg { input: e, .. }
-            | A::Median { input: e }
-            | A::PercentileCont { input: e, .. } => CompiledTypedExpr::compile(&e.program)
-                .map(Some)
-                .map_err(|e| e.to_string()),
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let programs = compile_group_agg_programs(aggregates)?;
     let encode_distinct_scalar = |v: &RuntimeScalarValue| -> Vec<u8> {
         let mut out = Vec::with_capacity(17);
         match store_cell(v.clone()) {
@@ -7266,6 +10339,93 @@ fn integer_group_row(
                         remaining_bytes,
                     )?;
                     medians[index].push((bits, i128::from(row.count)));
+                    continue;
+                }
+                if matches!(aggregate, A::BoolAnd { .. } | A::BoolOr { .. }) {
+                    let RuntimeScalarValue::Boolean(b) = value else {
+                        return Err("BOOL_AND/BOOL_OR require Boolean input".into());
+                    };
+                    if matches!(aggregate, A::BoolAnd { .. }) {
+                        bool_ands[index] = Some(bool_ands[index].map_or(b, |old| old && b));
+                    } else {
+                        bool_ors[index] = Some(bool_ors[index].map_or(b, |old| old || b));
+                    }
+                    continue;
+                }
+                if matches!(
+                    aggregate,
+                    A::BitAnd { .. } | A::BitOr { .. } | A::BitXor { .. }
+                ) {
+                    let bits: i128 = match value {
+                        RuntimeScalarValue::Int8(v) => i128::from(v),
+                        RuntimeScalarValue::Int16(v) => i128::from(v),
+                        RuntimeScalarValue::Int32(v) => i128::from(v),
+                        RuntimeScalarValue::Int64(v) => i128::from(v),
+                        RuntimeScalarValue::UInt8(v) => i128::from(v),
+                        RuntimeScalarValue::UInt16(v) => i128::from(v),
+                        RuntimeScalarValue::UInt32(v) => i128::from(v),
+                        RuntimeScalarValue::UInt64(v) => i128::from(v),
+                        _ => return Err("BIT_AND/BIT_OR/BIT_XOR require integer input".into()),
+                    };
+                    match aggregate {
+                        A::BitAnd { .. } => {
+                            bit_ands[index] = Some(bit_ands[index].map_or(bits, |old| old & bits));
+                        }
+                        A::BitOr { .. } => {
+                            bit_ors[index] = Some(bit_ors[index].map_or(bits, |old| old | bits));
+                        }
+                        A::BitXor { .. } => {
+                            if (eff_w & 1) == 1 {
+                                bit_xors[index] ^= bits;
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    continue;
+                }
+                if matches!(
+                    aggregate,
+                    A::VarPop { .. }
+                        | A::VarSamp { .. }
+                        | A::StddevPop { .. }
+                        | A::StddevSamp { .. }
+                ) {
+                    let f: f64 = match value {
+                        RuntimeScalarValue::Int8(v) => f64::from(v),
+                        RuntimeScalarValue::Int16(v) => f64::from(v),
+                        RuntimeScalarValue::Int32(v) => f64::from(v),
+                        RuntimeScalarValue::Int64(v) => v as f64,
+                        RuntimeScalarValue::UInt8(v) => f64::from(v),
+                        RuntimeScalarValue::UInt16(v) => f64::from(v),
+                        RuntimeScalarValue::UInt32(v) => f64::from(v),
+                        RuntimeScalarValue::UInt64(v) => v as f64,
+                        RuntimeScalarValue::Float32(v) => f64::from(v),
+                        RuntimeScalarValue::Float64(v) => v,
+                        RuntimeScalarValue::Decimal128 { unscaled, scale } => {
+                            (unscaled as f64) / 10_f64.powi(i32::from(scale))
+                        }
+                        _ => return Err("statistical aggregate requires numeric input".into()),
+                    };
+                    float_vals[index].push((f, eff_w));
+                    continue;
+                }
+                if matches!(aggregate, A::StringAgg { .. }) {
+                    let RuntimeScalarValue::Utf8(s) = value else {
+                        return Err("STRING_AGG requires Utf8 input".into());
+                    };
+                    reserve_work(
+                        0,
+                        s.len().saturating_add(16),
+                        total_rows,
+                        remaining_bytes,
+                        limits,
+                    )?;
+                    string_aggs[index].push((s, eff_w));
+                    continue;
+                }
+                if matches!(aggregate, A::AnyValue { .. }) {
+                    let mut dummy_max = None;
+                    update_generic_extrema(&mut any_vals[index], &mut dummy_max, &value)?;
                     continue;
                 }
                 if !matches!(aggregate, A::Count { .. }) {
@@ -7589,6 +10749,108 @@ fn integer_group_row(
                             *descending,
                         )?
                     }
+                    A::BoolAnd { .. } => bool_ands[*index]
+                        .map(RuntimeScalarValue::Boolean)
+                        .unwrap_or(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Boolean)),
+                    A::BoolOr { .. } => bool_ors[*index]
+                        .map(RuntimeScalarValue::Boolean)
+                        .unwrap_or(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Boolean)),
+                    A::BitAnd { input, .. } | A::BitOr { input, .. } | A::BitXor { input, .. } => {
+                        let out_rt =
+                            scalar_type(&out_field_dt).unwrap_or(input.program.root.result_type);
+                        if count == 0 {
+                            RuntimeScalarValue::Null(out_rt)
+                        } else {
+                            let bits = match aggregate {
+                                A::BitAnd { .. } => bit_ands[*index].unwrap_or(0),
+                                A::BitOr { .. } => bit_ors[*index].unwrap_or(0),
+                                A::BitXor { .. } => bit_xors[*index],
+                                _ => unreachable!(),
+                            };
+                            match out_rt {
+                                RuntimeScalarTypeV1::Int8 => RuntimeScalarValue::Int8(bits as i8),
+                                RuntimeScalarTypeV1::Int16 => {
+                                    RuntimeScalarValue::Int16(bits as i16)
+                                }
+                                RuntimeScalarTypeV1::Int32 => {
+                                    RuntimeScalarValue::Int32(bits as i32)
+                                }
+                                RuntimeScalarTypeV1::Int64 => {
+                                    RuntimeScalarValue::Int64(bits as i64)
+                                }
+                                RuntimeScalarTypeV1::UInt8 => RuntimeScalarValue::UInt8(bits as u8),
+                                RuntimeScalarTypeV1::UInt16 => {
+                                    RuntimeScalarValue::UInt16(bits as u16)
+                                }
+                                RuntimeScalarTypeV1::UInt32 => {
+                                    RuntimeScalarValue::UInt32(bits as u32)
+                                }
+                                RuntimeScalarTypeV1::UInt64 => {
+                                    RuntimeScalarValue::UInt64(bits as u64)
+                                }
+                                _ => return Err("unsupported BIT_* output type".into()),
+                            }
+                        }
+                    }
+                    A::VarPop { .. }
+                    | A::VarSamp { .. }
+                    | A::StddevPop { .. }
+                    | A::StddevSamp { .. } => {
+                        let is_samp = matches!(aggregate, A::VarSamp { .. } | A::StddevSamp { .. });
+                        let is_stddev =
+                            matches!(aggregate, A::StddevPop { .. } | A::StddevSamp { .. });
+                        if count == 0 || (is_samp && count < 2) {
+                            RuntimeScalarValue::Null(RuntimeScalarTypeV1::Float64)
+                        } else {
+                            float_vals[*index].sort_by(|a, b| a.0.total_cmp(&b.0));
+                            let n_f = count as f64;
+                            let mean: f64 = float_vals[*index]
+                                .iter()
+                                .map(|&(v, w)| v * (w as f64))
+                                .sum::<f64>()
+                                / n_f;
+                            let sse: f64 = float_vals[*index]
+                                .iter()
+                                .map(|&(v, w)| {
+                                    let d = v - mean;
+                                    (w as f64) * d * d
+                                })
+                                .sum::<f64>()
+                                .max(0.0);
+                            let denom = if is_samp { n_f - 1.0 } else { n_f };
+                            let var = sse / denom;
+                            let res = if is_stddev { var.sqrt() } else { var };
+                            RuntimeScalarValue::Float64(res)
+                        }
+                    }
+                    A::StringAgg { delimiter, .. } => {
+                        if count == 0 {
+                            RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8)
+                        } else {
+                            string_aggs[*index].sort_by(|a, b| a.0.cmp(&b.0));
+                            let mut joined = String::new();
+                            let mut first = true;
+                            for (s, w) in &string_aggs[*index] {
+                                for _ in 0..*w {
+                                    let need = if first {
+                                        s.len()
+                                    } else {
+                                        delimiter.len().saturating_add(s.len())
+                                    };
+                                    reserve_work(0, need, total_rows, remaining_bytes, limits)?;
+                                    if !first {
+                                        joined.push_str(delimiter);
+                                    }
+                                    joined.push_str(s);
+                                    first = false;
+                                }
+                            }
+                            RuntimeScalarValue::Utf8(joined)
+                        }
+                    }
+                    A::AnyValue { input } => any_vals[*index]
+                        .clone()
+                        .unwrap_or(RuntimeScalarValue::Null(input.program.root.result_type)),
                 }
             }
         });
@@ -7656,16 +10918,538 @@ fn update_generic_extrema(
     Ok(())
 }
 
+fn is_algebraic_group_plan(plan: &GroupPlan<'_>) -> bool {
+    if !plan.allow_algebraic {
+        return false;
+    }
+    use velorix_core::view_plan::generic_dag::GenericDagAggregateV1 as A;
+    if plan.aggregates.iter().any(A::is_distinct) {
+        return false;
+    }
+    plan.aggregates.iter().enumerate().all(|(idx, agg)| {
+        let out_rt = plan
+            .outputs
+            .iter()
+            .position(|o| {
+                matches!(
+                    o,
+                    velorix_core::view_plan::generic_dag::GenericDagAggregateOutputV1::Aggregate {
+                        index
+                    } if *index == idx
+                )
+            })
+            .and_then(|pos| scalar_type(plan.output_schema.field(pos).data_type()).ok());
+        match agg {
+            A::Count { .. } => true,
+            A::Sum { input, .. } => {
+                let in_rt = input.program.root.result_type;
+                matches!(
+                    in_rt,
+                    RuntimeScalarTypeV1::Int8
+                        | RuntimeScalarTypeV1::Int16
+                        | RuntimeScalarTypeV1::Int32
+                        | RuntimeScalarTypeV1::Int64
+                        | RuntimeScalarTypeV1::UInt8
+                        | RuntimeScalarTypeV1::UInt16
+                        | RuntimeScalarTypeV1::UInt32
+                        | RuntimeScalarTypeV1::UInt64
+                ) && matches!(
+                    out_rt.unwrap_or(in_rt),
+                    RuntimeScalarTypeV1::Int64
+                        | RuntimeScalarTypeV1::UInt64
+                        | RuntimeScalarTypeV1::Float64
+                )
+            }
+            A::Avg { input, .. } => matches!(
+                input.program.root.result_type,
+                RuntimeScalarTypeV1::Int8
+                    | RuntimeScalarTypeV1::Int16
+                    | RuntimeScalarTypeV1::Int32
+                    | RuntimeScalarTypeV1::Int64
+                    | RuntimeScalarTypeV1::UInt8
+                    | RuntimeScalarTypeV1::UInt16
+                    | RuntimeScalarTypeV1::UInt32
+                    | RuntimeScalarTypeV1::UInt64
+            ),
+            A::Min { input, .. } | A::Max { input, .. } => {
+                input.program.root.result_type == RuntimeScalarTypeV1::Int64
+            }
+            A::Median { .. }
+            | A::PercentileCont { .. }
+            | A::BoolAnd { .. }
+            | A::BoolOr { .. }
+            | A::BitAnd { .. }
+            | A::BitOr { .. }
+            | A::BitXor { .. }
+            | A::VarPop { .. }
+            | A::VarSamp { .. }
+            | A::StddevPop { .. }
+            | A::StddevSamp { .. }
+            | A::StringAgg { .. }
+            | A::AnyValue { .. } => false,
+        }
+    })
+}
+
+fn compile_group_agg_programs(
+    aggregates: &[velorix_core::view_plan::generic_dag::GenericDagAggregateV1],
+) -> Result<Vec<Option<CompiledTypedExpr<'_>>>, String> {
+    use velorix_core::view_plan::generic_dag::GenericDagAggregateV1 as A;
+    aggregates
+        .iter()
+        .map(|agg| match agg {
+            A::Count { input: None, .. } => Ok(None),
+            A::Count { input: Some(e), .. }
+            | A::Sum { input: e, .. }
+            | A::Min { input: e, .. }
+            | A::Max { input: e, .. }
+            | A::Avg { input: e, .. }
+            | A::Median { input: e }
+            | A::PercentileCont { input: e, .. }
+            | A::BoolAnd { input: e, .. }
+            | A::BoolOr { input: e, .. }
+            | A::BitAnd { input: e, .. }
+            | A::BitOr { input: e, .. }
+            | A::BitXor { input: e, .. }
+            | A::VarPop { input: e, .. }
+            | A::VarSamp { input: e, .. }
+            | A::StddevPop { input: e, .. }
+            | A::StddevSamp { input: e, .. }
+            | A::StringAgg { input: e, .. }
+            | A::AnyValue { input: e } => CompiledTypedExpr::compile(&e.program)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+        })
+        .collect()
+}
+
+fn canonical_extrema_index(
+    aggregates: &[velorix_core::view_plan::generic_dag::GenericDagAggregateV1],
+    idx: usize,
+) -> usize {
+    use velorix_core::view_plan::generic_dag::GenericDagAggregateV1 as A;
+    let target = match aggregates.get(idx) {
+        Some(A::Min { input, .. } | A::Max { input, .. }) => &input.program,
+        _ => return idx,
+    };
+    for (j, agg) in aggregates.iter().take(idx).enumerate() {
+        if let A::Min { input, .. } | A::Max { input, .. } = agg {
+            if &input.program == target {
+                return j;
+            }
+        }
+    }
+    idx
+}
+
+fn algebraic_group_output_cells(
+    acc: &AlgebraicGroupAcc,
+    plan: &GroupPlan<'_>,
+) -> Result<Vec<StoredCell>, String> {
+    use velorix_core::view_plan::generic_dag::{
+        GenericDagAggregateOutputV1 as O, GenericDagAggregateV1 as A,
+    };
+    let mut out = Vec::with_capacity(plan.outputs.len());
+    for output in plan.outputs {
+        let out_field = plan.output_schema.field(out.len());
+        let val = match output {
+            O::Group { index } => {
+                let c = acc
+                    .key_cells
+                    .get(*index)
+                    .ok_or("invalid algebraic group output")?;
+                out.push(c.clone());
+                continue;
+            }
+            O::Aggregate { index } => {
+                let agg = plan.aggregates.get(*index).ok_or("invalid agg index")?;
+                let count = acc.nonnull[*index];
+                match agg {
+                    A::Count { input: None, .. } => RuntimeScalarValue::Int64(
+                        i64::try_from(acc.total_rows).map_err(|_| "count overflow")?,
+                    ),
+                    A::Count { input: Some(_), .. } => RuntimeScalarValue::Int64(
+                        i64::try_from(count).map_err(|_| "count overflow")?,
+                    ),
+                    A::Sum { input, .. } if count == 0 => {
+                        let rt = scalar_type(out_field.data_type())
+                            .unwrap_or(input.program.root.result_type);
+                        RuntimeScalarValue::Null(rt)
+                    }
+                    A::Sum { input, .. } => {
+                        match scalar_type(out_field.data_type())
+                            .unwrap_or(input.program.root.result_type)
+                        {
+                            RuntimeScalarTypeV1::Int64 => RuntimeScalarValue::Int64(
+                                i64::try_from(acc.sums[*index]).map_err(|_| "sum overflow")?,
+                            ),
+                            RuntimeScalarTypeV1::UInt64 => RuntimeScalarValue::UInt64(
+                                u64::try_from(acc.sums[*index]).map_err(|_| "sum overflow")?,
+                            ),
+                            RuntimeScalarTypeV1::Float64 => {
+                                RuntimeScalarValue::Float64(acc.sums[*index] as f64)
+                            }
+                            _ => RuntimeScalarValue::Int64(
+                                i64::try_from(acc.sums[*index]).map_err(|_| "sum overflow")?,
+                            ),
+                        }
+                    }
+                    A::Min { .. } => acc.extrema[canonical_extrema_index(plan.aggregates, *index)]
+                        .keys()
+                        .next()
+                        .copied()
+                        .map(RuntimeScalarValue::Int64)
+                        .unwrap_or(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64)),
+                    A::Max { .. } => acc.extrema[canonical_extrema_index(plan.aggregates, *index)]
+                        .keys()
+                        .next_back()
+                        .copied()
+                        .map(RuntimeScalarValue::Int64)
+                        .unwrap_or(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64)),
+                    A::Avg { .. } if count == 0 => RuntimeScalarValue::Null(
+                        scalar_type(out_field.data_type()).unwrap_or(RuntimeScalarTypeV1::Float64),
+                    ),
+                    A::Avg { .. } => RuntimeScalarValue::Float64(
+                        super::exact_integer_avg::exact_integer_avg(acc.sums[*index], count),
+                    ),
+                    _ => return Err("unsupported algebraic aggregate".into()),
+                }
+            }
+        };
+        out.push(store_cell(val));
+    }
+    Ok(out)
+}
+
+fn algebraic_acc_from_row_bag(
+    bag: &RowBag,
+    plan: &GroupPlan<'_>,
+    programs: &[Option<CompiledTypedExpr>],
+) -> Result<AlgebraicGroupAcc, String> {
+    let mut acc: Option<AlgebraicGroupAcc> = None;
+    for row in bag.values() {
+        let batch = row_batch(row, plan.input_schema)?;
+        let current = match &mut acc {
+            Some(existing) => existing,
+            None => {
+                let key_cells = plan
+                    .group_ordinals
+                    .iter()
+                    .map(|col| arrow_scalar(batch.column(*col).as_ref(), 0).map(store_cell))
+                    .collect::<Result<Vec<_>, _>>()?;
+                acc.insert(empty_algebraic_acc(key_cells, plan.aggregates.len()))
+            }
+        };
+        apply_algebraic_row_delta(
+            current,
+            plan.aggregates,
+            programs,
+            plan.bindings,
+            &batch,
+            0,
+            i128::from(row.count),
+        )?;
+    }
+    Ok(acc.unwrap_or_else(|| empty_algebraic_acc(Vec::new(), plan.aggregates.len())))
+}
+
+fn empty_algebraic_acc(key_cells: Vec<StoredCell>, num_aggs: usize) -> AlgebraicGroupAcc {
+    AlgebraicGroupAcc {
+        key_cells,
+        total_rows: 0,
+        nonnull: vec![0; num_aggs],
+        sums: vec![0; num_aggs],
+        extrema: vec![BTreeMap::new(); num_aggs],
+    }
+}
+
+fn apply_algebraic_row_delta(
+    acc: &mut AlgebraicGroupAcc,
+    aggregates: &[velorix_core::view_plan::generic_dag::GenericDagAggregateV1],
+    programs: &[Option<CompiledTypedExpr>],
+    bindings: &[(String, usize)],
+    batch: &RecordBatch,
+    row: usize,
+    delta_w: i128,
+) -> Result<(), String> {
+    use velorix_core::view_plan::generic_dag::GenericDagAggregateV1 as A;
+    acc.total_rows = acc
+        .total_rows
+        .checked_add(delta_w)
+        .ok_or("group multiplicity overflow")?;
+    if acc.total_rows < 0 {
+        return Err("group row retraction underflow".into());
+    }
+    for (index, aggregate) in aggregates.iter().enumerate() {
+        let Some(prog) = &programs[index] else {
+            continue;
+        };
+        let value = prog
+            .evaluate(&|id| arrow_scalar(bound_column(batch, bindings, id)?, row).ok())
+            .map_err(|e| e.to_string())?;
+        if matches!(value, RuntimeScalarValue::Null(_)) {
+            continue;
+        }
+        acc.nonnull[index] = acc.nonnull[index]
+            .checked_add(delta_w)
+            .ok_or("nonnull overflow")?;
+        if acc.nonnull[index] < 0 {
+            return Err("group row retraction underflow".into());
+        }
+        match aggregate {
+            A::Count { .. } => {}
+            A::Sum { .. } | A::Avg { .. } => {
+                let w: i128 = match value {
+                    RuntimeScalarValue::Int8(v) => i128::from(v),
+                    RuntimeScalarValue::Int16(v) => i128::from(v),
+                    RuntimeScalarValue::Int32(v) => i128::from(v),
+                    RuntimeScalarValue::Int64(v) => i128::from(v),
+                    RuntimeScalarValue::UInt8(v) => i128::from(v),
+                    RuntimeScalarValue::UInt16(v) => i128::from(v),
+                    RuntimeScalarValue::UInt32(v) => i128::from(v),
+                    RuntimeScalarValue::UInt64(v) => i128::from(v),
+                    _ => return Err("unsupported algebraic sum/avg type".into()),
+                };
+                acc.sums[index] = acc.sums[index]
+                    .checked_add(w.checked_mul(delta_w).ok_or("sum overflow")?)
+                    .ok_or("sum overflow")?;
+            }
+            A::Min { .. } | A::Max { .. } => {
+                let RuntimeScalarValue::Int64(v) = value else {
+                    return Err("unsupported algebraic min/max type".into());
+                };
+                if canonical_extrema_index(aggregates, index) == index {
+                    let entry = acc.extrema[index].entry(v).or_default();
+                    *entry = entry
+                        .checked_add(delta_w)
+                        .ok_or("extrema multiplicity overflow")?;
+                    if *entry < 0 {
+                        return Err("group row retraction underflow".into());
+                    }
+                    if *entry == 0 {
+                        acc.extrema[index].remove(&v);
+                    }
+                }
+            }
+            _ => return Err("unsupported algebraic aggregate".into()),
+        }
+    }
+    Ok(())
+}
+
+fn stage_group_aggregate_algebraic(
+    id: &str,
+    plan: &GroupPlan<'_>,
+    batches: &[ChangeBatch],
+    states: &mut BTreeMap<String, BucketedGroupState>,
+    bucket_count: u16,
+    budget: &mut GroupBudget<'_>,
+) -> Result<Vec<ChangeBatch>, String> {
+    let existed = states.contains_key(id);
+    let buckets = states.entry(id.to_owned()).or_default();
+    let group_ordinals = plan.group_ordinals;
+    let num_aggs = plan.aggregates.len();
+    let programs = compile_group_agg_programs(plan.aggregates)?;
+    type TouchedAlgEntry = (Option<Vec<StoredCell>>, AlgebraicGroupAcc, bool);
+    let mut touched: std::collections::HashMap<
+        u16,
+        std::collections::HashMap<Vec<u8>, TouchedAlgEntry>,
+    > = std::collections::HashMap::new();
+
+    for batch in batches {
+        let (rows, bytes) = batch_work(batch, None, None)?;
+        reserve_work(
+            rows,
+            bytes,
+            budget.total_rows,
+            budget.remaining_bytes,
+            budget.limits,
+        )?;
+        let projected_keys = if group_ordinals.is_empty() {
+            None
+        } else {
+            Some(
+                batch
+                    .rows
+                    .project(group_ordinals)
+                    .map_err(|e| e.to_string())?,
+            )
+        };
+        for row in 0..batch.rows.num_rows() {
+            let delta_w = i128::from(batch.weights.value(row));
+            if delta_w == 0 {
+                continue;
+            }
+            let g_key = match &projected_keys {
+                None => Vec::new(),
+                Some(keys_batch) => group_row_key(keys_batch, row)?,
+            };
+            let bucket = state_bucket_for_key_with_count(&g_key, bucket_count);
+            let bmap = touched.entry(bucket).or_default();
+            let entry = if let Some(e) = bmap.get_mut(&g_key) {
+                e
+            } else {
+                let existing = buckets.get(&bucket).and_then(|gs| gs.get(&g_key));
+                let (old_cells, acc, had_old) = match existing {
+                    Some(bag) if bag.algebraic.is_some() => {
+                        let prev = bag.algebraic.as_ref().unwrap();
+                        (
+                            Some(algebraic_group_output_cells(prev, plan)?),
+                            prev.clone(),
+                            true,
+                        )
+                    }
+                    Some(bag) if !bag.rows.is_empty() => {
+                        let migrated = algebraic_acc_from_row_bag(&bag.rows, plan, &programs)?;
+                        (
+                            Some(algebraic_group_output_cells(&migrated, plan)?),
+                            migrated,
+                            true,
+                        )
+                    }
+                    _ => {
+                        let key_cells = match &projected_keys {
+                            None => Vec::new(),
+                            Some(kb) => (0..kb.num_columns())
+                                .map(|c| arrow_scalar(kb.column(c).as_ref(), row).map(store_cell))
+                                .collect::<Result<Vec<_>, _>>()?,
+                        };
+                        (None, empty_algebraic_acc(key_cells, num_aggs), false)
+                    }
+                };
+                bmap.entry(g_key).or_insert((old_cells, acc, had_old))
+            };
+            apply_algebraic_row_delta(
+                &mut entry.1,
+                plan.aggregates,
+                &programs,
+                plan.bindings,
+                &batch.rows,
+                row,
+                delta_w,
+            )?;
+        }
+    }
+
+    if group_ordinals.is_empty() {
+        let g_key = Vec::new();
+        let bucket = state_bucket_for_key_with_count(&g_key, bucket_count);
+        let bmap = touched.entry(bucket).or_default();
+        if let std::collections::hash_map::Entry::Vacant(e) = bmap.entry(g_key) {
+            let existing = buckets.get(&bucket).and_then(|gs| gs.get(e.key()));
+            let (old_cells, acc, had_old) = match existing {
+                Some(bag) if bag.algebraic.is_some() => {
+                    let prev = bag.algebraic.as_ref().unwrap();
+                    (
+                        Some(algebraic_group_output_cells(prev, plan)?),
+                        prev.clone(),
+                        true,
+                    )
+                }
+                Some(bag) if !bag.rows.is_empty() => {
+                    let migrated = algebraic_acc_from_row_bag(&bag.rows, plan, &programs)?;
+                    (
+                        Some(algebraic_group_output_cells(&migrated, plan)?),
+                        migrated,
+                        true,
+                    )
+                }
+                _ => (None, empty_algebraic_acc(Vec::new(), num_aggs), false),
+            };
+            e.insert((old_cells, acc, had_old));
+        }
+    }
+
+    let mut emitted_rows: Vec<StoredRow> = Vec::new();
+    let mut emitted_weights: Vec<i64> = Vec::new();
+    for (bucket, entries) in touched {
+        let gs = Arc::make_mut(buckets.entry(bucket).or_default());
+        for (g_key, (old_cells, acc, _had_old)) in entries {
+            let present = group_ordinals.is_empty() || acc.total_rows > 0;
+            let new_cells = if present {
+                Some(algebraic_group_output_cells(&acc, plan)?)
+            } else {
+                None
+            };
+            let changed = match (&old_cells, &new_cells) {
+                (Some(a), Some(b)) => a != b,
+                (None, None) => false,
+                _ => true,
+            };
+            if changed {
+                if let Some(oc) = old_cells {
+                    emitted_rows.push(StoredRow {
+                        cells: oc,
+                        count: 1,
+                    });
+                    emitted_weights.push(-1);
+                }
+                if let Some(nc) = new_cells {
+                    emitted_rows.push(StoredRow {
+                        cells: nc,
+                        count: 1,
+                    });
+                    emitted_weights.push(1);
+                }
+            }
+            if present {
+                gs.insert(
+                    g_key,
+                    GroupBag {
+                        rows: RowBag::new(),
+                        extrema: Vec::new(),
+                        algebraic: Some(acc),
+                    },
+                );
+            } else {
+                gs.remove(&g_key);
+            }
+        }
+        if gs.is_empty() {
+            buckets.remove(&bucket);
+        }
+    }
+    if !existed && group_ordinals.is_empty() && buckets.is_empty() {
+        return Err("global group initialization failed".into());
+    }
+    if emitted_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let schema = plan.output_schema;
+    let num_cols = schema.fields().len();
+    let mut out_batches = Vec::with_capacity(emitted_rows.len().div_ceil(OUTPUT_BATCH_CHUNK_ROWS));
+    for (row_chunk, w_chunk) in emitted_rows
+        .chunks(OUTPUT_BATCH_CHUNK_ROWS)
+        .zip(emitted_weights.chunks(OUTPUT_BATCH_CHUNK_ROWS))
+    {
+        let mut columns = Vec::with_capacity(num_cols);
+        for (col_idx, field) in schema.fields().iter().enumerate() {
+            let mut scalars = Vec::with_capacity(row_chunk.len());
+            for row in row_chunk {
+                scalars.push(load_cell(&row.cells[col_idx], field)?);
+            }
+            columns.push(scalar_array(&scalars, field)?);
+        }
+        let rb = RecordBatch::try_new(schema.clone(), columns).map_err(|e| e.to_string())?;
+        out_batches.push(ChangeBatch::new(rb, Int64Array::from(w_chunk.to_vec()))?);
+    }
+    Ok(out_batches)
+}
+
 fn stage_group_aggregate(
     id: &str,
     plan: &GroupPlan<'_>,
     batches: &[ChangeBatch],
-    states: &mut BTreeMap<String, GroupState>,
+    states: &mut BTreeMap<String, BucketedGroupState>,
+    bucket_count: u16,
     budget: &mut GroupBudget<'_>,
 ) -> Result<Vec<ChangeBatch>, String> {
+    if is_algebraic_group_plan(plan) {
+        return stage_group_aggregate_algebraic(id, plan, batches, states, bucket_count, budget);
+    }
     let group_ordinals = plan.group_ordinals;
     let existed = states.contains_key(id);
-    let groups = states.entry(id.to_owned()).or_default();
+    let buckets = states.entry(id.to_owned()).or_default();
     let mut changes = std::collections::HashMap::<
         Vec<u8>,
         std::collections::HashMap<Vec<u8>, (i128, Vec<StoredCell>)>,
@@ -7714,7 +11498,8 @@ fn stage_group_aggregate(
     }
     let mut result = Vec::new();
     for (key, pending) in changes {
-        let old = groups.get(&key);
+        let bucket = state_bucket_for_key_with_count(&key, bucket_count);
+        let old = buckets.get(&bucket).and_then(|gs| gs.get(&key));
         let old_row = if let Some(bag) = old {
             let (row, extrema) = integer_group_row(&bag.rows, plan, budget)?;
             if extrema != bag.extrema {
@@ -7767,12 +11552,16 @@ fn stage_group_aggregate(
             }
         }
         if present {
-            groups.insert(key, bag);
-        } else {
-            groups.remove(&key);
+            Arc::make_mut(buckets.entry(bucket).or_default()).insert(key, bag);
+        } else if let Some(gs_arc) = buckets.get_mut(&bucket) {
+            let gs = Arc::make_mut(gs_arc);
+            gs.remove(&key);
+            if gs.is_empty() {
+                buckets.remove(&bucket);
+            }
         }
     }
-    if !existed && group_ordinals.is_empty() && groups.is_empty() {
+    if !existed && group_ordinals.is_empty() && buckets.is_empty() {
         return Err("global group initialization failed".into());
     }
     Ok(result)
@@ -8010,10 +11799,36 @@ impl<'a> SnapshotReplay<'a> {
                     .push((id.clone(), port));
             }
             match &node.op {
-                NodeOp::GroupAggregate { group_ordinals, .. } => {
+                NodeOp::GroupAggregate {
+                    input,
+                    group_ordinals,
+                    aggregates,
+                    outputs,
+                    bindings,
+                    ..
+                } => {
                     let mut state = GroupState::new();
                     if group_ordinals.is_empty() {
-                        state.insert(Vec::new(), GroupBag::default());
+                        let plan = GroupPlan {
+                            input_schema: &engine.schedule.nodes[input].schema,
+                            output_schema: &node.schema,
+                            group_ordinals,
+                            aggregates,
+                            outputs,
+                            bindings,
+                            allow_algebraic: engine.schedule.has_upstream_window_assign(input),
+                        };
+                        let bag = if is_algebraic_group_plan(&plan) {
+                            let acc = empty_algebraic_acc(Vec::new(), aggregates.len());
+                            GroupBag {
+                                rows: RowBag::new(),
+                                extrema: Vec::new(),
+                                algebraic: Some(acc),
+                            }
+                        } else {
+                            GroupBag::default()
+                        };
+                        state.insert(Vec::new(), bag);
                     }
                     groups.insert(id.clone(), state);
                 }
@@ -8212,7 +12027,14 @@ impl<'a> SnapshotReplay<'a> {
                         return Err("invalid snapshot port".into());
                     }
                     match &operator.op {
-                        NodeOp::GroupAggregate { group_ordinals, .. } => {
+                        NodeOp::GroupAggregate {
+                            input,
+                            group_ordinals,
+                            aggregates,
+                            outputs,
+                            bindings,
+                            ..
+                        } => {
                             let mut used = 0;
                             let mut remaining = self.engine.limits.max_expansion_bytes;
                             let (rows, bytes) = batch_work(&batch, None, None)?;
@@ -8223,32 +12045,102 @@ impl<'a> SnapshotReplay<'a> {
                                 &mut remaining,
                                 self.engine.limits,
                             )?;
-                            for row in 0..batch.rows.num_rows() {
-                                let part = batch.rows.slice(row, 1);
-                                let key = if group_ordinals.is_empty() {
-                                    Vec::new()
+                            let plan = GroupPlan {
+                                input_schema: &self.engine.schedule.nodes[input].schema,
+                                output_schema: &operator.schema,
+                                group_ordinals,
+                                aggregates,
+                                outputs,
+                                bindings,
+                                allow_algebraic: self
+                                    .engine
+                                    .schedule
+                                    .has_upstream_window_assign(input),
+                            };
+                            if is_algebraic_group_plan(&plan) {
+                                let programs = compile_group_agg_programs(aggregates)?;
+                                let projected_keys = if group_ordinals.is_empty() {
+                                    None
                                 } else {
-                                    row_key(
-                                        &part.project(group_ordinals).map_err(|e| e.to_string())?,
-                                        0,
-                                    )?
+                                    Some(
+                                        batch
+                                            .rows
+                                            .project(group_ordinals)
+                                            .map_err(|e| e.to_string())?,
+                                    )
                                 };
-                                let change = ChangeBatch::new(
-                                    part,
-                                    Int64Array::from(vec![batch.weights.value(row)]),
-                                )?;
-                                if change.weights.value(0) == 0 {
-                                    continue;
-                                }
                                 let groups = self
                                     .groups
                                     .get_mut(&node)
                                     .ok_or("missing snapshot aggregate")?;
-                                apply_bag(
-                                    &mut groups.entry(key).or_default().rows,
-                                    std::slice::from_ref(&change),
-                                    self.engine.limits,
-                                )?;
+                                for row in 0..batch.rows.num_rows() {
+                                    let w = i128::from(batch.weights.value(row));
+                                    if w == 0 {
+                                        continue;
+                                    }
+                                    let key = match &projected_keys {
+                                        None => Vec::new(),
+                                        Some(kb) => group_row_key(kb, row)?,
+                                    };
+                                    let entry = groups.entry(key).or_insert_with(|| {
+                                        let key_cells = match &projected_keys {
+                                            None => Vec::new(),
+                                            Some(kb) => (0..kb.num_columns())
+                                                .map(|c| {
+                                                    arrow_scalar(kb.column(c).as_ref(), row)
+                                                        .map(store_cell)
+                                                })
+                                                .collect::<Result<Vec<_>, _>>()
+                                                .unwrap_or_default(),
+                                        };
+                                        let acc = empty_algebraic_acc(key_cells, aggregates.len());
+                                        GroupBag {
+                                            rows: RowBag::new(),
+                                            extrema: Vec::new(),
+                                            algebraic: Some(acc),
+                                        }
+                                    });
+                                    let acc = entry.algebraic.as_mut().unwrap();
+                                    apply_algebraic_row_delta(
+                                        acc,
+                                        aggregates,
+                                        &programs,
+                                        bindings,
+                                        &batch.rows,
+                                        row,
+                                        w,
+                                    )?;
+                                }
+                            } else {
+                                for row in 0..batch.rows.num_rows() {
+                                    let part = batch.rows.slice(row, 1);
+                                    let key = if group_ordinals.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        row_key(
+                                            &part
+                                                .project(group_ordinals)
+                                                .map_err(|e| e.to_string())?,
+                                            0,
+                                        )?
+                                    };
+                                    let change = ChangeBatch::new(
+                                        part,
+                                        Int64Array::from(vec![batch.weights.value(row)]),
+                                    )?;
+                                    if change.weights.value(0) == 0 {
+                                        continue;
+                                    }
+                                    let groups = self
+                                        .groups
+                                        .get_mut(&node)
+                                        .ok_or("missing snapshot aggregate")?;
+                                    apply_bag(
+                                        &mut groups.entry(key).or_default().rows,
+                                        std::slice::from_ref(&change),
+                                        self.engine.limits,
+                                    )?;
+                                }
                             }
                             self.cap_state()?;
                         }
@@ -8286,6 +12178,7 @@ impl<'a> SnapshotReplay<'a> {
                             right_keys,
                             left_schema,
                             right_schema,
+                            filter,
                             ..
                         } => {
                             let join_state = self.joins.entry(node.clone()).or_default();
@@ -8306,6 +12199,7 @@ impl<'a> SnapshotReplay<'a> {
                                 left_schema,
                                 right_schema,
                                 &operator.schema,
+                                filter.as_deref(),
                                 join_state,
                                 &mut GroupBudget {
                                     total_rows: &mut used,
@@ -8343,6 +12237,7 @@ impl<'a> SnapshotReplay<'a> {
                             stage_watermark_gate_insert(
                                 std::slice::from_ref(&batch),
                                 *window_end_ordinal,
+                                None,
                                 None,
                                 ws,
                                 self.engine.limits,
@@ -8410,6 +12305,7 @@ impl<'a> SnapshotReplay<'a> {
                         NodeOp::WatermarkGate {
                             watermark_sources,
                             lateness_allowance_ns,
+                            correction_horizon_ns,
                             ..
                         } => {
                             let effective_wm = effective_gate_watermark(
@@ -8421,6 +12317,7 @@ impl<'a> SnapshotReplay<'a> {
                                 let out = release_watermark_gate_windows(
                                     ws,
                                     effective_wm,
+                                    *correction_horizon_ns,
                                     &operator.schema,
                                 )?;
                                 if out.rows.num_rows() != 0 {
@@ -8499,22 +12396,40 @@ impl<'a> SnapshotReplay<'a> {
                             aggregates,
                             outputs,
                             bindings,
+                            allow_algebraic: self.engine.schedule.has_upstream_window_assign(input),
                         };
-                        let (row, extrema) = integer_group_row(
-                            &group.rows,
-                            &plan,
-                            &mut GroupBudget {
-                                total_rows: &mut used,
-                                remaining_bytes: &mut remaining,
-                                limits: self.engine.limits,
-                                snapshot: true,
-                            },
-                        )?;
-                        self.groups
-                            .get_mut(&node)
-                            .and_then(|g| g.get_mut(&key))
-                            .ok_or("snapshot group vanished")?
-                            .extrema = extrema;
+                        let (row, extrema_update) = if let Some(acc) = &group.algebraic {
+                            let cells = algebraic_group_output_cells(acc, &plan)?;
+                            let arrays = cells
+                                .iter()
+                                .zip(operator.schema.fields())
+                                .map(|(c, f)| scalar_array(&[load_cell(c, f)?], f))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            (
+                                RecordBatch::try_new(operator.schema.clone(), arrays)
+                                    .map_err(|e| e.to_string())?,
+                                None,
+                            )
+                        } else {
+                            let (row, extrema) = integer_group_row(
+                                &group.rows,
+                                &plan,
+                                &mut GroupBudget {
+                                    total_rows: &mut used,
+                                    remaining_bytes: &mut remaining,
+                                    limits: self.engine.limits,
+                                    snapshot: true,
+                                },
+                            )?;
+                            (row, Some(extrema))
+                        };
+                        if let Some(extrema) = extrema_update {
+                            self.groups
+                                .get_mut(&node)
+                                .and_then(|g| g.get_mut(&key))
+                                .ok_or("snapshot group vanished")?
+                                .extrema = extrema;
+                        }
                         self.cap_state()?;
                         self.emit(&node, &ChangeBatch::new(row, Int64Array::from(vec![1]))?)?;
                         self.push(SnapshotEvent::GroupNext {
@@ -8568,6 +12483,58 @@ fn encode_stored_cells(cells: &[StoredCell]) -> Vec<u8> {
         }
     }
     out
+}
+
+fn decode_stored_cells(mut bytes: &[u8]) -> Result<Vec<StoredCell>, String> {
+    let mut out = Vec::new();
+    fn take<'a>(buf: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
+        if buf.len() < n {
+            return Err("truncated stored cells".into());
+        }
+        let (head, tail) = buf.split_at(n);
+        *buf = tail;
+        Ok(head)
+    }
+    while !bytes.is_empty() {
+        let tag = take(&mut bytes, 1)?[0];
+        let cell = match tag {
+            0 => StoredCell::Null,
+            1 => StoredCell::Bool(take(&mut bytes, 1)?[0] != 0),
+            2 => {
+                let b: [u8; 8] = take(&mut bytes, 8)?.try_into().map_err(|_| "cell i64")?;
+                StoredCell::Signed(i64::from_le_bytes(b))
+            }
+            3 => {
+                let b: [u8; 8] = take(&mut bytes, 8)?.try_into().map_err(|_| "cell u64")?;
+                StoredCell::Unsigned(u64::from_le_bytes(b))
+            }
+            4 => {
+                let b: [u8; 4] = take(&mut bytes, 4)?.try_into().map_err(|_| "cell f32")?;
+                StoredCell::Float32(u32::from_le_bytes(b))
+            }
+            5 => {
+                let b: [u8; 8] = take(&mut bytes, 8)?.try_into().map_err(|_| "cell f64")?;
+                StoredCell::Float64(u64::from_le_bytes(b))
+            }
+            6 => {
+                let b: [u8; 16] = take(&mut bytes, 16)?.try_into().map_err(|_| "cell i128")?;
+                StoredCell::Decimal(i128::from_le_bytes(b))
+            }
+            7 => {
+                let len_b: [u8; 8] = take(&mut bytes, 8)?
+                    .try_into()
+                    .map_err(|_| "cell str len")?;
+                let len = usize::try_from(u64::from_le_bytes(len_b))
+                    .map_err(|_| "cell str len overflow")?;
+                let s = std::str::from_utf8(take(&mut bytes, len)?)
+                    .map_err(|_| "invalid utf8 in stored cell")?;
+                StoredCell::Text(s.to_owned())
+            }
+            _ => return Err("invalid stored cell tag".into()),
+        };
+        out.push(cell);
+    }
+    Ok(out)
 }
 
 fn join_key_from_cells(cells: &[StoredCell], key_indices: &[usize]) -> Option<Vec<u8>> {
@@ -8657,6 +12624,148 @@ fn update_join_bag(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn eval_filtered_join_bucket(
+    left_rows: &[(&Vec<StoredCell>, i64)],
+    right_rows: &[(&Vec<StoredCell>, i64)],
+    join_kind: velorix_core::view_plan::generic_dag::GenericDagJoinKindV1,
+    filter: &super::datafusion_scalar_expr::CompiledStatelessFilter,
+    left_schema: &SchemaRef,
+    right_schema: &SchemaRef,
+    limits: super::RuntimeResourceLimits,
+) -> Result<Vec<(Vec<StoredCell>, i64)>, String> {
+    use velorix_core::view_plan::generic_dag::GenericDagJoinKindV1 as J;
+    let left_len = left_schema.fields().len();
+    let right_len = right_schema.fields().len();
+    let mut out = Vec::new();
+    let pairs = left_rows
+        .len()
+        .checked_mul(right_rows.len())
+        .ok_or("join pair count overflow")?;
+    if pairs > limits.max_expansion_rows {
+        return Err("join filter expansion row limit".into());
+    }
+    let mut matched_left = vec![false; left_rows.len()];
+    let mut matched_right = vec![false; right_rows.len()];
+    if pairs > 0 {
+        let combined_fields: Vec<Field> = left_schema
+            .fields()
+            .iter()
+            .chain(right_schema.fields().iter())
+            .map(|f| f.as_ref().clone())
+            .collect();
+        let combined_schema = Arc::new(Schema::new(combined_fields));
+        let mut columns = Vec::with_capacity(left_len + right_len);
+        for c in 0..left_len {
+            let field = left_schema.field(c);
+            let mut vals = Vec::with_capacity(pairs);
+            for (lc, _) in left_rows {
+                let s = load_cell(&lc[c], field)?;
+                for _ in 0..right_rows.len() {
+                    vals.push(s.clone());
+                }
+            }
+            columns.push(scalar_array(&vals, field)?);
+        }
+        for c in 0..right_len {
+            let field = right_schema.field(c);
+            let r_vals: Vec<RuntimeScalarValue> = right_rows
+                .iter()
+                .map(|(rc, _)| load_cell(&rc[c], field))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut vals = Vec::with_capacity(pairs);
+            for _ in 0..left_rows.len() {
+                vals.extend(r_vals.iter().cloned());
+            }
+            columns.push(scalar_array(&vals, field)?);
+        }
+        let batch = RecordBatch::try_new(combined_schema, columns).map_err(|e| e.to_string())?;
+        let pair_ids = Int64Array::from((0..pairs as i64).collect::<Vec<_>>());
+        let (_, kept_ids) = filter
+            .filter_weighted(&batch, &pair_ids)
+            .map_err(|e| e.to_string())?;
+        for i in 0..kept_ids.len() {
+            let pid = kept_ids.value(i) as usize;
+            let li = pid / right_rows.len();
+            let ri = pid % right_rows.len();
+            matched_left[li] = true;
+            matched_right[ri] = true;
+            if matches!(join_kind, J::Inner | J::Left | J::Right | J::Full) {
+                let w = left_rows[li]
+                    .1
+                    .checked_mul(right_rows[ri].1)
+                    .ok_or("join pair weight overflow")?;
+                let mut combined = Vec::with_capacity(left_len + right_len);
+                combined.extend_from_slice(left_rows[li].0);
+                combined.extend_from_slice(right_rows[ri].0);
+                out.push((combined, w));
+            }
+        }
+    }
+    match join_kind {
+        J::Inner => {}
+        J::Left => {
+            for (li, (lc, lw)) in left_rows.iter().enumerate() {
+                if !matched_left[li] {
+                    let mut combined = Vec::with_capacity(left_len + right_len);
+                    combined.extend_from_slice(lc);
+                    combined.resize(left_len + right_len, StoredCell::Null);
+                    out.push((combined, *lw));
+                }
+            }
+        }
+        J::Right => {
+            for (ri, (rc, rw)) in right_rows.iter().enumerate() {
+                if !matched_right[ri] {
+                    let mut combined = vec![StoredCell::Null; left_len + right_len];
+                    combined[left_len..].clone_from_slice(rc);
+                    out.push((combined, *rw));
+                }
+            }
+        }
+        J::Full => {
+            for (li, (lc, lw)) in left_rows.iter().enumerate() {
+                if !matched_left[li] {
+                    let mut combined = Vec::with_capacity(left_len + right_len);
+                    combined.extend_from_slice(lc);
+                    combined.resize(left_len + right_len, StoredCell::Null);
+                    out.push((combined, *lw));
+                }
+            }
+            for (ri, (rc, rw)) in right_rows.iter().enumerate() {
+                if !matched_right[ri] {
+                    let mut combined = vec![StoredCell::Null; left_len + right_len];
+                    combined[left_len..].clone_from_slice(rc);
+                    out.push((combined, *rw));
+                }
+            }
+        }
+        J::LeftSemi => {
+            for (li, (lc, lw)) in left_rows.iter().enumerate() {
+                if matched_left[li] {
+                    out.push(((*lc).clone(), *lw));
+                }
+            }
+        }
+        J::LeftAnti => {
+            for (li, (lc, lw)) in left_rows.iter().enumerate() {
+                if !matched_left[li] {
+                    out.push(((*lc).clone(), *lw));
+                }
+            }
+        }
+        J::LeftMark => {
+            for (li, (lc, lw)) in left_rows.iter().enumerate() {
+                let mut combined = Vec::with_capacity(left_len + 1);
+                combined.extend_from_slice(lc);
+                combined.push(StoredCell::Bool(matched_left[li]));
+                out.push((combined, *lw));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stage_join_node(
     left_deltas: &[ChangeBatch],
     right_deltas: &[ChangeBatch],
@@ -8666,6 +12775,7 @@ fn stage_join_node(
     left_schema: &SchemaRef,
     right_schema: &SchemaRef,
     output_schema: &SchemaRef,
+    filter: Option<&super::datafusion_scalar_expr::CompiledStatelessFilter>,
     state: &mut JoinState,
     budget: &mut GroupBudget<'_>,
 ) -> Result<ChangeBatch, String> {
@@ -8693,113 +12803,312 @@ fn stage_join_node(
         Ok(())
     };
 
-    for (l_rk, l_cells, dw_l) in &left_net {
-        if let Some(jk) = join_key_from_cells(l_cells, left_keys) {
-            let bag = state.left_by_key.entry(jk.clone()).or_default();
-            update_join_bag(bag, l_rk.clone(), l_cells, *dw_l)?;
-            if bag.is_empty() {
-                state.left_by_key.remove(&jk);
-            }
-            let r_bag = state.right_by_key.get(&jk);
-            let r_total = r_bag.map_or(Ok(0), bag_total_weight)?;
-            match join_kind {
-                GenericDagJoinKindV1::Inner
-                | GenericDagJoinKindV1::Left
-                | GenericDagJoinKindV1::Right
-                | GenericDagJoinKindV1::Full => {
-                    if let Some(rb) = r_bag {
-                        for r_row in rb.values() {
-                            let w = dw_l
-                                .checked_mul(r_row.count)
-                                .ok_or_else(|| "join pair weight overflow".to_string())?;
-                            let mut combined = Vec::with_capacity(left_len + right_len);
-                            combined.extend_from_slice(l_cells);
-                            combined.extend_from_slice(&r_row.cells);
-                            push_out(combined, w)?;
-                        }
-                    } else if matches!(
-                        join_kind,
-                        GenericDagJoinKindV1::Left | GenericDagJoinKindV1::Full
-                    ) {
+    if let Some(compiled_filter) = filter {
+        type DirtyJoinUpdates<'a> = BTreeMap<Vec<u8>, Vec<(Vec<u8>, &'a Vec<StoredCell>, i64)>>;
+        let mut dirty_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut left_by_dirty: DirtyJoinUpdates<'_> = BTreeMap::new();
+        let mut right_by_dirty: DirtyJoinUpdates<'_> = BTreeMap::new();
+        for (l_rk, l_cells, dw_l) in &left_net {
+            if let Some(jk) = join_key_from_cells(l_cells, left_keys) {
+                dirty_keys.insert(jk.clone());
+                left_by_dirty
+                    .entry(jk)
+                    .or_default()
+                    .push((l_rk.clone(), l_cells, *dw_l));
+            } else {
+                update_join_bag(&mut state.null_left, l_rk.clone(), l_cells, *dw_l)?;
+                match join_kind {
+                    GenericDagJoinKindV1::Left | GenericDagJoinKindV1::Full => {
                         let mut combined = Vec::with_capacity(left_len + right_len);
                         combined.extend_from_slice(l_cells);
                         combined.resize(left_len + right_len, StoredCell::Null);
                         push_out(combined, *dw_l)?;
                     }
-                }
-                GenericDagJoinKindV1::LeftSemi => {
-                    if r_total > 0 {
+                    GenericDagJoinKindV1::LeftAnti => {
                         push_out(l_cells.clone(), *dw_l)?;
                     }
-                }
-                GenericDagJoinKindV1::LeftAnti => {
-                    if r_total == 0 {
-                        push_out(l_cells.clone(), *dw_l)?;
+                    GenericDagJoinKindV1::LeftMark => {
+                        let mut combined = Vec::with_capacity(left_len + 1);
+                        combined.extend_from_slice(l_cells);
+                        combined.push(StoredCell::Bool(false));
+                        push_out(combined, *dw_l)?;
                     }
+                    _ => {}
                 }
-            }
-        } else {
-            update_join_bag(&mut state.null_left, l_rk.clone(), l_cells, *dw_l)?;
-            match join_kind {
-                GenericDagJoinKindV1::Left | GenericDagJoinKindV1::Full => {
-                    let mut combined = Vec::with_capacity(left_len + right_len);
-                    combined.extend_from_slice(l_cells);
-                    combined.resize(left_len + right_len, StoredCell::Null);
-                    push_out(combined, *dw_l)?;
-                }
-                GenericDagJoinKindV1::LeftAnti => {
-                    push_out(l_cells.clone(), *dw_l)?;
-                }
-                _ => {}
             }
         }
-    }
-
-    for (r_rk, r_cells, dw_r) in &right_net {
-        if let Some(jk) = join_key_from_cells(r_cells, right_keys) {
-            let r_old_total = state
-                .right_by_key
-                .get(&jk)
-                .map_or(Ok(0), bag_total_weight)?;
-            let bag = state.right_by_key.entry(jk.clone()).or_default();
-            update_join_bag(bag, r_rk.clone(), r_cells, *dw_r)?;
-            if bag.is_empty() {
-                state.right_by_key.remove(&jk);
+        for (r_rk, r_cells, dw_r) in &right_net {
+            if let Some(jk) = join_key_from_cells(r_cells, right_keys) {
+                dirty_keys.insert(jk.clone());
+                right_by_dirty
+                    .entry(jk)
+                    .or_default()
+                    .push((r_rk.clone(), r_cells, *dw_r));
+            } else {
+                update_join_bag(&mut state.null_right, r_rk.clone(), r_cells, *dw_r)?;
+                if matches!(
+                    join_kind,
+                    GenericDagJoinKindV1::Right | GenericDagJoinKindV1::Full
+                ) {
+                    let mut combined = vec![StoredCell::Null; left_len + right_len];
+                    combined[left_len..].clone_from_slice(r_cells);
+                    push_out(combined, *dw_r)?;
+                }
             }
-            let r_new_total = state
+        }
+        for jk in dirty_keys {
+            let old_left: Vec<(&Vec<StoredCell>, i64)> = state
+                .left_by_key
+                .get(&jk)
+                .map(|b| b.values().map(|r| (&r.cells, r.count)).collect())
+                .unwrap_or_default();
+            let old_right: Vec<(&Vec<StoredCell>, i64)> = state
                 .right_by_key
                 .get(&jk)
-                .map_or(Ok(0), bag_total_weight)?;
-            let l_bag = state.left_by_key.get(&jk);
-            let l_total = l_bag.map_or(Ok(0), bag_total_weight)?;
-            match join_kind {
-                GenericDagJoinKindV1::Inner
-                | GenericDagJoinKindV1::Left
-                | GenericDagJoinKindV1::Right
-                | GenericDagJoinKindV1::Full => {
-                    if let Some(lb) = l_bag {
-                        for l_row in lb.values() {
-                            let w = l_row
-                                .count
-                                .checked_mul(*dw_r)
-                                .ok_or_else(|| "join pair weight overflow".to_string())?;
+                .map(|b| b.values().map(|r| (&r.cells, r.count)).collect())
+                .unwrap_or_default();
+            let before = eval_filtered_join_bucket(
+                &old_left,
+                &old_right,
+                join_kind,
+                compiled_filter,
+                left_schema,
+                right_schema,
+                budget.limits,
+            )?;
+            if let Some(updates) = left_by_dirty.get(&jk) {
+                let bag = state.left_by_key.entry(jk.clone()).or_default();
+                for (rk, cells, dw) in updates {
+                    update_join_bag(bag, rk.clone(), cells, *dw)?;
+                }
+                if bag.is_empty() {
+                    state.left_by_key.remove(&jk);
+                }
+            }
+            if let Some(updates) = right_by_dirty.get(&jk) {
+                let bag = state.right_by_key.entry(jk.clone()).or_default();
+                for (rk, cells, dw) in updates {
+                    update_join_bag(bag, rk.clone(), cells, *dw)?;
+                }
+                if bag.is_empty() {
+                    state.right_by_key.remove(&jk);
+                }
+            }
+            let new_left: Vec<(&Vec<StoredCell>, i64)> = state
+                .left_by_key
+                .get(&jk)
+                .map(|b| b.values().map(|r| (&r.cells, r.count)).collect())
+                .unwrap_or_default();
+            let new_right: Vec<(&Vec<StoredCell>, i64)> = state
+                .right_by_key
+                .get(&jk)
+                .map(|b| b.values().map(|r| (&r.cells, r.count)).collect())
+                .unwrap_or_default();
+            let after = eval_filtered_join_bucket(
+                &new_left,
+                &new_right,
+                join_kind,
+                compiled_filter,
+                left_schema,
+                right_schema,
+                budget.limits,
+            )?;
+            for (cells, w) in before {
+                push_out(cells, w.checked_neg().ok_or("join weight overflow")?)?;
+            }
+            for (cells, w) in after {
+                push_out(cells, w)?;
+            }
+        }
+    } else {
+        for (l_rk, l_cells, dw_l) in &left_net {
+            if let Some(jk) = join_key_from_cells(l_cells, left_keys) {
+                let l_old_total = state.left_by_key.get(&jk).map_or(Ok(0), bag_total_weight)?;
+                let bag = state.left_by_key.entry(jk.clone()).or_default();
+                update_join_bag(bag, l_rk.clone(), l_cells, *dw_l)?;
+                if bag.is_empty() {
+                    state.left_by_key.remove(&jk);
+                }
+                let l_new_total = state.left_by_key.get(&jk).map_or(Ok(0), bag_total_weight)?;
+                let r_bag = state.right_by_key.get(&jk);
+                let r_total = r_bag.map_or(Ok(0), bag_total_weight)?;
+                match join_kind {
+                    GenericDagJoinKindV1::Inner
+                    | GenericDagJoinKindV1::Left
+                    | GenericDagJoinKindV1::Right
+                    | GenericDagJoinKindV1::Full => {
+                        if let Some(rb) = r_bag {
+                            for r_row in rb.values() {
+                                let w = dw_l
+                                    .checked_mul(r_row.count)
+                                    .ok_or_else(|| "join pair weight overflow".to_string())?;
+                                let mut combined = Vec::with_capacity(left_len + right_len);
+                                combined.extend_from_slice(l_cells);
+                                combined.extend_from_slice(&r_row.cells);
+                                push_out(combined, w)?;
+                            }
+                        } else if matches!(
+                            join_kind,
+                            GenericDagJoinKindV1::Left | GenericDagJoinKindV1::Full
+                        ) {
                             let mut combined = Vec::with_capacity(left_len + right_len);
-                            combined.extend_from_slice(&l_row.cells);
-                            combined.extend_from_slice(r_cells);
-                            push_out(combined, w)?;
+                            combined.extend_from_slice(l_cells);
+                            combined.resize(left_len + right_len, StoredCell::Null);
+                            push_out(combined, *dw_l)?;
                         }
-                    } else if matches!(
-                        join_kind,
-                        GenericDagJoinKindV1::Right | GenericDagJoinKindV1::Full
-                    ) {
-                        let mut combined = vec![StoredCell::Null; left_len + right_len];
-                        combined[left_len..].clone_from_slice(r_cells);
-                        push_out(combined, *dw_r)?;
+                        if matches!(
+                            join_kind,
+                            GenericDagJoinKindV1::Right | GenericDagJoinKindV1::Full
+                        ) {
+                            if let Some(rb) = r_bag {
+                                if l_old_total == 0 && l_new_total > 0 {
+                                    for r_row in rb.values() {
+                                        let w = r_row
+                                            .count
+                                            .checked_neg()
+                                            .ok_or_else(|| "join weight overflow".to_string())?;
+                                        let mut combined =
+                                            vec![StoredCell::Null; left_len + right_len];
+                                        combined[left_len..].clone_from_slice(&r_row.cells);
+                                        push_out(combined, w)?;
+                                    }
+                                } else if l_old_total > 0 && l_new_total == 0 {
+                                    for r_row in rb.values() {
+                                        let mut combined =
+                                            vec![StoredCell::Null; left_len + right_len];
+                                        combined[left_len..].clone_from_slice(&r_row.cells);
+                                        push_out(combined, r_row.count)?;
+                                    }
+                                }
+                            }
+                        }
                     }
-                    if matches!(
-                        join_kind,
-                        GenericDagJoinKindV1::Left | GenericDagJoinKindV1::Full
-                    ) {
+                    GenericDagJoinKindV1::LeftSemi => {
+                        if r_total > 0 {
+                            push_out(l_cells.clone(), *dw_l)?;
+                        }
+                    }
+                    GenericDagJoinKindV1::LeftAnti => {
+                        if r_total == 0 {
+                            push_out(l_cells.clone(), *dw_l)?;
+                        }
+                    }
+                    GenericDagJoinKindV1::LeftMark => {
+                        let mut combined = Vec::with_capacity(left_len + 1);
+                        combined.extend_from_slice(l_cells);
+                        combined.push(StoredCell::Bool(r_total > 0));
+                        push_out(combined, *dw_l)?;
+                    }
+                }
+            } else {
+                update_join_bag(&mut state.null_left, l_rk.clone(), l_cells, *dw_l)?;
+                match join_kind {
+                    GenericDagJoinKindV1::Left | GenericDagJoinKindV1::Full => {
+                        let mut combined = Vec::with_capacity(left_len + right_len);
+                        combined.extend_from_slice(l_cells);
+                        combined.resize(left_len + right_len, StoredCell::Null);
+                        push_out(combined, *dw_l)?;
+                    }
+                    GenericDagJoinKindV1::LeftAnti => {
+                        push_out(l_cells.clone(), *dw_l)?;
+                    }
+                    GenericDagJoinKindV1::LeftMark => {
+                        let mut combined = Vec::with_capacity(left_len + 1);
+                        combined.extend_from_slice(l_cells);
+                        combined.push(StoredCell::Bool(false));
+                        push_out(combined, *dw_l)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for (r_rk, r_cells, dw_r) in &right_net {
+            if let Some(jk) = join_key_from_cells(r_cells, right_keys) {
+                let r_old_total = state
+                    .right_by_key
+                    .get(&jk)
+                    .map_or(Ok(0), bag_total_weight)?;
+                let bag = state.right_by_key.entry(jk.clone()).or_default();
+                update_join_bag(bag, r_rk.clone(), r_cells, *dw_r)?;
+                if bag.is_empty() {
+                    state.right_by_key.remove(&jk);
+                }
+                let r_new_total = state
+                    .right_by_key
+                    .get(&jk)
+                    .map_or(Ok(0), bag_total_weight)?;
+                let l_bag = state.left_by_key.get(&jk);
+                let l_total = l_bag.map_or(Ok(0), bag_total_weight)?;
+                match join_kind {
+                    GenericDagJoinKindV1::Inner
+                    | GenericDagJoinKindV1::Left
+                    | GenericDagJoinKindV1::Right
+                    | GenericDagJoinKindV1::Full => {
+                        if let Some(lb) = l_bag {
+                            for l_row in lb.values() {
+                                let w = l_row
+                                    .count
+                                    .checked_mul(*dw_r)
+                                    .ok_or_else(|| "join pair weight overflow".to_string())?;
+                                let mut combined = Vec::with_capacity(left_len + right_len);
+                                combined.extend_from_slice(&l_row.cells);
+                                combined.extend_from_slice(r_cells);
+                                push_out(combined, w)?;
+                            }
+                        } else if matches!(
+                            join_kind,
+                            GenericDagJoinKindV1::Right | GenericDagJoinKindV1::Full
+                        ) {
+                            let mut combined = vec![StoredCell::Null; left_len + right_len];
+                            combined[left_len..].clone_from_slice(r_cells);
+                            push_out(combined, *dw_r)?;
+                        }
+                        if matches!(
+                            join_kind,
+                            GenericDagJoinKindV1::Left | GenericDagJoinKindV1::Full
+                        ) {
+                            if let Some(lb) = l_bag {
+                                if r_old_total == 0 && r_new_total > 0 {
+                                    for l_row in lb.values() {
+                                        let w = l_row
+                                            .count
+                                            .checked_neg()
+                                            .ok_or_else(|| "join weight overflow".to_string())?;
+                                        let mut combined = Vec::with_capacity(left_len + right_len);
+                                        combined.extend_from_slice(&l_row.cells);
+                                        combined.resize(left_len + right_len, StoredCell::Null);
+                                        push_out(combined, w)?;
+                                    }
+                                } else if r_old_total > 0 && r_new_total == 0 {
+                                    for l_row in lb.values() {
+                                        let mut combined = Vec::with_capacity(left_len + right_len);
+                                        combined.extend_from_slice(&l_row.cells);
+                                        combined.resize(left_len + right_len, StoredCell::Null);
+                                        push_out(combined, l_row.count)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    GenericDagJoinKindV1::LeftSemi => {
+                        if let Some(lb) = l_bag {
+                            if r_old_total == 0 && r_new_total > 0 {
+                                for l_row in lb.values() {
+                                    push_out(l_row.cells.clone(), l_row.count)?;
+                                }
+                            } else if r_old_total > 0 && r_new_total == 0 {
+                                for l_row in lb.values() {
+                                    let w = l_row
+                                        .count
+                                        .checked_neg()
+                                        .ok_or_else(|| "join weight overflow".to_string())?;
+                                    push_out(l_row.cells.clone(), w)?;
+                                }
+                            }
+                        }
+                    }
+                    GenericDagJoinKindV1::LeftAnti => {
                         if let Some(lb) = l_bag {
                             if r_old_total == 0 && r_new_total > 0 {
                                 for l_row in lb.values() {
@@ -8807,67 +13116,62 @@ fn stage_join_node(
                                         .count
                                         .checked_neg()
                                         .ok_or_else(|| "join weight overflow".to_string())?;
-                                    let mut combined = Vec::with_capacity(left_len + right_len);
-                                    combined.extend_from_slice(&l_row.cells);
-                                    combined.resize(left_len + right_len, StoredCell::Null);
-                                    push_out(combined, w)?;
+                                    push_out(l_row.cells.clone(), w)?;
                                 }
                             } else if r_old_total > 0 && r_new_total == 0 {
                                 for l_row in lb.values() {
-                                    let mut combined = Vec::with_capacity(left_len + right_len);
-                                    combined.extend_from_slice(&l_row.cells);
-                                    combined.resize(left_len + right_len, StoredCell::Null);
-                                    push_out(combined, l_row.count)?;
+                                    push_out(l_row.cells.clone(), l_row.count)?;
+                                }
+                            }
+                        }
+                    }
+                    GenericDagJoinKindV1::LeftMark => {
+                        if let Some(lb) = l_bag {
+                            if r_old_total == 0 && r_new_total > 0 {
+                                for l_row in lb.values() {
+                                    let mut old_c = Vec::with_capacity(left_len + 1);
+                                    old_c.extend_from_slice(&l_row.cells);
+                                    old_c.push(StoredCell::Bool(false));
+                                    let w = l_row
+                                        .count
+                                        .checked_neg()
+                                        .ok_or_else(|| "join weight overflow".to_string())?;
+                                    push_out(old_c, w)?;
+                                    let mut new_c = Vec::with_capacity(left_len + 1);
+                                    new_c.extend_from_slice(&l_row.cells);
+                                    new_c.push(StoredCell::Bool(true));
+                                    push_out(new_c, l_row.count)?;
+                                }
+                            } else if r_old_total > 0 && r_new_total == 0 {
+                                for l_row in lb.values() {
+                                    let mut old_c = Vec::with_capacity(left_len + 1);
+                                    old_c.extend_from_slice(&l_row.cells);
+                                    old_c.push(StoredCell::Bool(true));
+                                    let w = l_row
+                                        .count
+                                        .checked_neg()
+                                        .ok_or_else(|| "join weight overflow".to_string())?;
+                                    push_out(old_c, w)?;
+                                    let mut new_c = Vec::with_capacity(left_len + 1);
+                                    new_c.extend_from_slice(&l_row.cells);
+                                    new_c.push(StoredCell::Bool(false));
+                                    push_out(new_c, l_row.count)?;
                                 }
                             }
                         }
                     }
                 }
-                GenericDagJoinKindV1::LeftSemi => {
-                    if let Some(lb) = l_bag {
-                        if r_old_total == 0 && r_new_total > 0 {
-                            for l_row in lb.values() {
-                                push_out(l_row.cells.clone(), l_row.count)?;
-                            }
-                        } else if r_old_total > 0 && r_new_total == 0 {
-                            for l_row in lb.values() {
-                                let w = l_row
-                                    .count
-                                    .checked_neg()
-                                    .ok_or_else(|| "join weight overflow".to_string())?;
-                                push_out(l_row.cells.clone(), w)?;
-                            }
-                        }
-                    }
+                let _ = l_total;
+            } else {
+                update_join_bag(&mut state.null_right, r_rk.clone(), r_cells, *dw_r)?;
+                if matches!(
+                    join_kind,
+                    GenericDagJoinKindV1::Right | GenericDagJoinKindV1::Full
+                ) {
+                    let mut combined = vec![StoredCell::Null; left_len + right_len];
+                    combined[left_len..].clone_from_slice(r_cells);
+                    push_out(combined, *dw_r)?;
                 }
-                GenericDagJoinKindV1::LeftAnti => {
-                    if let Some(lb) = l_bag {
-                        if r_old_total == 0 && r_new_total > 0 {
-                            for l_row in lb.values() {
-                                let w = l_row
-                                    .count
-                                    .checked_neg()
-                                    .ok_or_else(|| "join weight overflow".to_string())?;
-                                push_out(l_row.cells.clone(), w)?;
-                            }
-                        } else if r_old_total > 0 && r_new_total == 0 {
-                            for l_row in lb.values() {
-                                push_out(l_row.cells.clone(), l_row.count)?;
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = l_total;
-        } else {
-            update_join_bag(&mut state.null_right, r_rk.clone(), r_cells, *dw_r)?;
-            if matches!(
-                join_kind,
-                GenericDagJoinKindV1::Right | GenericDagJoinKindV1::Full
-            ) {
-                let mut combined = vec![StoredCell::Null; left_len + right_len];
-                combined[left_len..].clone_from_slice(r_cells);
-                push_out(combined, *dw_r)?;
             }
         }
     }
@@ -9110,12 +13414,17 @@ fn coerce_rank_cell(rank: u64, target_type: &DataType) -> Result<StoredCell, Str
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn window_frame_slice(
     idx: usize,
     n: usize,
     frame: &velorix_core::view_plan::generic_dag::GenericDagWindowFrameV1,
     peer_starts: &[usize],
     peer_ends: &[usize],
+    peer_groups: &[usize],
+    group_ranges: &[(usize, usize)],
+    order_by: &[velorix_core::view_plan::generic_dag::GenericDagOrderSpecV1],
+    rows: &[(&Vec<u8>, &Vec<StoredCell>)],
 ) -> Option<(usize, usize)> {
     use velorix_core::view_plan::generic_dag::{
         GenericDagWindowBoundV1 as B, GenericDagWindowFrameUnitsV1 as U,
@@ -9142,24 +13451,116 @@ fn window_frame_slice(
             };
             (s, e)
         }
+        U::Groups => {
+            let g = peer_groups[idx] as i128;
+            let last_g = group_ranges.len().saturating_sub(1) as i128;
+            let sg = match frame.start {
+                B::UnboundedPreceding => 0,
+                B::Preceding { offset } => g - (offset as i128),
+                B::CurrentRow => g,
+                B::Following { offset } => g + (offset as i128),
+                B::UnboundedFollowing => last_g,
+            };
+            let eg = match frame.end {
+                B::UnboundedPreceding => 0,
+                B::Preceding { offset } => g - (offset as i128),
+                B::CurrentRow => g,
+                B::Following { offset } => g + (offset as i128),
+                B::UnboundedFollowing => last_g,
+            };
+            let csg = sg.max(0);
+            let ceg = eg.min(last_g);
+            if csg > ceg || group_ranges.is_empty() {
+                return None;
+            }
+            return Some((group_ranges[csg as usize].0, group_ranges[ceg as usize].1));
+        }
         U::Range => {
-            let s = match frame.start {
-                B::UnboundedPreceding => 0,
-                B::CurrentRow => peer_starts[idx] as i128,
-                B::UnboundedFollowing => last as i128,
-                B::Preceding { .. } | B::Following { .. } => {
+            let has_offset = matches!(frame.start, B::Preceding { .. } | B::Following { .. })
+                || matches!(frame.end, B::Preceding { .. } | B::Following { .. });
+            if !has_offset {
+                let s = match frame.start {
+                    B::UnboundedPreceding => 0,
+                    B::CurrentRow => peer_starts[idx] as i128,
+                    B::UnboundedFollowing => last as i128,
+                    _ => return None,
+                };
+                let e = match frame.end {
+                    B::UnboundedPreceding => 0,
+                    B::CurrentRow => peer_ends[idx] as i128,
+                    B::UnboundedFollowing => last as i128,
+                    _ => return None,
+                };
+                (s, e)
+            } else {
+                let [spec] = order_by else {
                     return None;
+                };
+                let cur_cell = &rows[idx].1[spec.ordinal];
+                let Some(cur_val) = stored_cell_as_i128(cur_cell) else {
+                    let s = match frame.start {
+                        B::UnboundedPreceding => 0,
+                        _ => peer_starts[idx] as i128,
+                    };
+                    let e = match frame.end {
+                        B::UnboundedFollowing => last as i128,
+                        _ => peer_ends[idx] as i128,
+                    };
+                    return Some((s as usize, e as usize));
+                };
+                let lo_val = match frame.start {
+                    B::UnboundedPreceding => None,
+                    B::CurrentRow => Some(cur_val),
+                    B::Preceding { offset } => Some(if spec.descending {
+                        cur_val.saturating_add(i128::from(offset))
+                    } else {
+                        cur_val.saturating_sub(i128::from(offset))
+                    }),
+                    B::Following { offset } => Some(if spec.descending {
+                        cur_val.saturating_sub(i128::from(offset))
+                    } else {
+                        cur_val.saturating_add(i128::from(offset))
+                    }),
+                    B::UnboundedFollowing => return None,
+                };
+                let hi_val = match frame.end {
+                    B::UnboundedPreceding => return None,
+                    B::CurrentRow => Some(cur_val),
+                    B::Preceding { offset } => Some(if spec.descending {
+                        cur_val.saturating_add(i128::from(offset))
+                    } else {
+                        cur_val.saturating_sub(i128::from(offset))
+                    }),
+                    B::Following { offset } => Some(if spec.descending {
+                        cur_val.saturating_sub(i128::from(offset))
+                    } else {
+                        cur_val.saturating_add(i128::from(offset))
+                    }),
+                    B::UnboundedFollowing => None,
+                };
+                let mut first = None;
+                let mut last_hit = None;
+                for (pos, (_, cells)) in rows.iter().enumerate() {
+                    let Some(v) = stored_cell_as_i128(&cells[spec.ordinal]) else {
+                        continue;
+                    };
+                    let ok = if spec.descending {
+                        lo_val.is_none_or(|lo| v <= lo) && hi_val.is_none_or(|hi| v >= hi)
+                    } else {
+                        lo_val.is_none_or(|lo| v >= lo) && hi_val.is_none_or(|hi| v <= hi)
+                    };
+                    if ok {
+                        if first.is_none() {
+                            first = Some(pos);
+                        }
+                        last_hit = Some(pos);
+                    }
                 }
-            };
-            let e = match frame.end {
-                B::UnboundedPreceding => 0,
-                B::CurrentRow => peer_ends[idx] as i128,
-                B::UnboundedFollowing => last as i128,
-                B::Preceding { .. } | B::Following { .. } => {
-                    return None;
-                }
-            };
-            (s, e)
+                return match (first, last_hit) {
+                    (Some(s), Some(e)) => Some((s, e)),
+                    _ => None,
+                };
+            }
         }
     };
     let clamped_s = start_i.max(0);
@@ -9175,6 +13576,7 @@ fn eval_window_agg_slice(
     func: &velorix_core::view_plan::generic_dag::GenericDagAnalyticFuncV1,
     rows: &[(&Vec<u8>, &Vec<StoredCell>)],
     slice: Option<(usize, usize)>,
+    input_schema: &SchemaRef,
     output_type: &DataType,
 ) -> Result<StoredCell, String> {
     use arrow::datatypes::i256;
@@ -9187,17 +13589,56 @@ fn eval_window_agg_slice(
     };
     let range = &rows[start..=end];
     match func {
-        F::FirstValue { input } => Ok(range
-            .first()
-            .map_or(StoredCell::Null, |(_, cells)| cells[*input].clone())),
-        F::LastValue { input } => Ok(range
-            .last()
-            .map_or(StoredCell::Null, |(_, cells)| cells[*input].clone())),
-        F::NthValue { input, n } => {
+        F::FirstValue {
+            input,
+            ignore_nulls,
+        } => Ok(if *ignore_nulls {
+            range
+                .iter()
+                .map(|(_, cells)| &cells[*input])
+                .find(|c| !matches!(c, StoredCell::Null))
+                .cloned()
+                .unwrap_or(StoredCell::Null)
+        } else {
+            range
+                .first()
+                .map_or(StoredCell::Null, |(_, cells)| cells[*input].clone())
+        }),
+        F::LastValue {
+            input,
+            ignore_nulls,
+        } => Ok(if *ignore_nulls {
+            range
+                .iter()
+                .rev()
+                .map(|(_, cells)| &cells[*input])
+                .find(|c| !matches!(c, StoredCell::Null))
+                .cloned()
+                .unwrap_or(StoredCell::Null)
+        } else {
+            range
+                .last()
+                .map_or(StoredCell::Null, |(_, cells)| cells[*input].clone())
+        }),
+        F::NthValue {
+            input,
+            n,
+            ignore_nulls,
+        } => {
             let offset = usize::try_from(n.saturating_sub(1)).unwrap_or(usize::MAX);
-            Ok(range
-                .get(offset)
-                .map_or(StoredCell::Null, |(_, cells)| cells[*input].clone()))
+            Ok(if *ignore_nulls {
+                range
+                    .iter()
+                    .map(|(_, cells)| &cells[*input])
+                    .filter(|c| !matches!(c, StoredCell::Null))
+                    .nth(offset)
+                    .cloned()
+                    .unwrap_or(StoredCell::Null)
+            } else {
+                range
+                    .get(offset)
+                    .map_or(StoredCell::Null, |(_, cells)| cells[*input].clone())
+            })
         }
         F::Count { input } => {
             let count = match input {
@@ -9341,8 +13782,13 @@ fn eval_window_agg_slice(
         }
         F::Avg { input } => {
             let mut count = 0_i128;
+            let input_type = input_schema.field(*input).data_type();
             match output_type {
                 DataType::Decimal128(_, out_scale) => {
+                    let in_scale = match input_type {
+                        DataType::Decimal128(_, s) => *s,
+                        _ => *out_scale,
+                    };
                     let mut sum = i256::ZERO;
                     for (_, cells) in range {
                         let c = &cells[*input];
@@ -9359,13 +13805,58 @@ fn eval_window_agg_slice(
                     if count == 0 {
                         return Ok(StoredCell::Null);
                     }
-                    // Preserve scale if input is already scaled; DataFusion widens scale by 4 on AVG(Decimal).
-                    let _ = out_scale;
-                    let avg = sum
+                    let scale_delta = i32::from(*out_scale) - i32::from(in_scale);
+                    let scaled = if scale_delta > 0 {
+                        let factor = 10_i128
+                            .checked_pow(scale_delta as u32)
+                            .ok_or("analytic decimal AVG scale overflow")?;
+                        sum.checked_mul(i256::from_i128(factor))
+                            .ok_or("analytic decimal AVG scale overflow")?
+                    } else if scale_delta < 0 {
+                        let factor = 10_i128
+                            .checked_pow((-scale_delta) as u32)
+                            .ok_or("analytic decimal AVG scale overflow")?;
+                        sum.checked_div(i256::from_i128(factor))
+                            .ok_or("analytic decimal AVG scale overflow")?
+                    } else {
+                        sum
+                    };
+                    let avg = scaled
                         .checked_div(i256::from_i128(count))
                         .and_then(|v| v.to_i128())
                         .ok_or("analytic decimal AVG overflow")?;
                     Ok(StoredCell::Decimal(avg))
+                }
+                _ if matches!(
+                    input_type,
+                    DataType::Int8
+                        | DataType::Int16
+                        | DataType::Int32
+                        | DataType::Int64
+                        | DataType::UInt8
+                        | DataType::UInt16
+                        | DataType::UInt32
+                        | DataType::UInt64
+                ) =>
+                {
+                    let mut sum = 0_i128;
+                    for (_, cells) in range {
+                        let c = &cells[*input];
+                        if matches!(c, StoredCell::Null) {
+                            continue;
+                        }
+                        let v = stored_cell_as_i128(c)
+                            .ok_or("invalid integer input for analytic AVG")?;
+                        sum = sum.checked_add(v).ok_or("analytic integer AVG overflow")?;
+                        count += 1;
+                    }
+                    if count == 0 {
+                        Ok(StoredCell::Null)
+                    } else {
+                        Ok(StoredCell::Float64(
+                            super::exact_integer_avg::exact_integer_avg(sum, count).to_bits(),
+                        ))
+                    }
                 }
                 _ => {
                     let mut sum = 0.0_f64;
@@ -9386,9 +13877,14 @@ fn eval_window_agg_slice(
                 }
             }
         }
-        F::RowNumber | F::Rank | F::DenseRank | F::Lag { .. } | F::Lead { .. } => {
-            Err("non-frame analytic function passed to slice evaluator".into())
-        }
+        F::RowNumber
+        | F::Rank
+        | F::DenseRank
+        | F::Ntile { .. }
+        | F::PercentRank
+        | F::CumeDist
+        | F::Lag { .. }
+        | F::Lead { .. } => Err("non-frame analytic function passed to slice evaluator".into()),
     }
 }
 
@@ -9466,6 +13962,7 @@ fn eval_analytic_window_bag(
             let mut peer_starts = vec![0usize; p_len];
             let mut peer_ends = vec![0usize; p_len];
             let mut peer_groups = vec![0usize; p_len];
+            let mut group_ranges = Vec::<(usize, usize)>::new();
             let is_peer = |i: usize, j: usize| -> bool {
                 window.order_by.iter().all(|spec| {
                     eq_stored_cell_sql(&p_rows[i].1[spec.ordinal], &p_rows[j].1[spec.ordinal])
@@ -9483,6 +13980,7 @@ fn eval_analytic_window_bag(
                     peer_ends[pos] = g_end;
                     peer_groups[pos] = g_idx;
                 }
+                group_ranges.push((g_start, g_end));
                 g_start = g_end + 1;
                 g_idx += 1;
             }
@@ -9495,14 +13993,57 @@ fn eval_analytic_window_bag(
                     F::DenseRank => {
                         coerce_rank_cell((peer_groups[pos] + 1) as u64, out_field.data_type())?
                     }
+                    F::Ntile { buckets } => {
+                        let b = (*buckets).max(1) as usize;
+                        let q = p_len / b;
+                        let r = p_len % b;
+                        let bucket = if pos < r * (q + 1) {
+                            pos / (q + 1) + 1
+                        } else {
+                            r + (pos - r * (q + 1)) / q.max(1) + 1
+                        };
+                        coerce_rank_cell(bucket as u64, out_field.data_type())?
+                    }
+                    F::PercentRank => {
+                        let v = if p_len <= 1 {
+                            0.0_f64
+                        } else {
+                            (peer_starts[pos] as f64) / ((p_len - 1) as f64)
+                        };
+                        StoredCell::Float64(v.to_bits())
+                    }
+                    F::CumeDist => {
+                        let v = ((peer_ends[pos] + 1) as f64) / (p_len as f64);
+                        StoredCell::Float64(v.to_bits())
+                    }
                     F::Lag {
                         input,
                         offset,
                         default_value,
+                        ignore_nulls,
                     } => {
-                        let target = usize::try_from(*offset)
-                            .ok()
-                            .and_then(|o| pos.checked_sub(o));
+                        let target = if *offset == 0 {
+                            Some(pos)
+                        } else if *ignore_nulls {
+                            let mut rem = *offset;
+                            let mut cur = pos;
+                            loop {
+                                if cur == 0 {
+                                    break None;
+                                }
+                                cur -= 1;
+                                if !matches!(p_rows[cur].1[*input], StoredCell::Null) {
+                                    rem -= 1;
+                                    if rem == 0 {
+                                        break Some(cur);
+                                    }
+                                }
+                            }
+                        } else {
+                            usize::try_from(*offset)
+                                .ok()
+                                .and_then(|o| pos.checked_sub(o))
+                        };
                         match target {
                             Some(t) => p_rows[t].1[*input].clone(),
                             None => match default_value {
@@ -9517,11 +14058,31 @@ fn eval_analytic_window_bag(
                         input,
                         offset,
                         default_value,
+                        ignore_nulls,
                     } => {
-                        let target = usize::try_from(*offset)
-                            .ok()
-                            .and_then(|o| pos.checked_add(o))
-                            .filter(|&t| t < p_len);
+                        let target = if *offset == 0 {
+                            Some(pos)
+                        } else if *ignore_nulls {
+                            let mut rem = *offset;
+                            let mut cur = pos;
+                            loop {
+                                if cur + 1 >= p_len {
+                                    break None;
+                                }
+                                cur += 1;
+                                if !matches!(p_rows[cur].1[*input], StoredCell::Null) {
+                                    rem -= 1;
+                                    if rem == 0 {
+                                        break Some(cur);
+                                    }
+                                }
+                            }
+                        } else {
+                            usize::try_from(*offset)
+                                .ok()
+                                .and_then(|o| pos.checked_add(o))
+                                .filter(|&t| t < p_len)
+                        };
                         match target {
                             Some(t) => p_rows[t].1[*input].clone(),
                             None => match default_value {
@@ -9533,9 +14094,24 @@ fn eval_analytic_window_bag(
                         }
                     }
                     _ => {
-                        let slice =
-                            window_frame_slice(pos, p_len, &window.frame, &peer_starts, &peer_ends);
-                        eval_window_agg_slice(&window.func, &p_rows, slice, out_field.data_type())?
+                        let slice = window_frame_slice(
+                            pos,
+                            p_len,
+                            &window.frame,
+                            &peer_starts,
+                            &peer_ends,
+                            &peer_groups,
+                            &group_ranges,
+                            &window.order_by,
+                            &p_rows,
+                        );
+                        eval_window_agg_slice(
+                            &window.func,
+                            &p_rows,
+                            slice,
+                            input_schema,
+                            out_field.data_type(),
+                        )?
                     }
                 };
                 results[order[pos]] = val;
@@ -9792,6 +14368,47 @@ fn eval_event_time_window_assign(
                 ws.reverse();
                 ws
             }
+            K::Cumulate { step_ns, size_ns } => {
+                let step = i128::from(step_ns);
+                let size = i128::from(size_ns);
+                if step <= 0 || size <= 0 || size < step {
+                    return Err("CUMULATE requires positive step and size >= step".into());
+                }
+                let win_start = ts
+                    .div_euclid(size)
+                    .checked_mul(size)
+                    .ok_or("CUMULATE window start overflow")?;
+                let max_end = win_start
+                    .checked_add(size)
+                    .ok_or("CUMULATE window end overflow")?;
+                let first_offset = (ts - win_start).div_euclid(step) + 1;
+                let mut cur_end = win_start
+                    .checked_add(first_offset.checked_mul(step).ok_or("CUMULATE overflow")?)
+                    .ok_or("CUMULATE window end overflow")?;
+                let start_i64 =
+                    i64::try_from(win_start).map_err(|_| "CUMULATE window start out of range")?;
+                let max_end_i64 =
+                    i64::try_from(max_end).map_err(|_| "CUMULATE window end out of range")?;
+                let mut ws = Vec::new();
+                while cur_end <= max_end {
+                    ws.push((
+                        start_i64,
+                        i64::try_from(cur_end).map_err(|_| "CUMULATE window end out of range")?,
+                    ));
+                    if ws.len() as i128
+                        > velorix_core::view_plan::generic_dag::NATIVE_DAG_MAX_HOP_FANOUT
+                    {
+                        return Err(
+                            "CUMULATE fanout exceeds maximum of 1024 windows per row".into()
+                        );
+                    }
+                    cur_end = cur_end.checked_add(step).ok_or("CUMULATE overflow")?;
+                }
+                if ws.last().is_none_or(|&(_, e)| e < max_end_i64) {
+                    ws.push((start_i64, max_end_i64));
+                }
+                ws
+            }
         };
         if out_rows.len().saturating_add(windows.len()) > limits.max_expansion_rows {
             return Err("event-time window expansion row limit".into());
@@ -9849,12 +14466,31 @@ fn apply_row_to_bag(
     Ok(())
 }
 
+fn watermark_gate_row_count(state: &WatermarkGateState) -> usize {
+    let held: usize = state.held_by_end.values().map(BTreeMap::len).sum();
+    let released: usize = state.released_by_end.values().map(BTreeMap::len).sum();
+    held.saturating_add(released)
+}
+
+fn prune_watermark_gate_released(
+    state: &mut WatermarkGateState,
+    effective_wm: Option<i64>,
+    correction_horizon_ns: Option<i64>,
+) {
+    let (Some(wm), Some(horizon)) = (effective_wm, correction_horizon_ns) else {
+        return;
+    };
+    let cutoff = wm.saturating_sub(horizon.max(0));
+    state.released_by_end.retain(|&end, _| end > cutoff);
+}
+
 fn stage_watermark_gate_insert(
     incoming: &[ChangeBatch],
     window_end_ordinal: usize,
     effective_wm: Option<i64>,
+    correction_horizon_ns: Option<i64>,
     state: &mut WatermarkGateState,
-    _limits: super::RuntimeResourceLimits,
+    limits: super::RuntimeResourceLimits,
 ) -> Result<Vec<(Vec<StoredCell>, i64)>, String> {
     let mut emitted = Vec::new();
     for batch in incoming {
@@ -9876,10 +14512,16 @@ fn stage_watermark_gate_insert(
             };
             let weight = batch.weights.value(r);
             if effective_wm.is_some_and(|wm| end <= wm) {
-                let bag = state.released_by_end.entry(end).or_default();
-                apply_row_to_bag(bag, key, cells.clone(), weight)?;
-                if bag.is_empty() {
-                    state.released_by_end.remove(&end);
+                let beyond_horizon = matches!(
+                    (effective_wm, correction_horizon_ns),
+                    (Some(wm), Some(horizon)) if end <= wm.saturating_sub(horizon.max(0))
+                );
+                if !beyond_horizon {
+                    let bag = state.released_by_end.entry(end).or_default();
+                    apply_row_to_bag(bag, key, cells.clone(), weight)?;
+                    if bag.is_empty() {
+                        state.released_by_end.remove(&end);
+                    }
                 }
                 emitted.push((cells, weight));
             } else {
@@ -9889,6 +14531,9 @@ fn stage_watermark_gate_insert(
                     state.held_by_end.remove(&end);
                 }
             }
+            if watermark_gate_row_count(state) > limits.max_expansion_rows {
+                return Err("watermark gate state row limit exceeded".into());
+            }
         }
     }
     Ok(emitted)
@@ -9897,6 +14542,7 @@ fn stage_watermark_gate_insert(
 fn release_watermark_gate_windows(
     state: &mut WatermarkGateState,
     effective_wm: Option<i64>,
+    correction_horizon_ns: Option<i64>,
     output_schema: &SchemaRef,
 ) -> Result<ChangeBatch, String> {
     let Some(wm) = effective_wm else {
@@ -9923,6 +14569,7 @@ fn release_watermark_gate_windows(
             }
         }
     }
+    prune_watermark_gate_released(state, effective_wm, correction_horizon_ns);
     if emitted.is_empty() {
         return ChangeBatch::new(
             RecordBatch::new_empty(output_schema.clone()),
@@ -9946,12 +14593,16 @@ fn stage_watermark_gate_node(
     incoming: &[ChangeBatch],
     window_end_ordinal: usize,
     effective_wm: Option<i64>,
+    correction_horizon_ns: Option<i64>,
     output_schema: &SchemaRef,
     state: &mut WatermarkGateState,
     limits: super::RuntimeResourceLimits,
 ) -> Result<ChangeBatch, String> {
-    let mut emitted =
-        stage_watermark_gate_insert(incoming, window_end_ordinal, effective_wm, state, limits)?;
+    let mut emitted = Vec::new();
+    // Release newly eligible held buckets *before* applying incoming deltas so
+    // a retraction arriving in the same epoch that advances the watermark past
+    // window_end finds its held positive row in `released_by_end` instead of
+    // underflowing.
     if let Some(wm) = effective_wm {
         let ready: Vec<i64> = state
             .held_by_end
@@ -9971,6 +14622,15 @@ fn stage_watermark_gate_node(
             }
         }
     }
+    emitted.extend(stage_watermark_gate_insert(
+        incoming,
+        window_end_ordinal,
+        effective_wm,
+        correction_horizon_ns,
+        state,
+        limits,
+    )?);
+    prune_watermark_gate_released(state, effective_wm, correction_horizon_ns);
     if emitted.is_empty() {
         return ChangeBatch::new(
             RecordBatch::new_empty(output_schema.clone()),
@@ -9988,4 +14648,155 @@ fn stage_watermark_gate_node(
     let weights: Vec<i64> = emitted.iter().map(|(_, w)| *w).collect();
     let batch = RecordBatch::try_new(output_schema.clone(), columns).map_err(|e| e.to_string())?;
     ChangeBatch::new(batch, Int64Array::from(weights))
+}
+
+#[cfg(test)]
+mod watermark_gate_tests {
+    use super::*;
+    use arrow::datatypes::{Field, Schema};
+
+    fn gate_batch(rows: &[(i64, i64, i64)]) -> ChangeBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("window_end", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap();
+        ChangeBatch::new(
+            batch,
+            Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn watermark_gate_enforces_max_expansion_rows_limit() {
+        let mut state = WatermarkGateState::default();
+        let limits = super::super::RuntimeResourceLimits {
+            max_expansion_rows: 2,
+            ..Default::default()
+        };
+        let b = gate_batch(&[(1, 60, 1), (2, 120, 1), (3, 180, 1)]);
+        let schema = b.rows.schema();
+        let err = stage_watermark_gate_node(&[b], 1, None, None, &schema, &mut state, limits)
+            .unwrap_err();
+        assert!(
+            err.contains("watermark gate state row limit exceeded"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn watermark_gate_prunes_released_buckets_beyond_correction_horizon() {
+        let mut state = WatermarkGateState::default();
+        let limits = super::super::RuntimeResourceLimits::default();
+        let b = gate_batch(&[(1, 60, 1), (2, 120, 1), (3, 240, 1)]);
+        let schema = b.rows.schema();
+
+        // Advance watermark to 150 with correction_horizon=60 -> cutoff=90.
+        // Bucket 60 is released and pruned; bucket 120 stays in released_by_end; bucket 240 stays held.
+        let out =
+            stage_watermark_gate_node(&[b], 1, Some(150), Some(60), &schema, &mut state, limits)
+                .unwrap();
+        assert_eq!(out.rows.num_rows(), 2);
+        assert!(
+            !state.released_by_end.contains_key(&60),
+            "bucket <= wm - horizon must be pruned"
+        );
+        assert!(
+            state.released_by_end.contains_key(&120),
+            "bucket > wm - horizon must remain for retractions"
+        );
+        assert!(
+            state.held_by_end.contains_key(&240),
+            "bucket > wm must stay held"
+        );
+    }
+
+    #[test]
+    fn watermark_gate_handles_held_and_post_release_retractions() {
+        let mut state = WatermarkGateState::default();
+        let limits = super::super::RuntimeResourceLimits::default();
+        let b1 = gate_batch(&[(1, 60, 1), (2, 120, 1)]);
+        let schema = b1.rows.schema();
+
+        // Insert two rows while watermark is below both.
+        let out1 =
+            stage_watermark_gate_node(&[b1], 1, Some(30), Some(100), &schema, &mut state, limits)
+                .unwrap();
+        assert_eq!(out1.rows.num_rows(), 0);
+
+        // Retract row 2 while still held -> cancelled before release.
+        let r_held = gate_batch(&[(2, 120, -1)]);
+        let out_cancel = stage_watermark_gate_node(
+            &[r_held],
+            1,
+            Some(30),
+            Some(100),
+            &schema,
+            &mut state,
+            limits,
+        )
+        .unwrap();
+        assert_eq!(out_cancel.rows.num_rows(), 0);
+        assert!(!state.held_by_end.contains_key(&120));
+
+        // Insert row 3 held at end=120, then retract it in the SAME epoch that
+        // advances watermark to 150 -> must not underflow and nets to zero.
+        let b3 = gate_batch(&[(3, 120, 1)]);
+        let _ =
+            stage_watermark_gate_node(&[b3], 1, Some(30), Some(100), &schema, &mut state, limits)
+                .unwrap();
+        let r_same_epoch = gate_batch(&[(3, 120, -1)]);
+        let out2 = stage_watermark_gate_node(
+            &[r_same_epoch],
+            1,
+            Some(150),
+            Some(100),
+            &schema,
+            &mut state,
+            limits,
+        )
+        .unwrap();
+        let mut net_weights: BTreeMap<i64, i64> = BTreeMap::new();
+        let ids = out2
+            .rows
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for i in 0..out2.rows.num_rows() {
+            *net_weights.entry(ids.value(i)).or_default() += out2.weights.value(i);
+        }
+        net_weights.retain(|_, w| *w != 0);
+        assert_eq!(net_weights, BTreeMap::from([(1, 1)]));
+        assert!(!state.released_by_end.contains_key(&120));
+
+        // Retract row 1 after release (still within correction horizon) -> emits -1 delta.
+        let r_rel = gate_batch(&[(1, 60, -1)]);
+        let out3 = stage_watermark_gate_node(
+            &[r_rel],
+            1,
+            Some(155),
+            Some(100),
+            &schema,
+            &mut state,
+            limits,
+        )
+        .unwrap();
+        assert_eq!(out3.rows.num_rows(), 1);
+        assert_eq!(out3.weights.value(0), -1);
+        assert!(state.released_by_end.is_empty());
+        assert!(state.held_by_end.is_empty());
+    }
 }

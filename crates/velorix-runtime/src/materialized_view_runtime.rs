@@ -12159,6 +12159,14 @@ pub fn materialized_bag_canonical_batch(
     output::materialized_bag_canonical_batch(schema, rows)
 }
 
+pub fn materialized_bag_canonical_batch_with_limit(
+    schema: &RelationSchema,
+    rows: &DeltaBatch,
+    max_rows: usize,
+) -> Result<RecordBatch, StandingProgramRuntimeError> {
+    output::materialized_bag_canonical_batch_with_limit(schema, rows, max_rows)
+}
+
 pub fn materialized_delta_to_page_with_checkpoint(
     schema: &RelationSchema,
     output: &DeltaBatch,

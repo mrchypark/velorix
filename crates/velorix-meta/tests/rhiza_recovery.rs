@@ -33,7 +33,6 @@ const CLUSTER_ID: &str = "velorix-recovery-test";
 /// The key-mismatch drill below runs in the same process as the recovery drill
 /// and must not share its object-store namespace or its listening ports.
 const MISMATCH_CLUSTER_ID: &str = "velorix-recovery-key-mismatch";
-const MISMATCH_BASE_PORT: u16 = 28200;
 
 /// Fixed Rhiza 0.19.0 peer identities: one private peer token per process and
 /// the public key it derives, precomputed with the upstream rule
@@ -67,10 +66,53 @@ fn node_credentials(id: &str) -> (&'static str, &'static str) {
     }
 }
 
+fn try_reserve_port_block(base: u16) -> Option<Vec<std::net::TcpListener>> {
+    let mut listeners = Vec::with_capacity(NODE_IDS.len() * 2);
+    for member_index in 0..NODE_IDS.len() {
+        let client_port = base.checked_add(member_index as u16)?;
+        let peer_port = base.checked_add(100 + member_index as u16)?;
+        listeners.push(std::net::TcpListener::bind(("127.0.0.1", client_port)).ok()?);
+        listeners.push(std::net::TcpListener::bind(("127.0.0.1", peer_port)).ok()?);
+    }
+    Some(listeners)
+}
+
+fn allocate_free_base_port(preferred_start: u16) -> u16 {
+    static NEXT_OFFSET: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    for _ in 0..200 {
+        let step = NEXT_OFFSET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = preferred_start.wrapping_add(step.saturating_mul(200));
+        if !(1024..=65_400).contains(&candidate) {
+            continue;
+        }
+        if let Some(listeners) = try_reserve_port_block(candidate) {
+            drop(listeners);
+            return candidate;
+        }
+    }
+    // Fall back to OS-chosen port range by probing ephemeral ports as anchors.
+    for _ in 0..200 {
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral probe");
+        let candidate = probe.local_addr().expect("probe addr").port();
+        drop(probe);
+        if (1024..=65_400).contains(&candidate) {
+            if let Some(listeners) = try_reserve_port_block(candidate) {
+                drop(listeners);
+                return candidate;
+            }
+        }
+    }
+    panic!("failed to allocate a free 6-port block for Rhiza recovery drill");
+}
+
 fn base_port() -> u16 {
-    env_or("RHIZA_RECOVERY_BASE_PORT", "28100")
-        .parse()
-        .expect("RHIZA_RECOVERY_BASE_PORT must be a port")
+    match std::env::var("RHIZA_RECOVERY_BASE_PORT") {
+        Ok(value) => value
+            .parse()
+            .expect("RHIZA_RECOVERY_BASE_PORT must be a port"),
+        Err(std::env::VarError::NotPresent) => allocate_free_base_port(28_100),
+        Err(err) => panic!("invalid RHIZA_RECOVERY_BASE_PORT: {err}"),
+    }
 }
 
 /// Membership publishes public identity only. Rhiza rejects a per-member
@@ -618,7 +660,7 @@ async fn rhiza_three_node_kv_meta_quorum_loss_and_restart_recovery() {
     // Startup recovery replays the certified log through QuePaxa, so a voter
     // cannot finish opening alone: it waits for a quorum that does not exist
     // yet and fails closed on `quorum_unavailable`. Open all three together,
-    // the way a three-voter cluster and the Kubernetes StatefulSet do.
+    // the way a three-voter cluster and an Operator-managed RhizaCluster do.
     let (first, second, third) = tokio::join!(
         open_restarted_node(&root, 0),
         open_restarted_node(&root, 1),
@@ -898,7 +940,8 @@ async fn close_store(store: RhizaKvMetaStore) {
 #[ignore = "requires the local Versity Gateway fixture; run scripts/check-rhiza-recovery.sh"]
 async fn rhiza_rejects_a_local_public_key_that_the_peer_token_does_not_derive() {
     let root = TempDir::new().expect("temporary node root");
-    let mut members = members_json(MISMATCH_BASE_PORT);
+    let mismatch_base_port = allocate_free_base_port(32_100);
+    let mut members = members_json(mismatch_base_port);
     // node-a keeps its own private peer token but publishes node-b's key.
     members[0]["public_key"] = serde_json::json!(NODE_B_PUBLIC_KEY);
     let error = match RhizaKvMetaStore::open_config(rhiza_config(
@@ -906,7 +949,7 @@ async fn rhiza_rejects_a_local_public_key_that_the_peer_token_does_not_derive() 
         "node-a",
         0,
         MISMATCH_CLUSTER_ID,
-        MISMATCH_BASE_PORT,
+        mismatch_base_port,
         members,
     ))
     .await

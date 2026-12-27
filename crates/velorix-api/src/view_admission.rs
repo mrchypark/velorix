@@ -22,20 +22,19 @@ pub(super) async fn create_view(
     let (spec, datafusion_planned) = match view_spec_from_request(&state, &request, &catalogs) {
         Ok(spec) => (spec, None),
         Err(original_err)
-            if request.correction_horizon_ns.is_none()
-                && !original_err
-                    .message
-                    .contains("reserved for runtime bookkeeping")
+            if !original_err
+                .message
+                .contains("reserved for runtime bookkeeping")
                 && resolved_sql_source_kind_for_create_view(&request)
                     == SqlSourceKind::StandingView =>
         {
-            let scalar_opt = if catalogs.len() == 1 {
-                match velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_scalar_view(
+            let scalar_opt = if request.correction_horizon_ns.is_none() && catalogs.len() == 1 {
+                match Box::pin(velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_scalar_view(
                     &request.sql,
                     &catalogs[0],
                     &request.view_id,
                     state.runtime_resource_limits(),
-                )
+                ))
                 .await
                 {
                     Ok(v) => v,
@@ -62,12 +61,13 @@ pub(super) async fn create_view(
                 };
                 (spec, Some(DataFusionFallbackPlan::Scalar(planned)))
             } else {
-                match velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view(
+                match Box::pin(velorix_runtime::materialized_view_runtime::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view_with_correction_horizon(
                     &request.sql,
                     &catalogs,
                     &request.view_id,
                     state.runtime_resource_limits(),
-                )
+                    request.correction_horizon_ns,
+                ))
                 .await
                 {
                     Ok(Some(logical_plan)) => {
@@ -96,7 +96,17 @@ pub(super) async fn create_view(
                         };
                         (spec, Some(DataFusionFallbackPlan::GenericDag(Box::new(logical_plan))))
                     }
-                    Ok(None) | Err(_) => return Err(original_err),
+                    Ok(None) | Err(_) => {
+                        if request.correction_horizon_ns.is_some()
+                            && !original_err.message.contains("correction_horizon_ns")
+                        {
+                            return Err(ApiError::bad_request(format!(
+                                "correction_horizon_ns requires a supported TUMBLE or HOP aggregate without TopK: {}",
+                                original_err.message
+                            )));
+                        }
+                        return Err(original_err);
+                    }
                 }
             }
         }
@@ -207,11 +217,18 @@ pub(super) async fn create_view(
                 }
             }
             DataFusionFallbackPlan::GenericDag(logical_plan) => {
-                let identity = standing_program_identity_from_materialized_view_runtime(
+                let mut identity = standing_program_identity_from_materialized_view_runtime(
                     &catalogs,
                     &spec,
                     &input_bindings,
                 )?;
+                if request.correction_horizon_ns.is_some() {
+                    let plan_hash = logical_plan.plan_hash.as_deref().ok_or_else(|| {
+                        ApiError::bad_request("correction logical plan is missing plan_hash")
+                    })?;
+                    identity.runtime_compatibility =
+                        format!("{}:{plan_hash}", identity.runtime_compatibility);
+                }
                 MaterializedViewRuntimeBinding {
                     runtime_kind: MATERIALIZED_VIEW_RUNTIME_NAME.to_string(),
                     runtime_version: "builtin-v1".to_string(),
@@ -704,6 +721,7 @@ pub(super) fn validate_public_view_feature_admission(
     if !event_time_enabled
         && (contains_sql_function_call(&sql, "tumble")
             || contains_sql_function_call(&sql, "hop")
+            || contains_sql_function_call(&sql, "cumulate")
             || contains_sql_function_call(&sql, "session"))
     {
         return Err(ApiError::bad_request(

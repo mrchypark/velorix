@@ -942,10 +942,20 @@ mod no_input_cut_tests {
         assert!(cut.stable_digest().is_ok());
         let mut invalid = cut.clone();
         invalid.no_input = None;
-        assert!(invalid.canonicalized().is_err());
+        assert_eq!(
+            invalid.canonicalized().unwrap_err(),
+            StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "causal_cut"
+            }
+        );
         let mut invalid = cut.clone();
         invalid.direct_source_catalog_epoch = 1;
-        assert!(invalid.canonicalized().is_err());
+        assert_eq!(
+            invalid.canonicalized().unwrap_err(),
+            StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "causal_cut"
+            }
+        );
         let mut invalid = cut.clone();
         invalid.direct_view_cursors.push(CausalViewCursorV1 {
             input_edge: "edge".into(),
@@ -957,16 +967,36 @@ mod no_input_cut_tests {
             output_epoch: 1,
             commit_digest: format!("sha256:{}", "3".repeat(64)),
         });
-        assert!(invalid.canonicalized().is_err());
+        assert_eq!(
+            invalid.canonicalized().unwrap_err(),
+            StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "causal_cut"
+            }
+        );
         let mut invalid = cut.clone();
         invalid.no_input.as_mut().unwrap().logical_epoch = 0;
-        assert!(invalid.canonicalized().is_err());
+        assert_eq!(
+            invalid.canonicalized().unwrap_err(),
+            StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "causal_cut"
+            }
+        );
         let mut invalid = cut.clone();
         invalid.no_input.as_mut().unwrap().view_generation = 0;
-        assert!(invalid.canonicalized().is_err());
+        assert_eq!(
+            invalid.canonicalized().unwrap_err(),
+            StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "causal_cut"
+            }
+        );
         let mut invalid = cut;
         invalid.no_input.as_mut().unwrap().checkpoint_content_hash = "bad".into();
-        assert!(invalid.canonicalized().is_err());
+        assert_eq!(
+            invalid.canonicalized().unwrap_err(),
+            StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "no_input.checkpoint_content_hash"
+            }
+        );
         let coverage = RuntimeCheckpointInputCoverageV1 {
             schema_version: RUNTIME_CHECKPOINT_INPUT_COVERAGE_SCHEMA_VERSION_V1,
             view_generation: 1,
@@ -974,6 +1004,11 @@ mod no_input_cut_tests {
             input_catalog_epoch: 0,
             relations: vec![],
         };
-        assert!(CausalCutV1::from_input_coverage(&coverage, vec![]).is_err());
+        assert_eq!(
+            CausalCutV1::from_input_coverage(&coverage, vec![]).unwrap_err(),
+            StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "causal_cut"
+            }
+        );
     }
 }

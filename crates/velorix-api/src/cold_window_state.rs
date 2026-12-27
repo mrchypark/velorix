@@ -82,6 +82,25 @@ fn validate_event_time_state_reference(
     Ok(path)
 }
 
+fn retained_cache_key(
+    state: &ApiState,
+    reference: &EventTimeStateRef,
+    path: &ObjectPath,
+) -> materialized_read_cache::MaterializedReadCacheKey {
+    materialized_read_cache::MaterializedReadCacheKey {
+        store_id: state.materialized_read_cache_store_id().into(),
+        namespace: state.materialized_read_cache_namespace().into(),
+        tenant_id: String::new(),
+        program_id: String::new(),
+        output_id: reference.window_key.clone(),
+        object_path: path.to_string(),
+        content_hash: reference.state_root.content_hash.clone(),
+        codec: "checkpoint-retained-arrow-zstd-v2".into(),
+        root_hash: reference.state_root.content_hash.clone(),
+        checkpoint_epoch: reference.logical_epoch,
+    }
+}
+
 async fn read_retained_state(
     state: &ApiState,
     reference: &EventTimeStateRef,
@@ -120,22 +139,7 @@ async fn read_retained_state(
     };
     if let Some(cache) = &state.materialized_read_cache {
         cache
-            .read_through(
-                materialized_read_cache::MaterializedReadCacheKey {
-                    store_id: state.materialized_read_cache_store_id().into(),
-                    namespace: state.materialized_read_cache_namespace().into(),
-                    tenant_id: String::new(),
-                    program_id: String::new(),
-                    output_id: reference.window_key.clone(),
-                    object_path: path.to_string(),
-                    content_hash: reference.state_root.content_hash.clone(),
-                    codec: "checkpoint-retained-arrow-zstd-v2".into(),
-                    root_hash: reference.state_root.content_hash.clone(),
-                    checkpoint_epoch: reference.logical_epoch,
-                },
-                fetch,
-                validate,
-            )
+            .read_through(retained_cache_key(state, reference, &path), fetch, validate)
             .await?;
     } else {
         validate(&fetch().await?)?;
@@ -204,7 +208,7 @@ pub(super) async fn persist_event_time_state_object(
         .put_opts(&path, bytes.clone().into(), PutMode::Create.into())
         .await
     {
-        Ok(_) => Ok(()),
+        Ok(_) => {}
         Err(object_store::Error::AlreadyExists { .. }) => {
             let existing = checkpoint_publication::read_object_bytes_bounded(
                 state,
@@ -217,10 +221,18 @@ pub(super) async fn persist_event_time_state_object(
                     "retained window state conflict at {path}"
                 )));
             }
-            Ok(())
         }
-        Err(error) => Err(ApiError::retryable_materialization_io(error)),
+        Err(error) => return Err(ApiError::retryable_materialization_io(error)),
     }
+    if let Some(cache) = &state.materialized_read_cache {
+        cache
+            .insert_validated(
+                retained_cache_key(state, &object.reference, &path),
+                bytes.to_vec(),
+            )
+            .await;
+    }
+    Ok(())
 }
 
 async fn retained_event_time_inputs(
@@ -470,6 +482,7 @@ mod tests {
             .await
             .unwrap();
         counts.clear();
+        // Write-through warms foyer so subsequent reads perform 0 S3 GETs.
         for _ in 0..2 {
             assert_eq!(
                 read_retained_state(&state, &object.reference)
@@ -478,13 +491,37 @@ mod tests {
                 object.payload
             );
         }
-        assert_eq!(
-            counts.get_paths(),
-            vec![object.reference.state_root.object_key.clone()]
-        );
+        assert!(counts.get_paths().is_empty());
         let mut foreign = object.reference.clone();
         foreign.window_key = "another-window".into();
         assert!(read_retained_state(&state, &foreign).await.is_err());
         cache.close().await.unwrap();
+        drop(cache);
+        // Reopening with a fresh empty cache directory proves durable S3 recovery.
+        let cold_dir = tempfile::tempdir().unwrap();
+        let cold_cache = Arc::new(
+            materialized_read_cache::MaterializedReadCache::open(
+                materialized_read_cache::MaterializedReadCacheConfig {
+                    directory: cold_dir.path().into(),
+                    memory_bytes: 64 * 1024,
+                    disk_bytes: 8 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let cold_state = state.with_materialized_read_cache(cold_cache.clone());
+        counts.clear();
+        assert_eq!(
+            read_retained_state(&cold_state, &object.reference)
+                .await
+                .unwrap(),
+            object.payload
+        );
+        assert_eq!(
+            counts.get_paths(),
+            vec![object.reference.state_root.object_key.clone()]
+        );
+        cold_cache.close().await.unwrap();
     }
 }

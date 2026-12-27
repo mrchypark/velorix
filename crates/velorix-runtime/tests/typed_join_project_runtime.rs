@@ -58,11 +58,30 @@ fn bag_publication_validates_checkpoint_and_checkpoint_budget_is_atomic() {
         ),
         input(&catalogs[1], true, 0, &[("same", 10, Some(4.0), None, 1)]),
     ];
-    assert!(bounded.apply_changes(1, key(1), inputs.clone()).is_err());
+    let apply_err = bounded
+        .apply_changes(1, key(1), inputs.clone())
+        .expect_err("bounded apply must fail");
+    assert!(
+        matches!(
+            apply_err,
+            velorix_core::standing_program::StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | velorix_core::standing_program::StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+        ),
+        "unexpected error: {apply_err}"
+    );
     assert_eq!(bounded.checkpoint().unwrap(), empty);
     runtime.apply_changes(1, key(1), inputs).unwrap();
     let checkpoint = runtime.checkpoint().unwrap();
-    assert!(restore_standing_runtime_with_limits(checkpoint.clone(), limits).is_err());
+    let restore_err = restore_standing_runtime_with_limits(checkpoint.clone(), limits)
+        .err()
+        .expect("lower restore limits must fail");
+    assert!(
+        restore_err.contains("limit")
+            || restore_err.contains("byte")
+            || restore_err.contains("budget")
+            || restore_err.contains("checkpoint"),
+        "unexpected error: {restore_err}"
+    );
     let bag =
         bag_checkpoint_published_output_with_limits(&checkpoint, RuntimeResourceLimits::default())
             .unwrap()
@@ -863,7 +882,16 @@ fn checkpoint_rejects_corrupted_hash_codec_schema_and_torn_bag() {
     let checkpoint = runtime.checkpoint().unwrap();
     let mut corrupt = checkpoint.clone();
     corrupt.state_root.content_hash = format!("sha256:{}", "0".repeat(64));
-    assert!(restore_standing_runtime(corrupt).is_err());
+    let err = restore_standing_runtime(corrupt)
+        .err()
+        .expect("corrupt content hash must fail restore");
+    assert!(
+        err.contains("hash")
+            || err.contains("mismatch")
+            || err.contains("digest")
+            || err.contains("checkpoint"),
+        "unexpected error: {err}"
+    );
     for (field, value) in [
         ("schema_version", json!(2)),
         ("key_codec", json!("wrong")),
@@ -875,9 +903,18 @@ fn checkpoint_rejects_corrupted_hash_codec_schema_and_torn_bag() {
         payload[field] = value;
         state.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
         corrupt.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
+        let err = restore_standing_runtime(corrupt)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {field} corruption"));
         assert!(
-            restore_standing_runtime(corrupt).is_err(),
-            "accepted {field} corruption"
+            err.contains(field)
+                || err.contains("version")
+                || err.contains("codec")
+                || err.contains("output")
+                || err.contains("mismatch")
+                || err.contains("invalid")
+                || err.contains("checkpoint"),
+            "{field}: unexpected error: {err}"
         );
     }
 }
@@ -992,12 +1029,24 @@ fn computed_join_projection_filter_retractions_and_restart_use_join_deltas() {
 fn typed_join_rejects_ambiguous_columns_and_where_unknown_on_both_join_shapes() {
     let catalogs = vec![catalog("samples", false), catalog("measurement", true)];
     let ambiguous = "SELECT metric FROM samples s JOIN measurement e ON s.item = e.key_r";
-    assert!(validate_supported_typed_join_project_sql(ambiguous, &catalogs).is_err());
+    assert!(matches!(
+        validate_supported_typed_join_project_sql(ambiguous, &catalogs),
+        Err(velorix_core::view_plan::ViewPlanError::UnsupportedShape { .. })
+    ));
     for sql in [
         "SELECT metric + 1.0 AS computed FROM samples s JOIN measurement e ON s.item = e.key_r",
         "SELECT s.item FROM samples s JOIN measurement e ON s.item = e.key_r WHERE metric > 0.0",
     ] {
-        assert!(validate_supported_typed_join_project_sql(sql, &catalogs).is_err());
+        assert!(
+            matches!(
+                validate_supported_typed_join_project_sql(sql, &catalogs),
+                Err(
+                    velorix_core::view_plan::ViewPlanError::UnsupportedShape { .. }
+                        | velorix_core::view_plan::ViewPlanError::Parse(_)
+                )
+            ),
+            "unexpected admission: {sql}"
+        );
     }
 
     // USING disambiguates its own key only. A same-named non-key remains
@@ -1190,7 +1239,16 @@ fn join_admission_accepts_nullable_keys_and_rejects_unimplemented_sql_shapes() {
         "SELECT s.item, e.metric FROM samples s LEFT JOIN measurement e ON s.bucket < e.bucket_r",
         "SELECT s.item, e.metric FROM samples s ASOF JOIN measurement e ON s.item = e.key_r",
     ] {
-        assert!(validate_supported_typed_join_project_sql(sql, &catalogs).is_err());
+        assert!(
+            matches!(
+                validate_supported_typed_join_project_sql(sql, &catalogs),
+                Err(
+                    velorix_core::view_plan::ViewPlanError::UnsupportedShape { .. }
+                        | velorix_core::view_plan::ViewPlanError::Parse(_)
+                )
+            ),
+            "unexpected admission: {sql}"
+        );
     }
     let mut nullable = catalogs.clone();
     nullable[1].relation_schema.columns[1].nullable = true;
@@ -1639,8 +1697,20 @@ fn null_safe_key_flags_are_bound_to_canonical_pairs_and_qualified_names() {
     )
     .unwrap();
     assert_eq!(plan, swapped);
-    assert!(select("s.metric AS m, e.metric AS m", predicate).is_err());
-    assert!(select("s.metric, s.metric", predicate).is_err());
-    assert!(select("s.metric", "s.item IS DISTINCT FROM e.key_r").is_err());
-    assert!(select("s.metric", "s.item IS NOT DISTINCT FROM s.item").is_err());
+    assert!(matches!(
+        select("s.metric AS m, e.metric AS m", predicate),
+        Err(velorix_core::view_plan::ViewPlanError::UnsupportedShape { .. })
+    ));
+    assert!(matches!(
+        select("s.metric, s.metric", predicate),
+        Err(velorix_core::view_plan::ViewPlanError::UnsupportedShape { .. })
+    ));
+    assert!(matches!(
+        select("s.metric", "s.item IS DISTINCT FROM e.key_r"),
+        Err(velorix_core::view_plan::ViewPlanError::UnsupportedShape { .. })
+    ));
+    assert!(matches!(
+        select("s.metric", "s.item IS NOT DISTINCT FROM s.item"),
+        Err(velorix_core::view_plan::ViewPlanError::UnsupportedShape { .. })
+    ));
 }

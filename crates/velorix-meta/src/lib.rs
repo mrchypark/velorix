@@ -7756,15 +7756,6 @@ mod relation_partition_authority_tests {
         );
     }
 
-    #[test]
-    fn relation_contract_is_present_in_meta_paths() {
-        let source = include_str!("lib.rs");
-        assert!(source.contains("velorix_relation_partition_authorities"));
-        assert!(source.contains("velorix_relation_ingest_reservations"));
-        assert!(source.contains("async fn acquire_relation_partition_authority"));
-        assert!(source.contains("async fn list_relation_authoritative_ingest_publications"));
-    }
-
     #[tokio::test]
     async fn conditional_owner_renewal_preserves_epoch_and_fences_expiry_and_takeover() {
         let store = InMemoryMetaStore::from_state_for_evaluation(InMemoryMetaState::default(), 100);

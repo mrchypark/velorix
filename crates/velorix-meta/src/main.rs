@@ -1053,7 +1053,7 @@ fn rhiza_operator_managed_config(
     }
 
     // A private peer token must be present for this node, from exactly one of
-    // the two forms native accepts. The map form is what a StatefulSet uses,
+    // the two forms native accepts. The map form is what a shared Pod template uses,
     // since one Pod template cannot mount a per-replica Secret; native selects
     // this node's own entry from it.
     let peer_tokens = optional_raw_config(vars, "RHIZA_PEER_TOKENS");

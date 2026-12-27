@@ -1144,35 +1144,8 @@ impl CheckpointPublisher {
         self.validate_no_conflicting_gc_transition_records(run_id, policy, plan)
             .await?;
 
-        let report = self.execute_garbage_collection_plan(plan).await?;
-        let run = GarbageCollectionRunV1 {
-            schema_version: GC_RUN_SCHEMA_VERSION,
-            run_id: run_id.to_string(),
-            policy,
-            plan: plan.clone(),
-            report,
-        };
-        let bytes = serde_json::to_vec(&run)?;
-        self.store
-            .put_opts(
-                &object_path,
-                Bytes::from(bytes).into(),
-                PutMode::Create.into(),
-            )
-            .await?;
-
-        let restored = self.read_garbage_collection_run_evidence(run_id).await?;
-        if restored != run {
-            return Err(
-                CheckpointPublishError::InvalidGarbageCollectionRunEvidence {
-                    object_key,
-                    reason: "persisted body does not match executed run".to_string(),
-                },
-            );
-        }
-        self.publish_retention_records_for_run(&restored).await?;
-
-        Ok(restored)
+        self.execute_garbage_collection_plan(plan).await?;
+        Err(CheckpointPublishError::GarbageCollectionCoordinationRequired)
     }
 
     pub async fn read_garbage_collection_run_evidence(
@@ -1379,34 +1352,6 @@ impl CheckpointPublisher {
         Ok(())
     }
 
-    async fn publish_retention_records_for_run(
-        &self,
-        run: &GarbageCollectionRunV1,
-    ) -> Result<(), CheckpointPublishError> {
-        let deleted = run
-            .report
-            .deleted
-            .iter()
-            .map(|candidate| candidate.object_key.clone())
-            .collect::<HashSet<_>>();
-        for record in self
-            .retention_records_for_deleted_keys(
-                &run.run_id,
-                run.policy,
-                &run.plan.retained_manifest_versions,
-                &deleted,
-            )
-            .await?
-        {
-            self.write_checkpoint_retention_record(record.clone())
-                .await?;
-            self.write_payload_released_gc_transition_for_retention_record(record)
-                .await?;
-        }
-
-        Ok(())
-    }
-
     async fn validate_no_conflicting_retention_records(
         &self,
         run_id: &str,
@@ -1541,111 +1486,6 @@ impl CheckpointPublisher {
         }
 
         Ok(records)
-    }
-
-    async fn write_checkpoint_retention_record(
-        &self,
-        record: CheckpointRetentionRecordV1,
-    ) -> Result<(), CheckpointPublishError> {
-        let object_key = ObjectKey::checkpoint_retention_record(record.checkpoint_version);
-        self.validate_retention_record(&object_key, &record)?;
-        let bytes = serde_json::to_vec(&record)?;
-        let path = Path::from(object_key.as_str());
-
-        match self
-            .store
-            .put_opts(
-                &path,
-                Bytes::from(bytes.clone()).into(),
-                PutMode::Create.into(),
-            )
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(object_store::Error::AlreadyExists { .. }) => {
-                let existing = self
-                    .read_checkpoint_retention_record(record.checkpoint_version)
-                    .await?;
-                if same_retention_causal_fields(&existing, &record) {
-                    Ok(())
-                } else {
-                    Err(retention_conflict_error(record.checkpoint_version))
-                }
-            }
-            Err(err) => Err(err.into()),
-        }
-    }
-
-    async fn write_payload_released_gc_transition_for_retention_record(
-        &self,
-        retention: CheckpointRetentionRecordV1,
-    ) -> Result<(), CheckpointPublishError> {
-        let transition_id = checkpoint_gc_transition_id_for_gc_run(&retention.gc_run_id)?;
-        let gc_run_key = ObjectKey::garbage_collection_run(&retention.gc_run_id)?;
-        let gc_run_bytes = self
-            .store
-            .get(&Path::from(gc_run_key.as_str()))
-            .await?
-            .bytes()
-            .await?;
-        let retention_record_key =
-            ObjectKey::checkpoint_retention_record(retention.checkpoint_version);
-        let retention_record_bytes = self
-            .store
-            .get(&Path::from(retention_record_key.as_str()))
-            .await?
-            .bytes()
-            .await?;
-        let record = CheckpointGcTransitionRecordV1::payload_released_from_retention_record(
-            &retention,
-            transition_id,
-            checkpoint_admin_record_digest("velorix.gc-run.v1", &gc_run_bytes),
-            checkpoint_admin_record_digest(
-                "velorix.checkpoint-retention.v1",
-                &retention_record_bytes,
-            ),
-            marker_updated_at_now(),
-            "checkpoint-publisher-gc".to_string(),
-        );
-        let object_key = ObjectKey::checkpoint_gc_transition_record(
-            record.checkpoint_version,
-            &record.transition_id,
-        )?;
-        self.validate_gc_transition_record(&object_key, &record)?;
-        let bytes = serde_json::to_vec(&record)?;
-
-        match self
-            .store
-            .put_opts(
-                &Path::from(object_key.as_str()),
-                Bytes::from(bytes).into(),
-                PutMode::Create.into(),
-            )
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(object_store::Error::AlreadyExists { .. }) => {
-                let Ok(existing) = self
-                    .read_checkpoint_gc_transition_record(
-                        record.checkpoint_version,
-                        &record.transition_id,
-                    )
-                    .await
-                else {
-                    return Err(CheckpointPublishError::CheckpointGcTransitionConflict(
-                        object_key,
-                    ));
-                };
-                if same_gc_transition_causal_fields(&existing, &record) {
-                    return Ok(());
-                }
-
-                Err(CheckpointPublishError::CheckpointGcTransitionConflict(
-                    object_key,
-                ))
-            }
-            Err(err) => Err(err.into()),
-        }
     }
 
     pub async fn latest_manifest(
@@ -2714,26 +2554,6 @@ fn validate_checkpoint_publisher_authoritative_namespaces(
     }
 
     Ok(())
-}
-
-fn same_gc_transition_causal_fields(
-    left: &CheckpointGcTransitionRecordV1,
-    right: &CheckpointGcTransitionRecordV1,
-) -> bool {
-    left.schema_version == right.schema_version
-        && left.checkpoint_version == right.checkpoint_version
-        && left.transition_id == right.transition_id
-        && left.manifest_key == right.manifest_key
-        && left.manifest_digest == right.manifest_digest
-        && left.transition == right.transition
-        && left.gc_run_id == right.gc_run_id
-        && left.gc_run_key == right.gc_run_key
-        && left.gc_run_digest == right.gc_run_digest
-        && left.retention_record_key == right.retention_record_key
-        && left.retention_record_digest == right.retention_record_digest
-        && left.retained_manifest_versions == right.retained_manifest_versions
-        && left.released_payload_keys == right.released_payload_keys
-        && left.emitter == right.emitter
 }
 
 fn gc_transition_matches_retention_record(

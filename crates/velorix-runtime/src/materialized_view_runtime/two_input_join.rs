@@ -616,7 +616,13 @@ mod checkpoint_row_cost_tests {
             let mut tampered = reference_checkpoint.clone();
             tampered.state_root.content_hash = stable_bytes_hash(state.as_bytes());
             tampered.state_payload.as_mut().unwrap().payload = state;
-            assert!(restore_standing_runtime(tampered).is_err(), "{corruption}");
+            let err = restore_standing_runtime(tampered)
+                .err()
+                .expect("tampered join checkpoint must fail restore");
+            assert!(
+                !err.is_empty(),
+                "corruption {corruption}: expected diagnostic error"
+            );
         }
         let narrow_sql = "select s.user_id as account_id, sum(s.score) as sum, count(*) as count from scores s left join accounts a on s.user_id = a.account_id group by s.user_id";
         let mut narrow_identity = identity.clone();
@@ -668,8 +674,16 @@ mod checkpoint_row_cost_tests {
             .unwrap();
         let narrow_checkpoint = narrow.checkpoint().unwrap();
         assert!(restore_standing_runtime(narrow_checkpoint.clone()).is_ok());
+        let err = restore_standing_runtime_with_limits(narrow_checkpoint.clone(), small_budget)
+            .err()
+            .expect("small budget must reject narrow checkpoint restore");
         assert!(
-            restore_standing_runtime_with_limits(narrow_checkpoint.clone(), small_budget).is_err()
+            err.contains("runtime_expansion_rows")
+                || err.contains("limit")
+                || err.contains("byte")
+                || err.contains("budget")
+                || err.contains("checkpoint"),
+            "unexpected error: {err}"
         );
         let mut narrow_payload: JoinCheckpointPayload = velorix_core::arrow_state::from_state(
             &narrow_checkpoint.state_payload.as_ref().unwrap().payload,
@@ -691,7 +705,13 @@ mod checkpoint_row_cost_tests {
         let mut tampered = narrow_checkpoint;
         tampered.state_root.content_hash = stable_bytes_hash(state.as_bytes());
         tampered.state_payload.as_mut().unwrap().payload = state;
-        assert!(restore_standing_runtime(tampered).is_err());
+        let err = restore_standing_runtime(tampered)
+            .err()
+            .expect("corrupted narrow count must fail restore");
+        assert!(
+            err.contains("count") || err.contains("state") || err.contains("checkpoint"),
+            "unexpected error: {err}"
+        );
         runtime
             .apply_changes(
                 1,
@@ -755,7 +775,15 @@ mod checkpoint_row_cost_tests {
                 fields.remove(&sum_qualifying_count_key("total"));
             }
             rows[0].value = DeltaValue::from_json(Value::Object(fields));
-            assert!(check_sum(&rows).is_err());
+            let err = check_sum(&rows).expect_err("invalid sum qualifying count must fail");
+            assert!(
+                matches!(
+                    err,
+                    StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                        | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+                ),
+                "unexpected error: {err}"
+            );
         }
         let mut sum_only = sum_plan.clone();
         sum_only.aggregate_outputs = vec![sum_plan.aggregate_outputs.last().unwrap().clone()];
@@ -1221,7 +1249,11 @@ mod checkpoint_row_cost_tests {
         bad_plan
             .aggregate_filter_exprs
             .insert(reserved.into(), filter);
-        assert!(validate_join_metadata_aliases(&bad_plan, &catalogs).is_err());
+        assert!(matches!(
+            validate_join_metadata_aliases(&bad_plan, &catalogs),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
         let error = TwoInputJoinRuntime::new_with_plan(
             identity.clone(),
             catalogs.clone(),
@@ -1261,7 +1293,11 @@ mod checkpoint_row_cost_tests {
             .remove("mean")
             .unwrap();
         sum_alias_plan.aggregate_filter_exprs.insert(alias, filter);
-        assert!(validate_join_metadata_aliases(&sum_alias_plan, &catalogs).is_err());
+        assert!(matches!(
+            validate_join_metadata_aliases(&sum_alias_plan, &catalogs),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
         let mut singleton = decoded.plan.clone();
         singleton.aggregate_output_identity =
             Some(velorix_core::view_plan::SupportedAggregateOutputIdentity::Singleton);
@@ -1322,14 +1358,32 @@ mod checkpoint_row_cost_tests {
             let mut corrupted = checkpoint.clone();
             corrupted.state_root.content_hash = stable_bytes_hash(state.as_bytes());
             corrupted.state_payload.as_mut().unwrap().payload = state;
-            assert!(restore_standing_runtime(corrupted).is_err());
+            let err = restore_standing_runtime(corrupted)
+                .err()
+                .expect("corrupted left-join group row count must fail restore");
+            assert!(
+                err.contains("count")
+                    || err.contains("state")
+                    || err.contains("checkpoint")
+                    || err.contains("invalid"),
+                "unexpected error: {err}"
+            );
             rows = decoded.filtered_aggregate_state.net_rows().unwrap();
         }
         let limits = RuntimeResourceLimits {
             max_expansion_rows: 1,
             ..RuntimeResourceLimits::default()
         };
-        assert!(restore_standing_runtime_with_limits(checkpoint.clone(), limits).is_err());
+        let err = restore_standing_runtime_with_limits(checkpoint.clone(), limits)
+            .err()
+            .expect("max_expansion_rows=1 must reject restore");
+        assert!(
+            err.contains("expansion")
+                || err.contains("row")
+                || err.contains("limit")
+                || err.contains("budget"),
+            "unexpected error: {err}"
+        );
         let retained_bound = decoded
             .left_state
             .records()
@@ -1342,7 +1396,16 @@ mod checkpoint_row_cost_tests {
             max_expansion_bytes: retained_bound,
             ..RuntimeResourceLimits::default()
         };
-        assert!(restore_standing_runtime_with_limits(checkpoint.clone(), limits).is_err());
+        let err = restore_standing_runtime_with_limits(checkpoint.clone(), limits)
+            .err()
+            .expect("tight max_expansion_bytes must reject restore");
+        assert!(
+            err.contains("expansion")
+                || err.contains("byte")
+                || err.contains("limit")
+                || err.contains("budget"),
+            "unexpected error: {err}"
+        );
         runtime = restore_standing_runtime(checkpoint).unwrap();
         let commit = runtime
             .apply_changes(
@@ -2399,7 +2462,11 @@ mod checkpoint_row_cost_tests {
         assert!(joined_right_predicate_value(&plan, "tax", &unmatched)
             .unwrap()
             .is_null());
-        assert!(joined_right_predicate_value(&plan, "missing", &unmatched).is_err());
+        assert!(matches!(
+            joined_right_predicate_value(&plan, "missing", &unmatched),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
         let aggregate = &plan.aggregate_outputs[0];
         assert!(
             join_aggregate_input_value(aggregate, &plan, &[], &unmatched)

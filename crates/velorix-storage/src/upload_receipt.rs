@@ -168,7 +168,16 @@ mod tests {
             1,
             1000,
         );
-        assert!(receipt.verify("obj/other", "sha256:abc").is_err());
+        let err = receipt.verify("obj/other", "sha256:abc").unwrap_err();
+        assert!(
+            err.to_string().contains("key mismatch") || err.to_string().contains("obj/other"),
+            "unexpected error for key mismatch: {err}"
+        );
+        let hash_err = receipt.verify("obj/key", "sha256:wrong").unwrap_err();
+        assert!(
+            hash_err.to_string().contains("hash") || hash_err.to_string().contains("sha256:wrong"),
+            "unexpected error for hash mismatch: {hash_err}"
+        );
     }
 
     #[test]

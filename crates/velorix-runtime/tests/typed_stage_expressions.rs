@@ -143,7 +143,10 @@ fn int32_column_arithmetic_roundtrips_and_checks_edges() {
     forged.root.result_type = RuntimeScalarTypeV1::Int64;
     let decoded: velorix_core::view_plan::TypedExprProgramV1 =
         serde_json::from_str(&serde_json::to_string(&forged).unwrap()).unwrap();
-    assert!(decoded.validate().is_err());
+    assert!(matches!(
+        decoded.validate(),
+        Err(velorix_core::view_plan::TypedExprError::Invalid(_))
+    ));
     let mut temporal = int32_program("ts - ts");
     if let velorix_core::view_plan::TypedExprKindV1::Call { args, .. } = &mut temporal.root.kind {
         args[1].result_type = RuntimeScalarTypeV1::Int64;

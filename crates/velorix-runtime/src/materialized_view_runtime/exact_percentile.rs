@@ -418,10 +418,22 @@ mod tests {
     #[test]
     fn invalid_percentile_and_invalid_weights_fail_closed() {
         for p in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
-            assert!(percentile(&mut [(1, 1)], 1, T::Int64, p.to_bits(), false).is_err());
+            assert_eq!(
+                percentile(&mut [(1, 1)], 1, T::Int64, p.to_bits(), false).unwrap_err(),
+                "invalid percentile plan or count"
+            );
         }
-        assert!(percentile(&mut [(1, -1)], 1, T::Int64, 0.5f64.to_bits(), false).is_err());
-        assert!(percentile(&mut [(1, 1)], 2, T::Int64, 0.5f64.to_bits(), false).is_err());
-        assert!(value_bits(V::Float64(f64::NAN)).is_err());
+        assert_eq!(
+            percentile(&mut [(1, -1)], 1, T::Int64, 0.5f64.to_bits(), false).unwrap_err(),
+            "invalid percentile multiplicity"
+        );
+        assert_eq!(
+            percentile(&mut [(1, 1)], 2, T::Int64, 0.5f64.to_bits(), false).unwrap_err(),
+            "percentile count mismatch"
+        );
+        assert_eq!(
+            value_bits(V::Float64(f64::NAN)).unwrap_err(),
+            "non-finite percentile input"
+        );
     }
 }

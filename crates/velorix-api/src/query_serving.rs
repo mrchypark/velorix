@@ -130,6 +130,156 @@ pub(super) fn query_policy_response(
     }
 }
 
+struct ViewQueryInvocation {
+    view_id: String,
+    output_id: Option<String>,
+    request: QueryViewRequest,
+    demand: demand_materialization::DemandRequest,
+    explicit_materialization: bool,
+    format: QueryResponseFormat,
+    validate_param_sources: bool,
+    allow_certified_page_token: bool,
+    apply_api_response_schema: bool,
+}
+
+async fn execute_view_query(
+    state: ApiState,
+    invocation: ViewQueryInvocation,
+) -> Result<Response, ApiError> {
+    let ViewQueryInvocation {
+        view_id,
+        output_id,
+        request,
+        demand,
+        explicit_materialization,
+        format,
+        validate_param_sources,
+        allow_certified_page_token,
+        apply_api_response_schema,
+    } = invocation;
+    let warm_key = (request.sql.is_none()
+        && request.epoch.is_none()
+        && request.page_token.is_none()
+        && !explicit_materialization
+        && request.parameters.is_empty())
+    .then(|| materialized_read_cache::WarmResponseKey {
+        view_id: view_id.clone(),
+        output_id: output_id.clone(),
+        page_token: request.page_token.clone(),
+        max_rows: request.max_rows,
+        format: format.cache_tag(),
+    });
+    if let (Some(cache), Some(key)) = (state.materialized_read_cache.as_ref(), warm_key.as_ref()) {
+        if let Some((meta, body)) = cache.get_warm_response(key).await {
+            return query_response::build_http_response(
+                meta.content_type,
+                meta.logical_epoch.unwrap_or(0),
+                meta.next_page_token,
+                body,
+            );
+        }
+    }
+    let pre_read_gen = state
+        .materialized_read_cache
+        .as_ref()
+        .and_then(|cache| cache.current_watch_generation());
+    let (active, registry_snapshot) = ActiveViewReadSnapshot::load_one(&state, &view_id).await?;
+    validate_explicit_materialization(
+        &state,
+        &active,
+        &request,
+        explicit_materialization,
+        Some(&registry_snapshot),
+    )
+    .await?;
+    if validate_param_sources {
+        validate_direct_view_query_parameter_sources(&active, &request.parameters)?;
+    }
+    if let Some(out_id) = output_id.as_deref() {
+        resolve_view_query_output_id(&active, Some(out_id))?;
+    }
+    if (explicit_materialization
+        || ingest_epoch::is_demand_managed_view_with_snapshot(
+            &state,
+            &active,
+            Some(&registry_snapshot),
+        )
+        .await?)
+        && uses_demand_query(request.epoch, request.page_token.as_deref())
+    {
+        return Box::pin(query_physical_demand(
+            state,
+            active,
+            request,
+            demand,
+            format,
+            output_id,
+            registry_snapshot,
+            warm_key,
+            pre_read_gen,
+        ))
+        .await;
+    }
+    if allow_certified_page_token && output_id.is_none() && request.page_token.is_some() {
+        if let Some(identity) = active_standing_runtime_identity(&active) {
+            let checkpoint =
+                checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+                    &state,
+                    identity,
+                    &active.spec.view_id,
+                )
+                .await?;
+            if let Some(record) = checkpoint.filter(|record| {
+                record
+                    .demand_materialization
+                    .as_ref()
+                    .is_some_and(|progress| progress.full_complete)
+            }) {
+                let response = Box::pin(query_active_view_output_batches_certified(
+                    state.clone(),
+                    active,
+                    None,
+                    request.sql,
+                    request.parameters,
+                    QueryReadAuthority {
+                        page: SnapshotPageRequest {
+                            committed_epoch: request.epoch,
+                            page_token: request.page_token,
+                            max_rows: request.max_rows,
+                        },
+                        certified_epoch: Some(record.checkpoint.logical_epoch),
+                        admitted: None,
+                    },
+                    apply_api_response_schema,
+                ))
+                .await?;
+                return finish_http_with_warm_cache(
+                    &state,
+                    warm_key,
+                    pre_read_gen,
+                    response,
+                    format,
+                );
+            }
+        }
+    }
+    let response = Box::pin(query_active_view_output_batches_impl(
+        state.clone(),
+        active,
+        output_id,
+        request.sql,
+        request.parameters,
+        SnapshotPageRequest {
+            committed_epoch: request.epoch,
+            page_token: request.page_token,
+            max_rows: request.max_rows,
+        },
+        apply_api_response_schema,
+    ))
+    .await?;
+    finish_http_with_warm_cache(&state, warm_key, pre_read_gen, response, format)
+}
+
 pub(super) async fn query_view_rows_get(
     State(state): State<ApiState>,
     AxumPath(view_id): AxumPath<String>,
@@ -144,43 +294,27 @@ pub(super) async fn query_view_rows_get(
         .into_iter()
         .map(|(name, value)| (name, Value::String(value)))
         .collect();
-    let (active, registry_snapshot) = ActiveViewReadSnapshot::load_one(&state, &view_id).await?;
-    validate_direct_view_query_parameter_sources(&active, &parameters)?;
-    if ingest_epoch::is_demand_managed_view_with_snapshot(&state, &active, Some(&registry_snapshot))
-        .await?
-        && uses_demand_query(
-            page_request.committed_epoch,
-            page_request.page_token.as_deref(),
-        )
-    {
-        return query_physical_demand(
-            state,
-            active,
-            QueryViewRequest {
+    Box::pin(execute_view_query(
+        state,
+        ViewQueryInvocation {
+            view_id,
+            output_id: None,
+            request: QueryViewRequest {
                 sql: request_sql,
                 parameters,
                 epoch: page_request.committed_epoch,
                 page_token: page_request.page_token,
                 max_rows: page_request.max_rows,
             },
-            demand_materialization::DemandRequest::default(),
+            demand: demand_materialization::DemandRequest::default(),
+            explicit_materialization: false,
             format,
-            None,
-            registry_snapshot,
-        )
-        .await;
-    }
-    query_active_view_output_batches_impl(
-        state,
-        active,
-        None,
-        request_sql,
-        parameters,
-        page_request,
-        true,
-    )
-    .await?
-    .into_http(format)
+            validate_param_sources: true,
+            allow_certified_page_token: false,
+            apply_api_response_schema: true,
+        },
+    ))
+    .await
 }
 
 pub(super) async fn query_view_output_rows_get(
@@ -197,42 +331,27 @@ pub(super) async fn query_view_output_rows_get(
         .into_iter()
         .map(|(name, value)| (name, Value::String(value)))
         .collect();
-    let (active, registry_snapshot) = ActiveViewReadSnapshot::load_one(&state, &view_id).await?;
-    if ingest_epoch::is_demand_managed_view_with_snapshot(&state, &active, Some(&registry_snapshot))
-        .await?
-        && uses_demand_query(
-            page_request.committed_epoch,
-            page_request.page_token.as_deref(),
-        )
-    {
-        return query_physical_demand(
-            state,
-            active,
-            QueryViewRequest {
+    Box::pin(execute_view_query(
+        state,
+        ViewQueryInvocation {
+            view_id,
+            output_id: Some(output_id),
+            request: QueryViewRequest {
                 sql: request_sql,
                 parameters,
                 epoch: page_request.committed_epoch,
                 page_token: page_request.page_token,
                 max_rows: page_request.max_rows,
             },
-            demand_materialization::DemandRequest::default(),
+            demand: demand_materialization::DemandRequest::default(),
+            explicit_materialization: false,
             format,
-            Some(output_id),
-            registry_snapshot,
-        )
-        .await;
-    }
-    query_active_view_output_batches_impl(
-        state,
-        active,
-        Some(output_id),
-        request_sql,
-        parameters,
-        page_request,
-        false,
-    )
-    .await?
-    .into_http(format)
+            validate_param_sources: false,
+            allow_certified_page_token: false,
+            apply_api_response_schema: false,
+        },
+    ))
+    .await
 }
 
 pub(super) fn extract_snapshot_page_request(
@@ -320,6 +439,8 @@ pub(super) async fn query_view_api_get(
             format,
             api.output_relation_id.clone(),
             registry_snapshot,
+            None,
+            None,
         )
         .await;
     }
@@ -408,7 +529,11 @@ pub(super) async fn query_multi_view_post(
         let (active, registry_snapshot) = ActiveViewReadSnapshot::load_one(&state, view_name)
             .await
             .map_err(|err| {
-                if err.status == StatusCode::NOT_FOUND {
+                if err.status == StatusCode::NOT_FOUND
+                    || (err.status == StatusCode::BAD_REQUEST
+                        && err.message.contains("active view")
+                        && err.message.contains("not found"))
+                {
                     ApiError::bad_request(format!(
                         "table `{view_name}` is not an admitted materialized view"
                     ))
@@ -537,94 +662,26 @@ pub(super) async fn query_view_rows_post(
     let explicit_materialization = body.get("materialization").is_some();
     let envelope: demand_materialization::DemandQueryRequest =
         serde_json::from_value(body).map_err(ApiError::bad_request)?;
-    let request = envelope.query;
     let format = QueryResponseFormat::negotiate(&headers)?;
-    let (active, registry_snapshot) = ActiveViewReadSnapshot::load_one(&state, &view_id).await?;
-    validate_explicit_materialization(
-        &state,
-        &active,
-        &request,
-        explicit_materialization,
-        Some(&registry_snapshot),
-    )
-    .await?;
-    if request.sql.is_none() {
-        validate_direct_view_query_parameter_sources(&active, &request.parameters)?;
-    }
-    if (explicit_materialization
-        || ingest_epoch::is_demand_managed_view_with_snapshot(
-            &state,
-            &active,
-            Some(&registry_snapshot),
-        )
-        .await?)
-        && uses_demand_query(request.epoch, request.page_token.as_deref())
-    {
-        return query_physical_demand(
-            state,
-            active,
-            request,
-            envelope.materialization,
-            format,
-            None,
-            registry_snapshot,
-        )
-        .await;
-    }
-    if request.page_token.is_some() {
-        if let Some(identity) = active_standing_runtime_identity(&active) {
-            let checkpoint =
-                checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
-                    &state,
-                    identity,
-                    &active.spec.view_id,
-                )
-                .await?;
-            if let Some(record) = checkpoint.filter(|record| {
-                record
-                    .demand_materialization
-                    .as_ref()
-                    .is_some_and(|progress| progress.full_complete)
-            }) {
-                return query_active_view_output_batches_certified(
-                    state,
-                    active,
-                    None,
-                    request.sql,
-                    request.parameters,
-                    QueryReadAuthority {
-                        page: SnapshotPageRequest {
-                            committed_epoch: request.epoch,
-                            page_token: request.page_token,
-                            max_rows: request.max_rows,
-                        },
-                        certified_epoch: Some(record.checkpoint.logical_epoch),
-                        admitted: None,
-                    },
-                    true,
-                )
-                .await?
-                .into_http(format);
-            }
-        }
-    }
-    query_active_view_output_batches_impl(
+    let validate_param_sources = envelope.query.sql.is_none();
+    Box::pin(execute_view_query(
         state,
-        active,
-        None,
-        request.sql,
-        request.parameters,
-        SnapshotPageRequest {
-            committed_epoch: request.epoch,
-            page_token: request.page_token,
-            max_rows: request.max_rows,
+        ViewQueryInvocation {
+            view_id,
+            output_id: None,
+            request: envelope.query,
+            demand: envelope.materialization,
+            explicit_materialization,
+            format,
+            validate_param_sources,
+            allow_certified_page_token: true,
+            apply_api_response_schema: true,
         },
-        true,
-    )
-    .await?
-    .into_http(format)
+    ))
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn query_physical_demand(
     state: ApiState,
     active: ActiveMaterializedView,
@@ -633,6 +690,8 @@ async fn query_physical_demand(
     format: QueryResponseFormat,
     requested_output_id: Option<String>,
     registry_snapshot: ActiveViewReadSnapshot,
+    warm_key: Option<materialized_read_cache::WarmResponseKey>,
+    pre_read_gen: Option<u64>,
 ) -> Result<Response, ApiError> {
     if active.lifecycle.admission_status != MaterializedViewAdmissionStatus::Admitted {
         return Err(ApiError::service_unavailable("view is not admitted"));
@@ -726,17 +785,25 @@ async fn query_physical_demand(
     };
     let scoped_sql = normalize_view_query_sql(&scoped_sql, &output);
     view_dependencies::demand_stage("query_setup", setup_started.elapsed(), 0, 0, 0);
-    let sql_validation_started = std::time::Instant::now();
-    validate_record_batch_table_query_with_bindings_and_policy(
-        &output,
-        arrow_schema_from_incremental_relation_schema(schema)?,
-        &scoped_sql,
-        &binds,
-        query_policy.policy,
-    )
-    .await
-    .map_err(ApiError::bad_request)?;
-    view_dependencies::demand_stage("sql_validation", sql_validation_started.elapsed(), 0, 0, 0);
+    if !source_pageable {
+        let sql_validation_started = std::time::Instant::now();
+        validate_record_batch_table_query_with_bindings_and_policy(
+            &output,
+            arrow_schema_from_incremental_relation_schema(schema)?,
+            &scoped_sql,
+            &binds,
+            query_policy.policy,
+        )
+        .await
+        .map_err(ApiError::bad_request)?;
+        view_dependencies::demand_stage(
+            "sql_validation",
+            sql_validation_started.elapsed(),
+            0,
+            0,
+            0,
+        );
+    }
     let continuation = request
         .page_token
         .as_deref()
@@ -748,14 +815,14 @@ async fn query_physical_demand(
         let foreground = state.demand_scheduler.foreground_guard();
         let foreground_timer = DemandStageTimer::start("foreground_hold");
         let materialization_timer = DemandStageTimer::start("demand_materialization");
-        let outcome = demand_materialization::materialize_demand_with_snapshot(
+        let outcome = Box::pin(demand_materialization::materialize_demand_with_snapshot(
             &state,
             &active,
             &demand,
             demand_materialization::DemandOrder::Forward,
             true,
             Some(registry_snapshot.clone()),
-        )
+        ))
         .await?;
         drop(materialization_timer);
         if !outcome.complete {
@@ -767,28 +834,37 @@ async fn query_physical_demand(
             )
                 .into_response());
         }
-        let identity = active_standing_runtime_identity(&active)
-            .ok_or_else(|| ApiError::bad_request("demand runtime identity unavailable"))?;
-        let checkpoint_pin_started = std::time::Instant::now();
-        let record = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
-            &state,
-            identity,
-            &active.spec.view_id,
-        )
-        .await?
-        .ok_or_else(|| ApiError::conflict("completed demand checkpoint unavailable"))?;
-        view_dependencies::demand_stage(
-            "checkpoint_pin",
-            checkpoint_pin_started.elapsed(),
-            0,
-            0,
-            0,
-        );
-        if outcome.checkpoint_epoch != Some(record.checkpoint.logical_epoch) {
-            return Err(ApiError::conflict(
-                "demand checkpoint changed before query pinning",
-            ));
-        }
+        let record = match outcome.checkpoint_record {
+            Some(record) if outcome.checkpoint_epoch == Some(record.checkpoint.logical_epoch) => {
+                record.as_ref().clone()
+            }
+            _ => {
+                let identity = active_standing_runtime_identity(&active)
+                    .ok_or_else(|| ApiError::bad_request("demand runtime identity unavailable"))?;
+                let checkpoint_pin_started = std::time::Instant::now();
+                let record =
+                    checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+                        &state,
+                        identity,
+                        &active.spec.view_id,
+                    )
+                    .await?
+                    .ok_or_else(|| ApiError::conflict("completed demand checkpoint unavailable"))?;
+                view_dependencies::demand_stage(
+                    "checkpoint_pin",
+                    checkpoint_pin_started.elapsed(),
+                    0,
+                    0,
+                    0,
+                );
+                if outcome.checkpoint_epoch != Some(record.checkpoint.logical_epoch) {
+                    return Err(ApiError::conflict(
+                        "demand checkpoint changed before query pinning",
+                    ));
+                }
+                record
+            }
+        };
         drop(foreground);
         drop(foreground_timer);
         Some(record)
@@ -819,18 +895,29 @@ async fn query_physical_demand(
     .await?;
     view_dependencies::demand_stage("output_read", output_read_started.elapsed(), 0, 0, 0);
     let has_more_native_pages = page.next_page_token.is_some();
-    let sql_execution_started = std::time::Instant::now();
-    let batches = query_record_batches_table_with_bindings_and_policy_and_permit(
-        &output,
-        page.batches,
-        &scoped_sql,
-        &binds,
-        query_policy.policy,
-        &permit,
-    )
-    .await
-    .map_err(ApiError::bad_request)?;
-    view_dependencies::demand_stage("sql_execution", sql_execution_started.elapsed(), 0, 0, 0);
+    let batches = if source_pageable {
+        if page.batches.is_empty() {
+            vec![RecordBatch::new_empty(
+                arrow_schema_from_incremental_relation_schema(schema)?,
+            )]
+        } else {
+            page.batches
+        }
+    } else {
+        let sql_execution_started = std::time::Instant::now();
+        let batches = query_record_batches_table_with_bindings_and_policy_and_permit(
+            &output,
+            page.batches,
+            &scoped_sql,
+            &binds,
+            query_policy.policy,
+            &permit,
+        )
+        .await
+        .map_err(ApiError::bad_request)?;
+        view_dependencies::demand_stage("sql_execution", sql_execution_started.elapsed(), 0, 0, 0);
+        batches
+    };
     let result_schema = batches
         .first()
         .map(RecordBatch::schema)
@@ -863,7 +950,7 @@ async fn query_physical_demand(
     };
     view_dependencies::demand_stage("finish_page", finish_started.elapsed(), 0, 0, 0);
     let response_encode_started = std::time::Instant::now();
-    let response = response.into_http(format);
+    let response = finish_http_with_warm_cache(&state, warm_key, pre_read_gen, response, format);
     view_dependencies::demand_stage(
         "response_encode",
         response_encode_started.elapsed(),
@@ -884,53 +971,22 @@ pub(super) async fn query_view_output_rows_post(
     let explicit_materialization = body.get("materialization").is_some();
     let envelope: demand_materialization::DemandQueryRequest =
         serde_json::from_value(body).map_err(ApiError::bad_request)?;
-    let request = envelope.query;
     let format = QueryResponseFormat::negotiate(&headers)?;
-    let (active, registry_snapshot) = ActiveViewReadSnapshot::load_one(&state, &view_id).await?;
-    validate_explicit_materialization(
-        &state,
-        &active,
-        &request,
-        explicit_materialization,
-        Some(&registry_snapshot),
-    )
-    .await?;
-    resolve_view_query_output_id(&active, Some(&output_id))?;
-    if (explicit_materialization
-        || ingest_epoch::is_demand_managed_view_with_snapshot(
-            &state,
-            &active,
-            Some(&registry_snapshot),
-        )
-        .await?)
-        && uses_demand_query(request.epoch, request.page_token.as_deref())
-    {
-        return query_physical_demand(
-            state,
-            active,
-            request,
-            envelope.materialization,
-            format,
-            Some(output_id),
-            registry_snapshot,
-        )
-        .await;
-    }
-    query_active_view_output_batches_impl(
+    Box::pin(execute_view_query(
         state,
-        active,
-        Some(output_id),
-        request.sql,
-        request.parameters,
-        SnapshotPageRequest {
-            committed_epoch: request.epoch,
-            page_token: request.page_token,
-            max_rows: request.max_rows,
+        ViewQueryInvocation {
+            view_id,
+            output_id: Some(output_id),
+            request: envelope.query,
+            demand: envelope.materialization,
+            explicit_materialization,
+            format,
+            validate_param_sources: false,
+            allow_certified_page_token: false,
+            apply_api_response_schema: false,
         },
-        false,
-    )
-    .await?
-    .into_http(format)
+    ))
+    .await
 }
 
 pub(super) async fn read_active_view_by_api_path(
@@ -957,7 +1013,10 @@ struct ViewQueryBatches {
 }
 
 impl ViewQueryBatches {
-    fn into_http(mut self, format: QueryResponseFormat) -> Result<Response, ApiError> {
+    fn into_http_parts(
+        mut self,
+        format: QueryResponseFormat,
+    ) -> Result<query_response::EncodedHttpQueryResponse, ApiError> {
         let _permit = self.permit;
         if format == QueryResponseFormat::Arrow {
             if let Some(response_schema) = &self.response_schema {
@@ -968,10 +1027,52 @@ impl ViewQueryBatches {
         let view_schema = self.json_view_schema;
         let response_schema = self.response_schema;
         self.response
-            .into_http_response(format, self.policy, |batches| {
+            .into_http_response_parts(format, self.policy, |batches| {
                 view_query_json_rows(batches, view_schema.as_ref(), response_schema.as_ref())
             })
     }
+
+    fn into_http(self, format: QueryResponseFormat) -> Result<Response, ApiError> {
+        let parts = self.into_http_parts(format)?;
+        query_response::build_http_response(
+            parts.content_type,
+            parts.logical_epoch,
+            parts.next_page_token,
+            parts.body,
+        )
+    }
+}
+
+fn finish_http_with_warm_cache(
+    state: &ApiState,
+    warm_key: Option<materialized_read_cache::WarmResponseKey>,
+    pre_read_gen: Option<u64>,
+    batches: ViewQueryBatches,
+    format: QueryResponseFormat,
+) -> Result<Response, ApiError> {
+    let parts = batches.into_http_parts(format)?;
+    if let (Some(cache), Some(key), Some(generation)) = (
+        state.materialized_read_cache.as_ref(),
+        warm_key,
+        pre_read_gen,
+    ) {
+        cache.put_warm_response(
+            &state.materialized_read_cache_store_id,
+            state.materialized_read_cache_namespace(),
+            key,
+            generation,
+            parts.content_type,
+            Some(parts.logical_epoch),
+            parts.next_page_token.clone(),
+            parts.body.clone(),
+        );
+    }
+    query_response::build_http_response(
+        parts.content_type,
+        parts.logical_epoch,
+        parts.next_page_token,
+        parts.body,
+    )
 }
 
 fn view_query_json_rows(

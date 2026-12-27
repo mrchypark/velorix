@@ -1124,13 +1124,25 @@ mod tests {
         if let VelorixLogicalViewExecutionV1::Series { plan } = &mut changed.execution {
             plan.max_emitted_rows_per_input += 1;
         }
-        assert!(finalize_logical_plan(changed).is_err());
+        assert!(matches!(
+            finalize_logical_plan(changed),
+            Err(ViewPlanError::InvalidLogicalPlan { .. } | ViewPlanError::UnsupportedShape { .. })
+        ));
         let literals = "SELECT n FROM input_a, LATERAL generate_series(3, 1, -1) AS g(n)";
         assert!(validate_supported_series_sql_with_budget(literals, &catalog, 3).is_ok());
-        assert!(validate_supported_series_sql_with_budget(literals, &catalog, 2).is_err());
+        assert!(matches!(
+            validate_supported_series_sql_with_budget(literals, &catalog, 2),
+            Err(ViewPlanError::UnsupportedShape { .. })
+        ));
         for args in ["1, 2, 0", "1, 2, NULL", "NULL, 2, 1"] {
             let sql = format!("SELECT n FROM input_a, LATERAL generate_series({args}) AS g(n)");
-            assert!(validate_supported_series_sql(&sql, &catalog).is_err());
+            assert!(
+                matches!(
+                    validate_supported_series_sql(&sql, &catalog),
+                    Err(ViewPlanError::UnsupportedShape { .. })
+                ),
+                "{args}"
+            );
         }
     }
 
@@ -1195,7 +1207,11 @@ mod tests {
             )
             .unwrap();
             assert!(
-                finalize_logical_plan(logical).is_err(),
+                matches!(
+                    finalize_logical_plan(logical),
+                    Err(ViewPlanError::InvalidLogicalPlan { .. }
+                        | ViewPlanError::UnsupportedShape { .. })
+                ),
                 "corruption {corruption}"
             );
         }
@@ -1235,7 +1251,11 @@ mod tests {
             )
             .unwrap();
             assert!(
-                finalize_logical_plan(logical).is_err(),
+                matches!(
+                    finalize_logical_plan(logical),
+                    Err(ViewPlanError::InvalidLogicalPlan { .. }
+                        | ViewPlanError::UnsupportedShape { .. })
+                ),
                 "corruption {corruption}"
             );
         }
@@ -1262,7 +1282,13 @@ mod tests {
             "9223372036854775807 days",
         ] {
             let sql = sql.replace("2 seconds", interval);
-            assert!(validate_supported_series_sql(&sql, &catalog).is_err());
+            assert!(
+                matches!(
+                    validate_supported_series_sql(&sql, &catalog),
+                    Err(ViewPlanError::UnsupportedShape { .. })
+                ),
+                "{interval}"
+            );
         }
     }
 
@@ -1325,9 +1351,15 @@ mod tests {
             assert!(error.to_string().contains("mixed UNION"), "{error}");
         }
         let invalid = "SELECT lo FROM input_a WHERE lo UNION SELECT lo FROM input_b";
-        assert!(validate_supported_union_all_sql(invalid, &catalogs).is_err());
+        assert!(matches!(
+            validate_supported_union_all_sql(invalid, &catalogs),
+            Err(ViewPlanError::UnsupportedShape { .. })
+        ));
         let series = "SELECT g.n FROM input_a CROSS JOIN LATERAL generate_series(lo, hi, 1) AS g(n) WHERE lo > 0";
-        assert!(validate_supported_series_sql(series, &catalogs[0]).is_err());
+        assert!(matches!(
+            validate_supported_series_sql(series, &catalogs[0]),
+            Err(ViewPlanError::UnsupportedShape { .. })
+        ));
     }
 
     #[test]
@@ -1365,13 +1397,19 @@ mod tests {
             "SELECT lo FROM input_a UNION ALL SELECT hi FROM input_a ORDER BY 1",
         ] {
             assert!(
-                validate_supported_union_all_sql(sql, &catalogs).is_err(),
+                matches!(
+                    validate_supported_union_all_sql(sql, &catalogs),
+                    Err(ViewPlanError::UnsupportedShape { .. })
+                ),
                 "{sql}"
             );
         }
         let sql = "SELECT lo FROM input_a UNION ALL SELECT hi FROM input_a";
         let mut schema = output(supported_union_all_output_columns(sql, &catalogs).unwrap());
         schema.primary_key = vec!["lo".into()];
-        assert!(lower_supported_union_all_sql_to_logical_plan(sql, &catalogs, &schema).is_err());
+        assert!(matches!(
+            lower_supported_union_all_sql_to_logical_plan(sql, &catalogs, &schema),
+            Err(ViewPlanError::UnsupportedShape { .. } | ViewPlanError::InvalidLogicalPlan { .. })
+        ));
     }
 }

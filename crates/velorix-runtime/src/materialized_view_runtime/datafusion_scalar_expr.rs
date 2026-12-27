@@ -429,13 +429,18 @@ impl CompiledStatelessFilter {
 
         validate_stateless_expr(&filter.predicate)?;
 
+        let raw_input_schema = Arc::clone(filter.input.schema());
         let state = ctx.state();
         let optimized = state
             .optimize(&LogicalPlan::Filter(filter))
             .map_err(|e| StatelessExprError::PlanningFailed(e.strip_backtrace()))?;
-        let (filter, scan_projection) = match optimized {
+        let (filter_predicate, filter_input_schema, scan_projection) = match optimized {
             LogicalPlan::Filter(f) => match f.input.as_ref() {
-                LogicalPlan::TableScan(scan) => (f.clone(), scan.projection.clone()),
+                LogicalPlan::TableScan(scan) => (
+                    f.predicate.clone(),
+                    Arc::clone(f.input.schema()),
+                    scan.projection.clone(),
+                ),
                 other => {
                     return Err(StatelessExprError::AdmissionRejected(format!(
                         "optimized filter plan forbids non-scan input: {}",
@@ -443,6 +448,9 @@ impl CompiledStatelessFilter {
                     )));
                 }
             },
+            LogicalPlan::EmptyRelation(empty) if !empty.produce_one_row => {
+                (datafusion::logical_expr::lit(false), raw_input_schema, None)
+            }
             other => {
                 return Err(StatelessExprError::AdmissionRejected(format!(
                     "optimized filter plan is not a pure Filter: {}",
@@ -451,12 +459,11 @@ impl CompiledStatelessFilter {
             }
         };
 
-        let input_df_schema = filter.input.schema();
         let predicate = state
-            .create_physical_expr(filter.predicate.clone(), input_df_schema)
+            .create_physical_expr(filter_predicate.clone(), &filter_input_schema)
             .map_err(|e| StatelessExprError::PlanningFailed(e.strip_backtrace()))?;
 
-        let canonical_sql = filter.predicate.to_string();
+        let canonical_sql = filter_predicate.to_string();
         let identity_hash =
             compute_identity_hash(&input_schema, &input_schema, &canonical_sql, "filter");
 
@@ -1982,6 +1989,22 @@ pub async fn try_plan_datafusion_generic_dag_view(
     Option<velorix_core::view_plan::VelorixLogicalViewPlanV1>,
     velorix_core::standing_program::StandingProgramRuntimeError,
 > {
+    try_plan_datafusion_generic_dag_view_with_correction_horizon(
+        sql, catalogs, view_id, limits, None,
+    )
+    .await
+}
+
+pub async fn try_plan_datafusion_generic_dag_view_with_correction_horizon(
+    sql: &str,
+    catalogs: &[velorix_core::relation::VelorixRelationCatalogV1],
+    view_id: &str,
+    limits: super::RuntimeResourceLimits,
+    correction_horizon_ns: Option<i64>,
+) -> Result<
+    Option<velorix_core::view_plan::VelorixLogicalViewPlanV1>,
+    velorix_core::standing_program::StandingProgramRuntimeError,
+> {
     use datafusion::common::Column;
     use datafusion::logical_expr::{Distinct, JoinType, LogicalPlan};
     use datafusion::sql::sqlparser;
@@ -2002,7 +2025,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
         TypedExprProgramV1,
     };
 
-    if catalogs.is_empty() {
+    if catalogs.is_empty() || correction_horizon_ns.is_some_and(|h| h <= 0) {
         return Ok(None);
     }
 
@@ -2013,6 +2036,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
         real_key: String,
         time_ordinal: usize,
         kind: velorix_core::view_plan::generic_dag::GenericDagWindowKindV1,
+        cte_plan: Option<Box<LogicalPlan>>,
     }
 
     fn contains_reserved_ident(query: &sqlparser::ast::Query) -> bool {
@@ -2151,7 +2175,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
             GenericDagWindowKindV1, NATIVE_DAG_MAX_HOP_FANOUT,
         };
         let lower = name.to_ascii_lowercase();
-        if lower != "tumble" && lower != "hop" {
+        if lower != "tumble" && lower != "hop" && lower != "cumulate" {
             return None;
         }
         let is_named = args.iter().any(|a| matches!(a, FunctionArg::Named { .. }));
@@ -2160,6 +2184,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
             let mut time_col: Option<String> = None;
             let mut size_ns: Option<i64> = None;
             let mut slide_ns: Option<i64> = None;
+            let mut step_ns: Option<i64> = None;
             for arg in args {
                 let FunctionArg::Named { name, arg, .. } = arg else {
                     return None;
@@ -2203,6 +2228,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
                     },
                     "size" => size_ns = parse_interval_ns(e),
                     "slide" => slide_ns = parse_interval_ns(e),
+                    "step" => step_ns = parse_interval_ns(e),
                     _ => return None,
                 }
             }
@@ -2211,7 +2237,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
             let size = size_ns?;
             let kind = if lower == "tumble" {
                 GenericDagWindowKindV1::Tumble { size_ns: size }
-            } else {
+            } else if lower == "hop" {
                 let slide = slide_ns?;
                 let fanout = ((i128::from(size) - 1) / i128::from(slide)) + 1;
                 if fanout > NATIVE_DAG_MAX_HOP_FANOUT {
@@ -2219,6 +2245,19 @@ pub async fn try_plan_datafusion_generic_dag_view(
                 }
                 GenericDagWindowKindV1::Hop {
                     slide_ns: slide,
+                    size_ns: size,
+                }
+            } else {
+                let step = step_ns?;
+                if step <= 0 || size < step {
+                    return None;
+                }
+                let fanout = ((i128::from(size) - 1) / i128::from(step)) + 1;
+                if fanout > NATIVE_DAG_MAX_HOP_FANOUT {
+                    return None;
+                }
+                GenericDagWindowKindV1::Cumulate {
+                    step_ns: step,
                     size_ns: size,
                 }
             };
@@ -2242,7 +2281,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
                         size_ns: parse_interval_ns(s_e)?,
                     },
                 ))
-            } else {
+            } else if lower == "hop" {
                 let [r_e, t_e, sl_e, sz_e] = exprs.as_slice() else {
                     return None;
                 };
@@ -2260,6 +2299,27 @@ pub async fn try_plan_datafusion_generic_dag_view(
                         size_ns: size,
                     },
                 ))
+            } else {
+                let [r_e, t_e, st_e, sz_e] = exprs.as_slice() else {
+                    return None;
+                };
+                let step = parse_interval_ns(st_e)?;
+                let size = parse_interval_ns(sz_e)?;
+                if step <= 0 || size < step {
+                    return None;
+                }
+                let fanout = ((i128::from(size) - 1) / i128::from(step)) + 1;
+                if fanout > NATIVE_DAG_MAX_HOP_FANOUT {
+                    return None;
+                }
+                Some((
+                    extract_ident_name(r_e)?,
+                    extract_ident_name(t_e)?,
+                    GenericDagWindowKindV1::Cumulate {
+                        step_ns: step,
+                        size_ns: size,
+                    },
+                ))
             }
         }
     }
@@ -2268,6 +2328,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
         query: &mut sqlparser::ast::Query,
         reg_catalogs: &BTreeMap<String, (&VelorixRelationCatalogV1, RelationSchema, SchemaRef)>,
         window_sources: &mut BTreeMap<String, WindowSourceSpec>,
+        cte_defs: &mut BTreeMap<String, String>,
         next_idx: &mut usize,
     ) -> Result<bool, ()> {
         if let Some(with) = &mut query.with {
@@ -2276,19 +2337,39 @@ pub async fn try_plan_datafusion_generic_dag_view(
                     &mut cte.query,
                     reg_catalogs,
                     window_sources,
+                    cte_defs,
                     next_idx,
                 )? {
                     return Ok(false);
                 }
+                let cte_name = cte.alias.name.value.to_ascii_lowercase();
+                let prefix_sql = if cte_defs.is_empty() {
+                    cte.query.to_string()
+                } else {
+                    let parts: Vec<String> = cte_defs
+                        .iter()
+                        .map(|(n, q)| format!("\"{n}\" AS ({q})"))
+                        .collect();
+                    format!("WITH {} {}", parts.join(", "), cte.query)
+                };
+                cte_defs.insert(cte_name, cte.query.to_string());
+                let _ = prefix_sql;
             }
         }
-        rewrite_set_expr_window_tvfs(&mut query.body, reg_catalogs, window_sources, next_idx)
+        rewrite_set_expr_window_tvfs(
+            &mut query.body,
+            reg_catalogs,
+            window_sources,
+            cte_defs,
+            next_idx,
+        )
     }
 
     fn rewrite_set_expr_window_tvfs(
         body: &mut sqlparser::ast::SetExpr,
         reg_catalogs: &BTreeMap<String, (&VelorixRelationCatalogV1, RelationSchema, SchemaRef)>,
         window_sources: &mut BTreeMap<String, WindowSourceSpec>,
+        cte_defs: &mut BTreeMap<String, String>,
         next_idx: &mut usize,
     ) -> Result<bool, ()> {
         use sqlparser::ast::SetExpr;
@@ -2299,6 +2380,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
                         &mut table.relation,
                         reg_catalogs,
                         window_sources,
+                        cte_defs,
                         next_idx,
                     )? {
                         return Ok(false);
@@ -2308,6 +2390,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
                             &mut j.relation,
                             reg_catalogs,
                             window_sources,
+                            cte_defs,
                             next_idx,
                         )? {
                             return Ok(false);
@@ -2316,19 +2399,21 @@ pub async fn try_plan_datafusion_generic_dag_view(
                 }
                 Ok(true)
             }
-            SetExpr::SetOperation { left, right, .. } => {
-                Ok(
-                    rewrite_set_expr_window_tvfs(left, reg_catalogs, window_sources, next_idx)?
-                        && rewrite_set_expr_window_tvfs(
-                            right,
-                            reg_catalogs,
-                            window_sources,
-                            next_idx,
-                        )?,
-                )
-            }
+            SetExpr::SetOperation { left, right, .. } => Ok(rewrite_set_expr_window_tvfs(
+                left,
+                reg_catalogs,
+                window_sources,
+                cte_defs,
+                next_idx,
+            )? && rewrite_set_expr_window_tvfs(
+                right,
+                reg_catalogs,
+                window_sources,
+                cte_defs,
+                next_idx,
+            )?),
             SetExpr::Query(q) => {
-                rewrite_query_window_tvfs(q, reg_catalogs, window_sources, next_idx)
+                rewrite_query_window_tvfs(q, reg_catalogs, window_sources, cte_defs, next_idx)
             }
             _ => Ok(true),
         }
@@ -2338,6 +2423,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
         tf: &mut sqlparser::ast::TableFactor,
         reg_catalogs: &BTreeMap<String, (&VelorixRelationCatalogV1, RelationSchema, SchemaRef)>,
         window_sources: &mut BTreeMap<String, WindowSourceSpec>,
+        cte_defs: &mut BTreeMap<String, String>,
         next_idx: &mut usize,
     ) -> Result<bool, ()> {
         use sqlparser::ast::{Ident, ObjectName, ObjectNamePart, TableFactor, TableObject};
@@ -2350,68 +2436,99 @@ pub async fn try_plan_datafusion_generic_dag_view(
             } => {
                 let fn_name = name.to_string();
                 let fn_lower = fn_name.to_ascii_lowercase();
-                if fn_lower == "tumble" || fn_lower == "hop" {
+                if fn_lower == "tumble" || fn_lower == "hop" || fn_lower == "cumulate" {
                     let Some((rel_key, ts_col, kind)) =
                         try_parse_window_tvf(&fn_name, &fn_args.args)
                     else {
                         return Ok(false);
                     };
-                    let Some((cat, input_rel, _)) = reg_catalogs.get(&rel_key) else {
-                        return Ok(false);
-                    };
-                    let Some((time_ordinal, col_schema)) = input_rel
-                        .columns
-                        .iter()
-                        .enumerate()
-                        .find(|(_, c)| c.name.eq_ignore_ascii_case(&ts_col))
-                    else {
-                        return Ok(false);
-                    };
-                    if !matches!(
-                        col_schema.data_type,
-                        SqlDataType::Timestamp { timezone: None } | SqlDataType::Int64
-                    ) {
-                        return Ok(false);
-                    }
-                    if let Some(declared) = cat.relation_schema.event_time_column_id.as_deref() {
-                        let matches_declared = cat
-                            .relation_schema
+                    if let Some((cat, input_rel, _)) = reg_catalogs.get(&rel_key) {
+                        let Some((time_ordinal, col_schema)) = input_rel
                             .columns
                             .iter()
-                            .find(|c| c.column_id == declared)
-                            .is_some_and(|c| c.name.eq_ignore_ascii_case(&ts_col));
-                        if !matches_declared {
+                            .enumerate()
+                            .find(|(_, c)| c.name.eq_ignore_ascii_case(&ts_col))
+                        else {
+                            return Ok(false);
+                        };
+                        if !matches!(
+                            col_schema.data_type,
+                            SqlDataType::Timestamp { timezone: None } | SqlDataType::Int64
+                        ) {
                             return Ok(false);
                         }
+                        if let Some(declared) = cat.relation_schema.event_time_column_id.as_deref()
+                        {
+                            let matches_declared = cat
+                                .relation_schema
+                                .columns
+                                .iter()
+                                .find(|c| c.column_id == declared)
+                                .is_some_and(|c| c.name.eq_ignore_ascii_case(&ts_col));
+                            if !matches_declared {
+                                return Ok(false);
+                            }
+                        }
+                        let synth = format!("__velorix_win_src_{}", *next_idx);
+                        *next_idx += 1;
+                        window_sources.insert(
+                            synth.clone(),
+                            WindowSourceSpec {
+                                real_key: rel_key,
+                                time_ordinal,
+                                kind,
+                                cte_plan: None,
+                            },
+                        );
+                        *tf = TableFactor::Table {
+                            name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new(synth))]),
+                            alias: alias.clone(),
+                            args: None,
+                            with_hints: Vec::new(),
+                            version: None,
+                            with_ordinality: false,
+                            partitions: Vec::new(),
+                            json_path: None,
+                            sample: None,
+                            index_hints: Vec::new(),
+                        };
+                    } else if cte_defs.contains_key(&rel_key) {
+                        let synth = format!("__velorix_win_src_{}", *next_idx);
+                        *next_idx += 1;
+                        window_sources.insert(
+                            synth.clone(),
+                            WindowSourceSpec {
+                                real_key: format!("__cte__:{rel_key}:{ts_col}"),
+                                time_ordinal: 0,
+                                kind,
+                                cte_plan: None,
+                            },
+                        );
+                        *tf = TableFactor::Table {
+                            name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new(synth))]),
+                            alias: alias.clone(),
+                            args: None,
+                            with_hints: Vec::new(),
+                            version: None,
+                            with_ordinality: false,
+                            partitions: Vec::new(),
+                            json_path: None,
+                            sample: None,
+                            index_hints: Vec::new(),
+                        };
+                    } else {
+                        return Ok(false);
                     }
-                    let synth = format!("__velorix_win_src_{}", *next_idx);
-                    *next_idx += 1;
-                    window_sources.insert(
-                        synth.clone(),
-                        WindowSourceSpec {
-                            real_key: rel_key,
-                            time_ordinal,
-                            kind,
-                        },
-                    );
-                    *tf = TableFactor::Table {
-                        name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new(synth))]),
-                        alias: alias.clone(),
-                        args: None,
-                        with_hints: Vec::new(),
-                        version: None,
-                        with_ordinality: false,
-                        partitions: Vec::new(),
-                        json_path: None,
-                        sample: None,
-                        index_hints: Vec::new(),
-                    };
                 }
                 Ok(true)
             }
-            TableFactor::Derived { subquery, .. } => {
-                rewrite_query_window_tvfs(subquery, reg_catalogs, window_sources, next_idx)
-            }
+            TableFactor::Derived { subquery, .. } => rewrite_query_window_tvfs(
+                subquery,
+                reg_catalogs,
+                window_sources,
+                cte_defs,
+                next_idx,
+            ),
             TableFactor::NestedJoin {
                 table_with_joins, ..
             } => {
@@ -2419,6 +2536,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
                     &mut table_with_joins.relation,
                     reg_catalogs,
                     window_sources,
+                    cte_defs,
                     next_idx,
                 )? {
                     return Ok(false);
@@ -2428,6 +2546,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
                         &mut j.relation,
                         reg_catalogs,
                         window_sources,
+                        cte_defs,
                         next_idx,
                     )? {
                         return Ok(false);
@@ -2436,7 +2555,6 @@ pub async fn try_plan_datafusion_generic_dag_view(
                 Ok(true)
             }
             _ => {
-                // Also handle `TABLE(TUMBLE(...))` parsed as `TableFactor::Table` wrapped via `TableObject`?
                 let _ = TableObject::TableName(ObjectName(Vec::new()));
                 Ok(true)
             }
@@ -2491,6 +2609,8 @@ pub async fn try_plan_datafusion_generic_dag_view(
             || lower.contains("tumble (")
             || lower.contains("hop(")
             || lower.contains("hop (")
+            || lower.contains("cumulate(")
+            || lower.contains("cumulate (")
     };
     if has_window_tvf_kw {
         use sqlparser::ast::Statement;
@@ -2509,17 +2629,72 @@ pub async fn try_plan_datafusion_generic_dag_view(
             return Ok(None);
         }
         let mut next_idx = 0usize;
-        if !rewrite_query_window_tvfs(query, &reg_catalogs, &mut window_sources, &mut next_idx)
-            .unwrap_or(false)
+        let mut cte_defs: BTreeMap<String, String> = BTreeMap::new();
+        if !rewrite_query_window_tvfs(
+            query,
+            &reg_catalogs,
+            &mut window_sources,
+            &mut cte_defs,
+            &mut next_idx,
+        )
+        .unwrap_or(false)
         {
             return Ok(None);
         }
         if !window_sources.is_empty() {
-            for (synth, spec) in &window_sources {
-                let Some((_, _, base_schema)) = reg_catalogs.get(&spec.real_key) else {
-                    return Ok(None);
-                };
-                let wt = base_schema.field(spec.time_ordinal).data_type().clone();
+            let synth_keys: Vec<String> = window_sources.keys().cloned().collect();
+            for synth in synth_keys {
+                let real_key = window_sources[&synth].real_key.clone();
+                let (base_schema, resolved_time_ord, cte_plan) =
+                    if let Some(rest) = real_key.strip_prefix("__cte__:") {
+                        let Some((cte_name, ts_col)) = rest.split_once(':') else {
+                            return Ok(None);
+                        };
+                        let Some(cte_sql) = cte_defs.get(cte_name) else {
+                            return Ok(None);
+                        };
+                        let mut parts = Vec::new();
+                        for (n, q) in &cte_defs {
+                            parts.push(format!("\"{n}\" AS ({q})"));
+                            if n == cte_name {
+                                break;
+                            }
+                        }
+                        let full_cte_sql = format!("WITH {} {cte_sql}", parts.join(", "));
+                        let Ok(plan) = ctx.state().create_logical_plan(&full_cte_sql).await else {
+                            return Ok(None);
+                        };
+                        let arrow_s = Arc::new(plan.schema().as_arrow().clone());
+                        let Some((t_ord, field)) = arrow_s
+                            .fields()
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| f.name().eq_ignore_ascii_case(ts_col))
+                        else {
+                            return Ok(None);
+                        };
+                        if !matches!(
+                            field.data_type(),
+                            arrow::datatypes::DataType::Timestamp(
+                                arrow::datatypes::TimeUnit::Nanosecond,
+                                None
+                            ) | arrow::datatypes::DataType::Int64
+                        ) {
+                            return Ok(None);
+                        }
+                        (arrow_s, t_ord, Some(Box::new(plan)))
+                    } else {
+                        let Some((_, _, base_schema)) = reg_catalogs.get(&real_key) else {
+                            return Ok(None);
+                        };
+                        let ord = window_sources[&synth].time_ordinal;
+                        (Arc::clone(base_schema), ord, None)
+                    };
+                if let Some(spec) = window_sources.get_mut(&synth) {
+                    spec.time_ordinal = resolved_time_ord;
+                    spec.cte_plan = cte_plan;
+                }
+                let wt = base_schema.field(resolved_time_ord).data_type().clone();
                 let mut fields: Vec<arrow::datatypes::Field> = base_schema
                     .fields()
                     .iter()
@@ -2542,7 +2717,7 @@ pub async fn try_plan_datafusion_generic_dag_view(
                 ));
                 fields.push(arrow::datatypes::Field::new("window_end", wt, false));
                 let win_schema = Arc::new(arrow::datatypes::Schema::new(fields));
-                let _ = ctx.register_table(synth, Arc::new(EmptyTable::new(win_schema)) as _);
+                let _ = ctx.register_table(&synth, Arc::new(EmptyTable::new(win_schema)) as _);
             }
             planning_sql = query.to_string();
         }
@@ -2804,15 +2979,168 @@ pub async fn try_plan_datafusion_generic_dag_view(
             Ok(Some((node_id, fields)))
         }
 
+        async fn lower_uncorrelated_scalar_subqueries(
+            &mut self,
+            exprs: &[Expr],
+            input_plan: &LogicalPlan,
+        ) -> Result<Option<(String, Vec<GenericDagFieldV1>, Vec<Expr>)>, StandingProgramRuntimeError>
+        {
+            let mut subqueries: Vec<datafusion::logical_expr::Subquery> = Vec::new();
+            let mut unsupported = false;
+            for expr in exprs {
+                let _ = expr.apply(|e| match e {
+                    Expr::ScalarSubquery(sq) if sq.outer_ref_columns.is_empty() => {
+                        subqueries.push(sq.clone());
+                        Ok(TreeNodeRecursion::Continue)
+                    }
+                    Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) => {
+                        unsupported = true;
+                        Ok(TreeNodeRecursion::Stop)
+                    }
+                    _ => Ok(TreeNodeRecursion::Continue),
+                });
+            }
+            if unsupported || subqueries.is_empty() {
+                return Ok(None);
+            }
+            let Some((mut cur_id, mut cur_fields)) = self.lower(input_plan).await? else {
+                return Ok(None);
+            };
+            let mut sq_col_names = Vec::with_capacity(subqueries.len());
+            for (sq_idx, sq) in subqueries.iter().enumerate() {
+                let Some((sq_id, sq_fields)) = self.lower(sq.subquery.as_ref()).await? else {
+                    return Ok(None);
+                };
+                if sq_fields.len() != 1 {
+                    return Ok(None);
+                }
+                let lk_ord = cur_fields.len();
+                let mut l_items: Vec<String> = cur_fields
+                    .iter()
+                    .map(|f| format!("\"{}\"", f.name))
+                    .collect();
+                l_items.push(format!("CAST(1 AS BIGINT) AS \"__sq_lk_{sq_idx}\""));
+                let Some((lk_id, lk_fields)) = self
+                    .emit_df_project(cur_id, &cur_fields, l_items.join(", "))
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let r_items = format!(
+                    "\"{}\" AS \"__sq_val_{sq_idx}\", CAST(1 AS BIGINT) AS \"__sq_rk_{sq_idx}\"",
+                    sq_fields[0].name
+                );
+                let Some((rk_id, rk_fields)) =
+                    self.emit_df_project(sq_id, &sq_fields, r_items).await?
+                else {
+                    return Ok(None);
+                };
+                let join_id = self.fresh_id("join");
+                let specs: Vec<(String, SqlDataType, bool)> = lk_fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
+                    .chain(
+                        rk_fields
+                            .iter()
+                            .map(|f| (f.name.clone(), f.data_type.clone(), true)),
+                    )
+                    .collect();
+                let j_fields = self.make_unique_fields(&join_id, specs);
+                let sq_val_name = j_fields[lk_fields.len()].name.clone();
+                self.nodes.push(GenericDagNodeV1 {
+                    node_id: join_id.clone(),
+                    fields: j_fields.clone(),
+                    kind: GenericDagNodeKindV1::Join {
+                        left: lk_id,
+                        right: rk_id,
+                        join_kind: GenericDagJoinKindV1::Left,
+                        left_keys: vec![lk_ord],
+                        right_keys: vec![1],
+                        filter_sql: None,
+                        filter_backend_id: None,
+                    },
+                });
+                sq_col_names.push(sq_val_name);
+                cur_id = join_id;
+                cur_fields = j_fields;
+            }
+            let mut cursor = 0usize;
+            let mut rewritten_exprs = Vec::with_capacity(exprs.len());
+            use datafusion::common::tree_node::Transformed;
+            for expr in exprs {
+                let Ok(rw) = expr.clone().transform(|e| match e {
+                    Expr::ScalarSubquery(_) => {
+                        let name = sq_col_names[cursor].clone();
+                        cursor += 1;
+                        Ok(Transformed::yes(Expr::Column(Column::new_unqualified(
+                            name,
+                        ))))
+                    }
+                    Expr::Column(col) => {
+                        let Ok(idx) = input_plan.schema().index_of_column(&col) else {
+                            return Ok(Transformed::no(Expr::Column(col)));
+                        };
+                        let Some(field) = cur_fields.get(idx) else {
+                            return Err(datafusion::common::DataFusionError::Internal(
+                                "column index out of bounds".into(),
+                            ));
+                        };
+                        Ok(Transformed::yes(Expr::Column(Column::new_unqualified(
+                            field.name.clone(),
+                        ))))
+                    }
+                    Expr::Alias(alias) => Ok(Transformed::yes(*alias.expr)),
+                    other => Ok(Transformed::no(other)),
+                }) else {
+                    return Ok(None);
+                };
+                rewritten_exprs.push(rw.data);
+            }
+            Ok(Some((cur_id, cur_fields, rewritten_exprs)))
+        }
+
+        #[inline(never)]
         fn lower<'b>(&'b mut self, plan: &'b LogicalPlan) -> LowerPlanFuture<'b> {
+            match plan {
+                LogicalPlan::SubqueryAlias(alias) => self.lower(&alias.input),
+                LogicalPlan::TableScan(scan) => self.lower_table_scan(scan),
+                LogicalPlan::Filter(filter) => self.lower_filter(filter),
+                LogicalPlan::Projection(proj) => self.lower_projection(proj),
+                LogicalPlan::Join(join) => self.lower_join(join),
+                LogicalPlan::Aggregate(agg) => self.lower_aggregate(agg),
+                LogicalPlan::Distinct(Distinct::All(input)) => self.lower_distinct_all(input),
+                LogicalPlan::Union(union) => self.lower_union(union),
+                LogicalPlan::Window(window) => self.lower_window(window),
+                LogicalPlan::EmptyRelation(empty) => self.lower_empty_relation(empty),
+                LogicalPlan::Values(values) => self.lower_values(values),
+                LogicalPlan::Distinct(Distinct::On(on)) => self.lower_distinct_on(on),
+                LogicalPlan::Limit(limit) => self.lower_limit(limit),
+                _ => Box::pin(async { Ok(None) }),
+            }
+        }
+
+        #[inline(never)]
+        fn lower_table_scan<'b>(
+            &'b mut self,
+            scan: &'b datafusion::logical_expr::TableScan,
+        ) -> LowerPlanFuture<'b> {
             Box::pin(async move {
-                match plan {
-                    LogicalPlan::SubqueryAlias(alias) => self.lower(&alias.input).await,
-                    LogicalPlan::TableScan(scan) => {
-                        let key = scan.table_name.table().to_ascii_lowercase();
-                        let win_spec = self.window_sources.get(&key);
-                        let lookup_key = win_spec.map_or(key.as_str(), |s| s.real_key.as_str());
-                        let Some((cat, input_rel, _)) = self.reg_catalogs.get(lookup_key) else {
+                let key = scan.table_name.table().to_ascii_lowercase();
+                let win_spec = self.window_sources.get(&key).cloned();
+                let (mut cur_id, mut cur_fields) = if let Some(ref ws) = win_spec {
+                    if let Some(ref cte_plan) = ws.cte_plan {
+                        let before_scans: std::collections::BTreeSet<String> =
+                            self.seen_inputs.clone();
+                        let Some((cte_id, cte_fields)) = self.lower(cte_plan).await? else {
+                            return Ok(None);
+                        };
+                        for rel_id in self.seen_inputs.difference(&before_scans) {
+                            self.watermark_sources.insert(rel_id.clone());
+                        }
+                        (cte_id, cte_fields)
+                    } else {
+                        let Some((cat, input_rel, _)) = self.reg_catalogs.get(ws.real_key.as_str())
+                        else {
                             return Ok(None);
                         };
                         if self
@@ -2821,6 +3149,8 @@ pub async fn try_plan_datafusion_generic_dag_view(
                         {
                             self.input_relations.push(input_rel.clone());
                         }
+                        self.watermark_sources
+                            .insert(cat.relation_schema.relation_id.clone());
                         let scan_id = self.fresh_id("scan");
                         let source_column_ids: Vec<String> = cat
                             .relation_schema
@@ -2834,11 +3164,10 @@ pub async fn try_plan_datafusion_generic_dag_view(
                             .iter()
                             .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
                             .collect();
-                        let mut cur_id = scan_id.clone();
-                        let mut cur_fields = self.make_unique_fields(&scan_id, specs);
+                        let fields = self.make_unique_fields(&scan_id, specs);
                         self.nodes.push(GenericDagNodeV1 {
-                            node_id: scan_id,
-                            fields: cur_fields.clone(),
+                            node_id: scan_id.clone(),
+                            fields: fields.clone(),
                             kind: GenericDagNodeKindV1::Scan {
                                 relation: LogicalPlanRelationRef {
                                     relation_id: cat.relation_schema.relation_id.clone(),
@@ -2849,817 +3178,1027 @@ pub async fn try_plan_datafusion_generic_dag_view(
                                 source_column_ids,
                             },
                         });
-                        if let Some(ws) = win_spec {
-                            let assign_id = self.fresh_id("win_assign");
-                            let wt = cur_fields[ws.time_ordinal].data_type.clone();
-                            let mut w_specs: Vec<(String, SqlDataType, bool)> = cur_fields
-                                .iter()
-                                .enumerate()
-                                .map(|(i, f)| {
-                                    let name_lower = f.name.to_ascii_lowercase();
-                                    let name = if name_lower == "window_start"
-                                        || name_lower == "window_end"
-                                    {
-                                        format!("__velorix_shadowed_col_{i}")
-                                    } else {
-                                        f.name.clone()
-                                    };
-                                    (name, f.data_type.clone(), f.nullable)
-                                })
-                                .collect();
-                            w_specs.push(("window_start".to_string(), wt.clone(), false));
-                            w_specs.push(("window_end".to_string(), wt, false));
-                            let w_fields = self.make_unique_fields(&assign_id, w_specs);
-                            self.nodes.push(GenericDagNodeV1 {
-                                node_id: assign_id.clone(),
-                                fields: w_fields.clone(),
-                                kind: GenericDagNodeKindV1::EventTimeWindowAssign {
-                                    input: cur_id,
-                                    time_ordinal: ws.time_ordinal,
-                                    window_kind: ws.kind,
-                                    lateness_allowance_ns: 0,
-                                },
-                            });
-                            self.watermark_sources
-                                .insert(cat.relation_schema.relation_id.clone());
-                            self.windowed_nodes.insert(assign_id.clone());
-                            cur_id = assign_id;
-                            cur_fields = w_fields;
-                        }
-                        if !scan.filters.is_empty() {
-                            let Ok(scan_df_schema) =
-                                datafusion::common::DFSchema::try_from(scan.source.schema())
-                            else {
-                                return Ok(None);
-                            };
-                            let mut parts = Vec::new();
-                            for f in &scan.filters {
-                                let Some(rewritten) =
-                                    rewrite_expr_to_node_cols(f, &scan_df_schema, &cur_fields)
-                                else {
-                                    return Ok(None);
-                                };
-                                let Ok(ast) = expr_to_sql(&rewritten) else {
-                                    return Ok(None);
-                                };
-                                parts.push(format!("({ast})"));
-                            }
-                            let Some((fid, ff)) = self
-                                .emit_df_filter(cur_id, cur_fields, parts.join(" AND "))
-                                .await?
-                            else {
-                                return Ok(None);
-                            };
-                            cur_id = fid;
-                            cur_fields = ff;
-                        }
-                        if let Some(proj) = &scan.projection {
-                            if proj.len() != cur_fields.len()
-                                || proj.iter().enumerate().any(|(i, &p)| i != p)
-                            {
-                                let sql_items: Vec<String> = proj
-                                    .iter()
-                                    .map(|&idx| format!("\"{}\"", cur_fields[idx].name))
-                                    .collect();
-                                let Some((pid, pf)) = self
-                                    .emit_df_project(cur_id, &cur_fields, sql_items.join(", "))
-                                    .await?
-                                else {
-                                    return Ok(None);
-                                };
-                                cur_id = pid;
-                                cur_fields = pf;
-                            }
-                        }
-                        Ok(Some((cur_id, cur_fields)))
+                        (scan_id, fields)
                     }
-                    LogicalPlan::Filter(filter) => {
-                        if expr_contains_subquery(&filter.predicate) {
-                            // Uncorrelated scalar subquery rewrite:
-                            // Filter(pred(col, ScalarSubquery(sq)), input)
-                            // -> Project(input_cols, Filter(pred(col, sq_val), LeftJoin(input, sq, on 1=1)))
-                            let mut found_sq: Option<datafusion::logical_expr::Subquery> = None;
-                            let mut multi_or_other = false;
-                            let _ = filter.predicate.apply(|e| match e {
-                                Expr::ScalarSubquery(sq) if sq.outer_ref_columns.is_empty() => {
-                                    if found_sq.is_some() {
-                                        multi_or_other = true;
-                                        return Ok(TreeNodeRecursion::Stop);
-                                    }
-                                    found_sq = Some(sq.clone());
-                                    Ok(TreeNodeRecursion::Continue)
-                                }
-                                Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) => {
-                                    multi_or_other = true;
-                                    Ok(TreeNodeRecursion::Stop)
-                                }
-                                _ => Ok(TreeNodeRecursion::Continue),
-                            });
-                            let Some(sq) = found_sq.filter(|_| !multi_or_other) else {
-                                return Ok(None);
+                } else {
+                    let Some((cat, input_rel, _)) = self.reg_catalogs.get(key.as_str()) else {
+                        return Ok(None);
+                    };
+                    if self
+                        .seen_inputs
+                        .insert(cat.relation_schema.relation_id.clone())
+                    {
+                        self.input_relations.push(input_rel.clone());
+                    }
+                    let scan_id = self.fresh_id("scan");
+                    let source_column_ids: Vec<String> = cat
+                        .relation_schema
+                        .columns
+                        .iter()
+                        .filter(|c| c.column_id != cat.relation_schema.weight_column_id)
+                        .map(|c| c.column_id.clone())
+                        .collect();
+                    let specs = input_rel
+                        .columns
+                        .iter()
+                        .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
+                        .collect();
+                    let fields = self.make_unique_fields(&scan_id, specs);
+                    self.nodes.push(GenericDagNodeV1 {
+                        node_id: scan_id.clone(),
+                        fields: fields.clone(),
+                        kind: GenericDagNodeKindV1::Scan {
+                            relation: LogicalPlanRelationRef {
+                                relation_id: cat.relation_schema.relation_id.clone(),
+                                relation_name: cat.relation_schema.relation_name.clone(),
+                                relation_version: cat.relation_schema.relation_version.clone(),
+                                schema_fingerprint: cat.schema_fingerprint.to_string(),
+                            },
+                            source_column_ids,
+                        },
+                    });
+                    (scan_id, fields)
+                };
+                if let Some(ws) = win_spec {
+                    let assign_id = self.fresh_id("win_assign");
+                    let wt = cur_fields[ws.time_ordinal].data_type.clone();
+                    let mut w_specs: Vec<(String, SqlDataType, bool)> = cur_fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| {
+                            let name_lower = f.name.to_ascii_lowercase();
+                            let name = if name_lower == "window_start" || name_lower == "window_end"
+                            {
+                                format!("__velorix_shadowed_col_{i}")
+                            } else {
+                                f.name.clone()
                             };
-                            let Some((in_id, in_fields)) = self.lower(&filter.input).await? else {
-                                return Ok(None);
-                            };
-                            let Some((sq_id, sq_fields)) = self.lower(sq.subquery.as_ref()).await?
-                            else {
-                                return Ok(None);
-                            };
-                            if sq_fields.len() != 1 {
-                                return Ok(None);
-                            }
-                            let orig_in_len = in_fields.len();
-                            let mut l_items: Vec<String> = in_fields
-                                .iter()
-                                .map(|f| format!("\"{}\"", f.name))
-                                .collect();
-                            l_items.push("CAST(1 AS BIGINT) AS \"__sq_lk\"".to_string());
-                            let Some((lk_id, lk_fields)) = self
-                                .emit_df_project(in_id, &in_fields, l_items.join(", "))
-                                .await?
-                            else {
-                                return Ok(None);
-                            };
-                            let r_items = format!(
-                                "\"{}\" AS \"__sq_val\", CAST(1 AS BIGINT) AS \"__sq_rk\"",
-                                sq_fields[0].name
-                            );
-                            let Some((rk_id, rk_fields)) =
-                                self.emit_df_project(sq_id, &sq_fields, r_items).await?
-                            else {
-                                return Ok(None);
-                            };
-                            let join_id = self.fresh_id("join");
-                            let specs: Vec<(String, SqlDataType, bool)> = lk_fields
-                                .iter()
-                                .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
-                                .chain(
-                                    rk_fields
-                                        .iter()
-                                        .map(|f| (f.name.clone(), f.data_type.clone(), true)),
-                                )
-                                .collect();
-                            let j_fields = self.make_unique_fields(&join_id, specs);
-                            self.nodes.push(GenericDagNodeV1 {
-                                node_id: join_id.clone(),
-                                fields: j_fields.clone(),
-                                kind: GenericDagNodeKindV1::Join {
-                                    left: lk_id,
-                                    right: rk_id,
-                                    join_kind: GenericDagJoinKindV1::Left,
-                                    left_keys: vec![orig_in_len],
-                                    right_keys: vec![1],
-                                },
-                            });
-                            let sq_val_col_name = j_fields[lk_fields.len()].name.clone();
-                            use datafusion::common::tree_node::Transformed;
-                            let Ok(rewritten) = filter.predicate.clone().transform(|e| match e {
-                                Expr::ScalarSubquery(_) => Ok(Transformed::yes(Expr::Column(
-                                    Column::new_unqualified(sq_val_col_name.clone()),
-                                ))),
-                                Expr::Column(col) => {
-                                    let Ok(idx) = filter.input.schema().index_of_column(&col)
-                                    else {
-                                        return Ok(Transformed::no(Expr::Column(col)));
-                                    };
-                                    let Some(field) = j_fields.get(idx) else {
-                                        return Err(datafusion::common::DataFusionError::Internal(
-                                            "column index out of bounds".into(),
-                                        ));
-                                    };
-                                    Ok(Transformed::yes(Expr::Column(Column::new_unqualified(
-                                        field.name.clone(),
-                                    ))))
-                                }
-                                Expr::Alias(alias) => Ok(Transformed::yes(*alias.expr)),
-                                other => Ok(Transformed::no(other)),
-                            }) else {
-                                return Ok(None);
-                            };
-                            let Ok(ast) = expr_to_sql(&rewritten.data) else {
-                                return Ok(None);
-                            };
-                            let Some((fid, ff)) = self
-                                .emit_df_filter(join_id, j_fields, ast.to_string())
-                                .await?
-                            else {
-                                return Ok(None);
-                            };
-                            let keep_items: Vec<String> = ff[..orig_in_len]
-                                .iter()
-                                .map(|f| format!("\"{}\"", f.name))
-                                .collect();
-                            return self.emit_df_project(fid, &ff, keep_items.join(", ")).await;
-                        }
-                        let Some((in_id, in_fields)) = self.lower(&filter.input).await? else {
-                            return Ok(None);
-                        };
-                        let Some(rewritten) = rewrite_expr_to_node_cols(
-                            &filter.predicate,
-                            filter.input.schema(),
-                            &in_fields,
-                        ) else {
+                            (name, f.data_type.clone(), f.nullable)
+                        })
+                        .collect();
+                    w_specs.push(("window_start".to_string(), wt.clone(), false));
+                    w_specs.push(("window_end".to_string(), wt, false));
+                    let w_fields = self.make_unique_fields(&assign_id, w_specs);
+                    self.nodes.push(GenericDagNodeV1 {
+                        node_id: assign_id.clone(),
+                        fields: w_fields.clone(),
+                        kind: GenericDagNodeKindV1::EventTimeWindowAssign {
+                            input: cur_id,
+                            time_ordinal: ws.time_ordinal,
+                            window_kind: ws.kind,
+                            lateness_allowance_ns: 0,
+                        },
+                    });
+                    self.windowed_nodes.insert(assign_id.clone());
+                    cur_id = assign_id;
+                    cur_fields = w_fields;
+                }
+                if !scan.filters.is_empty() {
+                    let Ok(scan_df_schema) =
+                        datafusion::common::DFSchema::try_from(scan.source.schema())
+                    else {
+                        return Ok(None);
+                    };
+                    let mut parts = Vec::new();
+                    for f in &scan.filters {
+                        let Some(rewritten) =
+                            rewrite_expr_to_node_cols(f, &scan_df_schema, &cur_fields)
+                        else {
                             return Ok(None);
                         };
                         let Ok(ast) = expr_to_sql(&rewritten) else {
                             return Ok(None);
                         };
-                        self.emit_df_filter(in_id, in_fields, ast.to_string()).await
+                        parts.push(format!("({ast})"));
                     }
-                    LogicalPlan::Projection(proj) => {
-                        if proj.expr.iter().any(expr_contains_subquery) {
-                            return Ok(None);
-                        }
-                        let Some((in_id, in_fields)) = self.lower(&proj.input).await? else {
-                            return Ok(None);
-                        };
-                        let mut items = Vec::with_capacity(proj.expr.len());
-                        for (expr, out_field) in proj.expr.iter().zip(proj.schema.fields()) {
-                            let Some(rewritten) =
-                                rewrite_expr_to_node_cols(expr, proj.input.schema(), &in_fields)
-                            else {
-                                return Ok(None);
-                            };
-                            let Ok(ast) = expr_to_sql(&rewritten) else {
-                                return Ok(None);
-                            };
-                            items.push(format!("{ast} AS \"{}\"", out_field.name()));
-                        }
-                        self.emit_df_project(in_id, &in_fields, items.join(", "))
-                            .await
-                    }
-                    LogicalPlan::Join(join) => {
-                        let (join_kind, swap_sides) = match join.join_type {
-                            JoinType::Inner => (GenericDagJoinKindV1::Inner, false),
-                            JoinType::Left => (GenericDagJoinKindV1::Left, false),
-                            JoinType::Right => (GenericDagJoinKindV1::Right, false),
-                            JoinType::Full => (GenericDagJoinKindV1::Full, false),
-                            JoinType::LeftSemi => (GenericDagJoinKindV1::LeftSemi, false),
-                            JoinType::LeftAnti => (GenericDagJoinKindV1::LeftAnti, false),
-                            JoinType::RightSemi => (GenericDagJoinKindV1::LeftSemi, true),
-                            JoinType::RightAnti => (GenericDagJoinKindV1::LeftAnti, true),
-                            _ => return Ok(None),
-                        };
-                        let (join_left_plan, join_right_plan) = if swap_sides {
-                            (&join.right, &join.left)
-                        } else {
-                            (&join.left, &join.right)
-                        };
-                        let mut on_pairs: Vec<(Expr, Expr)> = if swap_sides {
-                            join.on
-                                .iter()
-                                .map(|(l, r)| (r.clone(), l.clone()))
-                                .collect()
-                        } else {
-                            join.on.clone()
-                        };
-                        let mut residual_parts: Vec<Expr> = Vec::new();
-                        if let Some(filter_expr) = &join.filter {
-                            fn split_conjuncts(e: &Expr, out: &mut Vec<Expr>) {
-                                if let Expr::BinaryExpr(b) = e {
-                                    if b.op == datafusion::logical_expr::Operator::And {
-                                        split_conjuncts(&b.left, out);
-                                        split_conjuncts(&b.right, out);
-                                        return;
-                                    }
-                                }
-                                out.push(e.clone());
-                            }
-                            fn expr_side(
-                                e: &Expr,
-                                left_schema: &datafusion::common::DFSchema,
-                                right_schema: &datafusion::common::DFSchema,
-                            ) -> (bool, bool, bool) {
-                                let mut has_left = false;
-                                let mut has_right = false;
-                                let mut unknown = false;
-                                let _ = e.apply(|sub| {
-                                    if let Expr::Column(c) = sub {
-                                        let in_l = left_schema.index_of_column(c).is_ok();
-                                        let in_r = right_schema.index_of_column(c).is_ok();
-                                        if in_l && !in_r {
-                                            has_left = true;
-                                        } else if in_r && !in_l {
-                                            has_right = true;
-                                        } else {
-                                            unknown = true;
-                                        }
-                                    }
-                                    Ok(TreeNodeRecursion::Continue)
-                                });
-                                (has_left, has_right, unknown)
-                            }
-                            let mut conjuncts = Vec::new();
-                            split_conjuncts(filter_expr, &mut conjuncts);
-                            for c in conjuncts {
-                                if let Expr::BinaryExpr(b) = &c {
-                                    if b.op == datafusion::logical_expr::Operator::Eq {
-                                        let (ll, lr, lu) = expr_side(
-                                            &b.left,
-                                            join_left_plan.schema(),
-                                            join_right_plan.schema(),
-                                        );
-                                        let (rl, rr, ru) = expr_side(
-                                            &b.right,
-                                            join_left_plan.schema(),
-                                            join_right_plan.schema(),
-                                        );
-                                        if !lu && !ru && ll && !lr && !rl && rr {
-                                            on_pairs.push((*b.left.clone(), *b.right.clone()));
-                                            continue;
-                                        } else if !lu && !ru && !ll && lr && rl && !rr {
-                                            on_pairs.push((*b.right.clone(), *b.left.clone()));
-                                            continue;
-                                        }
-                                    }
-                                }
-                                residual_parts.push(c);
-                            }
-                        }
-                        if on_pairs.is_empty()
-                            && !matches!(
-                                join_kind,
-                                GenericDagJoinKindV1::Inner
-                                    | GenericDagJoinKindV1::Left
-                                    | GenericDagJoinKindV1::Right
-                            )
-                        {
-                            return Ok(None);
-                        }
-                        if !residual_parts.is_empty() && join_kind != GenericDagJoinKindV1::Inner {
-                            return Ok(None);
-                        }
-                        let Some((mut left_id, mut left_fields)) =
-                            self.lower(join_left_plan).await?
+                    let Some((fid, ff)) = self
+                        .emit_df_filter(cur_id, cur_fields, parts.join(" AND "))
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    cur_id = fid;
+                    cur_fields = ff;
+                }
+                if let Some(proj) = &scan.projection {
+                    if proj.len() != cur_fields.len()
+                        || proj.iter().enumerate().any(|(i, &p)| i != p)
+                    {
+                        let sql_items: Vec<String> = proj
+                            .iter()
+                            .map(|&idx| format!("\"{}\"", cur_fields[idx].name))
+                            .collect();
+                        let Some((pid, pf)) = self
+                            .emit_df_project(cur_id, &cur_fields, sql_items.join(", "))
+                            .await?
                         else {
                             return Ok(None);
                         };
-                        let Some((mut right_id, mut right_fields)) =
-                            self.lower(join_right_plan).await?
-                        else {
+                        cur_id = pid;
+                        cur_fields = pf;
+                    }
+                }
+                Ok(Some((cur_id, cur_fields)))
+            })
+        }
+
+        #[inline(never)]
+        fn lower_filter<'b>(
+            &'b mut self,
+            filter: &'b datafusion::logical_expr::Filter,
+        ) -> LowerPlanFuture<'b> {
+            Box::pin(async move {
+                if expr_contains_subquery(&filter.predicate) {
+                    let Some((join_id, j_fields, rw_vec)) = self
+                        .lower_uncorrelated_scalar_subqueries(
+                            std::slice::from_ref(&filter.predicate),
+                            &filter.input,
+                        )
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    let orig_in_len = filter.input.schema().fields().len();
+                    let Ok(ast) = expr_to_sql(&rw_vec[0]) else {
+                        return Ok(None);
+                    };
+                    let Some((fid, ff)) = self
+                        .emit_df_filter(join_id, j_fields, ast.to_string())
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    let keep_items: Vec<String> = ff[..orig_in_len]
+                        .iter()
+                        .map(|f| format!("\"{}\"", f.name))
+                        .collect();
+                    return self.emit_df_project(fid, &ff, keep_items.join(", ")).await;
+                }
+                let Some((in_id, in_fields)) = self.lower(&filter.input).await? else {
+                    return Ok(None);
+                };
+                let Some(rewritten) =
+                    rewrite_expr_to_node_cols(&filter.predicate, filter.input.schema(), &in_fields)
+                else {
+                    return Ok(None);
+                };
+                let Ok(ast) = expr_to_sql(&rewritten) else {
+                    return Ok(None);
+                };
+                self.emit_df_filter(in_id, in_fields, ast.to_string()).await
+            })
+        }
+
+        #[inline(never)]
+        fn lower_projection<'b>(
+            &'b mut self,
+            proj: &'b datafusion::logical_expr::Projection,
+        ) -> LowerPlanFuture<'b> {
+            Box::pin(async move {
+                if proj.expr.iter().any(expr_contains_subquery) {
+                    let Some((join_id, j_fields, rw_exprs)) = self
+                        .lower_uncorrelated_scalar_subqueries(&proj.expr, &proj.input)
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    let mut items = Vec::with_capacity(rw_exprs.len());
+                    for (rw, out_field) in rw_exprs.iter().zip(proj.schema.fields()) {
+                        let Ok(ast) = expr_to_sql(rw) else {
                             return Ok(None);
                         };
-                        let mut left_keys = Vec::with_capacity(on_pairs.len().max(1));
-                        let mut right_keys = Vec::with_capacity(on_pairs.len().max(1));
-                        let mut left_extra = Vec::new();
-                        let mut right_extra = Vec::new();
-                        if on_pairs.is_empty() {
-                            // Cross join / scalar-subquery inner join via constant synthetic key.
-                            left_extra.push("CAST(1 AS BIGINT) AS \"__cj_lk\"".to_string());
-                            right_extra.push("CAST(1 AS BIGINT) AS \"__cj_rk\"".to_string());
-                            left_keys.push(left_fields.len());
-                            right_keys.push(right_fields.len());
+                        items.push(format!("{ast} AS \"{}\"", out_field.name()));
+                    }
+                    return self
+                        .emit_df_project(join_id, &j_fields, items.join(", "))
+                        .await;
+                }
+                let Some((in_id, in_fields)) = self.lower(&proj.input).await? else {
+                    return Ok(None);
+                };
+                let mut items = Vec::with_capacity(proj.expr.len());
+                for (expr, out_field) in proj.expr.iter().zip(proj.schema.fields()) {
+                    let Some(rewritten) =
+                        rewrite_expr_to_node_cols(expr, proj.input.schema(), &in_fields)
+                    else {
+                        return Ok(None);
+                    };
+                    let Ok(ast) = expr_to_sql(&rewritten) else {
+                        return Ok(None);
+                    };
+                    items.push(format!("{ast} AS \"{}\"", out_field.name()));
+                }
+                self.emit_df_project(in_id, &in_fields, items.join(", "))
+                    .await
+            })
+        }
+
+        #[inline(never)]
+        fn lower_join<'b>(
+            &'b mut self,
+            join: &'b datafusion::logical_expr::Join,
+        ) -> LowerPlanFuture<'b> {
+            Box::pin(async move {
+                let (join_kind, swap_sides) = match join.join_type {
+                    JoinType::Inner => (GenericDagJoinKindV1::Inner, false),
+                    JoinType::Left => (GenericDagJoinKindV1::Left, false),
+                    JoinType::Right => (GenericDagJoinKindV1::Right, false),
+                    JoinType::Full => (GenericDagJoinKindV1::Full, false),
+                    JoinType::LeftSemi => (GenericDagJoinKindV1::LeftSemi, false),
+                    JoinType::LeftAnti => (GenericDagJoinKindV1::LeftAnti, false),
+                    JoinType::RightSemi => (GenericDagJoinKindV1::LeftSemi, true),
+                    JoinType::RightAnti => (GenericDagJoinKindV1::LeftAnti, true),
+                    JoinType::LeftMark => (GenericDagJoinKindV1::LeftMark, false),
+                    JoinType::RightMark => (GenericDagJoinKindV1::LeftMark, true),
+                };
+                let (join_left_plan, join_right_plan) = if swap_sides {
+                    (&join.right, &join.left)
+                } else {
+                    (&join.left, &join.right)
+                };
+                let mut on_pairs: Vec<(Expr, Expr)> = if swap_sides {
+                    join.on
+                        .iter()
+                        .map(|(l, r)| (r.clone(), l.clone()))
+                        .collect()
+                } else {
+                    join.on.clone()
+                };
+                let mut residual_parts: Vec<Expr> = Vec::new();
+                if let Some(filter_expr) = &join.filter {
+                    fn split_conjuncts(e: &Expr, out: &mut Vec<Expr>) {
+                        if let Expr::BinaryExpr(b) = e {
+                            if b.op == datafusion::logical_expr::Operator::And {
+                                split_conjuncts(&b.left, out);
+                                split_conjuncts(&b.right, out);
+                                return;
+                            }
                         }
-                        for (idx, (le, re)) in on_pairs.iter().enumerate() {
-                            if let Expr::Column(c) = le {
-                                if let Ok(ord) = join_left_plan.schema().index_of_column(c) {
-                                    left_keys.push(ord);
+                        out.push(e.clone());
+                    }
+                    fn expr_side(
+                        e: &Expr,
+                        left_schema: &datafusion::common::DFSchema,
+                        right_schema: &datafusion::common::DFSchema,
+                    ) -> (bool, bool, bool) {
+                        let mut has_left = false;
+                        let mut has_right = false;
+                        let mut unknown = false;
+                        let _ = e.apply(|sub| {
+                            if let Expr::Column(c) = sub {
+                                let in_l = left_schema.index_of_column(c).is_ok();
+                                let in_r = right_schema.index_of_column(c).is_ok();
+                                if in_l && !in_r {
+                                    has_left = true;
+                                } else if in_r && !in_l {
+                                    has_right = true;
                                 } else {
-                                    return Ok(None);
+                                    unknown = true;
                                 }
-                            } else {
-                                let Some(rw) = rewrite_expr_to_node_cols(
-                                    le,
+                            }
+                            Ok(TreeNodeRecursion::Continue)
+                        });
+                        (has_left, has_right, unknown)
+                    }
+                    let mut conjuncts = Vec::new();
+                    split_conjuncts(filter_expr, &mut conjuncts);
+                    for c in conjuncts {
+                        if let Expr::BinaryExpr(b) = &c {
+                            if b.op == datafusion::logical_expr::Operator::Eq {
+                                let (ll, lr, lu) = expr_side(
+                                    &b.left,
                                     join_left_plan.schema(),
-                                    &left_fields,
-                                ) else {
-                                    return Ok(None);
-                                };
-                                let Ok(ast) = expr_to_sql(&rw) else {
-                                    return Ok(None);
-                                };
-                                let ord = left_fields.len() + left_extra.len();
-                                left_extra.push(format!("{ast} AS \"__join_lk_{idx}\""));
-                                left_keys.push(ord);
-                            }
-                            if let Expr::Column(c) = re {
-                                if let Ok(ord) = join_right_plan.schema().index_of_column(c) {
-                                    right_keys.push(ord);
-                                } else {
-                                    return Ok(None);
-                                }
-                            } else {
-                                let Some(rw) = rewrite_expr_to_node_cols(
-                                    re,
                                     join_right_plan.schema(),
-                                    &right_fields,
-                                ) else {
-                                    return Ok(None);
-                                };
-                                let Ok(ast) = expr_to_sql(&rw) else {
-                                    return Ok(None);
-                                };
-                                let ord = right_fields.len() + right_extra.len();
-                                right_extra.push(format!("{ast} AS \"__join_rk_{idx}\""));
-                                right_keys.push(ord);
+                                );
+                                let (rl, rr, ru) = expr_side(
+                                    &b.right,
+                                    join_left_plan.schema(),
+                                    join_right_plan.schema(),
+                                );
+                                if !lu && !ru && ll && !lr && !rl && rr {
+                                    on_pairs.push((*b.left.clone(), *b.right.clone()));
+                                    continue;
+                                } else if !lu && !ru && !ll && lr && rl && !rr {
+                                    on_pairs.push((*b.right.clone(), *b.left.clone()));
+                                    continue;
+                                }
                             }
                         }
-                        let orig_left_len = left_fields.len();
-                        let orig_right_len = right_fields.len();
-                        if !left_extra.is_empty() {
-                            let mut sql_items: Vec<String> = left_fields
-                                .iter()
-                                .map(|f| format!("\"{}\"", f.name))
-                                .collect();
-                            sql_items.extend(left_extra);
-                            let Some((pid, pf)) = self
-                                .emit_df_project(left_id, &left_fields, sql_items.join(", "))
-                                .await?
-                            else {
-                                return Ok(None);
-                            };
-                            left_id = pid;
-                            left_fields = pf;
+                        residual_parts.push(c);
+                    }
+                }
+                let has_join_filter =
+                    !residual_parts.is_empty() && join_kind != GenericDagJoinKindV1::Inner;
+                let Some((mut left_id, mut left_fields)) = self.lower(join_left_plan).await? else {
+                    return Ok(None);
+                };
+                let Some((mut right_id, mut right_fields)) = self.lower(join_right_plan).await?
+                else {
+                    return Ok(None);
+                };
+                let mut left_keys = Vec::with_capacity(on_pairs.len().max(1));
+                let mut right_keys = Vec::with_capacity(on_pairs.len().max(1));
+                let mut left_extra = Vec::new();
+                let mut right_extra = Vec::new();
+                if on_pairs.is_empty() {
+                    // Cross join / scalar-subquery inner join via constant synthetic key.
+                    left_extra.push("CAST(1 AS BIGINT) AS \"__cj_lk\"".to_string());
+                    right_extra.push("CAST(1 AS BIGINT) AS \"__cj_rk\"".to_string());
+                    left_keys.push(left_fields.len());
+                    right_keys.push(right_fields.len());
+                }
+                for (idx, (le, re)) in on_pairs.iter().enumerate() {
+                    if let Expr::Column(c) = le {
+                        if let Ok(ord) = join_left_plan.schema().index_of_column(c) {
+                            left_keys.push(ord);
+                        } else {
+                            return Ok(None);
                         }
-                        if !right_extra.is_empty() {
-                            let mut sql_items: Vec<String> = right_fields
-                                .iter()
-                                .map(|f| format!("\"{}\"", f.name))
-                                .collect();
-                            sql_items.extend(right_extra);
-                            let Some((pid, pf)) = self
-                                .emit_df_project(right_id, &right_fields, sql_items.join(", "))
-                                .await?
-                            else {
-                                return Ok(None);
-                            };
-                            right_id = pid;
-                            right_fields = pf;
-                        }
-                        let join_id = self.fresh_id("join");
-                        let specs: Vec<(String, SqlDataType, bool)> = match join_kind {
-                            GenericDagJoinKindV1::Inner => left_fields
-                                .iter()
-                                .chain(&right_fields)
-                                .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
-                                .collect(),
-                            GenericDagJoinKindV1::Left => left_fields
-                                .iter()
-                                .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
-                                .chain(
-                                    right_fields
-                                        .iter()
-                                        .map(|f| (f.name.clone(), f.data_type.clone(), true)),
-                                )
-                                .collect(),
-                            GenericDagJoinKindV1::Right => left_fields
-                                .iter()
-                                .map(|f| (f.name.clone(), f.data_type.clone(), true))
-                                .chain(
-                                    right_fields
-                                        .iter()
-                                        .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable)),
-                                )
-                                .collect(),
-                            GenericDagJoinKindV1::Full => left_fields
-                                .iter()
-                                .chain(&right_fields)
-                                .map(|f| (f.name.clone(), f.data_type.clone(), true))
-                                .collect(),
-                            GenericDagJoinKindV1::LeftSemi | GenericDagJoinKindV1::LeftAnti => {
-                                left_fields
-                                    .iter()
-                                    .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
-                                    .collect()
-                            }
+                    } else {
+                        let Some(rw) =
+                            rewrite_expr_to_node_cols(le, join_left_plan.schema(), &left_fields)
+                        else {
+                            return Ok(None);
                         };
-                        // Window-to-Window Join guard: when both sides originate from
-                        // event-time window operators, require equi-join predicates on
-                        // BOTH window_start AND window_end (fail closed otherwise).
-                        if !self.window_sources.is_empty() {
-                            let is_win = |target: &str,
-                                          nodes: &[GenericDagNodeV1],
-                                          roots: &std::collections::BTreeSet<String>|
-                             -> bool {
-                                let mut stack = vec![target];
-                                let mut seen = std::collections::BTreeSet::new();
-                                while let Some(id) = stack.pop() {
-                                    if !seen.insert(id) {
-                                        continue;
+                        let Ok(ast) = expr_to_sql(&rw) else {
+                            return Ok(None);
+                        };
+                        let ord = left_fields.len() + left_extra.len();
+                        left_extra.push(format!("{ast} AS \"__join_lk_{idx}\""));
+                        left_keys.push(ord);
+                    }
+                    if let Expr::Column(c) = re {
+                        if let Ok(ord) = join_right_plan.schema().index_of_column(c) {
+                            right_keys.push(ord);
+                        } else {
+                            return Ok(None);
+                        }
+                    } else {
+                        let Some(rw) =
+                            rewrite_expr_to_node_cols(re, join_right_plan.schema(), &right_fields)
+                        else {
+                            return Ok(None);
+                        };
+                        let Ok(ast) = expr_to_sql(&rw) else {
+                            return Ok(None);
+                        };
+                        let ord = right_fields.len() + right_extra.len();
+                        right_extra.push(format!("{ast} AS \"__join_rk_{idx}\""));
+                        right_keys.push(ord);
+                    }
+                }
+                let orig_left_len = left_fields.len();
+                let orig_right_len = right_fields.len();
+                if !left_extra.is_empty() {
+                    let mut sql_items: Vec<String> = left_fields
+                        .iter()
+                        .map(|f| format!("\"{}\"", f.name))
+                        .collect();
+                    sql_items.extend(left_extra);
+                    let Some((pid, pf)) = self
+                        .emit_df_project(left_id, &left_fields, sql_items.join(", "))
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    left_id = pid;
+                    left_fields = pf;
+                }
+                if !right_extra.is_empty() {
+                    let mut sql_items: Vec<String> = right_fields
+                        .iter()
+                        .map(|f| format!("\"{}\"", f.name))
+                        .collect();
+                    sql_items.extend(right_extra);
+                    let Some((pid, pf)) = self
+                        .emit_df_project(right_id, &right_fields, sql_items.join(", "))
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    right_id = pid;
+                    right_fields = pf;
+                }
+                if has_join_filter {
+                    let l_names: std::collections::BTreeSet<String> = left_fields
+                        .iter()
+                        .map(|f| f.name.to_ascii_lowercase())
+                        .collect();
+                    let needs_rename = right_fields
+                        .iter()
+                        .any(|f| l_names.contains(&f.name.to_ascii_lowercase()));
+                    if needs_rename {
+                        let rename_items: Vec<String> = right_fields
+                            .iter()
+                            .enumerate()
+                            .map(|(i, f)| {
+                                if l_names.contains(&f.name.to_ascii_lowercase()) {
+                                    format!("\"{}\" AS \"__jr_{}_{i}\"", f.name, self.next_id)
+                                } else {
+                                    format!("\"{}\"", f.name)
+                                }
+                            })
+                            .collect();
+                        let Some((pid, pf)) = self
+                            .emit_df_project(right_id, &right_fields, rename_items.join(", "))
+                            .await?
+                        else {
+                            return Ok(None);
+                        };
+                        right_id = pid;
+                        right_fields = pf;
+                    }
+                }
+                let join_id = self.fresh_id("join");
+                let specs: Vec<(String, SqlDataType, bool)> = match join_kind {
+                    GenericDagJoinKindV1::Inner => left_fields
+                        .iter()
+                        .chain(&right_fields)
+                        .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
+                        .collect(),
+                    GenericDagJoinKindV1::Left => left_fields
+                        .iter()
+                        .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
+                        .chain(
+                            right_fields
+                                .iter()
+                                .map(|f| (f.name.clone(), f.data_type.clone(), true)),
+                        )
+                        .collect(),
+                    GenericDagJoinKindV1::Right => left_fields
+                        .iter()
+                        .map(|f| (f.name.clone(), f.data_type.clone(), true))
+                        .chain(
+                            right_fields
+                                .iter()
+                                .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable)),
+                        )
+                        .collect(),
+                    GenericDagJoinKindV1::Full => left_fields
+                        .iter()
+                        .chain(&right_fields)
+                        .map(|f| (f.name.clone(), f.data_type.clone(), true))
+                        .collect(),
+                    GenericDagJoinKindV1::LeftSemi | GenericDagJoinKindV1::LeftAnti => left_fields
+                        .iter()
+                        .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
+                        .collect(),
+                    GenericDagJoinKindV1::LeftMark => {
+                        let mark_name = join
+                            .schema
+                            .fields()
+                            .last()
+                            .map(|f| f.name().clone())
+                            .unwrap_or_else(|| "mark".to_string());
+                        left_fields
+                            .iter()
+                            .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
+                            .chain(std::iter::once((mark_name, SqlDataType::Bool, false)))
+                            .collect()
+                    }
+                };
+                // Window-to-Window Join guard: when both sides originate from
+                // event-time window operators, require equi-join predicates on
+                // BOTH window_start AND window_end (fail closed otherwise).
+                if !self.window_sources.is_empty() {
+                    let is_win = |target: &str,
+                                  nodes: &[GenericDagNodeV1],
+                                  roots: &std::collections::BTreeSet<String>|
+                     -> bool {
+                        let mut stack = vec![target];
+                        let mut seen = std::collections::BTreeSet::new();
+                        while let Some(id) = stack.pop() {
+                            if !seen.insert(id) {
+                                continue;
+                            }
+                            if roots.contains(id) {
+                                return true;
+                            }
+                            if let Some(n) = nodes.iter().find(|n| n.node_id == id) {
+                                match &n.kind {
+                                    GenericDagNodeKindV1::Filter { input, .. }
+                                    | GenericDagNodeKindV1::Project { input, .. }
+                                    | GenericDagNodeKindV1::DataFusionFilter { input, .. }
+                                    | GenericDagNodeKindV1::DataFusionProject { input, .. }
+                                    | GenericDagNodeKindV1::Aggregate { input, .. }
+                                    | GenericDagNodeKindV1::AnalyticWindow { input, .. }
+                                    | GenericDagNodeKindV1::EventTimeWindowAssign {
+                                        input, ..
                                     }
-                                    if roots.contains(id) {
-                                        return true;
+                                    | GenericDagNodeKindV1::WatermarkGate { input, .. } => {
+                                        stack.push(input.as_str());
                                     }
-                                    if let Some(n) = nodes.iter().find(|n| n.node_id == id) {
-                                        match &n.kind {
-                                            GenericDagNodeKindV1::Filter { input, .. }
-                                            | GenericDagNodeKindV1::Project { input, .. }
-                                            | GenericDagNodeKindV1::DataFusionFilter {
-                                                input,
-                                                ..
-                                            }
-                                            | GenericDagNodeKindV1::DataFusionProject {
-                                                input,
-                                                ..
-                                            }
-                                            | GenericDagNodeKindV1::Aggregate { input, .. }
-                                            | GenericDagNodeKindV1::AnalyticWindow {
-                                                input, ..
-                                            }
-                                            | GenericDagNodeKindV1::EventTimeWindowAssign {
-                                                input,
-                                                ..
-                                            }
-                                            | GenericDagNodeKindV1::WatermarkGate {
-                                                input, ..
-                                            } => {
-                                                stack.push(input.as_str());
-                                            }
-                                            GenericDagNodeKindV1::Join { left, right, .. } => {
-                                                stack.push(left.as_str());
-                                                stack.push(right.as_str());
-                                            }
-                                            GenericDagNodeKindV1::UnionAll { inputs } => {
-                                                for i in inputs {
-                                                    stack.push(i.as_str());
-                                                }
-                                            }
-                                            _ => {}
+                                    GenericDagNodeKindV1::Join { left, right, .. } => {
+                                        stack.push(left.as_str());
+                                        stack.push(right.as_str());
+                                    }
+                                    GenericDagNodeKindV1::UnionAll { inputs } => {
+                                        for i in inputs {
+                                            stack.push(i.as_str());
                                         }
                                     }
-                                }
-                                false
-                            };
-                            if is_win(&left_id, &self.nodes, &self.windowed_nodes)
-                                && is_win(&right_id, &self.nodes, &self.windowed_nodes)
-                            {
-                                let has_start =
-                                    left_keys.iter().zip(&right_keys).any(|(&lk, &rk)| {
-                                        left_fields[lk].name.eq_ignore_ascii_case("window_start")
-                                            && right_fields[rk]
-                                                .name
-                                                .eq_ignore_ascii_case("window_start")
-                                    });
-                                let has_end =
-                                    left_keys.iter().zip(&right_keys).any(|(&lk, &rk)| {
-                                        left_fields[lk].name.eq_ignore_ascii_case("window_end")
-                                            && right_fields[rk]
-                                                .name
-                                                .eq_ignore_ascii_case("window_end")
-                                    });
-                                if !has_start || !has_end {
-                                    return Ok(None);
+                                    _ => {}
                                 }
                             }
                         }
-                        let mut cur_id = join_id.clone();
-                        let mut cur_fields = self.make_unique_fields(&join_id, specs);
+                        false
+                    };
+                    if is_win(&left_id, &self.nodes, &self.windowed_nodes)
+                        && is_win(&right_id, &self.nodes, &self.windowed_nodes)
+                    {
+                        let has_start = left_keys.iter().zip(&right_keys).any(|(&lk, &rk)| {
+                            left_fields[lk].name.eq_ignore_ascii_case("window_start")
+                                && right_fields[rk].name.eq_ignore_ascii_case("window_start")
+                        });
+                        let has_end = left_keys.iter().zip(&right_keys).any(|(&lk, &rk)| {
+                            left_fields[lk].name.eq_ignore_ascii_case("window_end")
+                                && right_fields[rk].name.eq_ignore_ascii_case("window_end")
+                        });
+                        if !has_start || !has_end {
+                            return Ok(None);
+                        }
+                    }
+                }
+                let (join_filter_sql, join_filter_backend) = if has_join_filter {
+                    let mut combined_filter = residual_parts.remove(0);
+                    for next_f in residual_parts.drain(..) {
+                        combined_filter = combined_filter.and(next_f);
+                    }
+                    use datafusion::common::tree_node::Transformed;
+                    let l_df_schema = join_left_plan.schema();
+                    let r_df_schema = join_right_plan.schema();
+                    let Ok(rw) = combined_filter.transform(|e| match e {
+                        Expr::Column(c) => {
+                            if let Ok(idx) = l_df_schema.index_of_column(&c) {
+                                return Ok(Transformed::yes(Expr::Column(
+                                    Column::new_unqualified(left_fields[idx].name.clone()),
+                                )));
+                            }
+                            if let Ok(idx) = r_df_schema.index_of_column(&c) {
+                                return Ok(Transformed::yes(Expr::Column(
+                                    Column::new_unqualified(right_fields[idx].name.clone()),
+                                )));
+                            }
+                            Ok(Transformed::no(Expr::Column(c)))
+                        }
+                        Expr::Alias(a) => Ok(Transformed::yes(*a.expr)),
+                        other => Ok(Transformed::no(other)),
+                    }) else {
+                        return Ok(None);
+                    };
+                    let Ok(ast) = expr_to_sql(&rw.data) else {
+                        return Ok(None);
+                    };
+                    let pred_sql = ast.to_string();
+                    let combined_fields: Vec<GenericDagFieldV1> =
+                        left_fields.iter().chain(&right_fields).cloned().collect();
+                    let Some(combined_schema) = node_arrow_schema(&combined_fields) else {
+                        return Ok(None);
+                    };
+                    CompiledStatelessFilter::compile_async(combined_schema, &pred_sql, self.policy)
+                        .await
+                        .map_err(|e| StandingProgramRuntimeError::ExternalRuntime {
+                            reason: e.to_string(),
+                        })?;
+                    (
+                        Some(pred_sql),
+                        Some(DATAFUSION_SCALAR_BACKEND_ID.to_string()),
+                    )
+                } else {
+                    (None, None)
+                };
+                let mut cur_id = join_id.clone();
+                let mut cur_fields = self.make_unique_fields(&join_id, specs);
+                self.nodes.push(GenericDagNodeV1 {
+                    node_id: join_id,
+                    fields: cur_fields.clone(),
+                    kind: GenericDagNodeKindV1::Join {
+                        left: left_id,
+                        right: right_id,
+                        join_kind,
+                        left_keys,
+                        right_keys,
+                        filter_sql: join_filter_sql,
+                        filter_backend_id: join_filter_backend,
+                    },
+                });
+                if !has_join_filter && !residual_parts.is_empty() {
+                    let mut combined_filter = residual_parts.remove(0);
+                    for next_f in residual_parts {
+                        combined_filter = combined_filter.and(next_f);
+                    }
+                    let logical_fields: Vec<GenericDagFieldV1> = cur_fields[..orig_left_len]
+                        .iter()
+                        .chain(&cur_fields[left_fields.len()..left_fields.len() + orig_right_len])
+                        .cloned()
+                        .collect();
+                    let Some(rw) = rewrite_expr_to_node_cols(
+                        &combined_filter,
+                        join.schema.as_ref(),
+                        &logical_fields,
+                    ) else {
+                        return Ok(None);
+                    };
+                    let Ok(ast) = expr_to_sql(&rw) else {
+                        return Ok(None);
+                    };
+                    let Some((fid, ff)) = self
+                        .emit_df_filter(cur_id, cur_fields, ast.to_string())
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    cur_id = fid;
+                    cur_fields = ff;
+                }
+                // Strip temporary join key columns if any were appended
+                if cur_fields.len() != join.schema.fields().len() {
+                    let mut keep_items = Vec::with_capacity(join.schema.fields().len());
+                    for f in &cur_fields[..orig_left_len] {
+                        keep_items.push(format!("\"{}\"", f.name));
+                    }
+                    if matches!(join_kind, GenericDagJoinKindV1::LeftMark) {
+                        if let Some(mark_f) = cur_fields.last() {
+                            keep_items.push(format!("\"{}\"", mark_f.name));
+                        }
+                    } else if !matches!(
+                        join_kind,
+                        GenericDagJoinKindV1::LeftSemi | GenericDagJoinKindV1::LeftAnti
+                    ) {
+                        let r_start = left_fields.len();
+                        for f in &cur_fields[r_start..r_start + orig_right_len] {
+                            keep_items.push(format!("\"{}\"", f.name));
+                        }
+                    }
+                    let Some((pid, pf)) = self
+                        .emit_df_project(cur_id, &cur_fields, keep_items.join(", "))
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    cur_id = pid;
+                    cur_fields = pf;
+                }
+                Ok(Some((cur_id, cur_fields)))
+            })
+        }
+
+        #[inline(never)]
+        fn lower_aggregate<'b>(
+            &'b mut self,
+            agg: &'b datafusion::logical_expr::Aggregate,
+        ) -> LowerPlanFuture<'b> {
+            Box::pin(async move {
+                // Expand GROUP BY ROLLUP / CUBE / GROUPING SETS into
+                // UnionAll of standard incremental Aggregate branches.
+                if agg
+                    .group_expr
+                    .iter()
+                    .any(|e| matches!(e, Expr::GroupingSet(_)))
+                {
+                    let mut base_exprs: Vec<Expr> = Vec::new();
+                    let mut gs_list: Vec<Vec<Vec<Expr>>> = Vec::new();
+                    for ge in &agg.group_expr {
+                        match ge {
+                            Expr::GroupingSet(gs) => {
+                                let Some(expanded) = expand_grouping_set(gs) else {
+                                    return Ok(None);
+                                };
+                                gs_list.push(expanded);
+                            }
+                            other => base_exprs.push(other.clone()),
+                        }
+                    }
+                    let mut combos: Vec<Vec<Expr>> = vec![base_exprs];
+                    for branch in gs_list {
+                        if combos.len().saturating_mul(branch.len()) > 64 {
+                            return Ok(None);
+                        }
+                        let mut next = Vec::with_capacity(combos.len() * branch.len());
+                        for prefix in &combos {
+                            for b in &branch {
+                                let mut merged = prefix.clone();
+                                merged.extend(b.iter().cloned());
+                                next.push(merged);
+                            }
+                        }
+                        combos = next;
+                    }
+                    if combos.is_empty() || combos.len() > 64 {
+                        return Ok(None);
+                    }
+                    // Collect canonical ordered list of all group expressions
+                    // matching agg.schema's leading group columns.
+                    let mut all_group_exprs: Vec<Expr> = Vec::new();
+                    for ge in &agg.group_expr {
+                        match ge {
+                            Expr::GroupingSet(gs) => {
+                                for e in gs.distinct_expr() {
+                                    if !all_group_exprs.contains(e) {
+                                        all_group_exprs.push(e.clone());
+                                    }
+                                }
+                            }
+                            other => {
+                                if !all_group_exprs.contains(other) {
+                                    all_group_exprs.push(other.clone());
+                                }
+                            }
+                        }
+                    }
+                    let group_col_count = agg.schema.fields().len() - agg.aggr_expr.len();
+                    let has_grouping_id = group_col_count == all_group_exprs.len() + 1;
+                    if all_group_exprs.len() != group_col_count && !has_grouping_id {
+                        return Ok(None);
+                    }
+                    let mut branch_outputs = Vec::with_capacity(combos.len());
+                    for combo in combos {
+                        // Deduplicate within combo preserving order.
+                        let mut set_exprs: Vec<Expr> = Vec::new();
+                        for e in combo {
+                            if !set_exprs.contains(&e) {
+                                set_exprs.push(e);
+                            }
+                        }
+                        let Ok(sub_agg) = datafusion::logical_expr::Aggregate::try_new(
+                            Arc::clone(&agg.input),
+                            set_exprs.clone(),
+                            agg.aggr_expr.clone(),
+                        ) else {
+                            return Ok(None);
+                        };
+                        let sub_plan = LogicalPlan::Aggregate(sub_agg);
+                        let Some((b_id, b_fields)) = self.lower(&sub_plan).await? else {
+                            return Ok(None);
+                        };
+                        // Project into exact agg.schema column order, padding
+                        // omitted group columns with typed CAST(NULL AS ...).
+                        let mut proj_items = Vec::with_capacity(agg.schema.fields().len());
+                        let mut grouping_id_mask: u64 = 0;
+                        for (g_idx, g_expr) in all_group_exprs.iter().enumerate() {
+                            let out_field = agg.schema.field(g_idx);
+                            if let Some(pos) = set_exprs.iter().position(|e| e == g_expr) {
+                                proj_items.push(format!(
+                                    "\"{}\" AS \"{}\"",
+                                    b_fields[pos].name,
+                                    out_field.name()
+                                ));
+                            } else {
+                                if g_idx < 64 {
+                                    let bit = all_group_exprs.len() - 1 - g_idx;
+                                    grouping_id_mask |= 1u64 << bit;
+                                }
+                                let Some(cast_ty) = arrow_type_to_sql_cast(out_field.data_type())
+                                else {
+                                    return Ok(None);
+                                };
+                                proj_items.push(format!(
+                                    "CAST(NULL AS {cast_ty}) AS \"{}\"",
+                                    out_field.name()
+                                ));
+                            }
+                        }
+                        if has_grouping_id {
+                            let out_field = agg.schema.field(all_group_exprs.len());
+                            let Some(cast_ty) = arrow_type_to_sql_cast(out_field.data_type())
+                            else {
+                                return Ok(None);
+                            };
+                            proj_items.push(format!(
+                                "CAST({grouping_id_mask} AS {cast_ty}) AS \"{}\"",
+                                out_field.name()
+                            ));
+                        }
+                        for a_idx in 0..agg.aggr_expr.len() {
+                            let out_idx = group_col_count + a_idx;
+                            let src_idx = set_exprs.len() + a_idx;
+                            let out_field = agg.schema.field(out_idx);
+                            proj_items.push(format!(
+                                "\"{}\" AS \"{}\"",
+                                b_fields[src_idx].name,
+                                out_field.name()
+                            ));
+                        }
+                        let Some(projected) = self
+                            .emit_df_project(b_id, &b_fields, proj_items.join(", "))
+                            .await?
+                        else {
+                            return Ok(None);
+                        };
+                        branch_outputs.push(projected);
+                    }
+                    let (mut cur_id, mut cur_fields) = branch_outputs.remove(0);
+                    for (b_id, b_fields) in branch_outputs {
+                        let uid = self.fresh_id("union");
+                        let specs = cur_fields
+                            .iter()
+                            .zip(&b_fields)
+                            .map(|(l, r)| {
+                                (
+                                    l.name.clone(),
+                                    l.data_type.clone(),
+                                    l.nullable || r.nullable,
+                                )
+                            })
+                            .collect();
+                        let u_fields = self.make_unique_fields(&uid, specs);
                         self.nodes.push(GenericDagNodeV1 {
-                            node_id: join_id,
-                            fields: cur_fields.clone(),
-                            kind: GenericDagNodeKindV1::Join {
-                                left: left_id,
-                                right: right_id,
-                                join_kind,
-                                left_keys,
-                                right_keys,
+                            node_id: uid.clone(),
+                            fields: u_fields.clone(),
+                            kind: GenericDagNodeKindV1::UnionAll {
+                                inputs: vec![cur_id, b_id],
                             },
                         });
-                        if !residual_parts.is_empty() {
-                            let mut combined_filter = residual_parts.remove(0);
-                            for next_f in residual_parts {
-                                combined_filter = combined_filter.and(next_f);
+                        cur_id = uid;
+                        cur_fields = u_fields;
+                    }
+                    return Ok(Some((cur_id, cur_fields)));
+                }
+                let Some((mut in_id, mut in_fields)) = self.lower(&agg.input).await? else {
+                    return Ok(None);
+                };
+                // Materialize any non-column group/agg expressions via a pre-agg DataFusionProject
+                let mut pre_items: Vec<String> = in_fields
+                    .iter()
+                    .map(|f| format!("\"{}\"", f.name))
+                    .collect();
+                let mut group_ordinals = Vec::with_capacity(agg.group_expr.len());
+                for (idx, ge) in agg.group_expr.iter().enumerate() {
+                    if let Expr::Column(c) = ge {
+                        if let Ok(ord) = agg.input.schema().index_of_column(c) {
+                            group_ordinals.push(ord);
+                            continue;
+                        }
+                    }
+                    let Some(rw) = rewrite_expr_to_node_cols(ge, agg.input.schema(), &in_fields)
+                    else {
+                        return Ok(None);
+                    };
+                    let Ok(ast) = expr_to_sql(&rw) else {
+                        return Ok(None);
+                    };
+                    let ord = pre_items.len();
+                    pre_items.push(format!("{ast} AS \"__agg_gk_{idx}\""));
+                    group_ordinals.push(ord);
+                }
+                #[derive(Clone)]
+                enum AggKind {
+                    CountStar,
+                    CountCol(usize, bool),
+                    Sum(usize, bool),
+                    Min(usize, bool),
+                    Max(usize, bool),
+                    Avg(usize, bool),
+                    Median(usize),
+                    PercentileCont(usize, u64, bool),
+                    BoolAnd(usize, bool),
+                    BoolOr(usize, bool),
+                    BitAnd(usize, bool),
+                    BitOr(usize, bool),
+                    BitXor(usize, bool),
+                    VarPop(usize, bool),
+                    VarSamp(usize, bool),
+                    StddevPop(usize, bool),
+                    StddevSamp(usize, bool),
+                    StringAgg(usize, String, bool),
+                    AnyValue(usize),
+                }
+                let mut agg_kinds = Vec::with_capacity(agg.aggr_expr.len());
+                for (idx, ae) in agg.aggr_expr.iter().enumerate() {
+                    let inner_ae = match ae {
+                        Expr::Alias(a) => a.expr.as_ref(),
+                        other => other,
+                    };
+                    let Expr::AggregateFunction(af) = inner_ae else {
+                        return Ok(None);
+                    };
+                    let fname = af.func.name().to_ascii_lowercase();
+                    if fname == "percentile_cont" {
+                        if af.params.distinct || af.params.filter.is_some() {
+                            return Ok(None);
+                        }
+                        let (val_expr, frac_expr, descending) =
+                            match (af.params.args.as_slice(), af.params.order_by.as_slice()) {
+                                ([f_e], [ob]) => (ob.expr.clone(), f_e, !ob.asc),
+                                ([v_e, f_e], []) => (v_e.clone(), f_e, false),
+                                ([v_e, f_e], [ob]) => (v_e.clone(), f_e, !ob.asc),
+                                _ => return Ok(None),
+                            };
+                        let p_f64 = match frac_expr {
+                            Expr::Literal(datafusion::common::ScalarValue::Float64(Some(v)), _) => {
+                                *v
                             }
-                            let logical_fields: Vec<GenericDagFieldV1> = cur_fields
-                                [..orig_left_len]
-                                .iter()
-                                .chain(
-                                    &cur_fields
-                                        [left_fields.len()..left_fields.len() + orig_right_len],
-                                )
-                                .cloned()
-                                .collect();
+                            Expr::Literal(datafusion::common::ScalarValue::Float32(Some(v)), _) => {
+                                f64::from(*v)
+                            }
+                            Expr::Literal(datafusion::common::ScalarValue::Int64(Some(v)), _) => {
+                                *v as f64
+                            }
+                            Expr::Literal(datafusion::common::ScalarValue::Int32(Some(v)), _) => {
+                                f64::from(*v)
+                            }
+                            Expr::Literal(
+                                datafusion::common::ScalarValue::Decimal128(Some(v), _, s),
+                                _,
+                            ) => (*v as f64) / 10_f64.powi(i32::from(*s)),
+                            _ => return Ok(None),
+                        };
+                        if !p_f64.is_finite() || !(0.0..=1.0).contains(&p_f64) {
+                            return Ok(None);
+                        }
+                        let arg_ord = if let Expr::Column(c) = &val_expr {
+                            let Ok(ord) = agg.input.schema().index_of_column(c) else {
+                                return Ok(None);
+                            };
+                            ord
+                        } else {
                             let Some(rw) = rewrite_expr_to_node_cols(
-                                &combined_filter,
-                                join.schema.as_ref(),
-                                &logical_fields,
+                                &val_expr,
+                                agg.input.schema(),
+                                &in_fields,
                             ) else {
                                 return Ok(None);
                             };
                             let Ok(ast) = expr_to_sql(&rw) else {
                                 return Ok(None);
                             };
-                            let Some((fid, ff)) = self
-                                .emit_df_filter(cur_id, cur_fields, ast.to_string())
-                                .await?
-                            else {
-                                return Ok(None);
-                            };
-                            cur_id = fid;
-                            cur_fields = ff;
-                        }
-                        // Strip temporary join key columns if any were appended
-                        if cur_fields.len() != join.schema.fields().len() {
-                            let mut keep_items = Vec::with_capacity(join.schema.fields().len());
-                            for f in &cur_fields[..orig_left_len] {
-                                keep_items.push(format!("\"{}\"", f.name));
-                            }
-                            if !matches!(
-                                join_kind,
-                                GenericDagJoinKindV1::LeftSemi | GenericDagJoinKindV1::LeftAnti
-                            ) {
-                                let r_start = left_fields.len();
-                                for f in &cur_fields[r_start..r_start + orig_right_len] {
-                                    keep_items.push(format!("\"{}\"", f.name));
-                                }
-                            }
-                            let Some((pid, pf)) = self
-                                .emit_df_project(cur_id, &cur_fields, keep_items.join(", "))
-                                .await?
-                            else {
-                                return Ok(None);
-                            };
-                            cur_id = pid;
-                            cur_fields = pf;
-                        }
-                        Ok(Some((cur_id, cur_fields)))
+                            let ord = pre_items.len();
+                            pre_items.push(format!("{ast} AS \"__agg_arg_{idx}\""));
+                            ord
+                        };
+                        agg_kinds.push(AggKind::PercentileCont(
+                            arg_ord,
+                            p_f64.to_bits(),
+                            descending,
+                        ));
+                        continue;
                     }
-                    LogicalPlan::Aggregate(agg) => {
-                        // Expand GROUP BY ROLLUP / CUBE / GROUPING SETS into
-                        // UnionAll of standard incremental Aggregate branches.
-                        if agg
-                            .group_expr
-                            .iter()
-                            .any(|e| matches!(e, Expr::GroupingSet(_)))
-                        {
-                            let mut base_exprs: Vec<Expr> = Vec::new();
-                            let mut gs_list: Vec<Vec<Vec<Expr>>> = Vec::new();
-                            for ge in &agg.group_expr {
-                                match ge {
-                                    Expr::GroupingSet(gs) => {
-                                        let Some(expanded) = expand_grouping_set(gs) else {
-                                            return Ok(None);
-                                        };
-                                        gs_list.push(expanded);
-                                    }
-                                    other => base_exprs.push(other.clone()),
-                                }
-                            }
-                            let mut combos: Vec<Vec<Expr>> = vec![base_exprs];
-                            for branch in gs_list {
-                                if combos.len().saturating_mul(branch.len()) > 64 {
-                                    return Ok(None);
-                                }
-                                let mut next = Vec::with_capacity(combos.len() * branch.len());
-                                for prefix in &combos {
-                                    for b in &branch {
-                                        let mut merged = prefix.clone();
-                                        merged.extend(b.iter().cloned());
-                                        next.push(merged);
-                                    }
-                                }
-                                combos = next;
-                            }
-                            if combos.is_empty() || combos.len() > 64 {
-                                return Ok(None);
-                            }
-                            // Collect canonical ordered list of all group expressions
-                            // matching agg.schema's leading group columns.
-                            let mut all_group_exprs: Vec<Expr> = Vec::new();
-                            for ge in &agg.group_expr {
-                                match ge {
-                                    Expr::GroupingSet(gs) => {
-                                        for e in gs.distinct_expr() {
-                                            if !all_group_exprs.contains(e) {
-                                                all_group_exprs.push(e.clone());
-                                            }
-                                        }
-                                    }
-                                    other => {
-                                        if !all_group_exprs.contains(other) {
-                                            all_group_exprs.push(other.clone());
-                                        }
-                                    }
-                                }
-                            }
-                            let group_col_count = agg.schema.fields().len() - agg.aggr_expr.len();
-                            let has_grouping_id = group_col_count == all_group_exprs.len() + 1;
-                            if all_group_exprs.len() != group_col_count && !has_grouping_id {
-                                return Ok(None);
-                            }
-                            let mut branch_outputs = Vec::with_capacity(combos.len());
-                            for combo in combos {
-                                // Deduplicate within combo preserving order.
-                                let mut set_exprs: Vec<Expr> = Vec::new();
-                                for e in combo {
-                                    if !set_exprs.contains(&e) {
-                                        set_exprs.push(e);
-                                    }
-                                }
-                                let Ok(sub_agg) = datafusion::logical_expr::Aggregate::try_new(
-                                    Arc::clone(&agg.input),
-                                    set_exprs.clone(),
-                                    agg.aggr_expr.clone(),
-                                ) else {
-                                    return Ok(None);
-                                };
-                                let sub_plan = LogicalPlan::Aggregate(sub_agg);
-                                let Some((b_id, b_fields)) = self.lower(&sub_plan).await? else {
-                                    return Ok(None);
-                                };
-                                // Project into exact agg.schema column order, padding
-                                // omitted group columns with typed CAST(NULL AS ...).
-                                let mut proj_items = Vec::with_capacity(agg.schema.fields().len());
-                                let mut grouping_id_mask: u64 = 0;
-                                for (g_idx, g_expr) in all_group_exprs.iter().enumerate() {
-                                    let out_field = agg.schema.field(g_idx);
-                                    if let Some(pos) = set_exprs.iter().position(|e| e == g_expr) {
-                                        proj_items.push(format!(
-                                            "\"{}\" AS \"{}\"",
-                                            b_fields[pos].name,
-                                            out_field.name()
-                                        ));
-                                    } else {
-                                        if g_idx < 64 {
-                                            let bit = all_group_exprs.len() - 1 - g_idx;
-                                            grouping_id_mask |= 1u64 << bit;
-                                        }
-                                        let Some(cast_ty) =
-                                            arrow_type_to_sql_cast(out_field.data_type())
-                                        else {
-                                            return Ok(None);
-                                        };
-                                        proj_items.push(format!(
-                                            "CAST(NULL AS {cast_ty}) AS \"{}\"",
-                                            out_field.name()
-                                        ));
-                                    }
-                                }
-                                if has_grouping_id {
-                                    let out_field = agg.schema.field(all_group_exprs.len());
-                                    let Some(cast_ty) =
-                                        arrow_type_to_sql_cast(out_field.data_type())
-                                    else {
-                                        return Ok(None);
-                                    };
-                                    proj_items.push(format!(
-                                        "CAST({grouping_id_mask} AS {cast_ty}) AS \"{}\"",
-                                        out_field.name()
-                                    ));
-                                }
-                                for a_idx in 0..agg.aggr_expr.len() {
-                                    let out_idx = group_col_count + a_idx;
-                                    let src_idx = set_exprs.len() + a_idx;
-                                    let out_field = agg.schema.field(out_idx);
-                                    proj_items.push(format!(
-                                        "\"{}\" AS \"{}\"",
-                                        b_fields[src_idx].name,
-                                        out_field.name()
-                                    ));
-                                }
-                                let Some(projected) = self
-                                    .emit_df_project(b_id, &b_fields, proj_items.join(", "))
-                                    .await?
-                                else {
-                                    return Ok(None);
-                                };
-                                branch_outputs.push(projected);
-                            }
-                            let (mut cur_id, mut cur_fields) = branch_outputs.remove(0);
-                            for (b_id, b_fields) in branch_outputs {
-                                let uid = self.fresh_id("union");
-                                let specs = cur_fields
-                                    .iter()
-                                    .zip(&b_fields)
-                                    .map(|(l, r)| {
-                                        (
-                                            l.name.clone(),
-                                            l.data_type.clone(),
-                                            l.nullable || r.nullable,
-                                        )
-                                    })
-                                    .collect();
-                                let u_fields = self.make_unique_fields(&uid, specs);
-                                self.nodes.push(GenericDagNodeV1 {
-                                    node_id: uid.clone(),
-                                    fields: u_fields.clone(),
-                                    kind: GenericDagNodeKindV1::UnionAll {
-                                        inputs: vec![cur_id, b_id],
-                                    },
-                                });
-                                cur_id = uid;
-                                cur_fields = u_fields;
-                            }
-                            return Ok(Some((cur_id, cur_fields)));
-                        }
-                        let Some((mut in_id, mut in_fields)) = self.lower(&agg.input).await? else {
+                    if !af.params.order_by.is_empty()
+                        || (af.params.distinct
+                            && fname != "string_agg"
+                            && af.params.args.len() != 1)
+                    {
+                        return Ok(None);
+                    }
+                    let distinct = af.params.distinct;
+                    let is_count_star = !distinct
+                        && af.params.null_treatment.is_none()
+                        && fname == "count"
+                        && matches!(
+                            af.params.args.as_slice(),
+                            [Expr::Literal(
+                                datafusion::common::ScalarValue::Int64(Some(1)),
+                                _
+                            )] | []
+                        );
+                    if distinct && matches!(fname.as_str(), "median" | "any_value") {
+                        return Ok(None);
+                    }
+                    if fname == "string_agg" {
+                        let [val_arg, delim_arg] = af.params.args.as_slice() else {
                             return Ok(None);
                         };
-                        // Materialize any non-column group/agg expressions via a pre-agg DataFusionProject
-                        let mut pre_items: Vec<String> = in_fields
-                            .iter()
-                            .map(|f| format!("\"{}\"", f.name))
-                            .collect();
-                        let mut group_ordinals = Vec::with_capacity(agg.group_expr.len());
-                        for (idx, ge) in agg.group_expr.iter().enumerate() {
-                            if let Expr::Column(c) = ge {
-                                if let Ok(ord) = agg.input.schema().index_of_column(c) {
-                                    group_ordinals.push(ord);
-                                    continue;
-                                }
-                            }
+                        let delim = match delim_arg {
+                            Expr::Literal(
+                                datafusion::common::ScalarValue::Utf8(Some(s))
+                                | datafusion::common::ScalarValue::LargeUtf8(Some(s))
+                                | datafusion::common::ScalarValue::Utf8View(Some(s)),
+                                _,
+                            ) => s.clone(),
+                            _ => return Ok(None),
+                        };
+                        let arg_ord = if let Some(filter_expr) = af.params.filter.as_deref() {
+                            let Some(rw_filter) = rewrite_expr_to_node_cols(
+                                filter_expr,
+                                agg.input.schema(),
+                                &in_fields,
+                            ) else {
+                                return Ok(None);
+                            };
+                            let Ok(filter_sql) = expr_to_sql(&rw_filter) else {
+                                return Ok(None);
+                            };
+                            let Some(rw_arg) =
+                                rewrite_expr_to_node_cols(val_arg, agg.input.schema(), &in_fields)
+                            else {
+                                return Ok(None);
+                            };
+                            let Ok(arg_sql) = expr_to_sql(&rw_arg) else {
+                                return Ok(None);
+                            };
+                            let ord = pre_items.len();
+                            pre_items.push(format!(
+                                "CASE WHEN ({filter_sql}) THEN ({arg_sql}) ELSE NULL END AS \"__agg_flt_{idx}\""
+                            ));
+                            ord
+                        } else if let Expr::Column(c) = val_arg {
+                            let Ok(ord) = agg.input.schema().index_of_column(c) else {
+                                return Ok(None);
+                            };
+                            ord
+                        } else {
                             let Some(rw) =
-                                rewrite_expr_to_node_cols(ge, agg.input.schema(), &in_fields)
+                                rewrite_expr_to_node_cols(val_arg, agg.input.schema(), &in_fields)
                             else {
                                 return Ok(None);
                             };
@@ -3667,811 +4206,1345 @@ pub async fn try_plan_datafusion_generic_dag_view(
                                 return Ok(None);
                             };
                             let ord = pre_items.len();
-                            pre_items.push(format!("{ast} AS \"__agg_gk_{idx}\""));
-                            group_ordinals.push(ord);
-                        }
-                        #[derive(Clone, Copy)]
-                        enum AggKind {
-                            CountStar,
-                            CountCol(usize, bool),
-                            Sum(usize, bool),
-                            Min(usize, bool),
-                            Max(usize, bool),
-                            Avg(usize, bool),
-                            Median(usize),
-                        }
-                        let mut agg_kinds = Vec::with_capacity(agg.aggr_expr.len());
-                        for (idx, ae) in agg.aggr_expr.iter().enumerate() {
-                            let inner_ae = match ae {
-                                Expr::Alias(a) => a.expr.as_ref(),
-                                other => other,
-                            };
-                            let Expr::AggregateFunction(af) = inner_ae else {
-                                return Ok(None);
-                            };
-                            if !af.params.order_by.is_empty()
-                                || (af.params.distinct && af.params.args.len() != 1)
-                            {
-                                return Ok(None);
-                            }
-                            let distinct = af.params.distinct;
-                            let fname = af.func.name().to_ascii_lowercase();
-                            let is_count_star = !distinct
-                                && af.params.null_treatment.is_none()
-                                && fname == "count"
-                                && matches!(
-                                    af.params.args.as_slice(),
-                                    [Expr::Literal(
-                                        datafusion::common::ScalarValue::Int64(Some(1)),
-                                        _
-                                    )] | []
-                                );
-                            if distinct && fname == "median" {
-                                return Ok(None);
-                            }
-                            if let Some(filter_expr) = af.params.filter.as_deref() {
-                                // Rewrite AGG(arg) FILTER (WHERE pred) into
-                                // AGG(CASE WHEN (pred) THEN arg ELSE NULL END).
-                                let Some(rw_filter) = rewrite_expr_to_node_cols(
-                                    filter_expr,
-                                    agg.input.schema(),
-                                    &in_fields,
-                                ) else {
-                                    return Ok(None);
-                                };
-                                let Ok(filter_sql) = expr_to_sql(&rw_filter) else {
-                                    return Ok(None);
-                                };
-                                let then_sql = if is_count_star {
-                                    "CAST(1 AS BIGINT)".to_string()
-                                } else {
-                                    let [arg] = af.params.args.as_slice() else {
-                                        return Ok(None);
-                                    };
-                                    let Some(rw_arg) = rewrite_expr_to_node_cols(
-                                        arg,
-                                        agg.input.schema(),
-                                        &in_fields,
-                                    ) else {
-                                        return Ok(None);
-                                    };
-                                    let Ok(arg_sql) = expr_to_sql(&rw_arg) else {
-                                        return Ok(None);
-                                    };
-                                    arg_sql.to_string()
-                                };
-                                let ord = pre_items.len();
-                                pre_items.push(format!(
-                                    "CASE WHEN ({filter_sql}) THEN ({then_sql}) ELSE NULL END AS \"__agg_flt_{idx}\""
-                                ));
-                                let kind = match fname.as_str() {
-                                    "count" => AggKind::CountCol(ord, distinct),
-                                    "sum" => AggKind::Sum(ord, distinct),
-                                    "min" => AggKind::Min(ord, distinct),
-                                    "max" => AggKind::Max(ord, distinct),
-                                    "avg" => AggKind::Avg(ord, distinct),
-                                    "median" => AggKind::Median(ord),
-                                    _ => return Ok(None),
-                                };
-                                agg_kinds.push(kind);
-                                continue;
-                            }
-                            if is_count_star {
-                                agg_kinds.push(AggKind::CountStar);
-                                continue;
-                            }
+                            pre_items.push(format!("{ast} AS \"__agg_arg_{idx}\""));
+                            ord
+                        };
+                        agg_kinds.push(AggKind::StringAgg(arg_ord, delim, distinct));
+                        continue;
+                    }
+                    if let Some(filter_expr) = af.params.filter.as_deref() {
+                        let Some(rw_filter) =
+                            rewrite_expr_to_node_cols(filter_expr, agg.input.schema(), &in_fields)
+                        else {
+                            return Ok(None);
+                        };
+                        let Ok(filter_sql) = expr_to_sql(&rw_filter) else {
+                            return Ok(None);
+                        };
+                        let then_sql = if is_count_star {
+                            "CAST(1 AS BIGINT)".to_string()
+                        } else {
                             let [arg] = af.params.args.as_slice() else {
                                 return Ok(None);
                             };
-                            let arg_ord = if let Expr::Column(c) = arg {
-                                let Ok(ord) = agg.input.schema().index_of_column(c) else {
+                            let Some(rw_arg) =
+                                rewrite_expr_to_node_cols(arg, agg.input.schema(), &in_fields)
+                            else {
+                                return Ok(None);
+                            };
+                            let Ok(arg_sql) = expr_to_sql(&rw_arg) else {
+                                return Ok(None);
+                            };
+                            arg_sql.to_string()
+                        };
+                        let ord = pre_items.len();
+                        pre_items.push(format!(
+                            "CASE WHEN ({filter_sql}) THEN ({then_sql}) ELSE NULL END AS \"__agg_flt_{idx}\""
+                        ));
+                        let kind = match fname.as_str() {
+                            "count" => AggKind::CountCol(ord, distinct),
+                            "sum" => AggKind::Sum(ord, distinct),
+                            "min" => AggKind::Min(ord, distinct),
+                            "max" => AggKind::Max(ord, distinct),
+                            "avg" => AggKind::Avg(ord, distinct),
+                            "median" => AggKind::Median(ord),
+                            "bool_and" | "every" => AggKind::BoolAnd(ord, distinct),
+                            "bool_or" => AggKind::BoolOr(ord, distinct),
+                            "bit_and" => AggKind::BitAnd(ord, distinct),
+                            "bit_or" => AggKind::BitOr(ord, distinct),
+                            "bit_xor" => AggKind::BitXor(ord, distinct),
+                            "var_pop" | "var_population" => AggKind::VarPop(ord, distinct),
+                            "var_samp" | "var" | "variance" => AggKind::VarSamp(ord, distinct),
+                            "stddev_pop" => AggKind::StddevPop(ord, distinct),
+                            "stddev_samp" | "stddev" => AggKind::StddevSamp(ord, distinct),
+                            "any_value" | "first_value" | "last_value" => AggKind::AnyValue(ord),
+                            _ => return Ok(None),
+                        };
+                        agg_kinds.push(kind);
+                        continue;
+                    }
+                    if is_count_star {
+                        agg_kinds.push(AggKind::CountStar);
+                        continue;
+                    }
+                    let [arg] = af.params.args.as_slice() else {
+                        return Ok(None);
+                    };
+                    let arg_ord = if let Expr::Column(c) = arg {
+                        let Ok(ord) = agg.input.schema().index_of_column(c) else {
+                            return Ok(None);
+                        };
+                        ord
+                    } else {
+                        let Some(rw) =
+                            rewrite_expr_to_node_cols(arg, agg.input.schema(), &in_fields)
+                        else {
+                            return Ok(None);
+                        };
+                        let Ok(ast) = expr_to_sql(&rw) else {
+                            return Ok(None);
+                        };
+                        let ord = pre_items.len();
+                        pre_items.push(format!("{ast} AS \"__agg_arg_{idx}\""));
+                        ord
+                    };
+                    let kind = match fname.as_str() {
+                        "count" => AggKind::CountCol(arg_ord, distinct),
+                        "sum" => AggKind::Sum(arg_ord, distinct),
+                        "min" => AggKind::Min(arg_ord, distinct),
+                        "max" => AggKind::Max(arg_ord, distinct),
+                        "avg" => AggKind::Avg(arg_ord, distinct),
+                        "median" => AggKind::Median(arg_ord),
+                        "bool_and" | "every" => AggKind::BoolAnd(arg_ord, distinct),
+                        "bool_or" => AggKind::BoolOr(arg_ord, distinct),
+                        "bit_and" => AggKind::BitAnd(arg_ord, distinct),
+                        "bit_or" => AggKind::BitOr(arg_ord, distinct),
+                        "bit_xor" => AggKind::BitXor(arg_ord, distinct),
+                        "var_pop" | "var_population" => AggKind::VarPop(arg_ord, distinct),
+                        "var_samp" | "var" | "variance" => AggKind::VarSamp(arg_ord, distinct),
+                        "stddev_pop" => AggKind::StddevPop(arg_ord, distinct),
+                        "stddev_samp" | "stddev" => AggKind::StddevSamp(arg_ord, distinct),
+                        "any_value" | "first_value" | "last_value" => AggKind::AnyValue(arg_ord),
+                        _ => return Ok(None),
+                    };
+                    agg_kinds.push(kind);
+                }
+                if pre_items.len() > in_fields.len() {
+                    let Some((pid, pf)) = self
+                        .emit_df_project(in_id, &in_fields, pre_items.join(", "))
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    in_id = pid;
+                    in_fields = pf;
+                }
+                let mut group_keys = Vec::with_capacity(group_ordinals.len());
+                for &ord in &group_ordinals {
+                    let Some(expr) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                        return Ok(None);
+                    };
+                    group_keys.push(expr);
+                }
+                let mut aggregates = Vec::with_capacity(agg_kinds.len());
+                for kind in agg_kinds {
+                    let agg_node = match kind {
+                        AggKind::CountStar => GenericDagAggregateV1::Count {
+                            input: None,
+                            distinct: false,
+                        },
+                        AggKind::CountCol(ord, distinct) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            GenericDagAggregateV1::Count {
+                                input: Some(e),
+                                distinct,
+                            }
+                        }
+                        AggKind::Sum(ord, distinct) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            if !is_numeric_scalar_type(e.program.root.result_type) {
+                                return Ok(None);
+                            }
+                            GenericDagAggregateV1::Sum { input: e, distinct }
+                        }
+                        AggKind::Min(ord, distinct) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            GenericDagAggregateV1::Min { input: e, distinct }
+                        }
+                        AggKind::Max(ord, distinct) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            GenericDagAggregateV1::Max { input: e, distinct }
+                        }
+                        AggKind::Avg(ord, distinct) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            if !is_numeric_scalar_type(e.program.root.result_type) {
+                                return Ok(None);
+                            }
+                            GenericDagAggregateV1::Avg { input: e, distinct }
+                        }
+                        AggKind::Median(ord) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            if !matches!(
+                                e.program.root.result_type,
+                                RuntimeScalarTypeV1::Float32 | RuntimeScalarTypeV1::Float64
+                            ) {
+                                return Ok(None);
+                            }
+                            GenericDagAggregateV1::Median { input: e }
+                        }
+                        AggKind::PercentileCont(ord, percentile_bits, descending) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            let p = f64::from_bits(percentile_bits);
+                            if !super::exact_percentile::numeric_type(e.program.root.result_type)
+                                || !p.is_finite()
+                                || !(0.0..=1.0).contains(&p)
+                            {
+                                return Ok(None);
+                            }
+                            GenericDagAggregateV1::PercentileCont {
+                                input: e,
+                                percentile_bits,
+                                descending,
+                            }
+                        }
+                        AggKind::BoolAnd(ord, distinct) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            if e.program.root.result_type != RuntimeScalarTypeV1::Boolean {
+                                return Ok(None);
+                            }
+                            GenericDagAggregateV1::BoolAnd { input: e, distinct }
+                        }
+                        AggKind::BoolOr(ord, distinct) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            if e.program.root.result_type != RuntimeScalarTypeV1::Boolean {
+                                return Ok(None);
+                            }
+                            GenericDagAggregateV1::BoolOr { input: e, distinct }
+                        }
+                        AggKind::BitAnd(ord, distinct) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            GenericDagAggregateV1::BitAnd { input: e, distinct }
+                        }
+                        AggKind::BitOr(ord, distinct) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            GenericDagAggregateV1::BitOr { input: e, distinct }
+                        }
+                        AggKind::BitXor(ord, distinct) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            GenericDagAggregateV1::BitXor { input: e, distinct }
+                        }
+                        AggKind::VarPop(ord, distinct) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            if !is_numeric_scalar_type(e.program.root.result_type) {
+                                return Ok(None);
+                            }
+                            GenericDagAggregateV1::VarPop { input: e, distinct }
+                        }
+                        AggKind::VarSamp(ord, distinct) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            if !is_numeric_scalar_type(e.program.root.result_type) {
+                                return Ok(None);
+                            }
+                            GenericDagAggregateV1::VarSamp { input: e, distinct }
+                        }
+                        AggKind::StddevPop(ord, distinct) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            if !is_numeric_scalar_type(e.program.root.result_type) {
+                                return Ok(None);
+                            }
+                            GenericDagAggregateV1::StddevPop { input: e, distinct }
+                        }
+                        AggKind::StddevSamp(ord, distinct) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            if !is_numeric_scalar_type(e.program.root.result_type) {
+                                return Ok(None);
+                            }
+                            GenericDagAggregateV1::StddevSamp { input: e, distinct }
+                        }
+                        AggKind::StringAgg(ord, delimiter, distinct) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            if e.program.root.result_type != RuntimeScalarTypeV1::Utf8 {
+                                return Ok(None);
+                            }
+                            GenericDagAggregateV1::StringAgg {
+                                input: e,
+                                delimiter,
+                                distinct,
+                            }
+                        }
+                        AggKind::AnyValue(ord) => {
+                            let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
+                                return Ok(None);
+                            };
+                            GenericDagAggregateV1::AnyValue { input: e }
+                        }
+                    };
+                    aggregates.push(agg_node);
+                }
+                let mut outputs = Vec::with_capacity(agg.schema.fields().len());
+                let mut specs = Vec::with_capacity(agg.schema.fields().len());
+                for (idx, field) in agg.schema.fields().iter().enumerate() {
+                    let Some(sql_dt) = arrow_data_type_to_sql(field.data_type()) else {
+                        return Ok(None);
+                    };
+                    specs.push((field.name().clone(), sql_dt, field.is_nullable()));
+                    if idx < group_keys.len() {
+                        outputs.push(GenericDagAggregateOutputV1::Group { index: idx });
+                    } else {
+                        outputs.push(GenericDagAggregateOutputV1::Aggregate {
+                            index: idx - group_keys.len(),
+                        });
+                    }
+                }
+                let agg_id = self.fresh_id("agg");
+                let agg_fields = self.make_unique_fields(&agg_id, specs);
+                self.nodes.push(GenericDagNodeV1 {
+                    node_id: agg_id.clone(),
+                    fields: agg_fields.clone(),
+                    kind: GenericDagNodeKindV1::Aggregate {
+                        input: in_id,
+                        group_keys,
+                        aggregates,
+                        output: outputs,
+                    },
+                });
+                Ok(Some((agg_id, agg_fields)))
+            })
+        }
+
+        #[inline(never)]
+        fn lower_distinct_all<'b>(&'b mut self, input: &'b LogicalPlan) -> LowerPlanFuture<'b> {
+            Box::pin(async move {
+                let Some((in_id, in_fields)) = self.lower(input).await? else {
+                    return Ok(None);
+                };
+                let mut group_keys = Vec::with_capacity(in_fields.len());
+                let mut outputs = Vec::with_capacity(in_fields.len());
+                for (idx, f) in in_fields.iter().enumerate() {
+                    let Some(expr) = col_ref_expr(&in_id, idx, f) else {
+                        return Ok(None);
+                    };
+                    group_keys.push(expr);
+                    outputs.push(GenericDagAggregateOutputV1::Group { index: idx });
+                }
+                let dist_id = self.fresh_id("distinct");
+                let dist_fields = self.make_unique_fields(
+                    &dist_id,
+                    in_fields
+                        .into_iter()
+                        .map(|f| (f.name, f.data_type, f.nullable))
+                        .collect(),
+                );
+                self.nodes.push(GenericDagNodeV1 {
+                    node_id: dist_id.clone(),
+                    fields: dist_fields.clone(),
+                    kind: GenericDagNodeKindV1::Aggregate {
+                        input: in_id,
+                        group_keys,
+                        aggregates: Vec::new(),
+                        output: outputs,
+                    },
+                });
+                Ok(Some((dist_id, dist_fields)))
+            })
+        }
+
+        #[inline(never)]
+        fn lower_union<'b>(
+            &'b mut self,
+            union: &'b datafusion::logical_expr::Union,
+        ) -> LowerPlanFuture<'b> {
+            Box::pin(async move {
+                if union.inputs.len() < 2 {
+                    return Ok(None);
+                }
+                let mut lowered_branches = Vec::with_capacity(union.inputs.len());
+                for inp in &union.inputs {
+                    let Some(res) = self.lower(inp).await? else {
+                        return Ok(None);
+                    };
+                    lowered_branches.push(res);
+                }
+                let (mut cur_id, mut cur_fields) = lowered_branches.remove(0);
+                for (b_id, b_fields) in lowered_branches {
+                    if b_fields.len() != cur_fields.len() {
+                        return Ok(None);
+                    }
+                    let uid = self.fresh_id("union");
+                    let specs = cur_fields
+                        .iter()
+                        .zip(&b_fields)
+                        .map(|(l, r)| {
+                            (
+                                l.name.clone(),
+                                l.data_type.clone(),
+                                l.nullable || r.nullable,
+                            )
+                        })
+                        .collect();
+                    let u_fields = self.make_unique_fields(&uid, specs);
+                    self.nodes.push(GenericDagNodeV1 {
+                        node_id: uid.clone(),
+                        fields: u_fields.clone(),
+                        kind: GenericDagNodeKindV1::UnionAll {
+                            inputs: vec![cur_id, b_id],
+                        },
+                    });
+                    cur_id = uid;
+                    cur_fields = u_fields;
+                }
+                Ok(Some((cur_id, cur_fields)))
+            })
+        }
+
+        #[inline(never)]
+        fn lower_window<'b>(
+            &'b mut self,
+            window: &'b datafusion::logical_expr::Window,
+        ) -> LowerPlanFuture<'b> {
+            Box::pin(async move {
+                use datafusion::common::ScalarValue;
+                use datafusion::logical_expr::expr::NullTreatment;
+                use datafusion::logical_expr::{
+                    WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
+                };
+                fn quote_sql_ident(name: &str) -> String {
+                    format!("\"{}\"", name.replace('"', "\"\""))
+                }
+                use velorix_core::view_plan::generic_dag::{
+                    GenericDagAnalyticFuncV1, GenericDagOrderSpecV1, GenericDagWindowBoundV1,
+                    GenericDagWindowExprV1, GenericDagWindowFrameUnitsV1, GenericDagWindowFrameV1,
+                };
+                use velorix_core::view_plan::{CanonicalI128V1, ScalarLiteralV1};
+
+                fn scalar_to_literal(sv: &ScalarValue) -> Option<ScalarLiteralV1> {
+                    Some(match sv {
+                        ScalarValue::Null => ScalarLiteralV1::Null {
+                            data_type: RuntimeScalarTypeV1::Int64,
+                        },
+                        ScalarValue::Boolean(Some(v)) => ScalarLiteralV1::Boolean(*v),
+                        ScalarValue::Boolean(None) => ScalarLiteralV1::Null {
+                            data_type: RuntimeScalarTypeV1::Boolean,
+                        },
+                        ScalarValue::Int8(Some(v)) => ScalarLiteralV1::Int8(*v),
+                        ScalarValue::Int8(None) => ScalarLiteralV1::Null {
+                            data_type: RuntimeScalarTypeV1::Int8,
+                        },
+                        ScalarValue::Int16(Some(v)) => ScalarLiteralV1::Int16(*v),
+                        ScalarValue::Int16(None) => ScalarLiteralV1::Null {
+                            data_type: RuntimeScalarTypeV1::Int16,
+                        },
+                        ScalarValue::Int32(Some(v)) => ScalarLiteralV1::Int32(*v),
+                        ScalarValue::Int32(None) => ScalarLiteralV1::Null {
+                            data_type: RuntimeScalarTypeV1::Int32,
+                        },
+                        ScalarValue::Int64(Some(v)) => ScalarLiteralV1::Int64(*v),
+                        ScalarValue::Int64(None) => ScalarLiteralV1::Null {
+                            data_type: RuntimeScalarTypeV1::Int64,
+                        },
+                        ScalarValue::UInt8(Some(v)) => ScalarLiteralV1::UInt8(*v),
+                        ScalarValue::UInt8(None) => ScalarLiteralV1::Null {
+                            data_type: RuntimeScalarTypeV1::UInt8,
+                        },
+                        ScalarValue::UInt16(Some(v)) => ScalarLiteralV1::UInt16(*v),
+                        ScalarValue::UInt16(None) => ScalarLiteralV1::Null {
+                            data_type: RuntimeScalarTypeV1::UInt16,
+                        },
+                        ScalarValue::UInt32(Some(v)) => ScalarLiteralV1::UInt32(*v),
+                        ScalarValue::UInt32(None) => ScalarLiteralV1::Null {
+                            data_type: RuntimeScalarTypeV1::UInt32,
+                        },
+                        ScalarValue::UInt64(Some(v)) => ScalarLiteralV1::UInt64(*v),
+                        ScalarValue::UInt64(None) => ScalarLiteralV1::Null {
+                            data_type: RuntimeScalarTypeV1::UInt64,
+                        },
+                        ScalarValue::Float32(Some(v)) => ScalarLiteralV1::Float32 {
+                            canonical_bits: if *v == 0.0 {
+                                0.0_f32.to_bits()
+                            } else {
+                                v.to_bits()
+                            },
+                        },
+                        ScalarValue::Float32(None) => ScalarLiteralV1::Null {
+                            data_type: RuntimeScalarTypeV1::Float32,
+                        },
+                        ScalarValue::Float64(Some(v)) => ScalarLiteralV1::Float64 {
+                            canonical_bits: if *v == 0.0 {
+                                0.0_f64.to_bits()
+                            } else {
+                                v.to_bits()
+                            },
+                        },
+                        ScalarValue::Float64(None) => ScalarLiteralV1::Null {
+                            data_type: RuntimeScalarTypeV1::Float64,
+                        },
+                        ScalarValue::Decimal128(Some(v), p, s) => ScalarLiteralV1::Decimal128 {
+                            unscaled: CanonicalI128V1::new(*v),
+                            precision: *p,
+                            scale: *s,
+                        },
+                        ScalarValue::Decimal128(None, p, s) => ScalarLiteralV1::Null {
+                            data_type: RuntimeScalarTypeV1::Decimal128 {
+                                precision: *p,
+                                scale: *s,
+                            },
+                        },
+                        ScalarValue::Utf8(Some(v))
+                        | ScalarValue::LargeUtf8(Some(v))
+                        | ScalarValue::Utf8View(Some(v)) => {
+                            ScalarLiteralV1::Utf8 { value: v.clone() }
+                        }
+                        ScalarValue::Utf8(None)
+                        | ScalarValue::LargeUtf8(None)
+                        | ScalarValue::Utf8View(None) => ScalarLiteralV1::Null {
+                            data_type: RuntimeScalarTypeV1::Utf8,
+                        },
+                        ScalarValue::Date32(Some(v)) => ScalarLiteralV1::Date32(*v),
+                        ScalarValue::Date32(None) => ScalarLiteralV1::Null {
+                            data_type: RuntimeScalarTypeV1::Date32,
+                        },
+                        ScalarValue::TimestampNanosecond(Some(v), None) => {
+                            ScalarLiteralV1::TimestampNanosecond(*v)
+                        }
+                        ScalarValue::TimestampNanosecond(None, None) => ScalarLiteralV1::Null {
+                            data_type: RuntimeScalarTypeV1::TimestampNanosecond,
+                        },
+                        _ => return None,
+                    })
+                }
+
+                fn bound_to_ir(
+                    bound: &WindowFrameBound,
+                    units: GenericDagWindowFrameUnitsV1,
+                    is_start: bool,
+                ) -> Option<GenericDagWindowBoundV1> {
+                    fn scalar_to_u64_offset(
+                        sv: &ScalarValue,
+                        units: GenericDagWindowFrameUnitsV1,
+                    ) -> Option<u64> {
+                        match sv {
+                            ScalarValue::UInt64(Some(v)) => Some(*v),
+                            ScalarValue::Int64(Some(v)) if *v >= 0 => Some(*v as u64),
+                            ScalarValue::Int32(Some(v)) if *v >= 0 => Some(*v as u64),
+                            ScalarValue::Int16(Some(v)) if *v >= 0 => Some(*v as u64),
+                            ScalarValue::Int8(Some(v)) if *v >= 0 => Some(*v as u64),
+                            ScalarValue::IntervalDayTime(Some(dt))
+                                if matches!(units, GenericDagWindowFrameUnitsV1::Range)
+                                    && dt.days >= 0
+                                    && dt.milliseconds >= 0 =>
+                            {
+                                let ns = i128::from(dt.days) * 86_400_000_000_000
+                                    + i128::from(dt.milliseconds) * 1_000_000;
+                                u64::try_from(ns).ok()
+                            }
+                            ScalarValue::IntervalMonthDayNano(Some(mdn))
+                                if matches!(units, GenericDagWindowFrameUnitsV1::Range)
+                                    && mdn.months == 0
+                                    && mdn.days >= 0
+                                    && mdn.nanoseconds >= 0 =>
+                            {
+                                let ns = i128::from(mdn.days) * 86_400_000_000_000
+                                    + i128::from(mdn.nanoseconds);
+                                u64::try_from(ns).ok()
+                            }
+                            _ => None,
+                        }
+                    }
+                    let _ = is_start;
+                    match bound {
+                        WindowFrameBound::Preceding(sv) if sv.is_null() => {
+                            Some(GenericDagWindowBoundV1::UnboundedPreceding)
+                        }
+                        WindowFrameBound::Following(sv) if sv.is_null() => {
+                            Some(GenericDagWindowBoundV1::UnboundedFollowing)
+                        }
+                        WindowFrameBound::CurrentRow => Some(GenericDagWindowBoundV1::CurrentRow),
+                        WindowFrameBound::Preceding(sv) => {
+                            let offset = scalar_to_u64_offset(sv, units)?;
+                            Some(GenericDagWindowBoundV1::Preceding { offset })
+                        }
+                        WindowFrameBound::Following(sv) => {
+                            let offset = scalar_to_u64_offset(sv, units)?;
+                            Some(GenericDagWindowBoundV1::Following { offset })
+                        }
+                    }
+                }
+
+                let Some((mut in_id, mut in_fields)) = self.lower(&window.input).await? else {
+                    return Ok(None);
+                };
+                let orig_input_len = in_fields.len();
+                let mut pre_items: Vec<String> =
+                    in_fields.iter().map(|f| quote_sql_ident(&f.name)).collect();
+                let add_expr_col = |expr: &Expr,
+                                    tag: &str,
+                                    input_schema: &datafusion::common::DFSchemaRef,
+                                    base_fields: &[GenericDagFieldV1],
+                                    pre_items: &mut Vec<String>|
+                 -> Option<usize> {
+                    if let Expr::Column(col) = expr {
+                        if let Ok(ord) = input_schema.index_of_column(col) {
+                            return Some(ord);
+                        }
+                    }
+                    let rw = rewrite_expr_to_node_cols(expr, input_schema, base_fields)?;
+                    let ast = expr_to_sql(&rw).ok()?;
+                    let ord = pre_items.len();
+                    pre_items.push(format!("{ast} AS \"__win_{tag}_{ord}\""));
+                    Some(ord)
+                };
+
+                let mut ir_windows = Vec::with_capacity(window.window_expr.len());
+                let input_df_schema = window.input.schema();
+                let win_out_fields = window.schema.fields();
+                if win_out_fields.len() != orig_input_len + window.window_expr.len() {
+                    return Ok(None);
+                }
+                for (w_idx, expr) in window.window_expr.iter().enumerate() {
+                    let inner = match expr {
+                        Expr::Alias(a) => a.expr.as_ref(),
+                        other => other,
+                    };
+                    let Expr::WindowFunction(wf) = inner else {
+                        return Ok(None);
+                    };
+                    let ignore_nulls =
+                        matches!(wf.params.null_treatment, Some(NullTreatment::IgnoreNulls));
+                    if wf.params.distinct || wf.params.filter.is_some() {
+                        return Ok(None);
+                    }
+                    let units = match wf.params.window_frame.units {
+                        WindowFrameUnits::Rows => GenericDagWindowFrameUnitsV1::Rows,
+                        WindowFrameUnits::Range => GenericDagWindowFrameUnitsV1::Range,
+                        WindowFrameUnits::Groups => GenericDagWindowFrameUnitsV1::Groups,
+                    };
+                    let Some(start) = bound_to_ir(&wf.params.window_frame.start_bound, units, true)
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(end) = bound_to_ir(&wf.params.window_frame.end_bound, units, false)
+                    else {
+                        return Ok(None);
+                    };
+                    let mut partition_by = Vec::with_capacity(wf.params.partition_by.len());
+                    for pe in &wf.params.partition_by {
+                        let Some(ord) =
+                            add_expr_col(pe, "pb", input_df_schema, &in_fields, &mut pre_items)
+                        else {
+                            return Ok(None);
+                        };
+                        partition_by.push(ord);
+                    }
+                    let mut order_by = Vec::with_capacity(wf.params.order_by.len());
+                    for oe in &wf.params.order_by {
+                        let Some(ord) = add_expr_col(
+                            &oe.expr,
+                            "ob",
+                            input_df_schema,
+                            &in_fields,
+                            &mut pre_items,
+                        ) else {
+                            return Ok(None);
+                        };
+                        order_by.push(GenericDagOrderSpecV1 {
+                            ordinal: ord,
+                            descending: !oe.asc,
+                            nulls_first: oe.nulls_first,
+                        });
+                    }
+                    let fname = match &wf.fun {
+                        WindowFunctionDefinition::WindowUDF(w) => w.name().to_ascii_lowercase(),
+                        WindowFunctionDefinition::AggregateUDF(a) => a.name().to_ascii_lowercase(),
+                    };
+                    if ignore_nulls
+                        && !matches!(
+                            fname.as_str(),
+                            "lag" | "lead" | "first_value" | "last_value" | "nth_value"
+                        )
+                    {
+                        return Ok(None);
+                    }
+                    let args = &wf.params.args;
+                    let func = match fname.as_str() {
+                        "row_number" => {
+                            if !args.is_empty() {
+                                return Ok(None);
+                            }
+                            GenericDagAnalyticFuncV1::RowNumber
+                        }
+                        "rank" => {
+                            if !args.is_empty() {
+                                return Ok(None);
+                            }
+                            GenericDagAnalyticFuncV1::Rank
+                        }
+                        "dense_rank" => {
+                            if !args.is_empty() {
+                                return Ok(None);
+                            }
+                            GenericDagAnalyticFuncV1::DenseRank
+                        }
+                        "ntile" => {
+                            let [first] = args.as_slice() else {
+                                return Ok(None);
+                            };
+                            let buckets = match first {
+                                Expr::Literal(ScalarValue::Int64(Some(v)), _) if *v >= 1 => {
+                                    *v as u64
+                                }
+                                Expr::Literal(ScalarValue::UInt64(Some(v)), _) if *v >= 1 => *v,
+                                Expr::Literal(ScalarValue::Int32(Some(v)), _) if *v >= 1 => {
+                                    *v as u64
+                                }
+                                _ => return Ok(None),
+                            };
+                            GenericDagAnalyticFuncV1::Ntile { buckets }
+                        }
+                        "percent_rank" => {
+                            if !args.is_empty() {
+                                return Ok(None);
+                            }
+                            GenericDagAnalyticFuncV1::PercentRank
+                        }
+                        "cume_dist" => {
+                            if !args.is_empty() {
+                                return Ok(None);
+                            }
+                            GenericDagAnalyticFuncV1::CumeDist
+                        }
+                        "lag" | "lead" => {
+                            let Some(first) = args.first() else {
+                                return Ok(None);
+                            };
+                            let Some(inp) = add_expr_col(
+                                first,
+                                "arg",
+                                input_df_schema,
+                                &in_fields,
+                                &mut pre_items,
+                            ) else {
+                                return Ok(None);
+                            };
+                            let offset = match args.get(1) {
+                                None => 1,
+                                Some(Expr::Literal(ScalarValue::Int64(Some(v)), _)) if *v >= 0 => {
+                                    *v as u64
+                                }
+                                Some(Expr::Literal(ScalarValue::UInt64(Some(v)), _)) => *v,
+                                Some(Expr::Literal(ScalarValue::Int32(Some(v)), _)) if *v >= 0 => {
+                                    *v as u64
+                                }
+                                _ => return Ok(None),
+                            };
+                            let default_value = match args.get(2) {
+                                None => None,
+                                Some(Expr::Literal(sv, _)) => {
+                                    let Some(lit) = scalar_to_literal(sv) else {
+                                        return Ok(None);
+                                    };
+                                    Some(lit)
+                                }
+                                Some(_) => return Ok(None),
+                            };
+                            if fname == "lag" {
+                                GenericDagAnalyticFuncV1::Lag {
+                                    input: inp,
+                                    offset,
+                                    default_value,
+                                    ignore_nulls,
+                                }
+                            } else {
+                                GenericDagAnalyticFuncV1::Lead {
+                                    input: inp,
+                                    offset,
+                                    default_value,
+                                    ignore_nulls,
+                                }
+                            }
+                        }
+                        "first_value" => {
+                            let [first] = args.as_slice() else {
+                                return Ok(None);
+                            };
+                            let Some(inp) = add_expr_col(
+                                first,
+                                "arg",
+                                input_df_schema,
+                                &in_fields,
+                                &mut pre_items,
+                            ) else {
+                                return Ok(None);
+                            };
+                            GenericDagAnalyticFuncV1::FirstValue {
+                                input: inp,
+                                ignore_nulls,
+                            }
+                        }
+                        "last_value" => {
+                            let [first] = args.as_slice() else {
+                                return Ok(None);
+                            };
+                            let Some(inp) = add_expr_col(
+                                first,
+                                "arg",
+                                input_df_schema,
+                                &in_fields,
+                                &mut pre_items,
+                            ) else {
+                                return Ok(None);
+                            };
+                            GenericDagAnalyticFuncV1::LastValue {
+                                input: inp,
+                                ignore_nulls,
+                            }
+                        }
+                        "nth_value" => {
+                            let [first, second] = args.as_slice() else {
+                                return Ok(None);
+                            };
+                            let Some(inp) = add_expr_col(
+                                first,
+                                "arg",
+                                input_df_schema,
+                                &in_fields,
+                                &mut pre_items,
+                            ) else {
+                                return Ok(None);
+                            };
+                            let n = match second {
+                                Expr::Literal(ScalarValue::Int64(Some(v)), _) if *v >= 1 => {
+                                    *v as u64
+                                }
+                                Expr::Literal(ScalarValue::UInt64(Some(v)), _) if *v >= 1 => *v,
+                                _ => return Ok(None),
+                            };
+                            GenericDagAnalyticFuncV1::NthValue {
+                                input: inp,
+                                n,
+                                ignore_nulls,
+                            }
+                        }
+                        "count" => {
+                            let is_star = matches!(
+                                args.as_slice(),
+                                [Expr::Literal(ScalarValue::Int64(Some(1)), _)] | []
+                            );
+                            if is_star {
+                                GenericDagAnalyticFuncV1::Count { input: None }
+                            } else {
+                                let [first] = args.as_slice() else {
                                     return Ok(None);
                                 };
-                                ord
+                                let Some(inp) = add_expr_col(
+                                    first,
+                                    "arg",
+                                    input_df_schema,
+                                    &in_fields,
+                                    &mut pre_items,
+                                ) else {
+                                    return Ok(None);
+                                };
+                                GenericDagAnalyticFuncV1::Count { input: Some(inp) }
+                            }
+                        }
+                        "sum" | "min" | "max" | "avg" => {
+                            let [first] = args.as_slice() else {
+                                return Ok(None);
+                            };
+                            let Some(inp) = add_expr_col(
+                                first,
+                                "arg",
+                                input_df_schema,
+                                &in_fields,
+                                &mut pre_items,
+                            ) else {
+                                return Ok(None);
+                            };
+                            match fname.as_str() {
+                                "sum" => GenericDagAnalyticFuncV1::Sum { input: inp },
+                                "min" => GenericDagAnalyticFuncV1::Min { input: inp },
+                                "max" => GenericDagAnalyticFuncV1::Max { input: inp },
+                                "avg" => GenericDagAnalyticFuncV1::Avg { input: inp },
+                                _ => unreachable!(),
+                            }
+                        }
+                        _ => return Ok(None),
+                    };
+                    let out_f = &win_out_fields[orig_input_len + w_idx];
+                    let Some(out_dt) = arrow_data_type_to_sql(out_f.data_type()) else {
+                        return Ok(None);
+                    };
+                    ir_windows.push(GenericDagWindowExprV1 {
+                        func,
+                        partition_by,
+                        order_by,
+                        frame: GenericDagWindowFrameV1 { units, start, end },
+                        output_type: out_dt,
+                        nullable: out_f.is_nullable(),
+                    });
+                }
+
+                let added_pre = pre_items.len() > orig_input_len;
+                if added_pre {
+                    let Some((proj_id, proj_fields)) = self
+                        .emit_df_project(in_id, &in_fields, pre_items.join(", "))
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    in_id = proj_id;
+                    in_fields = proj_fields;
+                }
+                let mut out_specs: Vec<(String, SqlDataType, bool)> = in_fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
+                    .collect();
+                for (w_idx, w) in ir_windows.iter().enumerate() {
+                    out_specs.push((
+                        win_out_fields[orig_input_len + w_idx].name().clone(),
+                        w.output_type.clone(),
+                        w.nullable,
+                    ));
+                }
+                let win_id = self.fresh_id("win");
+                let win_fields = self.make_unique_fields(&win_id, out_specs);
+                self.nodes.push(GenericDagNodeV1 {
+                    node_id: win_id.clone(),
+                    fields: win_fields.clone(),
+                    kind: GenericDagNodeKindV1::AnalyticWindow {
+                        input: in_id,
+                        windows: ir_windows,
+                    },
+                });
+                if added_pre {
+                    let mut keep_items: Vec<String> = win_fields[..orig_input_len]
+                        .iter()
+                        .map(|f| quote_sql_ident(&f.name))
+                        .collect();
+                    for f in &win_fields[win_fields.len() - window.window_expr.len()..] {
+                        keep_items.push(quote_sql_ident(&f.name));
+                    }
+                    self.emit_df_project(win_id, &win_fields, keep_items.join(", "))
+                        .await
+                } else {
+                    Ok(Some((win_id, win_fields)))
+                }
+            })
+        }
+
+        #[inline(never)]
+        fn lower_empty_relation<'b>(
+            &'b mut self,
+            empty: &'b datafusion::logical_expr::EmptyRelation,
+        ) -> LowerPlanFuture<'b> {
+            Box::pin(async move {
+                let vid = self.fresh_id("values");
+                if empty.produce_one_row {
+                    let specs = vec![("__empty_one".to_string(), SqlDataType::Int64, false)];
+                    let fields = self.make_unique_fields(&vid, specs);
+                    let one = TypedExprProgramV1 {
+                        encoding_version: 1,
+                        root: TypedExprNodeV1 {
+                            result_type: RuntimeScalarTypeV1::Int64,
+                            nullable: false,
+                            kind: TypedExprKindV1::Literal {
+                                value: velorix_core::view_plan::ScalarLiteralV1::Int64(1),
+                            },
+                        },
+                    };
+                    self.nodes.push(GenericDagNodeV1 {
+                        node_id: vid.clone(),
+                        fields: fields.clone(),
+                        kind: GenericDagNodeKindV1::Values {
+                            rows: vec![vec![one]],
+                        },
+                    });
+                    Ok(Some((vid, fields)))
+                } else {
+                    let mut specs = Vec::with_capacity(empty.schema.fields().len());
+                    for f in empty.schema.fields() {
+                        let Some(sql_dt) = arrow_data_type_to_sql(f.data_type()) else {
+                            return Ok(None);
+                        };
+                        specs.push((f.name().clone(), sql_dt, f.is_nullable()));
+                    }
+                    if specs.is_empty() {
+                        specs.push(("__empty_col".to_string(), SqlDataType::Int64, true));
+                    }
+                    let fields = self.make_unique_fields(&vid, specs);
+                    self.nodes.push(GenericDagNodeV1 {
+                        node_id: vid.clone(),
+                        fields: fields.clone(),
+                        kind: GenericDagNodeKindV1::Values { rows: Vec::new() },
+                    });
+                    Ok(Some((vid, fields)))
+                }
+            })
+        }
+
+        #[inline(never)]
+        fn lower_values<'b>(
+            &'b mut self,
+            values: &'b datafusion::logical_expr::Values,
+        ) -> LowerPlanFuture<'b> {
+            Box::pin(async move {
+                if values.values.is_empty() {
+                    return Ok(None);
+                }
+                let mut specs = Vec::with_capacity(values.schema.fields().len());
+                for f in values.schema.fields() {
+                    let Some(sql_dt) = arrow_data_type_to_sql(f.data_type()) else {
+                        return Ok(None);
+                    };
+                    specs.push((f.name().clone(), sql_dt, f.is_nullable()));
+                }
+                let mut branch_outputs = Vec::with_capacity(values.values.len());
+                for row_exprs in &values.values {
+                    let dummy_id = self.fresh_id("values");
+                    let dummy_fields = self.make_unique_fields(
+                        &dummy_id,
+                        vec![("__val_one".to_string(), SqlDataType::Int64, false)],
+                    );
+                    let one = TypedExprProgramV1 {
+                        encoding_version: 1,
+                        root: TypedExprNodeV1 {
+                            result_type: RuntimeScalarTypeV1::Int64,
+                            nullable: false,
+                            kind: TypedExprKindV1::Literal {
+                                value: velorix_core::view_plan::ScalarLiteralV1::Int64(1),
+                            },
+                        },
+                    };
+                    self.nodes.push(GenericDagNodeV1 {
+                        node_id: dummy_id.clone(),
+                        fields: dummy_fields.clone(),
+                        kind: GenericDagNodeKindV1::Values {
+                            rows: vec![vec![one]],
+                        },
+                    });
+                    let mut proj_items = Vec::with_capacity(row_exprs.len());
+                    for (e, (name, _, _)) in row_exprs.iter().zip(&specs) {
+                        let Ok(ast) = expr_to_sql(e) else {
+                            return Ok(None);
+                        };
+                        proj_items.push(format!("{ast} AS \"{name}\""));
+                    }
+                    let Some(proj) = self
+                        .emit_df_project(dummy_id, &dummy_fields, proj_items.join(", "))
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    branch_outputs.push(proj);
+                }
+                let (mut cur_id, mut cur_fields) = branch_outputs.remove(0);
+                for (b_id, b_fields) in branch_outputs {
+                    let uid = self.fresh_id("union");
+                    let u_specs = cur_fields
+                        .iter()
+                        .zip(&b_fields)
+                        .map(|(l, r)| {
+                            (
+                                l.name.clone(),
+                                l.data_type.clone(),
+                                l.nullable || r.nullable,
+                            )
+                        })
+                        .collect();
+                    let u_fields = self.make_unique_fields(&uid, u_specs);
+                    self.nodes.push(GenericDagNodeV1 {
+                        node_id: uid.clone(),
+                        fields: u_fields.clone(),
+                        kind: GenericDagNodeKindV1::UnionAll {
+                            inputs: vec![cur_id, b_id],
+                        },
+                    });
+                    cur_id = uid;
+                    cur_fields = u_fields;
+                }
+                Ok(Some((cur_id, cur_fields)))
+            })
+        }
+
+        #[inline(never)]
+        fn lower_distinct_on<'b>(
+            &'b mut self,
+            on: &'b datafusion::logical_expr::DistinctOn,
+        ) -> LowerPlanFuture<'b> {
+            Box::pin(async move {
+                use velorix_core::view_plan::generic_dag::{
+                    GenericDagAnalyticFuncV1, GenericDagOrderSpecV1, GenericDagWindowBoundV1,
+                    GenericDagWindowExprV1, GenericDagWindowFrameUnitsV1, GenericDagWindowFrameV1,
+                };
+                let Some((mut in_id, mut in_fields)) = self.lower(&on.input).await? else {
+                    return Ok(None);
+                };
+                let mut pre_items: Vec<String> = in_fields
+                    .iter()
+                    .map(|f| format!("\"{}\"", f.name))
+                    .collect();
+                let mut add_col = |expr: &Expr, tag: &str| -> Option<usize> {
+                    if let Expr::Column(c) = expr {
+                        if let Ok(ord) = on.input.schema().index_of_column(c) {
+                            return Some(ord);
+                        }
+                    }
+                    let rw = rewrite_expr_to_node_cols(expr, on.input.schema(), &in_fields)?;
+                    let ast = expr_to_sql(&rw).ok()?;
+                    let ord = pre_items.len();
+                    pre_items.push(format!("{ast} AS \"__don_{tag}_{ord}\""));
+                    Some(ord)
+                };
+                let mut partition_by = Vec::with_capacity(on.on_expr.len());
+                for e in &on.on_expr {
+                    let Some(ord) = add_col(e, "pb") else {
+                        return Ok(None);
+                    };
+                    partition_by.push(ord);
+                }
+                let sort_exprs = on.sort_expr.as_deref().unwrap_or(&[]);
+                let mut order_by = Vec::with_capacity(sort_exprs.len());
+                for se in sort_exprs {
+                    let Some(ord) = add_col(&se.expr, "ob") else {
+                        return Ok(None);
+                    };
+                    order_by.push(GenericDagOrderSpecV1 {
+                        ordinal: ord,
+                        descending: !se.asc,
+                        nulls_first: se.nulls_first,
+                    });
+                }
+                let mut select_ordinals = Vec::with_capacity(on.select_expr.len());
+                for e in &on.select_expr {
+                    let Some(ord) = add_col(e, "sel") else {
+                        return Ok(None);
+                    };
+                    select_ordinals.push(ord);
+                }
+                if pre_items.len() > in_fields.len() {
+                    let Some((pid, pf)) = self
+                        .emit_df_project(in_id, &in_fields, pre_items.join(", "))
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    in_id = pid;
+                    in_fields = pf;
+                }
+                let win_id = self.fresh_id("win");
+                let rn_name = format!("__velorix_don_rn_{}", self.next_id);
+                let mut w_specs: Vec<(String, SqlDataType, bool)> = in_fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
+                    .collect();
+                w_specs.push((rn_name.clone(), SqlDataType::UInt64, false));
+                let w_fields = self.make_unique_fields(&win_id, w_specs);
+                self.nodes.push(GenericDagNodeV1 {
+                    node_id: win_id.clone(),
+                    fields: w_fields.clone(),
+                    kind: GenericDagNodeKindV1::AnalyticWindow {
+                        input: in_id,
+                        windows: vec![GenericDagWindowExprV1 {
+                            func: GenericDagAnalyticFuncV1::RowNumber,
+                            partition_by,
+                            order_by,
+                            frame: GenericDagWindowFrameV1 {
+                                units: GenericDagWindowFrameUnitsV1::Rows,
+                                start: GenericDagWindowBoundV1::UnboundedPreceding,
+                                end: GenericDagWindowBoundV1::CurrentRow,
+                            },
+                            output_type: SqlDataType::UInt64,
+                            nullable: false,
+                        }],
+                    },
+                });
+                let Some((fid, ff)) = self
+                    .emit_df_filter(win_id, w_fields, format!("\"{rn_name}\" = 1"))
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let proj_items: Vec<String> = select_ordinals
+                    .iter()
+                    .zip(on.schema.fields())
+                    .map(|(&ord, out_f)| format!("\"{}\" AS \"{}\"", ff[ord].name, out_f.name()))
+                    .collect();
+                self.emit_df_project(fid, &ff, proj_items.join(", ")).await
+            })
+        }
+
+        #[inline(never)]
+        fn lower_limit<'b>(
+            &'b mut self,
+            limit: &'b datafusion::logical_expr::Limit,
+        ) -> LowerPlanFuture<'b> {
+            Box::pin(async move {
+                use datafusion::common::ScalarValue;
+                use velorix_core::view_plan::generic_dag::{
+                    GenericDagAnalyticFuncV1, GenericDagOrderSpecV1, GenericDagWindowBoundV1,
+                    GenericDagWindowExprV1, GenericDagWindowFrameUnitsV1, GenericDagWindowFrameV1,
+                };
+                let skip: u64 = match limit.skip.as_deref() {
+                    None => 0,
+                    Some(Expr::Literal(ScalarValue::Int64(Some(v)), _)) if *v >= 0 => *v as u64,
+                    Some(Expr::Literal(ScalarValue::UInt64(Some(v)), _)) => *v,
+                    Some(Expr::Literal(ScalarValue::Int32(Some(v)), _)) if *v >= 0 => *v as u64,
+                    _ => return Ok(None),
+                };
+                let fetch: Option<u64> = match limit.fetch.as_deref() {
+                    None => None,
+                    Some(Expr::Literal(ScalarValue::Int64(Some(v)), _)) if *v >= 0 => {
+                        Some(*v as u64)
+                    }
+                    Some(Expr::Literal(ScalarValue::UInt64(Some(v)), _)) => Some(*v),
+                    Some(Expr::Literal(ScalarValue::Int32(Some(v)), _)) if *v >= 0 => {
+                        Some(*v as u64)
+                    }
+                    _ => return Ok(None),
+                };
+                if fetch == Some(0) {
+                    let vid = self.fresh_id("values");
+                    let mut specs = Vec::with_capacity(limit.input.schema().fields().len());
+                    for f in limit.input.schema().fields() {
+                        let Some(sql_dt) = arrow_data_type_to_sql(f.data_type()) else {
+                            return Ok(None);
+                        };
+                        specs.push((f.name().clone(), sql_dt, f.is_nullable()));
+                    }
+                    let fields = self.make_unique_fields(&vid, specs);
+                    self.nodes.push(GenericDagNodeV1 {
+                        node_id: vid.clone(),
+                        fields: fields.clone(),
+                        kind: GenericDagNodeKindV1::Values { rows: Vec::new() },
+                    });
+                    return Ok(Some((vid, fields)));
+                }
+                let mut cur_input = limit.input.as_ref();
+                while let LogicalPlan::SubqueryAlias(a) = cur_input {
+                    cur_input = a.input.as_ref();
+                }
+                let (mut in_id, mut in_fields, orig_len, order_by) =
+                    if let LogicalPlan::Sort(sort) = cur_input {
+                        let Some((iid, ifields)) = self.lower(&sort.input).await? else {
+                            return Ok(None);
+                        };
+                        let orig = ifields.len();
+                        let mut pre_items: Vec<String> =
+                            ifields.iter().map(|f| format!("\"{}\"", f.name)).collect();
+                        let mut obs = Vec::with_capacity(sort.expr.len());
+                        for se in &sort.expr {
+                            let ord = if let Expr::Column(c) = &se.expr {
+                                if let Ok(o) = sort.input.schema().index_of_column(c) {
+                                    o
+                                } else {
+                                    return Ok(None);
+                                }
                             } else {
-                                let Some(rw) =
-                                    rewrite_expr_to_node_cols(arg, agg.input.schema(), &in_fields)
-                                else {
+                                let Some(rw) = rewrite_expr_to_node_cols(
+                                    &se.expr,
+                                    sort.input.schema(),
+                                    &ifields,
+                                ) else {
                                     return Ok(None);
                                 };
                                 let Ok(ast) = expr_to_sql(&rw) else {
                                     return Ok(None);
                                 };
-                                let ord = pre_items.len();
-                                pre_items.push(format!("{ast} AS \"__agg_arg_{idx}\""));
-                                ord
+                                let o = pre_items.len();
+                                pre_items.push(format!("{ast} AS \"__lim_ob_{o}\""));
+                                o
                             };
-                            let kind = match fname.as_str() {
-                                "count" => AggKind::CountCol(arg_ord, distinct),
-                                "sum" => AggKind::Sum(arg_ord, distinct),
-                                "min" => AggKind::Min(arg_ord, distinct),
-                                "max" => AggKind::Max(arg_ord, distinct),
-                                "avg" => AggKind::Avg(arg_ord, distinct),
-                                "median" => AggKind::Median(arg_ord),
-                                _ => return Ok(None),
-                            };
-                            agg_kinds.push(kind);
+                            obs.push(GenericDagOrderSpecV1 {
+                                ordinal: ord,
+                                descending: !se.asc,
+                                nulls_first: se.nulls_first,
+                            });
                         }
-                        if pre_items.len() > in_fields.len() {
-                            let Some((pid, pf)) = self
-                                .emit_df_project(in_id, &in_fields, pre_items.join(", "))
+                        let (fid, ffields) = if pre_items.len() > orig {
+                            let Some(res) = self
+                                .emit_df_project(iid, &ifields, pre_items.join(", "))
                                 .await?
                             else {
                                 return Ok(None);
                             };
-                            in_id = pid;
-                            in_fields = pf;
-                        }
-                        let mut group_keys = Vec::with_capacity(group_ordinals.len());
-                        for &ord in &group_ordinals {
-                            let Some(expr) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
-                                return Ok(None);
-                            };
-                            group_keys.push(expr);
-                        }
-                        let mut aggregates = Vec::with_capacity(agg_kinds.len());
-                        for kind in agg_kinds {
-                            let agg_node = match kind {
-                                AggKind::CountStar => GenericDagAggregateV1::Count {
-                                    input: None,
-                                    distinct: false,
-                                },
-                                AggKind::CountCol(ord, distinct) => {
-                                    let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
-                                        return Ok(None);
-                                    };
-                                    GenericDagAggregateV1::Count {
-                                        input: Some(e),
-                                        distinct,
-                                    }
-                                }
-                                AggKind::Sum(ord, distinct) => {
-                                    let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
-                                        return Ok(None);
-                                    };
-                                    if !is_numeric_scalar_type(e.program.root.result_type) {
-                                        return Ok(None);
-                                    }
-                                    GenericDagAggregateV1::Sum { input: e, distinct }
-                                }
-                                AggKind::Min(ord, distinct) => {
-                                    let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
-                                        return Ok(None);
-                                    };
-                                    GenericDagAggregateV1::Min { input: e, distinct }
-                                }
-                                AggKind::Max(ord, distinct) => {
-                                    let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
-                                        return Ok(None);
-                                    };
-                                    GenericDagAggregateV1::Max { input: e, distinct }
-                                }
-                                AggKind::Avg(ord, distinct) => {
-                                    let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
-                                        return Ok(None);
-                                    };
-                                    if !is_numeric_scalar_type(e.program.root.result_type) {
-                                        return Ok(None);
-                                    }
-                                    GenericDagAggregateV1::Avg { input: e, distinct }
-                                }
-                                AggKind::Median(ord) => {
-                                    let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
-                                        return Ok(None);
-                                    };
-                                    if !matches!(
-                                        e.program.root.result_type,
-                                        RuntimeScalarTypeV1::Float32 | RuntimeScalarTypeV1::Float64
-                                    ) {
-                                        return Ok(None);
-                                    }
-                                    GenericDagAggregateV1::Median { input: e }
-                                }
-                            };
-                            aggregates.push(agg_node);
-                        }
-                        let mut outputs = Vec::with_capacity(agg.schema.fields().len());
-                        let mut specs = Vec::with_capacity(agg.schema.fields().len());
-                        for (idx, field) in agg.schema.fields().iter().enumerate() {
-                            let Some(sql_dt) = arrow_data_type_to_sql(field.data_type()) else {
-                                return Ok(None);
-                            };
-                            specs.push((field.name().clone(), sql_dt, field.is_nullable()));
-                            if idx < group_keys.len() {
-                                outputs.push(GenericDagAggregateOutputV1::Group { index: idx });
-                            } else {
-                                outputs.push(GenericDagAggregateOutputV1::Aggregate {
-                                    index: idx - group_keys.len(),
-                                });
-                            }
-                        }
-                        let agg_id = self.fresh_id("agg");
-                        let agg_fields = self.make_unique_fields(&agg_id, specs);
-                        self.nodes.push(GenericDagNodeV1 {
-                            node_id: agg_id.clone(),
-                            fields: agg_fields.clone(),
-                            kind: GenericDagNodeKindV1::Aggregate {
-                                input: in_id,
-                                group_keys,
-                                aggregates,
-                                output: outputs,
-                            },
-                        });
-                        Ok(Some((agg_id, agg_fields)))
-                    }
-                    LogicalPlan::Distinct(Distinct::All(input)) => {
-                        let Some((in_id, in_fields)) = self.lower(input).await? else {
-                            return Ok(None);
-                        };
-                        let mut group_keys = Vec::with_capacity(in_fields.len());
-                        let mut outputs = Vec::with_capacity(in_fields.len());
-                        for (idx, f) in in_fields.iter().enumerate() {
-                            let Some(expr) = col_ref_expr(&in_id, idx, f) else {
-                                return Ok(None);
-                            };
-                            group_keys.push(expr);
-                            outputs.push(GenericDagAggregateOutputV1::Group { index: idx });
-                        }
-                        let dist_id = self.fresh_id("distinct");
-                        let dist_fields = self.make_unique_fields(
-                            &dist_id,
-                            in_fields
-                                .into_iter()
-                                .map(|f| (f.name, f.data_type, f.nullable))
-                                .collect(),
-                        );
-                        self.nodes.push(GenericDagNodeV1 {
-                            node_id: dist_id.clone(),
-                            fields: dist_fields.clone(),
-                            kind: GenericDagNodeKindV1::Aggregate {
-                                input: in_id,
-                                group_keys,
-                                aggregates: Vec::new(),
-                                output: outputs,
-                            },
-                        });
-                        Ok(Some((dist_id, dist_fields)))
-                    }
-                    LogicalPlan::Union(union) => {
-                        if union.inputs.len() < 2 {
-                            return Ok(None);
-                        }
-                        let mut lowered_branches = Vec::with_capacity(union.inputs.len());
-                        for inp in &union.inputs {
-                            let Some(res) = self.lower(inp).await? else {
-                                return Ok(None);
-                            };
-                            lowered_branches.push(res);
-                        }
-                        let (mut cur_id, mut cur_fields) = lowered_branches.remove(0);
-                        for (b_id, b_fields) in lowered_branches {
-                            if b_fields.len() != cur_fields.len() {
-                                return Ok(None);
-                            }
-                            let uid = self.fresh_id("union");
-                            let specs = cur_fields
-                                .iter()
-                                .zip(&b_fields)
-                                .map(|(l, r)| {
-                                    (
-                                        l.name.clone(),
-                                        l.data_type.clone(),
-                                        l.nullable || r.nullable,
-                                    )
-                                })
-                                .collect();
-                            let u_fields = self.make_unique_fields(&uid, specs);
-                            self.nodes.push(GenericDagNodeV1 {
-                                node_id: uid.clone(),
-                                fields: u_fields.clone(),
-                                kind: GenericDagNodeKindV1::UnionAll {
-                                    inputs: vec![cur_id, b_id],
-                                },
-                            });
-                            cur_id = uid;
-                            cur_fields = u_fields;
-                        }
-                        Ok(Some((cur_id, cur_fields)))
-                    }
-                    LogicalPlan::Window(window) => {
-                        use datafusion::common::ScalarValue;
-                        use datafusion::logical_expr::expr::NullTreatment;
-                        use datafusion::logical_expr::{
-                            WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
-                        };
-                        fn quote_sql_ident(name: &str) -> String {
-                            format!("\"{}\"", name.replace('"', "\"\""))
-                        }
-                        use velorix_core::view_plan::generic_dag::{
-                            GenericDagAnalyticFuncV1, GenericDagOrderSpecV1,
-                            GenericDagWindowBoundV1, GenericDagWindowExprV1,
-                            GenericDagWindowFrameUnitsV1, GenericDagWindowFrameV1,
-                        };
-                        use velorix_core::view_plan::{CanonicalI128V1, ScalarLiteralV1};
-
-                        fn scalar_to_literal(sv: &ScalarValue) -> Option<ScalarLiteralV1> {
-                            Some(match sv {
-                                ScalarValue::Null => ScalarLiteralV1::Null {
-                                    data_type: RuntimeScalarTypeV1::Int64,
-                                },
-                                ScalarValue::Boolean(Some(v)) => ScalarLiteralV1::Boolean(*v),
-                                ScalarValue::Boolean(None) => ScalarLiteralV1::Null {
-                                    data_type: RuntimeScalarTypeV1::Boolean,
-                                },
-                                ScalarValue::Int8(Some(v)) => ScalarLiteralV1::Int8(*v),
-                                ScalarValue::Int8(None) => ScalarLiteralV1::Null {
-                                    data_type: RuntimeScalarTypeV1::Int8,
-                                },
-                                ScalarValue::Int16(Some(v)) => ScalarLiteralV1::Int16(*v),
-                                ScalarValue::Int16(None) => ScalarLiteralV1::Null {
-                                    data_type: RuntimeScalarTypeV1::Int16,
-                                },
-                                ScalarValue::Int32(Some(v)) => ScalarLiteralV1::Int32(*v),
-                                ScalarValue::Int32(None) => ScalarLiteralV1::Null {
-                                    data_type: RuntimeScalarTypeV1::Int32,
-                                },
-                                ScalarValue::Int64(Some(v)) => ScalarLiteralV1::Int64(*v),
-                                ScalarValue::Int64(None) => ScalarLiteralV1::Null {
-                                    data_type: RuntimeScalarTypeV1::Int64,
-                                },
-                                ScalarValue::UInt8(Some(v)) => ScalarLiteralV1::UInt8(*v),
-                                ScalarValue::UInt8(None) => ScalarLiteralV1::Null {
-                                    data_type: RuntimeScalarTypeV1::UInt8,
-                                },
-                                ScalarValue::UInt16(Some(v)) => ScalarLiteralV1::UInt16(*v),
-                                ScalarValue::UInt16(None) => ScalarLiteralV1::Null {
-                                    data_type: RuntimeScalarTypeV1::UInt16,
-                                },
-                                ScalarValue::UInt32(Some(v)) => ScalarLiteralV1::UInt32(*v),
-                                ScalarValue::UInt32(None) => ScalarLiteralV1::Null {
-                                    data_type: RuntimeScalarTypeV1::UInt32,
-                                },
-                                ScalarValue::UInt64(Some(v)) => ScalarLiteralV1::UInt64(*v),
-                                ScalarValue::UInt64(None) => ScalarLiteralV1::Null {
-                                    data_type: RuntimeScalarTypeV1::UInt64,
-                                },
-                                ScalarValue::Float32(Some(v)) => ScalarLiteralV1::Float32 {
-                                    canonical_bits: if *v == 0.0 {
-                                        0.0_f32.to_bits()
-                                    } else {
-                                        v.to_bits()
-                                    },
-                                },
-                                ScalarValue::Float32(None) => ScalarLiteralV1::Null {
-                                    data_type: RuntimeScalarTypeV1::Float32,
-                                },
-                                ScalarValue::Float64(Some(v)) => ScalarLiteralV1::Float64 {
-                                    canonical_bits: if *v == 0.0 {
-                                        0.0_f64.to_bits()
-                                    } else {
-                                        v.to_bits()
-                                    },
-                                },
-                                ScalarValue::Float64(None) => ScalarLiteralV1::Null {
-                                    data_type: RuntimeScalarTypeV1::Float64,
-                                },
-                                ScalarValue::Decimal128(Some(v), p, s) => {
-                                    ScalarLiteralV1::Decimal128 {
-                                        unscaled: CanonicalI128V1::new(*v),
-                                        precision: *p,
-                                        scale: *s,
-                                    }
-                                }
-                                ScalarValue::Decimal128(None, p, s) => ScalarLiteralV1::Null {
-                                    data_type: RuntimeScalarTypeV1::Decimal128 {
-                                        precision: *p,
-                                        scale: *s,
-                                    },
-                                },
-                                ScalarValue::Utf8(Some(v))
-                                | ScalarValue::LargeUtf8(Some(v))
-                                | ScalarValue::Utf8View(Some(v)) => {
-                                    ScalarLiteralV1::Utf8 { value: v.clone() }
-                                }
-                                ScalarValue::Utf8(None)
-                                | ScalarValue::LargeUtf8(None)
-                                | ScalarValue::Utf8View(None) => ScalarLiteralV1::Null {
-                                    data_type: RuntimeScalarTypeV1::Utf8,
-                                },
-                                ScalarValue::Date32(Some(v)) => ScalarLiteralV1::Date32(*v),
-                                ScalarValue::Date32(None) => ScalarLiteralV1::Null {
-                                    data_type: RuntimeScalarTypeV1::Date32,
-                                },
-                                ScalarValue::TimestampNanosecond(Some(v), None) => {
-                                    ScalarLiteralV1::TimestampNanosecond(*v)
-                                }
-                                ScalarValue::TimestampNanosecond(None, None) => {
-                                    ScalarLiteralV1::Null {
-                                        data_type: RuntimeScalarTypeV1::TimestampNanosecond,
-                                    }
-                                }
-                                _ => return None,
-                            })
-                        }
-
-                        fn bound_to_ir(
-                            bound: &WindowFrameBound,
-                            units: GenericDagWindowFrameUnitsV1,
-                            is_start: bool,
-                        ) -> Option<GenericDagWindowBoundV1> {
-                            match bound {
-                                WindowFrameBound::Preceding(sv) if sv.is_null() => {
-                                    Some(GenericDagWindowBoundV1::UnboundedPreceding)
-                                }
-                                WindowFrameBound::Following(sv) if sv.is_null() => {
-                                    Some(GenericDagWindowBoundV1::UnboundedFollowing)
-                                }
-                                WindowFrameBound::CurrentRow => {
-                                    Some(GenericDagWindowBoundV1::CurrentRow)
-                                }
-                                WindowFrameBound::Preceding(sv) => {
-                                    if matches!(units, GenericDagWindowFrameUnitsV1::Range) {
-                                        return None;
-                                    }
-                                    let offset = match sv {
-                                        ScalarValue::UInt64(Some(v)) => *v,
-                                        ScalarValue::Int64(Some(v)) if *v >= 0 => *v as u64,
-                                        ScalarValue::Int32(Some(v)) if *v >= 0 => *v as u64,
-                                        _ => return None,
-                                    };
-                                    let _ = is_start;
-                                    Some(GenericDagWindowBoundV1::Preceding { offset })
-                                }
-                                WindowFrameBound::Following(sv) => {
-                                    if matches!(units, GenericDagWindowFrameUnitsV1::Range) {
-                                        return None;
-                                    }
-                                    let offset = match sv {
-                                        ScalarValue::UInt64(Some(v)) => *v,
-                                        ScalarValue::Int64(Some(v)) if *v >= 0 => *v as u64,
-                                        ScalarValue::Int32(Some(v)) if *v >= 0 => *v as u64,
-                                        _ => return None,
-                                    };
-                                    let _ = is_start;
-                                    Some(GenericDagWindowBoundV1::Following { offset })
-                                }
-                            }
-                        }
-
-                        let Some((mut in_id, mut in_fields)) = self.lower(&window.input).await?
-                        else {
-                            return Ok(None);
-                        };
-                        let orig_input_len = in_fields.len();
-                        let mut pre_items: Vec<String> =
-                            in_fields.iter().map(|f| quote_sql_ident(&f.name)).collect();
-                        let add_expr_col = |expr: &Expr,
-                                            tag: &str,
-                                            input_schema: &datafusion::common::DFSchemaRef,
-                                            base_fields: &[GenericDagFieldV1],
-                                            pre_items: &mut Vec<String>|
-                         -> Option<usize> {
-                            if let Expr::Column(col) = expr {
-                                if let Ok(ord) = input_schema.index_of_column(col) {
-                                    return Some(ord);
-                                }
-                            }
-                            let rw = rewrite_expr_to_node_cols(expr, input_schema, base_fields)?;
-                            let ast = expr_to_sql(&rw).ok()?;
-                            let ord = pre_items.len();
-                            pre_items.push(format!("{ast} AS \"__win_{tag}_{ord}\""));
-                            Some(ord)
-                        };
-
-                        let mut ir_windows = Vec::with_capacity(window.window_expr.len());
-                        let input_df_schema = window.input.schema();
-                        let win_out_fields = window.schema.fields();
-                        if win_out_fields.len() != orig_input_len + window.window_expr.len() {
-                            return Ok(None);
-                        }
-                        for (w_idx, expr) in window.window_expr.iter().enumerate() {
-                            let inner = match expr {
-                                Expr::Alias(a) => a.expr.as_ref(),
-                                other => other,
-                            };
-                            let Expr::WindowFunction(wf) = inner else {
-                                return Ok(None);
-                            };
-                            if wf.params.distinct
-                                || wf.params.filter.is_some()
-                                || matches!(
-                                    wf.params.null_treatment,
-                                    Some(NullTreatment::IgnoreNulls)
-                                )
-                            {
-                                return Ok(None);
-                            }
-                            let units = match wf.params.window_frame.units {
-                                WindowFrameUnits::Rows => GenericDagWindowFrameUnitsV1::Rows,
-                                WindowFrameUnits::Range => GenericDagWindowFrameUnitsV1::Range,
-                                WindowFrameUnits::Groups => return Ok(None),
-                            };
-                            let Some(start) =
-                                bound_to_ir(&wf.params.window_frame.start_bound, units, true)
-                            else {
-                                return Ok(None);
-                            };
-                            let Some(end) =
-                                bound_to_ir(&wf.params.window_frame.end_bound, units, false)
-                            else {
-                                return Ok(None);
-                            };
-                            let mut partition_by = Vec::with_capacity(wf.params.partition_by.len());
-                            for pe in &wf.params.partition_by {
-                                let Some(ord) = add_expr_col(
-                                    pe,
-                                    "pb",
-                                    input_df_schema,
-                                    &in_fields,
-                                    &mut pre_items,
-                                ) else {
-                                    return Ok(None);
-                                };
-                                partition_by.push(ord);
-                            }
-                            let mut order_by = Vec::with_capacity(wf.params.order_by.len());
-                            for oe in &wf.params.order_by {
-                                let Some(ord) = add_expr_col(
-                                    &oe.expr,
-                                    "ob",
-                                    input_df_schema,
-                                    &in_fields,
-                                    &mut pre_items,
-                                ) else {
-                                    return Ok(None);
-                                };
-                                order_by.push(GenericDagOrderSpecV1 {
-                                    ordinal: ord,
-                                    descending: !oe.asc,
-                                    nulls_first: oe.nulls_first,
-                                });
-                            }
-                            let fname = match &wf.fun {
-                                WindowFunctionDefinition::WindowUDF(w) => {
-                                    w.name().to_ascii_lowercase()
-                                }
-                                WindowFunctionDefinition::AggregateUDF(a) => {
-                                    a.name().to_ascii_lowercase()
-                                }
-                            };
-                            let args = &wf.params.args;
-                            let func = match fname.as_str() {
-                                "row_number" => {
-                                    if !args.is_empty() {
-                                        return Ok(None);
-                                    }
-                                    GenericDagAnalyticFuncV1::RowNumber
-                                }
-                                "rank" => {
-                                    if !args.is_empty() {
-                                        return Ok(None);
-                                    }
-                                    GenericDagAnalyticFuncV1::Rank
-                                }
-                                "dense_rank" => {
-                                    if !args.is_empty() {
-                                        return Ok(None);
-                                    }
-                                    GenericDagAnalyticFuncV1::DenseRank
-                                }
-                                "lag" | "lead" => {
-                                    let Some(first) = args.first() else {
-                                        return Ok(None);
-                                    };
-                                    let Some(inp) = add_expr_col(
-                                        first,
-                                        "arg",
-                                        input_df_schema,
-                                        &in_fields,
-                                        &mut pre_items,
-                                    ) else {
-                                        return Ok(None);
-                                    };
-                                    let offset = match args.get(1) {
-                                        None => 1,
-                                        Some(Expr::Literal(ScalarValue::Int64(Some(v)), _))
-                                            if *v >= 0 =>
-                                        {
-                                            *v as u64
-                                        }
-                                        Some(Expr::Literal(ScalarValue::UInt64(Some(v)), _)) => *v,
-                                        Some(Expr::Literal(ScalarValue::Int32(Some(v)), _))
-                                            if *v >= 0 =>
-                                        {
-                                            *v as u64
-                                        }
-                                        _ => return Ok(None),
-                                    };
-                                    let default_value = match args.get(2) {
-                                        None => None,
-                                        Some(Expr::Literal(sv, _)) => {
-                                            let Some(lit) = scalar_to_literal(sv) else {
-                                                return Ok(None);
-                                            };
-                                            Some(lit)
-                                        }
-                                        Some(_) => return Ok(None),
-                                    };
-                                    if fname == "lag" {
-                                        GenericDagAnalyticFuncV1::Lag {
-                                            input: inp,
-                                            offset,
-                                            default_value,
-                                        }
-                                    } else {
-                                        GenericDagAnalyticFuncV1::Lead {
-                                            input: inp,
-                                            offset,
-                                            default_value,
-                                        }
-                                    }
-                                }
-                                "first_value" => {
-                                    let [first] = args.as_slice() else {
-                                        return Ok(None);
-                                    };
-                                    let Some(inp) = add_expr_col(
-                                        first,
-                                        "arg",
-                                        input_df_schema,
-                                        &in_fields,
-                                        &mut pre_items,
-                                    ) else {
-                                        return Ok(None);
-                                    };
-                                    GenericDagAnalyticFuncV1::FirstValue { input: inp }
-                                }
-                                "last_value" => {
-                                    let [first] = args.as_slice() else {
-                                        return Ok(None);
-                                    };
-                                    let Some(inp) = add_expr_col(
-                                        first,
-                                        "arg",
-                                        input_df_schema,
-                                        &in_fields,
-                                        &mut pre_items,
-                                    ) else {
-                                        return Ok(None);
-                                    };
-                                    GenericDagAnalyticFuncV1::LastValue { input: inp }
-                                }
-                                "nth_value" => {
-                                    let [first, second] = args.as_slice() else {
-                                        return Ok(None);
-                                    };
-                                    let Some(inp) = add_expr_col(
-                                        first,
-                                        "arg",
-                                        input_df_schema,
-                                        &in_fields,
-                                        &mut pre_items,
-                                    ) else {
-                                        return Ok(None);
-                                    };
-                                    let n = match second {
-                                        Expr::Literal(ScalarValue::Int64(Some(v)), _)
-                                            if *v >= 1 =>
-                                        {
-                                            *v as u64
-                                        }
-                                        Expr::Literal(ScalarValue::UInt64(Some(v)), _)
-                                            if *v >= 1 =>
-                                        {
-                                            *v
-                                        }
-                                        _ => return Ok(None),
-                                    };
-                                    GenericDagAnalyticFuncV1::NthValue { input: inp, n }
-                                }
-                                "count" => {
-                                    let is_star = matches!(
-                                        args.as_slice(),
-                                        [Expr::Literal(ScalarValue::Int64(Some(1)), _)] | []
-                                    );
-                                    if is_star {
-                                        GenericDagAnalyticFuncV1::Count { input: None }
-                                    } else {
-                                        let [first] = args.as_slice() else {
-                                            return Ok(None);
-                                        };
-                                        let Some(inp) = add_expr_col(
-                                            first,
-                                            "arg",
-                                            input_df_schema,
-                                            &in_fields,
-                                            &mut pre_items,
-                                        ) else {
-                                            return Ok(None);
-                                        };
-                                        GenericDagAnalyticFuncV1::Count { input: Some(inp) }
-                                    }
-                                }
-                                "sum" | "min" | "max" | "avg" => {
-                                    let [first] = args.as_slice() else {
-                                        return Ok(None);
-                                    };
-                                    let Some(inp) = add_expr_col(
-                                        first,
-                                        "arg",
-                                        input_df_schema,
-                                        &in_fields,
-                                        &mut pre_items,
-                                    ) else {
-                                        return Ok(None);
-                                    };
-                                    match fname.as_str() {
-                                        "sum" => GenericDagAnalyticFuncV1::Sum { input: inp },
-                                        "min" => GenericDagAnalyticFuncV1::Min { input: inp },
-                                        "max" => GenericDagAnalyticFuncV1::Max { input: inp },
-                                        "avg" => GenericDagAnalyticFuncV1::Avg { input: inp },
-                                        _ => unreachable!(),
-                                    }
-                                }
-                                _ => return Ok(None),
-                            };
-                            let out_f = &win_out_fields[orig_input_len + w_idx];
-                            let Some(out_dt) = arrow_data_type_to_sql(out_f.data_type()) else {
-                                return Ok(None);
-                            };
-                            ir_windows.push(GenericDagWindowExprV1 {
-                                func,
-                                partition_by,
-                                order_by,
-                                frame: GenericDagWindowFrameV1 { units, start, end },
-                                output_type: out_dt,
-                                nullable: out_f.is_nullable(),
-                            });
-                        }
-
-                        let added_pre = pre_items.len() > orig_input_len;
-                        if added_pre {
-                            let Some((proj_id, proj_fields)) = self
-                                .emit_df_project(in_id, &in_fields, pre_items.join(", "))
-                                .await?
-                            else {
-                                return Ok(None);
-                            };
-                            in_id = proj_id;
-                            in_fields = proj_fields;
-                        }
-                        let mut out_specs: Vec<(String, SqlDataType, bool)> = in_fields
-                            .iter()
-                            .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
-                            .collect();
-                        for (w_idx, w) in ir_windows.iter().enumerate() {
-                            out_specs.push((
-                                win_out_fields[orig_input_len + w_idx].name().clone(),
-                                w.output_type.clone(),
-                                w.nullable,
-                            ));
-                        }
-                        let win_id = self.fresh_id("win");
-                        let win_fields = self.make_unique_fields(&win_id, out_specs);
-                        self.nodes.push(GenericDagNodeV1 {
-                            node_id: win_id.clone(),
-                            fields: win_fields.clone(),
-                            kind: GenericDagNodeKindV1::AnalyticWindow {
-                                input: in_id,
-                                windows: ir_windows,
-                            },
-                        });
-                        if added_pre {
-                            let mut keep_items: Vec<String> = win_fields[..orig_input_len]
-                                .iter()
-                                .map(|f| quote_sql_ident(&f.name))
-                                .collect();
-                            for f in &win_fields[win_fields.len() - window.window_expr.len()..] {
-                                keep_items.push(quote_sql_ident(&f.name));
-                            }
-                            self.emit_df_project(win_id, &win_fields, keep_items.join(", "))
-                                .await
+                            res
                         } else {
-                            Ok(Some((win_id, win_fields)))
-                        }
+                            (iid, ifields)
+                        };
+                        (fid, ffields, orig, obs)
+                    } else {
+                        let Some((iid, ifields)) = self.lower(cur_input).await? else {
+                            return Ok(None);
+                        };
+                        let orig = ifields.len();
+                        let obs: Vec<GenericDagOrderSpecV1> = (0..orig)
+                            .map(|o| GenericDagOrderSpecV1 {
+                                ordinal: o,
+                                descending: false,
+                                nulls_first: false,
+                            })
+                            .collect();
+                        (iid, ifields, orig, obs)
+                    };
+                let win_id = self.fresh_id("win");
+                let rn_name = format!("__velorix_lim_rn_{}", self.next_id);
+                let mut w_specs: Vec<(String, SqlDataType, bool)> = in_fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
+                    .collect();
+                w_specs.push((rn_name.clone(), SqlDataType::UInt64, false));
+                let w_fields = self.make_unique_fields(&win_id, w_specs);
+                self.nodes.push(GenericDagNodeV1 {
+                    node_id: win_id.clone(),
+                    fields: w_fields.clone(),
+                    kind: GenericDagNodeKindV1::AnalyticWindow {
+                        input: in_id,
+                        windows: vec![GenericDagWindowExprV1 {
+                            func: GenericDagAnalyticFuncV1::RowNumber,
+                            partition_by: Vec::new(),
+                            order_by,
+                            frame: GenericDagWindowFrameV1 {
+                                units: GenericDagWindowFrameUnitsV1::Rows,
+                                start: GenericDagWindowBoundV1::UnboundedPreceding,
+                                end: GenericDagWindowBoundV1::CurrentRow,
+                            },
+                            output_type: SqlDataType::UInt64,
+                            nullable: false,
+                        }],
+                    },
+                });
+                let pred = match fetch {
+                    Some(f) => {
+                        let end = skip.saturating_add(f);
+                        format!("\"{rn_name}\" > {skip} AND \"{rn_name}\" <= {end}")
                     }
-                    _ => Ok(None),
-                }
+                    None => format!("\"{rn_name}\" > {skip}"),
+                };
+                let Some((fid, ff)) = self.emit_df_filter(win_id, w_fields, pred).await? else {
+                    return Ok(None);
+                };
+                in_id = fid;
+                in_fields = ff;
+                let keep_items: Vec<String> = in_fields[..orig_len]
+                    .iter()
+                    .map(|f| format!("\"{}\"", f.name))
+                    .collect();
+                self.emit_df_project(in_id, &in_fields, keep_items.join(", "))
+                    .await
             })
         }
     }
@@ -4563,8 +5636,17 @@ pub async fn try_plan_datafusion_generic_dag_view(
             DataType::Float64 => "DOUBLE".into(),
             DataType::Decimal128(p, s) => format!("DECIMAL({p}, {s})"),
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "VARCHAR".into(),
-            DataType::Date32 => "DATE".into(),
-            DataType::Timestamp(TimeUnit::Nanosecond, None) => "TIMESTAMP".into(),
+            DataType::Date32 | DataType::Date64 => "DATE".into(),
+            DataType::Time32(_) | DataType::Time64(_) => "TIME".into(),
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "BYTEA".into(),
+            DataType::Timestamp(
+                TimeUnit::Second
+                | TimeUnit::Millisecond
+                | TimeUnit::Microsecond
+                | TimeUnit::Nanosecond,
+                None,
+            ) => "TIMESTAMP".into(),
+            DataType::Timestamp(_, Some(_)) => "TIMESTAMPTZ".into(),
             _ => return None,
         })
     }
@@ -4639,10 +5721,12 @@ pub async fn try_plan_datafusion_generic_dag_view(
                 window_end_ordinal,
                 watermark_sources: builder.watermark_sources.iter().cloned().collect(),
                 lateness_allowance_ns: 0,
-                correction_horizon_ns: None,
+                correction_horizon_ns,
             },
         });
         root_id = gate_id;
+    } else if correction_horizon_ns.is_some() {
+        return Ok(None);
     }
     let out_id = builder.fresh_id("output");
     let out_columns: Vec<ColumnSchema> = chosen_plan
@@ -5140,7 +6224,15 @@ mod tests {
         // Tampered content hash fails closed on restore.
         let mut tampered = checkpoint.clone();
         tampered.state_root.content_hash = "sha256:0000".into();
-        assert!(DataFusionStatelessRuntime::restore(tampered).is_err());
+        let err = DataFusionStatelessRuntime::restore(tampered)
+            .err()
+            .expect("tampered content hash must fail restore");
+        assert!(
+            err.to_string().contains("content")
+                || err.to_string().contains("hash")
+                || err.to_string().contains("checkpoint"),
+            "unexpected tampered restore error: {err}"
+        );
 
         // Public standing runtime restore factory routes DataFusionScalar codec.
         let via_factory = crate::materialized_view_runtime::restore_standing_runtime_with_limits(
@@ -5422,7 +6514,13 @@ mod tests {
         let bad_weights = Int64Array::from(vec![1]);
         assert!(proj
             .evaluate_weighted(&filtered.rows, &bad_weights)
-            .is_err());
-        assert!(filter.filter_weighted(&input.rows, &bad_weights).is_err());
+            .unwrap_err()
+            .to_string()
+            .contains("weight array must match batch row count"));
+        assert!(filter
+            .filter_weighted(&input.rows, &bad_weights)
+            .unwrap_err()
+            .to_string()
+            .contains("weight array must match batch row count"));
     }
 }

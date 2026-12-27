@@ -147,7 +147,7 @@ async fn relation_catalog_snapshot_provider_does_not_report_stream_only_checkpoi
 ) {
     let store = memory_store();
     create_relation_catalog(&store).await;
-    publish_checkpoint(&store, 0, "deposits").await;
+    publish_checkpoint_without_relation_identity(&store, 0, "deposits").await;
     let api = FakeStatusApi::default();
     let writer = StreamStatusWriter::new(api.clone());
     let provider = production_provider(store).await;
@@ -291,6 +291,48 @@ async fn relation_catalog_snapshot_provider_does_not_report_checkpoint_with_stal
     assert_eq!(
         api.writes()[0].patch["status"]["latest_published_checkpoint"],
         Value::Null
+    );
+}
+
+#[tokio::test]
+async fn relation_catalog_snapshot_provider_reports_valid_checkpoint_fast_path_and_slow_fallback() {
+    let store = memory_store();
+    create_relation_catalog(&store).await;
+    let digest_v0 = publish_checkpoint(&store, 0, "deposits").await;
+    let api = FakeStatusApi::default();
+    let writer = StreamStatusWriter::new(api.clone());
+    let provider = production_provider(Arc::clone(&store)).await;
+
+    // Fast path: latest candidate marker matches relation identity and lifecycle digest.
+    handle_stream_event(StreamWatchEvent::Applied(stream()), &provider, &writer)
+        .await
+        .unwrap();
+    assert_eq!(
+        api.writes()[0].patch["status"]["latest_published_checkpoint"],
+        json!(CheckpointRef {
+            checkpoint_version: 0,
+            manifest_digest: digest_v0.clone(),
+        })
+    );
+
+    // Publish v1 and remove v1's lifecycle record; fast path must fall through
+    // to slow scan and recover the earlier valid v0 checkpoint.
+    publish_checkpoint(&store, 1, "deposits").await;
+    store
+        .delete(&Path::from(
+            ObjectKey::checkpoint_lifecycle_record(1).as_str(),
+        ))
+        .await
+        .unwrap();
+    handle_stream_event(StreamWatchEvent::Applied(stream()), &provider, &writer)
+        .await
+        .unwrap();
+    assert_eq!(
+        api.writes()[1].patch["status"]["latest_published_checkpoint"],
+        json!(CheckpointRef {
+            checkpoint_version: 0,
+            manifest_digest: digest_v0,
+        })
     );
 }
 
@@ -506,6 +548,23 @@ async fn publish_checkpoint(
     checkpoint_version: u64,
     stream_id: &str,
 ) -> String {
+    publish_checkpoint_with_identity(store, checkpoint_version, stream_id, true).await
+}
+
+async fn publish_checkpoint_without_relation_identity(
+    store: &Arc<dyn ObjectStore>,
+    checkpoint_version: u64,
+    stream_id: &str,
+) -> String {
+    publish_checkpoint_with_identity(store, checkpoint_version, stream_id, false).await
+}
+
+async fn publish_checkpoint_with_identity(
+    store: &Arc<dyn ObjectStore>,
+    checkpoint_version: u64,
+    stream_id: &str,
+    with_relation_identity: bool,
+) -> String {
     let publisher = CheckpointPublisher::new(Arc::clone(store));
     let state = StateObjectWrite::new(
         "deposits",
@@ -516,7 +575,12 @@ async fn publish_checkpoint(
     )
     .unwrap();
     let state_ref = publisher.write_state_object(&state).await.unwrap();
-    let manifest = checkpoint_manifest(checkpoint_version, stream_id, state_ref);
+    let mut manifest = checkpoint_manifest(checkpoint_version, stream_id, state_ref);
+    if !with_relation_identity {
+        manifest.relation_id = None;
+        manifest.relation_version = None;
+        manifest.schema_fingerprint = None;
+    }
 
     publisher.publish_manifest(&manifest).await.unwrap();
 
@@ -573,11 +637,11 @@ fn checkpoint_manifest(
         }],
         state_objects: vec![state_ref],
         output_objects: Vec::new(),
-        parent_checkpoint: None,
+        parent_checkpoint: checkpoint_version.checked_sub(1),
         created_at: "2026-05-03T00:00:00Z".to_string(),
-        relation_id: None,
-        relation_version: None,
-        schema_fingerprint: None,
+        relation_id: Some(relation().relation_id),
+        relation_version: Some(relation().relation_version.to_string()),
+        schema_fingerprint: Some(relation().schema_fingerprint),
     }
 }
 

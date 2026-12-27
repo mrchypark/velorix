@@ -218,8 +218,8 @@ pub(super) async fn candidates(state: &ApiState, deadline_unix_ms: u64) -> Vec<S
     use futures::StreamExt;
     let client = reqwest::Client::new();
     let endpoints = rotated_endpoints(state)
+        .await
         .into_iter()
-        .cloned()
         .enumerate()
         .collect::<Vec<_>>();
     let mut observed = futures::stream::iter(endpoints)
@@ -262,13 +262,101 @@ pub(super) async fn candidates(state: &ApiState, deadline_unix_ms: u64) -> Vec<S
         .collect()
 }
 
-fn rotated_endpoints(state: &ApiState) -> Vec<&String> {
+pub(super) type WorkerEndpointCache = Arc<AsyncMutex<Option<(std::time::Instant, Vec<String>)>>>;
+
+const WORKER_DNS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+const WORKER_DNS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Expand DNS hostnames in `VELORIX_WORKER_ENDPOINTS` transparently (e.g. a
+/// Kubernetes headless Service for a stateless `RollingUpdate` worker pool).
+pub(super) async fn resolve_endpoints(endpoints: &[String]) -> Vec<String> {
+    let mut resolved = Vec::new();
+    for endpoint in endpoints {
+        let Ok(parsed) = reqwest::Url::parse(endpoint) else {
+            if !resolved.contains(endpoint) {
+                resolved.push(endpoint.clone());
+            }
+            continue;
+        };
+        let Some(host) = parsed.host_str() else {
+            if !resolved.contains(endpoint) {
+                resolved.push(endpoint.clone());
+            }
+            continue;
+        };
+        let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+        if bare_host.parse::<std::net::IpAddr>().is_ok() {
+            if !resolved.contains(endpoint) {
+                resolved.push(endpoint.clone());
+            }
+            continue;
+        }
+        let Some(port) = parsed.port_or_known_default() else {
+            if !resolved.contains(endpoint) {
+                resolved.push(endpoint.clone());
+            }
+            continue;
+        };
+        let lookup = tokio::time::timeout(
+            WORKER_DNS_TIMEOUT,
+            tokio::net::lookup_host((bare_host, port)),
+        )
+        .await;
+        let mut expanded = Vec::new();
+        if let Ok(Ok(addrs)) = lookup {
+            let scheme = parsed.scheme();
+            for addr in addrs {
+                let candidate = match addr.ip() {
+                    std::net::IpAddr::V4(ip) => format!("{scheme}://{ip}:{}", addr.port()),
+                    std::net::IpAddr::V6(ip) => format!("{scheme}://[{ip}]:{}", addr.port()),
+                };
+                if !expanded.contains(&candidate) {
+                    expanded.push(candidate);
+                }
+            }
+        }
+        if expanded.is_empty() {
+            if !resolved.contains(endpoint) {
+                resolved.push(endpoint.clone());
+            }
+        } else {
+            expanded.sort();
+            for candidate in expanded {
+                if !resolved.contains(&candidate) {
+                    resolved.push(candidate);
+                }
+            }
+        }
+    }
+    resolved
+}
+
+pub(super) async fn resolve_worker_endpoints(state: &ApiState) -> Vec<String> {
+    if state.worker_endpoints.is_empty() {
+        return Vec::new();
+    }
+    {
+        let cache = state.worker_endpoint_cache.lock().await;
+        if let Some((fetched_at, endpoints)) = cache.as_ref() {
+            if fetched_at.elapsed() < WORKER_DNS_CACHE_TTL {
+                return endpoints.clone();
+            }
+        }
+    }
+    let resolved = resolve_endpoints(&state.worker_endpoints).await;
+    let mut cache = state.worker_endpoint_cache.lock().await;
+    *cache = Some((std::time::Instant::now(), resolved.clone()));
+    resolved
+}
+
+async fn rotated_endpoints(state: &ApiState) -> Vec<String> {
+    let resolved = resolve_worker_endpoints(state).await;
     let offset = state
         .worker_selection_cursor
         .fetch_add(1, Ordering::Relaxed);
-    let count = state.worker_endpoints.len().max(1);
-    (0..state.worker_endpoints.len())
-        .map(|index| &state.worker_endpoints[(index + offset % count) % count])
+    let count = resolved.len().max(1);
+    (0..resolved.len())
+        .map(|index| resolved[(index + offset % count) % count].clone())
         .collect()
 }
 

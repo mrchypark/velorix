@@ -356,41 +356,84 @@ async fn persist_standing_runtime_checkpoint_inner(
     if let Some(timer) = timer.as_mut() {
         timer.mark("checkpoint_state_payload");
     }
-    // Demand reads and downstream bootstrap proofs require persisted output
-    // even for legacy aggregate codecs.
-    let native_output_publication = if materialized_output_pages::supports_checkpoint(checkpoint)
-        || demand_materialization.is_some()
-        || published_relation.is_some()
-    {
-        let snapshot_checkpoint = checkpoint.clone();
-        let snapshot_view = view_id.to_string();
-        let snapshot_key = checkpoint_key.clone();
-        let limits = state.runtime_resource_limits();
-        let allow_generic_native = state.meta_store.is_some();
-        // Production callers pass the checkpoint obtained from the just-applied
-        // runtime; read/compaction builders do not have this provenance.
-        tokio::task::spawn_blocking(move || {
-            standing_runtime_output_manifest_record_for_new_runtime_checkpoint(
-                &snapshot_checkpoint,
-                &snapshot_view,
-                &snapshot_key,
-                limits,
-                allow_generic_native,
-            )
-        })
-        .await
-        .map_err(ApiError::internal)??
-    } else {
-        None
-    };
     // Replaying a legacy immutable descriptor must retain its original publication refs.
-    // The bag publication wins; the general one is the lazy fallback.
+    // All bag outputs stream through the single unified page-by-page publisher so
+    // small and multi-million-row outputs share one path with bounded memory.
+    let mut streamed_manifest_key: Option<ObjectKey> = None;
     let publication = if existing_legacy_record.is_some() {
         None
-    } else if let Some(publication) = native_output_publication {
-        Some(publication)
     } else {
-        materialized_output_pages::checkpoint_publication(checkpoint, view_id, &checkpoint_key)?
+        let generic = materialized_output_pages::generic_checkpoint_family(checkpoint);
+        let can_stream_bag = (state.meta_store.is_some() || !generic)
+            && materialized_output_pages::supports_checkpoint(checkpoint);
+        let mut has_bag_output = false;
+        if can_stream_bag {
+            let snapshot_checkpoint = checkpoint.clone();
+            let limits = state.runtime_resource_limits();
+            let maybe_bag = tokio::task::spawn_blocking(move || {
+                standing_runtime_checkpoint_bag_output(&snapshot_checkpoint, limits)
+            })
+            .await
+            .map_err(ApiError::internal)??;
+            if let Some(bag) = maybe_bag {
+                has_bag_output = true;
+                if materialized_output_pages::fits_bag_page_index(&bag)? {
+                    match Box::pin(materialized_output_pages::publish_bag_output_pages(
+                        state,
+                        checkpoint,
+                        view_id,
+                        &checkpoint_key,
+                        bag,
+                    ))
+                    .await
+                    {
+                        Ok((manifest_key, _)) => {
+                            streamed_manifest_key = Some(manifest_key);
+                        }
+                        Err(error) if generic && error.status == StatusCode::BAD_REQUEST => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }
+        if streamed_manifest_key.is_some() {
+            None
+        } else if can_stream_bag
+            && !has_bag_output
+            && materialized_output_pages::supports_checkpoint(checkpoint)
+        {
+            materialized_output_pages::checkpoint_publication(checkpoint, view_id, &checkpoint_key)?
+        } else if materialized_output_pages::supports_checkpoint(checkpoint)
+            || demand_materialization.is_some()
+            || published_relation.is_some()
+        {
+            // Legacy JSON fallback strictly for checkpoints without a streamable bag output.
+            let snapshot_checkpoint = checkpoint.clone();
+            let snapshot_view = view_id.to_string();
+            let snapshot_key = checkpoint_key.clone();
+            let limits = state.runtime_resource_limits();
+            tokio::task::spawn_blocking(move || {
+                let Some(published_output) =
+                    standing_runtime_checkpoint_published_output_with_limits(
+                        &snapshot_checkpoint,
+                        limits,
+                    )
+                else {
+                    return Ok(None);
+                };
+                standing_runtime_output_publication(
+                    &snapshot_checkpoint,
+                    &snapshot_view,
+                    &snapshot_key,
+                    published_output,
+                )
+                .map(Some)
+            })
+            .await
+            .map_err(ApiError::internal)??
+        } else {
+            materialized_output_pages::checkpoint_publication(checkpoint, view_id, &checkpoint_key)?
+        }
     };
     if let Some(publication) = &publication {
         for (key, page) in &publication.page_records {
@@ -405,9 +448,11 @@ async fn persist_standing_runtime_checkpoint_inner(
     }
     let checkpoint_for_record = standing_runtime_checkpoint_with_durable_publication_refs(
         checkpoint,
-        publication
-            .as_ref()
-            .map(|publication| &publication.manifest_key),
+        streamed_manifest_key.as_ref().or_else(|| {
+            publication
+                .as_ref()
+                .map(|publication| &publication.manifest_key)
+        }),
         &output_delta_publications,
         &state_payload_key,
     );
@@ -1714,6 +1759,7 @@ pub(super) fn standing_runtime_output_manifest_record_for_checkpoint_with_limits
 
 // This entry point is exclusively for persist_standing_runtime_checkpoint's
 // freshly produced runtime checkpoint; query/bootstrap use the full-restore path.
+#[cfg(test)]
 fn standing_runtime_output_manifest_record_for_new_runtime_checkpoint(
     checkpoint: &RuntimeCheckpoint,
     view_id: &str,
@@ -1747,6 +1793,33 @@ fn standing_runtime_output_manifest_record_for_new_runtime_checkpoint(
     )
 }
 
+fn standing_runtime_checkpoint_bag_output(
+    checkpoint: &RuntimeCheckpoint,
+    limits: velorix_runtime::materialized_view_runtime::RuntimeResourceLimits,
+) -> Result<Option<DeltaBatch>, ApiError> {
+    let is_native_dag = checkpoint.state_payload.as_ref().is_some_and(|payload| {
+        payload
+            .payload
+            .field::<String>("runtime_kind")
+            .ok()
+            .flatten()
+            .is_some_and(|kind| kind == "native_dag_v1")
+    });
+    if is_native_dag {
+        Ok(Some(
+            velorix_runtime::materialized_view_runtime::native_dag_checkpoint_publication_output_with_limits(
+                checkpoint, limits,
+            )
+            .map_err(|error| ApiError::internal(error.to_string()))?,
+        ))
+    } else {
+        velorix_runtime::materialized_view_runtime::bag_checkpoint_published_output_with_limits(
+            checkpoint, limits,
+        )
+        .map_err(|error| ApiError::internal(error.to_string()))
+    }
+}
+
 fn standing_runtime_output_manifest_record_inner(
     checkpoint: &RuntimeCheckpoint,
     view_id: &str,
@@ -1766,7 +1839,7 @@ fn standing_runtime_output_manifest_record_inner(
     };
     let has_bag_output = bag_output.is_some();
     if let Some(output) = bag_output {
-        if !materialized_output_pages::fits_page_index(&output)? {
+        if !materialized_output_pages::fits_bag_page_index(&output)? {
             return Ok(None);
         }
         // The existing native families can select their pages from the
@@ -1903,6 +1976,14 @@ pub(super) async fn persist_standing_runtime_output_page(
         tokio::task::spawn_blocking(move || materialized_output_pages::encode_page(&record))
             .await
             .map_err(ApiError::internal)??;
+    persist_standing_runtime_output_page_bytes(state, output_page_key, bytes).await
+}
+
+pub(super) async fn persist_standing_runtime_output_page_bytes(
+    state: &ApiState,
+    output_page_key: &ObjectKey,
+    bytes: Vec<u8>,
+) -> Result<(), ApiError> {
     let path = ObjectPath::from(output_page_key.as_str());
     let result = state
         .store

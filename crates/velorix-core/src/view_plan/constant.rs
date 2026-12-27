@@ -803,7 +803,10 @@ mod tests {
             "'1'::decimal(2,0), 2, 3",
         ] {
             assert!(
-                validate_supported_constant_sql(&format!("select round({expr})")).is_err(),
+                matches!(
+                    validate_supported_constant_sql(&format!("select round({expr})")),
+                    Err(ViewPlanError::UnsupportedShape { .. })
+                ),
                 "{expr}"
             );
         }
@@ -815,9 +818,10 @@ mod tests {
             validate_supported_constant_sql(&format!("SELECT round(2.345, {scale})")).unwrap();
         }
         for scale in ["309::int", "-309::int", "4294967296::int", "1.2::int"] {
-            assert!(
-                validate_supported_constant_sql(&format!("SELECT round(2.345, {scale})")).is_err()
-            );
+            assert!(matches!(
+                validate_supported_constant_sql(&format!("SELECT round(2.345, {scale})")),
+                Err(ViewPlanError::UnsupportedShape { .. })
+            ));
         }
     }
 
@@ -844,7 +848,10 @@ mod tests {
                 _ => panic!("expected arithmetic literal"),
             }
         }
-        assert!(validate_supported_constant_binding(&sql, &mismatch).is_err());
+        assert!(matches!(
+            validate_supported_constant_binding(&sql, &mismatch),
+            Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("differs from the SQL")
+        ));
         let placeholder = validate_supported_constant_sql("SELECT 1 AS n")
             .unwrap()
             .rows[0][0]
@@ -985,35 +992,57 @@ mod tests {
         let json = serde_json::to_string(&plan).unwrap();
         let restored: SupportedConstantPlanV1 = serde_json::from_str(&json).unwrap();
         validate_supported_constant_binding(sql, &restored).expect("valid serialized plan binding");
-        assert!(
-            validate_supported_constant_binding("SELECT 2 AS n WHERE true", &restored).is_err()
-        );
+        assert!(matches!(
+            validate_supported_constant_binding("SELECT 2 AS n WHERE true", &restored),
+            Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("differs from the SQL")
+        ));
 
         let mut changed = plan.clone();
         changed.schema_version = 2;
-        assert!(validate_supported_constant_plan(&changed).is_err());
+        assert!(matches!(
+            validate_supported_constant_plan(&changed),
+            Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("version")
+        ));
         let mut changed = plan.clone();
         changed.rows[0].clear();
-        assert!(validate_supported_constant_plan(&changed).is_err());
+        assert!(matches!(
+            validate_supported_constant_plan(&changed),
+            Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("row width")
+        ));
         let mut changed = plan.clone();
         changed.output_columns[0].data_type = SqlDataType::Utf8;
-        assert!(validate_supported_constant_plan(&changed).is_err());
+        assert!(matches!(
+            validate_supported_constant_plan(&changed),
+            Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("output type")
+        ));
         let mut changed = plan.clone();
         changed.output_columns[0].nullable = true;
-        assert!(validate_supported_constant_plan(&changed).is_err());
+        assert!(matches!(
+            validate_supported_constant_plan(&changed),
+            Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("nullability")
+        ));
         let mut changed = plan.clone();
         changed.rows[0][0].root.kind = TypedExprKindV1::Column {
             column_id: "unbound".into(),
         };
-        assert!(validate_supported_constant_plan(&changed).is_err());
+        assert!(matches!(
+            validate_supported_constant_plan(&changed),
+            Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("column")
+        ));
         let mut changed = plan.clone();
         changed.predicate = Some(changed.rows[0][0].clone());
-        assert!(validate_supported_constant_plan(&changed).is_err());
+        assert!(matches!(
+            validate_supported_constant_plan(&changed),
+            Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("Boolean")
+        ));
         let mut changed = plan.clone();
         changed.predicate.as_mut().unwrap().root.kind = TypedExprKindV1::Column {
             column_id: "unbound".into(),
         };
-        assert!(validate_supported_constant_plan(&changed).is_err());
+        assert!(matches!(
+            validate_supported_constant_plan(&changed),
+            Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("column")
+        ));
         let mut changed = validate_supported_constant_sql("SELECT lower('a') AS s").unwrap();
         let TypedExprKindV1::Call { args, .. } = &mut changed.rows[0][0].root.kind else {
             panic!("expected call")
@@ -1021,19 +1050,31 @@ mod tests {
         args[0].kind = TypedExprKindV1::Column {
             column_id: "unbound".into(),
         };
-        assert!(validate_supported_constant_plan(&changed).is_err());
+        assert!(matches!(
+            validate_supported_constant_plan(&changed),
+            Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("column")
+        ));
         let mut changed = plan.clone();
         changed.rows.clear();
-        assert!(validate_supported_constant_plan(&changed).is_err());
+        assert!(matches!(
+            validate_supported_constant_plan(&changed),
+            Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("empty rows")
+        ));
         let mut changed = plan.clone();
         changed.output_columns[0].name.clear();
-        assert!(validate_supported_constant_plan(&changed).is_err());
+        assert!(matches!(
+            validate_supported_constant_plan(&changed),
+            Err(ViewPlanError::UnsupportedShape { .. })
+        ));
 
         let mut forged_null =
             validate_supported_constant_sql("SELECT CAST(NULL AS BIGINT) AS n").unwrap();
         forged_null.rows[0][0].root.nullable = false;
         forged_null.output_columns[0].nullable = false;
-        assert!(validate_supported_constant_plan(&forged_null).is_err());
+        assert!(matches!(
+            validate_supported_constant_plan(&forged_null),
+            Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("nullability")
+        ));
     }
 
     #[test]
@@ -1119,8 +1160,14 @@ mod tests {
         assert_eq!(value, "Timestamp(s, \"America/New_York\")");
         validate_supported_constant_binding(sql, &plan).unwrap();
         plan.type_zone = None;
-        assert!(validate_supported_constant_binding(sql, &plan).is_err());
-        assert!(validate_constant_sql_with_options(sql, false, Some("bad/zone")).is_err());
+        assert!(matches!(
+            validate_supported_constant_binding(sql, &plan),
+            Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("differs from the SQL")
+        ));
+        assert!(matches!(
+            validate_constant_sql_with_options(sql, false, Some("bad/zone")),
+            Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("timezone")
+        ));
     }
 
     #[test]
@@ -1135,7 +1182,13 @@ mod tests {
             "SELECT arrow_typeof(CAST('bad' AS DECIMAL(6,1)))",
             "SELECT arrow_typeof(CAST(2147483648 AS INTEGER))",
         ] {
-            assert!(validate_supported_constant_sql(sql).is_err(), "{sql}");
+            assert!(
+                matches!(
+                    validate_supported_constant_sql(sql),
+                    Err(ViewPlanError::UnsupportedShape { .. })
+                ),
+                "{sql}"
+            );
         }
     }
 
@@ -1175,7 +1228,13 @@ mod tests {
             "SELECT NULLIF(CAST(NULL AS BIGINT), CAST(NULL AS VARCHAR))",
             "SELECT CASE WHEN true THEN CAST(NULL AS VARCHAR) ELSE 1.0 END",
         ] {
-            assert!(validate_supported_constant_sql(sql).is_err(), "{sql}");
+            assert!(
+                matches!(
+                    validate_supported_constant_sql(sql),
+                    Err(ViewPlanError::UnsupportedShape { .. })
+                ),
+                "{sql}"
+            );
         }
     }
 
@@ -1194,8 +1253,14 @@ mod tests {
                 validate_supported_constant_plan(&plan).unwrap();
             }
         }
-        assert!(validate_supported_constant_sql("SELECT NULL + 'x'").is_err());
-        assert!(validate_supported_constant_sql("SELECT NULLIF('x', 1)").is_err());
+        assert!(matches!(
+            validate_supported_constant_sql("SELECT NULL + 'x'"),
+            Err(ViewPlanError::UnsupportedShape { .. })
+        ));
+        assert!(matches!(
+            validate_supported_constant_sql("SELECT NULLIF('x', 1)"),
+            Err(ViewPlanError::UnsupportedShape { .. })
+        ));
     }
 
     #[test]
@@ -1247,7 +1312,13 @@ mod tests {
             "SELECT * FROM (SELECT 1) AS v",
             "SELECT DISTINCT * FROM (VALUES (1)) AS v",
         ] {
-            assert!(validate_supported_constant_sql(sql).is_err(), "{sql}");
+            assert!(
+                matches!(
+                    validate_supported_constant_sql(sql),
+                    Err(ViewPlanError::UnsupportedShape { .. })
+                ),
+                "{sql}"
+            );
         }
     }
 
@@ -1314,7 +1385,13 @@ mod tests {
             "VALUES (9223372036854775808)",
             "VALUES (-(1 + 2))",
         ] {
-            assert!(validate_supported_constant_sql(sql).is_err(), "{sql}");
+            assert!(
+                matches!(
+                    validate_supported_constant_sql(sql),
+                    Err(ViewPlanError::UnsupportedShape { .. })
+                ),
+                "{sql}"
+            );
         }
     }
 
@@ -1342,7 +1419,10 @@ mod tests {
             "SELECT CASE WHEN 1 BETWEEN 0 AND 2 THEN 1 ELSE 0 END",
         ] {
             assert!(
-                validate_supported_constant_sql(sql).is_err(),
+                matches!(
+                    validate_supported_constant_sql(sql),
+                    Err(ViewPlanError::UnsupportedShape { .. })
+                ),
                 "unexpectedly accepted: {sql}"
             );
         }
@@ -1359,7 +1439,9 @@ mod decimal_policy_tests {
         let mut plan = validate_constant_sql_with_decimal_mode(sql, true).unwrap();
         let state = crate::arrow_state::to_state(&plan).unwrap();
         assert_eq!(state.decode::<SupportedConstantPlanV1>().unwrap(), plan);
-        assert!(CanonicalI128V1::try_from("01".to_owned()).is_err());
+        assert!(!CanonicalI128V1::try_from("01".to_owned())
+            .unwrap_err()
+            .is_empty());
         validate_supported_constant_binding(sql, &plan).unwrap();
         assert_eq!(
             plan.output_columns[0].data_type,
@@ -1383,7 +1465,10 @@ mod decimal_policy_tests {
             }
         );
         plan.parse_float_as_decimal = false;
-        assert!(validate_supported_constant_binding(sql, &plan).is_err());
+        assert!(matches!(
+            validate_supported_constant_binding(sql, &plan),
+            Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("differs from the SQL")
+        ));
         for invalid in [
             "SELECT 1e-39",
             "SELECT 1.0 + 2.0",
@@ -1391,7 +1476,10 @@ mod decimal_policy_tests {
             "SELECT 1.0 WHERE TRUE",
         ] {
             assert!(
-                validate_constant_sql_with_decimal_mode(invalid, true).is_err(),
+                matches!(
+                    validate_constant_sql_with_decimal_mode(invalid, true),
+                    Err(ViewPlanError::UnsupportedShape { .. })
+                ),
                 "{invalid}"
             );
         }

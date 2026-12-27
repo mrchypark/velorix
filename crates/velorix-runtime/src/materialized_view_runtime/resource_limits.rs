@@ -12,6 +12,7 @@ pub struct RuntimeResourceLimits {
     pub max_expansion_bytes: usize,
     pub max_expansion_rows: usize,
     pub max_snapshot_bytes: usize,
+    pub max_hot_state_bytes: usize,
 }
 
 impl Default for RuntimeResourceLimits {
@@ -21,6 +22,7 @@ impl Default for RuntimeResourceLimits {
             max_expansion_bytes: 16 * 1024 * 1024,
             max_expansion_rows: 16 * 1024 * 1024 / std::mem::size_of::<DeltaRecord>(),
             max_snapshot_bytes: 16 * 1024 * 1024,
+            max_hot_state_bytes: 16 * 1024 * 1024,
         }
     }
 }
@@ -32,6 +34,7 @@ impl RuntimeResourceLimits {
             self.max_expansion_bytes,
             self.max_expansion_rows,
             self.max_snapshot_bytes,
+            self.max_hot_state_bytes,
         ]
         .contains(&0)
         {
@@ -195,8 +198,16 @@ mod tests {
                 max_snapshot_bytes: 0,
                 ..defaults
             },
+            RuntimeResourceLimits {
+                max_hot_state_bytes: 0,
+                ..defaults
+            },
         ] {
-            assert!(limits.validate().is_err());
+            assert!(limits
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("runtime_resource_limits_must_be_positive"));
         }
         let limits = RuntimeResourceLimits {
             max_checkpoint_bytes: 2,

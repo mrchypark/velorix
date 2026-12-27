@@ -1003,7 +1003,13 @@ fn unsupported_window_shapes_fail_admission() {
         "select id, lag(metric, 1, 0) ignore nulls over (partition by group_id order by ts) as x from events",
         "select id, lag(metric, 1) over (partition by group_id order by ts rows between 1 preceding and current row) as x from events",
     ] {
-        assert!(validate_supported_ordered_window_sql(sql, &catalog).is_err(), "unexpected admission: {sql}");
+        assert!(
+            matches!(
+                validate_supported_ordered_window_sql(sql, &catalog),
+                Err(velorix_core::view_plan::ViewPlanError::UnsupportedShape { .. })
+            ),
+            "unexpected admission: {sql}"
+        );
     }
     for sql in [
         "select id, max(metric) over (partition by group_id order by ts) as x from events",
@@ -1410,7 +1416,18 @@ fn restore_rejects_inconsistent_materialized_output_and_missing_retained_row_val
         }
         state.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
         checkpoint.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
-        assert!(restore_standing_runtime(checkpoint).is_err());
+        let err = restore_standing_runtime(checkpoint)
+            .err()
+            .expect("corrupted window checkpoint must fail restore");
+        assert!(
+            err.contains("auxiliary")
+                || err.contains("published")
+                || err.contains("output")
+                || err.contains("checkpoint")
+                || err.contains("state")
+                || err.contains("missing"),
+            "unexpected error: {err}"
+        );
     }
 }
 

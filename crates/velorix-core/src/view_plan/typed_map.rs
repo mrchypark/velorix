@@ -1435,18 +1435,23 @@ mod tests {
         .unwrap();
         assert_eq!(actual.root, expected);
         let missing = Expr::Identifier(Ident::new("missing"));
-        assert!(compile_typed_scalar_with_resolver(
-            &missing,
-            &resolver,
-            &mut ScalarExpressionBudget::default()
-        )
-        .is_err());
+        assert!(matches!(
+            compile_typed_scalar_with_resolver(
+                &missing,
+                &resolver,
+                &mut ScalarExpressionBudget::default()
+            ),
+            Err(ViewPlanError::UnsupportedShape { .. })
+        ));
         let mut exhausted = ScalarExpressionBudget {
             nodes: 0,
             typed_nodes: 100,
             bytes: 100,
         };
-        assert!(compile_typed_scalar_with_resolver(expr, &resolver, &mut exhausted).is_err());
+        assert!(matches!(
+            compile_typed_scalar_with_resolver(expr, &resolver, &mut exhausted),
+            Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("budget")
+        ));
         let non_column = |_: &Expr| {
             Ok(TypedExprNodeV1 {
                 result_type: RuntimeScalarTypeV1::Int64,
@@ -1456,12 +1461,14 @@ mod tests {
                 },
             })
         };
-        assert!(compile_typed_scalar_with_resolver(
-            &missing,
-            &non_column,
-            &mut ScalarExpressionBudget::default()
-        )
-        .is_err());
+        assert!(matches!(
+            compile_typed_scalar_with_resolver(
+                &missing,
+                &non_column,
+                &mut ScalarExpressionBudget::default()
+            ),
+            Err(ViewPlanError::UnsupportedShape { .. })
+        ));
     }
 
     #[test]
@@ -1600,7 +1607,13 @@ mod tests {
             "WITH unused AS (SELECT id FROM events), c AS (SELECT id FROM events) SELECT id FROM c",
             "WITH c AS (SELECT id FROM events JOIN events AS e ON events.id = e.id) SELECT id FROM c",
         ] {
-            assert!(validate_supported_typed_map_sql(sql, &catalog).is_err(), "accepted {sql}");
+            assert!(
+                matches!(
+                    validate_supported_typed_map_sql(sql, &catalog),
+                    Err(ViewPlanError::UnsupportedShape { .. })
+                ),
+                "accepted {sql}"
+            );
         }
     }
 
@@ -1669,11 +1682,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(quoted.output_columns[0].name, "MiX");
-        assert!(validate_supported_typed_map_sql(
-            "WITH c AS (SELECT id + 1 AS \"MiX\" FROM events) SELECT mix FROM c",
-            &catalog,
-        )
-        .is_err());
+        assert!(matches!(
+            validate_supported_typed_map_sql(
+                "WITH c AS (SELECT id + 1 AS \"MiX\" FROM events) SELECT mix FROM c",
+                &catalog,
+            ),
+            Err(ViewPlanError::UnsupportedShape { .. })
+        ));
     }
 
     #[test]
@@ -1874,7 +1889,10 @@ mod tests {
             }
         ));
         for expression in &expressions[3..] {
-            assert!(compile_source_free_scalar(expression, &mut budget).is_err());
+            assert!(matches!(
+                compile_source_free_scalar(expression, &mut budget),
+                Err(ViewPlanError::UnsupportedShape { .. })
+            ));
         }
     }
 
@@ -2132,7 +2150,10 @@ mod tests {
                         }
                     }
                 }
-                assert!(ordered_output_page(&split, &keys, 2048..2050).is_err());
+                assert!(matches!(
+                    ordered_output_page(&split, &keys, 2048..2050),
+                    Err(arrow::error::ArrowError::InvalidArgumentError(ref msg)) if msg.contains("invalid ordered output page")
+                ));
             }
         }
     }
@@ -2153,7 +2174,10 @@ mod tests {
         let mut logical = logical_plan(sql, plan, &output).unwrap();
         validate_typed_map_binding(&logical).unwrap();
         logical.view_sql = sql.replace("OFFSET 2", "OFFSET 3");
-        assert!(validate_typed_map_binding(&logical).is_err());
+        assert!(matches!(
+            validate_typed_map_binding(&logical),
+            Err(ViewPlanError::InvalidLogicalPlan { .. })
+        ));
         let fetch = validate_supported_typed_map_sql(
             "SELECT metric FROM events ORDER BY metric FETCH FIRST 3 ROWS ONLY",
             &catalog(),
@@ -2167,7 +2191,10 @@ mod tests {
             "SELECT metric FROM (SELECT metric FROM events ORDER BY metric LIMIT 1) AS t",
         ] {
             assert!(
-                validate_supported_typed_map_sql(invalid, &catalog()).is_err(),
+                matches!(
+                    validate_supported_typed_map_sql(invalid, &catalog()),
+                    Err(ViewPlanError::UnsupportedShape { .. })
+                ),
                 "{invalid}"
             );
         }
@@ -2196,10 +2223,12 @@ mod tests {
             "epoch_ns = id",
             "id = 2",
         ] {
-            assert!(plan(&format!(
-                "SELECT id FROM events WHERE {predicate} ORDER BY epoch_ns"
-            ))
-            .is_err());
+            assert!(matches!(
+                plan(&format!(
+                    "SELECT id FROM events WHERE {predicate} ORDER BY epoch_ns"
+                )),
+                Err(ViewPlanError::UnsupportedShape { .. })
+            ));
         }
     }
 
@@ -2236,7 +2265,10 @@ mod tests {
             unreachable!()
         };
         plan.output_order[0].nulls_first = true;
-        assert!(validate_typed_map_binding(&logical).is_err());
+        assert!(matches!(
+            validate_typed_map_binding(&logical),
+            Err(ViewPlanError::InvalidLogicalPlan { .. })
+        ));
     }
 
     #[test]
@@ -2282,7 +2314,10 @@ mod tests {
         validate_supported_typed_map_plan(&plan).unwrap();
 
         let not_grouped = "SELECT id + epoch_ns AS combined FROM events GROUP BY id";
-        assert!(validate_supported_typed_map_sql(not_grouped, &catalog).is_err());
+        assert!(matches!(
+            validate_supported_typed_map_sql(not_grouped, &catalog),
+            Err(ViewPlanError::UnsupportedShape { .. })
+        ));
     }
 
     #[test]
@@ -2312,20 +2347,22 @@ mod tests {
             panic!("GROUP BY () should use the typed-map state path");
         };
         assert!(plan.global_group);
-        assert!(
-            validate_supported_typed_map_sql("SELECT id FROM events GROUP BY ()", &catalog)
-                .is_err()
-        );
-        assert!(
-            validate_supported_typed_map_sql("SELECT 1 FROM events GROUP BY (), id", &catalog)
-                .is_err()
-        );
-        assert!(lower_supported_sql_to_logical_plan(
-            "SELECT COUNT(*) AS total FROM events GROUP BY ()",
-            &[catalog],
-            &output,
-        )
-        .is_err());
+        assert!(matches!(
+            validate_supported_typed_map_sql("SELECT id FROM events GROUP BY ()", &catalog),
+            Err(ViewPlanError::UnsupportedShape { .. })
+        ));
+        assert!(matches!(
+            validate_supported_typed_map_sql("SELECT 1 FROM events GROUP BY (), id", &catalog),
+            Err(ViewPlanError::UnsupportedShape { .. })
+        ));
+        assert!(matches!(
+            lower_supported_sql_to_logical_plan(
+                "SELECT COUNT(*) AS total FROM events GROUP BY ()",
+                &[catalog],
+                &output,
+            ),
+            Err(ViewPlanError::UnsupportedShape { .. } | ViewPlanError::InvalidLogicalPlan { .. })
+        ));
     }
 
     #[test]
@@ -2373,10 +2410,16 @@ mod tests {
         validate_typed_map_binding(&logical).unwrap();
         let mut keyed = output;
         keyed.primary_key = vec!["metric".into()];
-        assert!(logical_plan(sql, plan.clone(), &keyed).is_err());
+        assert!(matches!(
+            logical_plan(sql, plan.clone(), &keyed),
+            Err(ViewPlanError::UnsupportedShape { .. } | ViewPlanError::InvalidLogicalPlan { .. })
+        ));
         let mut invalid = plan;
         invalid.predicate = Some(invalid.projection[0].clone());
-        assert!(validate_supported_typed_map_plan(&invalid).is_err());
+        assert!(matches!(
+            validate_supported_typed_map_plan(&invalid),
+            Err(ViewPlanError::UnsupportedShape { .. })
+        ));
     }
 
     #[test]
@@ -2420,7 +2463,11 @@ mod tests {
                 **plan = malformed;
             }
             assert!(
-                finalize_logical_plan(forged).is_err(),
+                matches!(
+                    finalize_logical_plan(forged),
+                    Err(ViewPlanError::InvalidLogicalPlan { .. }
+                        | ViewPlanError::UnsupportedShape { .. })
+                ),
                 "corruption {corruption}"
             );
         }

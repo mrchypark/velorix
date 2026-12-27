@@ -8,13 +8,15 @@ use velorix_core::view_plan::OutputSortKey;
 pub(super) const CODEC: &str = "velorix-materialized-arrow-pages-v3";
 /// The generic/demand bag page codec.
 pub(super) const BAG_CODEC: &str = "velorix-materialized-bag-arrow-pages-v2";
+/// High-scale bag page codec (8,192 rows/page -> 67.1M rows within 8 MiB index).
+pub(super) const BAG_CODEC_V3: &str = "velorix-materialized-bag-arrow-pages-v3";
 pub(super) const GENERIC_ARROW_CODEC: &str = "velorix-delta-batch-arrow-v1";
 //
 pub(super) fn is_materialized_codec(codec: &str) -> bool {
-    matches!(codec, CODEC | BAG_CODEC)
+    matches!(codec, CODEC | BAG_CODEC | BAG_CODEC_V3)
 }
 pub(super) fn is_bag_codec(codec: &str) -> bool {
-    codec == BAG_CODEC
+    matches!(codec, BAG_CODEC | BAG_CODEC_V3)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -36,6 +38,8 @@ struct CodecSpec {
     ipc_header: &'static str,
     /// The bag codec binds a family; the general codec has no family binding.
     bag: bool,
+    page_rows: usize,
+    max_page_state_bytes: usize,
 }
 
 const GENERAL_CODEC_SPEC: CodecSpec = CodecSpec {
@@ -45,6 +49,8 @@ const GENERAL_CODEC_SPEC: CodecSpec = CodecSpec {
     page_kind: "standing_runtime_materialized_output_page_v3",
     ipc_header: "velorix.materialized.page.v3",
     bag: false,
+    page_rows: PAGE_ROWS,
+    max_page_state_bytes: MAX_INDEX_BYTES,
 };
 
 const BAG_CODEC_SPEC: CodecSpec = CodecSpec {
@@ -54,21 +60,47 @@ const BAG_CODEC_SPEC: CodecSpec = CodecSpec {
     page_kind: "standing_runtime_native_output_page_v4",
     ipc_header: "velorix.native.page.v2",
     bag: true,
+    page_rows: PAGE_ROWS,
+    max_page_state_bytes: MAX_INDEX_BYTES,
+};
+
+const BAG_CODEC_V3_SPEC: CodecSpec = CodecSpec {
+    codec: BAG_CODEC_V3,
+    schema_version: 5,
+    manifest_kind: "standing_runtime_native_output_manifest_v5",
+    page_kind: "standing_runtime_native_output_page_v5",
+    ipc_header: "velorix.native.page.v3",
+    bag: true,
+    page_rows: BAG_V3_PAGE_ROWS,
+    max_page_state_bytes: MAX_BAG_V3_PAGE_STATE_BYTES,
 };
 
 fn codec_spec(codec: &str) -> Option<&'static CodecSpec> {
     match codec {
         CODEC => Some(&GENERAL_CODEC_SPEC),
         BAG_CODEC => Some(&BAG_CODEC_SPEC),
+        BAG_CODEC_V3 => Some(&BAG_CODEC_V3_SPEC),
         _ => None,
     }
 }
 const PAGE_ROWS: usize = 512;
-// Reuse the API state-body byte budget for the compact index; a conservative
-// 1KiB/ref preflight bounds page expansion before any page bodies are allocated.
-const MAX_INDEX_BYTES: usize = DEFAULT_MAX_STANDING_RUNTIME_STATE_PAYLOAD_BYTES;
+const BAG_V3_PAGE_ROWS: usize = 8_192;
+// Keep the compact page index bounded at 8 MiB independent of the 64 MiB
+// checkpoint payload default; a conservative 1 KiB/ref preflight bounds page
+// expansion before any page bodies are allocated.
+const MAX_INDEX_BYTES: usize = 8 * 1024 * 1024;
+// BAG_CODEC_V3 stores up to 8,192 distinct rows per page; 32 MiB accommodates
+// wide multi-column proof rows within QueryExecutionPolicyV1::default().memory_limit_bytes / 16.
+const MAX_BAG_V3_PAGE_STATE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PAGES: usize = MAX_INDEX_BYTES / 1024;
+#[cfg(test)]
 pub(super) fn fits_page_index(output: &DeltaBatch) -> Result<bool, ApiError> {
+    fits_page_index_with_page_rows(output, PAGE_ROWS)
+}
+pub(super) fn fits_bag_page_index(output: &DeltaBatch) -> Result<bool, ApiError> {
+    fits_page_index_with_page_rows(output, BAG_V3_PAGE_ROWS)
+}
+fn fits_page_index_with_page_rows(output: &DeltaBatch, page_rows: usize) -> Result<bool, ApiError> {
     let total = output
         .net_rows()
         .map_err(ApiError::bad_request)?
@@ -77,7 +109,7 @@ pub(super) fn fits_page_index(output: &DeltaBatch) -> Result<bool, ApiError> {
             let weight = usize::try_from(row.weight).map_err(ApiError::bad_request)?;
             total.checked_add(weight).ok_or_else(invalid)
         })?;
-    Ok(total.div_ceil(PAGE_ROWS).max(1) <= MAX_PAGES)
+    Ok(total.div_ceil(page_rows).max(1) <= MAX_PAGES)
 }
 const SOURCE: &str = "standing_runtime_checkpoint_published_output";
 
@@ -450,9 +482,11 @@ fn compact_batch(record: &StandingRuntimeOutputPageRecord) -> Result<RecordBatch
     }));
     // The bag codec extracts columns from the key first, the general
     // materialized codec from the value first.
-    let batch = if codec_spec(&record.output_encoding).is_some_and(|spec| spec.bag) {
-        velorix_runtime::materialized_view_runtime::materialized_bag_canonical_batch(
-            schema, &single,
+    let batch = if let Some(spec) = codec_spec(&record.output_encoding).filter(|spec| spec.bag) {
+        velorix_runtime::materialized_view_runtime::materialized_bag_canonical_batch_with_limit(
+            schema,
+            &single,
+            spec.page_rows,
         )
     } else {
         velorix_runtime::materialized_view_runtime::materialized_canonical_output_batch(
@@ -460,9 +494,11 @@ fn compact_batch(record: &StandingRuntimeOutputPageRecord) -> Result<RecordBatch
         )
     }
     .map_err(ApiError::bad_request)?;
+    let max_state_bytes = codec_spec(&record.output_encoding)
+        .map_or(MAX_INDEX_BYTES, |spec| spec.max_page_state_bytes);
     let state = velorix_core::arrow_state::ArrowState::from_serializable_bounded(
         &payload.rows,
-        MAX_INDEX_BYTES,
+        max_state_bytes,
     )
     .map_err(ApiError::bad_request)?;
     let mut row_states = vec![None; batch.num_rows()];
@@ -560,15 +596,25 @@ fn decode_ipc_bounded(
     bytes: &[u8],
     max_expanded_bytes: usize,
 ) -> Result<(StandingRuntimeOutputPageRecord, RecordBatch), ApiError> {
-    let (record, batch, _) = decode_ipc_bounded_with_expansion(bytes, max_expanded_bytes)?;
+    let (record, batch, _) = decode_ipc_bounded_with_expansion(bytes, max_expanded_bytes, None)?;
     Ok((record, batch))
 }
 
 fn decode_ipc_bounded_with_expansion(
     bytes: &[u8],
     max_expanded_bytes: usize,
+    expected_page_hash: Option<&str>,
 ) -> Result<(StandingRuntimeOutputPageRecord, RecordBatch, usize), ApiError> {
     use arrow::array::{Array, BinaryArray};
+    let verify_canonical_reencode = match expected_page_hash {
+        Some(expected) => {
+            if stable_bytes_hash(bytes) != expected {
+                return Err(invalid());
+            }
+            false
+        }
+        None => true,
+    };
     let (compressed, frame_expanded_bytes) = validate_ipc_frames(bytes, max_expanded_bytes)?;
     let mut reader = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
         .map_err(ApiError::bad_request)?;
@@ -579,7 +625,12 @@ fn decode_ipc_bounded_with_expansion(
         .metadata()
         .keys()
         .find(|key| {
-            [GENERAL_CODEC_SPEC.ipc_header, BAG_CODEC_SPEC.ipc_header].contains(&key.as_str())
+            [
+                GENERAL_CODEC_SPEC.ipc_header,
+                BAG_CODEC_SPEC.ipc_header,
+                BAG_CODEC_V3_SPEC.ipc_header,
+            ]
+            .contains(&key.as_str())
         })
         .cloned()
         .ok_or_else(invalid)?;
@@ -609,8 +660,8 @@ fn decode_ipc_bounded_with_expansion(
         .map_err(ApiError::bad_request)?
         .ok_or_else(invalid)?;
     if reader.next().is_some()
-        || batch.num_rows() > PAGE_ROWS
-        || ipc_bytes(&record, &batch, false)? != bytes
+        || batch.num_rows() > spec.page_rows
+        || (verify_canonical_reencode && ipc_bytes(&record, &batch, false)? != bytes)
     {
         return Err(invalid());
     }
@@ -657,17 +708,19 @@ fn decode_ipc_bounded_with_expansion(
         payload.rows =
             velorix_core::arrow_state::from_state(&state).map_err(ApiError::bad_request)?;
     }
-    if canonical_count(&payload.rows)? != record.row_count {
+    if canonical_count_with_limit(&payload.rows, spec.page_rows)? != record.row_count {
         return Err(invalid());
     }
     record.published_output = serde_json::to_value(payload).map_err(ApiError::internal)?;
-    // Proof rows and SQL columns must describe the same BAG, including nulls and
-    // scalar normalization. Rebuild only for validation, never for SQL execution.
-    let expected = compact_batch(&record)?;
-    if expected.schema().fields() != batch.schema().fields()
-        || expected.columns() != batch.columns()
-    {
-        return Err(invalid());
+    if verify_canonical_reencode {
+        // Proof rows and SQL columns must describe the same BAG, including nulls and
+        // scalar normalization. Rebuild only for validation, never for SQL execution.
+        let expected = compact_batch(&record)?;
+        if expected.schema().fields() != batch.schema().fields()
+            || expected.columns() != batch.columns()
+        {
+            return Err(invalid());
+        }
     }
     record.page_content_hash = stable_bytes_hash(bytes);
     let typed = RecordBatch::try_new(output_schema, batch.columns()[..n].to_vec())
@@ -709,7 +762,7 @@ fn validate_ipc_frames(mut bytes: &[u8], limit: usize) -> Result<(bool, usize), 
         } else if messages == 1 {
             let batch = message.header_as_record_batch().ok_or_else(invalid)?;
             if batch.length() < 0
-                || batch.length() > PAGE_ROWS as i64
+                || batch.length() > BAG_V3_PAGE_ROWS as i64
                 || batch.compression().is_some_and(|compression| {
                     compression.codec() != arrow::ipc::CompressionType::ZSTD
                         || compression.method() != arrow::ipc::BodyCompressionMethod::BUFFER
@@ -766,7 +819,9 @@ pub(super) fn decode_page(
     bytes: &[u8],
     codec: &str,
 ) -> Result<StandingRuntimeOutputPageRecord, ApiError> {
-    decode_page_bounded(bytes, codec, MAX_INDEX_BYTES)
+    let max_expanded_bytes =
+        codec_spec(codec).map_or(MAX_INDEX_BYTES, |spec| spec.max_page_state_bytes);
+    decode_page_bounded(bytes, codec, max_expanded_bytes)
 }
 
 fn decode_page_bounded(
@@ -803,7 +858,7 @@ fn decode_page_bounded_with_expansion(
         return Ok((envelope, expanded_bytes));
     }
     if codec_spec(codec).is_some() {
-        decode_ipc_bounded_with_expansion(bytes, max_expanded_bytes)
+        decode_ipc_bounded_with_expansion(bytes, max_expanded_bytes, None)
             .map(|(record, _, expanded)| (record, expanded))
     } else {
         Err(invalid())
@@ -826,8 +881,14 @@ fn decode_query_page(
         )?;
         (record, None, expanded)
     } else if codec_spec(&reference.output_encoding).is_some() {
-        let (record, batch, expanded) =
-            decode_ipc_bounded_with_expansion(bytes, max_expanded_bytes)?;
+        // Immutable S3 pages are content-addressed by SHA-256; verifying the exact
+        // digest authenticates canonical byte identity without redundant ZSTD
+        // recompression or ArrowState reconstruction on query reads.
+        let (record, batch, expanded) = decode_ipc_bounded_with_expansion(
+            bytes,
+            max_expanded_bytes,
+            Some(reference.page_content_hash.as_str()),
+        )?;
         (record, Some(batch), expanded)
     } else {
         (decode_page(bytes, &reference.output_encoding)?, None, 0)
@@ -852,7 +913,8 @@ fn decode_query_page(
     }
     let binding_started = std::time::Instant::now();
     let (rows, binding) = validate_page_binding_metadata_with_index(manifest, index, &record)?;
-    if canonical_count(&rows)? != reference.row_count {
+    let spec = codec_spec(&record.output_encoding).ok_or_else(invalid)?;
+    if canonical_count_with_limit(&rows, spec.page_rows)? != reference.row_count {
         return Err(invalid());
     }
     let binding_elapsed = binding_started.elapsed();
@@ -1188,7 +1250,12 @@ async fn read_query_metadata(
     }
 }
 
+#[cfg(test)]
 fn canonical_count(rows: &DeltaBatch) -> Result<usize, ApiError> {
+    canonical_count_with_limit(rows, PAGE_ROWS)
+}
+
+fn canonical_count_with_limit(rows: &DeltaBatch, page_rows: usize) -> Result<usize, ApiError> {
     let mut previous = None;
     let mut count = 0usize;
     for row in rows.records() {
@@ -1203,7 +1270,7 @@ fn canonical_count(rows: &DeltaBatch) -> Result<usize, ApiError> {
             .ok_or_else(invalid)?;
         count = count
             .checked_add(weight)
-            .filter(|n| *n <= PAGE_ROWS)
+            .filter(|n| *n <= page_rows)
             .ok_or_else(invalid)?;
     }
     Ok(count)
@@ -1367,6 +1434,102 @@ fn may_match(
     }
 }
 
+struct PageChunkMeta<'a> {
+    spec: &'static CodecSpec,
+    schema: &'a RelationSchema,
+    family: Option<&'a str>,
+    tenant_id: &'a str,
+    program_id: &'a str,
+    view_id: &'a str,
+    logical_epoch: u64,
+    checkpoint_content_hash: &'a str,
+}
+
+struct EncodedBagPageChunk {
+    key: ObjectKey,
+    page_ref: StandingRuntimeOutputPageRef,
+    stats: Vec<ColumnStats>,
+    page: StandingRuntimeOutputPageRecord,
+    encoded: Option<Vec<u8>>,
+}
+
+fn encode_bag_page_chunk(
+    meta: PageChunkMeta<'_>,
+    page_index: u32,
+    rows: DeltaBatch,
+    encode_bytes: bool,
+) -> Result<EncodedBagPageChunk, ApiError> {
+    let row_count = canonical_count_with_limit(&rows, meta.spec.page_rows)?;
+    let stats = page_statistics(meta.schema, &rows)?;
+    let mut page = StandingRuntimeOutputPageRecord {
+        schema_version: meta.spec.schema_version,
+        record_kind: meta.spec.page_kind.into(),
+        tenant_id: meta.tenant_id.into(),
+        program_id: meta.program_id.into(),
+        view_id: meta.view_id.into(),
+        logical_epoch: meta.logical_epoch,
+        output_content_hash: String::new(),
+        page_index,
+        page_content_hash: String::new(),
+        row_count,
+        output_encoding: meta.spec.codec.into(),
+        source_kind: SOURCE.into(),
+        published_output: serde_json::to_value(PageRows {
+            family: meta.family.map(str::to_owned),
+            schema_fingerprint: meta.schema.schema_fingerprint.clone(),
+            checkpoint_content_hash: meta.checkpoint_content_hash.into(),
+            rows,
+            schema: Some(meta.schema.clone()),
+        })
+        .map_err(ApiError::internal)?,
+    };
+    let encoded = if encode_bytes {
+        let bytes = encode_page(&page)?;
+        page.page_content_hash = stable_bytes_hash(&bytes);
+        Some(bytes)
+    } else {
+        page.page_content_hash = page_hash(&page)?;
+        None
+    };
+    let key = ObjectKey::standing_runtime_output_page(
+        &page.tenant_id,
+        &page.program_id,
+        meta.view_id,
+        meta.logical_epoch,
+        page_index,
+        &page.page_content_hash,
+    )
+    .map_err(ApiError::bad_request)?;
+    let page_ref = StandingRuntimeOutputPageRef {
+        page_index,
+        page_key: key.as_str().into(),
+        page_content_hash: page.page_content_hash.clone(),
+        row_count,
+        output_encoding: meta.spec.codec.into(),
+    };
+    Ok(EncodedBagPageChunk {
+        key,
+        page_ref,
+        stats,
+        page,
+        encoded,
+    })
+}
+
+fn select_output_codec(index: &PageIndex, total: usize) -> &'static CodecSpec {
+    // A bag checkpoint selects BAG_CODEC_V3 (8,192 rows/page -> 67.1M rows) above
+    // 8,192 rows while keeping small bag outputs on BAG_CODEC v2 (512 rows/page).
+    if index.family.is_some() {
+        if total > BAG_V3_PAGE_ROWS {
+            &BAG_CODEC_V3_SPEC
+        } else {
+            &BAG_CODEC_SPEC
+        }
+    } else {
+        &GENERAL_CODEC_SPEC
+    }
+}
+
 pub(super) fn publication(
     checkpoint: &RuntimeCheckpoint,
     view_id: &str,
@@ -1377,13 +1540,6 @@ pub(super) fn publication(
     if index.schema.relation_id != view_id {
         return Err(invalid());
     }
-    // A bag checkpoint publishes bag pages; every other admitted checkpoint
-    // publishes the general materialized pages.
-    let spec = if index.family.is_some() {
-        &BAG_CODEC_SPEC
-    } else {
-        &GENERAL_CODEC_SPEC
-    };
     let canonical = output.net_rows().map_err(ApiError::bad_request)?;
     let total = canonical.iter().try_fold(0usize, |total, row| {
         let weight = usize::try_from(row.weight)
@@ -1394,7 +1550,9 @@ pub(super) fn publication(
             .checked_add(weight)
             .ok_or_else(|| ApiError::bad_request("native output cardinality overflow"))
     })?;
-    if total.div_ceil(PAGE_ROWS).max(1) > MAX_PAGES {
+    let spec = select_output_codec(&index, total);
+    let page_rows = spec.page_rows;
+    if total.div_ceil(page_rows).max(1) > MAX_PAGES {
         return Err(ApiError::bad_request(
             "native output exceeds bounded materialized page-index capacity",
         ));
@@ -1408,13 +1566,13 @@ pub(super) fn publication(
             .filter(|w| *w > 0)
             .ok_or_else(invalid)?;
         while remaining > 0 {
-            let take = remaining.min(PAGE_ROWS - used);
+            let take = remaining.min(page_rows - used);
             let mut part = row.clone();
             part.weight = i64::try_from(take).map_err(ApiError::bad_request)?;
             chunk.push(part);
             used += take;
             remaining -= take;
-            if used == PAGE_ROWS {
+            if used == page_rows {
                 chunks.push(DeltaBatch::from_records(std::mem::take(&mut chunk)));
                 used = 0;
             }
@@ -1425,56 +1583,29 @@ pub(super) fn publication(
     }
     let mut pages = Vec::new();
     let mut page_records = Vec::new();
-    index.page_stats = Some(Vec::new());
+    let mut page_stats = Vec::with_capacity(chunks.len());
     for (ordinal, rows) in chunks.into_iter().enumerate() {
         let page_index = u32::try_from(ordinal).map_err(ApiError::bad_request)?;
-        let row_count = canonical_count(&rows)?;
-        index
-            .page_stats
-            .as_mut()
-            .unwrap()
-            .push(page_statistics(&index.schema, &rows)?);
-        let mut page = StandingRuntimeOutputPageRecord {
-            schema_version: spec.schema_version,
-            record_kind: spec.page_kind.into(),
-            tenant_id: checkpoint.identity.tenant_id.clone(),
-            program_id: checkpoint.identity.program_id.clone(),
-            view_id: view_id.into(),
-            logical_epoch: checkpoint.logical_epoch,
-            output_content_hash: String::new(),
+        let chunk = encode_bag_page_chunk(
+            PageChunkMeta {
+                spec,
+                schema: &index.schema,
+                family: index.family.as_deref(),
+                tenant_id: &checkpoint.identity.tenant_id,
+                program_id: &checkpoint.identity.program_id,
+                view_id,
+                logical_epoch: checkpoint.logical_epoch,
+                checkpoint_content_hash: &checkpoint.state_root.content_hash,
+            },
             page_index,
-            page_content_hash: String::new(),
-            row_count,
-            output_encoding: spec.codec.into(),
-            source_kind: SOURCE.into(),
-            published_output: serde_json::to_value(PageRows {
-                family: index.family.clone(),
-                schema_fingerprint: index.schema.schema_fingerprint.clone(),
-                checkpoint_content_hash: checkpoint.state_root.content_hash.clone(),
-                rows,
-                schema: Some(index.schema.clone()),
-            })
-            .map_err(ApiError::internal)?,
-        };
-        page.page_content_hash = page_hash(&page)?;
-        let key = ObjectKey::standing_runtime_output_page(
-            &page.tenant_id,
-            &page.program_id,
-            view_id,
-            page.logical_epoch,
-            page_index,
-            &page.page_content_hash,
-        )
-        .map_err(ApiError::bad_request)?;
-        pages.push(StandingRuntimeOutputPageRef {
-            page_index,
-            page_key: key.as_str().into(),
-            page_content_hash: page.page_content_hash.clone(),
-            row_count,
-            output_encoding: spec.codec.into(),
-        });
-        page_records.push((key, page));
+            rows,
+            false,
+        )?;
+        page_stats.push(chunk.stats);
+        pages.push(chunk.page_ref);
+        page_records.push((chunk.key, chunk.page));
     }
+    index.page_stats = Some(page_stats);
     let mut manifest = StandingRuntimeOutputManifestRecord {
         schema_version: spec.schema_version,
         record_kind: spec.manifest_kind.into(),
@@ -1509,6 +1640,166 @@ pub(super) fn publication(
         manifest_record: manifest,
         page_records,
     })
+}
+
+/// Unified streaming bag page publisher: encodes, persists, and warms foyer one
+/// page chunk at a time so small and multi-million-row outputs share a single
+/// code path with bounded memory.
+pub(super) async fn publish_bag_output_pages(
+    state: &ApiState,
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    checkpoint_key: &ObjectKey,
+    output: DeltaBatch,
+) -> Result<(ObjectKey, StandingRuntimeOutputManifestRecord), ApiError> {
+    let mut index = checkpoint_index(checkpoint)?;
+    if index.schema.relation_id != view_id {
+        return Err(invalid());
+    }
+    let canonical = output.net_rows().map_err(ApiError::bad_request)?;
+    let total = canonical.iter().try_fold(0usize, |total, row| {
+        let weight = usize::try_from(row.weight)
+            .ok()
+            .filter(|w| *w > 0)
+            .ok_or_else(invalid)?;
+        total
+            .checked_add(weight)
+            .ok_or_else(|| ApiError::bad_request("native output cardinality overflow"))
+    })?;
+    let spec = select_output_codec(&index, total);
+    let page_rows = spec.page_rows;
+    if total.div_ceil(page_rows).max(1) > MAX_PAGES {
+        return Err(ApiError::bad_request(
+            "native output exceeds bounded materialized page-index capacity",
+        ));
+    }
+    let mut pages = Vec::with_capacity(total.div_ceil(page_rows).max(1));
+    let mut page_stats = Vec::with_capacity(total.div_ceil(page_rows).max(1));
+    let mut chunk = Vec::with_capacity(page_rows.min(total.max(1)));
+    let mut used = 0usize;
+    let mut ordinal = 0usize;
+
+    let flush_chunk = async |rows_vec: Vec<velorix_core::delta::DeltaRecord>,
+                             ord: usize,
+                             stats_out: &mut Vec<Vec<ColumnStats>>,
+                             pages_out: &mut Vec<StandingRuntimeOutputPageRef>|
+           -> Result<(), ApiError> {
+        let page_index = u32::try_from(ord).map_err(ApiError::bad_request)?;
+        let schema = index.schema.clone();
+        let family = index.family.clone();
+        let tenant_id = checkpoint.identity.tenant_id.clone();
+        let program_id = checkpoint.identity.program_id.clone();
+        let view_id_owned = view_id.to_string();
+        let logical_epoch = checkpoint.logical_epoch;
+        let cp_hash = checkpoint.state_root.content_hash.clone();
+        let (key, page_ref, stats, bytes) = tokio::task::spawn_blocking(move || {
+            let chunk = encode_bag_page_chunk(
+                PageChunkMeta {
+                    spec,
+                    schema: &schema,
+                    family: family.as_deref(),
+                    tenant_id: &tenant_id,
+                    program_id: &program_id,
+                    view_id: &view_id_owned,
+                    logical_epoch,
+                    checkpoint_content_hash: &cp_hash,
+                },
+                page_index,
+                DeltaBatch::from_records(rows_vec),
+                true,
+            )?;
+            Ok::<_, ApiError>((
+                chunk.key,
+                chunk.page_ref,
+                chunk.stats,
+                chunk.encoded.expect("encoded page bytes"),
+            ))
+        })
+        .await
+        .map_err(ApiError::internal)??;
+        super::checkpoint_publication::persist_standing_runtime_output_page_bytes(
+            state,
+            &key,
+            bytes.clone(),
+        )
+        .await?;
+        if let Some(cache) = state.materialized_read_cache.as_ref() {
+            let cache_key = super::materialized_read_cache::MaterializedReadCacheKey {
+                store_id: state.materialized_read_cache_store_id.clone(),
+                namespace: state.materialized_read_cache_namespace().to_owned(),
+                tenant_id: checkpoint.identity.tenant_id.clone(),
+                program_id: checkpoint.identity.program_id.clone(),
+                output_id: view_id.to_owned(),
+                object_path: key.as_str().to_owned(),
+                content_hash: page_ref.page_content_hash.clone(),
+                codec: page_ref.output_encoding.clone(),
+                checkpoint_epoch: checkpoint.logical_epoch,
+                root_hash: checkpoint.state_root.content_hash.clone(),
+            };
+            cache.insert_validated(cache_key, bytes).await;
+        }
+        stats_out.push(stats);
+        pages_out.push(page_ref);
+        Ok(())
+    };
+
+    for row in canonical {
+        let mut remaining = usize::try_from(row.weight)
+            .ok()
+            .filter(|w| *w > 0)
+            .ok_or_else(invalid)?;
+        while remaining > 0 {
+            let take = remaining.min(page_rows - used);
+            let mut part = row.clone();
+            part.weight = i64::try_from(take).map_err(ApiError::bad_request)?;
+            chunk.push(part);
+            used += take;
+            remaining -= take;
+            if used == page_rows {
+                let batch = std::mem::take(&mut chunk);
+                flush_chunk(batch, ordinal, &mut page_stats, &mut pages).await?;
+                ordinal += 1;
+                used = 0;
+            }
+        }
+    }
+    if !chunk.is_empty() || ordinal == 0 {
+        flush_chunk(chunk, ordinal, &mut page_stats, &mut pages).await?;
+    }
+    index.page_stats = Some(page_stats);
+    let mut manifest = StandingRuntimeOutputManifestRecord {
+        schema_version: spec.schema_version,
+        record_kind: spec.manifest_kind.into(),
+        tenant_id: checkpoint.identity.tenant_id.clone(),
+        program_id: checkpoint.identity.program_id.clone(),
+        view_id: view_id.into(),
+        checkpoint_key: checkpoint_key.as_str().into(),
+        logical_epoch: checkpoint.logical_epoch,
+        checkpoint_content_hash: checkpoint.state_root.content_hash.clone(),
+        output_content_hash: String::new(),
+        output_encoding: spec.codec.into(),
+        output_row_count: total,
+        source_kind: SOURCE.into(),
+        pages,
+        published_output: serde_json::to_value(index).map_err(ApiError::internal)?,
+    };
+    manifest.output_content_hash = root_hash(&manifest)?;
+    let manifest_key = ObjectKey::standing_runtime_output_manifest(
+        &manifest.tenant_id,
+        &manifest.program_id,
+        view_id,
+        manifest.logical_epoch,
+        &manifest.output_content_hash,
+    )
+    .map_err(ApiError::bad_request)?;
+    validate_manifest(&manifest_key, &manifest)?;
+    super::checkpoint_publication::persist_standing_runtime_output_manifest(
+        state,
+        &manifest_key,
+        &manifest,
+    )
+    .await?;
+    Ok((manifest_key, manifest))
 }
 
 pub(super) fn validate_manifest(
@@ -1557,8 +1848,8 @@ pub(super) fn validate_manifest(
             || parts.logical_epoch != manifest.logical_epoch
             || parts.page_index != page.page_index
             || parts.page_content_hash != page.page_content_hash
-            || page.row_count > PAGE_ROWS
-            || (ordinal + 1 < manifest.pages.len() && page.row_count != PAGE_ROWS)
+            || page.row_count > spec.page_rows
+            || (ordinal + 1 < manifest.pages.len() && page.row_count != spec.page_rows)
             || (page.row_count == 0
                 && (manifest.pages.len() != 1 || manifest.output_row_count != 0))
         {
@@ -1689,7 +1980,7 @@ pub(super) fn validate_page(
         || parts.page_index != page.page_index
         || parts.page_content_hash != page.page_content_hash
         || page_hash(page)? != page.page_content_hash
-        || canonical_count(&payload.rows)? != page.row_count
+        || canonical_count_with_limit(&payload.rows, spec.page_rows)? != page.row_count
     {
         return Err(invalid());
     }
@@ -1703,10 +1994,11 @@ pub(super) fn validate_page_binding(
     let rows = validate_page_binding_metadata(manifest, page)?;
     let index: PageIndex =
         serde_json::from_value(manifest.published_output.clone()).map_err(ApiError::bad_request)?;
-    if codec_spec(&page.output_encoding).is_some_and(|spec| spec.bag) {
-        velorix_runtime::materialized_view_runtime::materialized_bag_canonical_batch(
+    if let Some(spec) = codec_spec(&page.output_encoding).filter(|spec| spec.bag) {
+        velorix_runtime::materialized_view_runtime::materialized_bag_canonical_batch_with_limit(
             &index.schema,
             &rows,
+            spec.page_rows,
         )
         .map_err(ApiError::bad_request)?;
     } else {
@@ -1810,10 +2102,11 @@ fn validate_cached_page_binding_parts(
         typed,
     } = input;
     let arrow = codec_spec(&reference.output_encoding).is_some();
+    let page_limit = codec_spec(&reference.output_encoding).map_or(PAGE_ROWS, |s| s.page_rows);
     let row_count = match validated_row_count {
         Some(count) if count == page.row_count => count,
         Some(_) => return Err(invalid()),
-        None => canonical_count(rows)?,
+        None => canonical_count_with_limit(rows, page_limit)?,
     };
     if page.page_index != reference.page_index
         || page.page_content_hash != reference.page_content_hash
@@ -1840,10 +2133,11 @@ fn validate_cached_page_binding_parts(
         return Err(invalid());
     }
     if validate_canonical_rows && typed.is_none() {
-        if codec_spec(&reference.output_encoding).is_some_and(|spec| spec.bag) {
-            velorix_runtime::materialized_view_runtime::materialized_bag_canonical_batch(
+        if let Some(spec) = codec_spec(&reference.output_encoding).filter(|spec| spec.bag) {
+            velorix_runtime::materialized_view_runtime::materialized_bag_canonical_batch_with_limit(
                 &index.schema,
                 rows,
+                spec.page_rows,
             )
             .map_err(ApiError::bad_request)?;
         } else {
@@ -2496,10 +2790,18 @@ async fn query_bound_selected_policy_at_pointer(
     if output_offset > selected_count {
         return Err(invalid());
     }
-    let canonical_batch = if is_bag_codec(&manifest.output_encoding) {
-        velorix_runtime::materialized_view_runtime::materialized_bag_canonical_batch
-    } else {
-        velorix_runtime::materialized_view_runtime::materialized_canonical_output_batch
+    let bag_page_limit = codec_spec(&manifest.output_encoding)
+        .filter(|spec| spec.bag)
+        .map(|spec| spec.page_rows);
+    let canonical_batch = |schema: &RelationSchema, rows: &DeltaBatch| match bag_page_limit {
+        Some(limit) => {
+            velorix_runtime::materialized_view_runtime::materialized_bag_canonical_batch_with_limit(
+                schema, rows, limit,
+            )
+        }
+        None => velorix_runtime::materialized_view_runtime::materialized_canonical_output_batch(
+            schema, rows,
+        ),
     };
     let output_end = output_offset
         .saturating_add(if filter.is_some() {
@@ -2597,37 +2899,56 @@ async fn query_bound_selected_policy_at_pointer(
                 validate_filtered_page_memory_budget(required, policy)?;
             }
             let selection_started = std::time::Instant::now();
-            let mut position = start;
-            let mut selected = Vec::new();
-            let mut indices = Vec::new();
-            for (i, row) in rows.records().iter().enumerate() {
-                let next = position
-                    .checked_add(usize::try_from(row.weight).map_err(ApiError::bad_request)?)
-                    .ok_or_else(invalid)?;
-                let take = next.min(end).saturating_sub(position.max(offset));
-                if take > 0 {
-                    if typed.is_some() {
-                        indices.extend(std::iter::repeat_n(
-                            u32::try_from(i).map_err(ApiError::bad_request)?,
-                            take,
-                        ));
-                    } else {
+            let batch = if let Some(batch) = typed {
+                if offset <= start
+                    && end >= stop
+                    && rows.records().len() == batch.num_rows()
+                    && rows.records().iter().all(|r| r.weight == 1)
+                {
+                    batch.clone()
+                } else {
+                    let mut position = start;
+                    let mut indices = Vec::new();
+                    for (i, row) in rows.records().iter().enumerate() {
+                        let next = position
+                            .checked_add(
+                                usize::try_from(row.weight).map_err(ApiError::bad_request)?,
+                            )
+                            .ok_or_else(invalid)?;
+                        let take = next.min(end).saturating_sub(position.max(offset));
+                        if take > 0 {
+                            indices.extend(std::iter::repeat_n(
+                                u32::try_from(i).map_err(ApiError::bad_request)?,
+                                take,
+                            ));
+                        }
+                        position = next;
+                    }
+                    let indices = arrow::array::UInt32Array::from(indices);
+                    let columns = batch
+                        .columns()
+                        .iter()
+                        .map(|c| {
+                            arrow::compute::take(c, &indices, None).map_err(ApiError::bad_request)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    RecordBatch::try_new(batch.schema(), columns).map_err(ApiError::bad_request)?
+                }
+            } else {
+                let mut position = start;
+                let mut selected = Vec::new();
+                for row in rows.records() {
+                    let next = position
+                        .checked_add(usize::try_from(row.weight).map_err(ApiError::bad_request)?)
+                        .ok_or_else(invalid)?;
+                    let take = next.min(end).saturating_sub(position.max(offset));
+                    if take > 0 {
                         let mut part = row.clone();
                         part.weight = i64::try_from(take).map_err(ApiError::bad_request)?;
                         selected.push(part);
                     }
+                    position = next;
                 }
-                position = next;
-            }
-            let batch = if let Some(batch) = typed {
-                let indices = arrow::array::UInt32Array::from(indices);
-                let columns = batch
-                    .columns()
-                    .iter()
-                    .map(|c| arrow::compute::take(c, &indices, None).map_err(ApiError::bad_request))
-                    .collect::<Result<Vec<_>, _>>()?;
-                RecordBatch::try_new(batch.schema(), columns).map_err(ApiError::bad_request)?
-            } else {
                 canonical_batch(schema, &DeltaBatch::from_records(selected))
                     .map_err(ApiError::bad_request)?
             };
@@ -3049,7 +3370,7 @@ pub(crate) mod tests {
             (
                 "SELECT count(*) AS n, sum(power) AS total FROM purchases_by_user WHERE id='m'",
                 json!({"n":599,"total":1198.}),
-                2,
+                1,
             ),
             (
                 "SELECT count(*) AS n FROM purchases_by_user WHERE id='__missing'",
@@ -3064,7 +3385,7 @@ pub(crate) mod tests {
             (
                 "SELECT count(*) AS n FROM purchases_by_user WHERE id='m' AND abs(power)=99",
                 json!({"n":0}),
-                2,
+                1,
             ),
             (
                 "SELECT count(*) AS n FROM purchases_by_user WHERE id='missing' OR abs(power)=1",
@@ -3589,7 +3910,7 @@ pub(crate) mod tests {
             (
                 json!({"sql":"SELECT count(*) AS n FROM purchases_by_user WHERE power>=1"}),
                 1,
-                47,
+                3,
             ),
             (
                 json!({"sql":"SELECT * FROM purchases_by_user WHERE id='m' AND abs(power)=99"}),
@@ -3700,7 +4021,7 @@ pub(crate) mod tests {
         for weights in [
             [i64::MAX, 0],
             [i64::MAX, i64::MAX],
-            [MAX_PAGES as i64 * 512 + 1, 0],
+            [MAX_PAGES as i64 * BAG_V3_PAGE_ROWS as i64 + 1, 0],
         ] {
             let output = DeltaBatch::from_records(
                 weights
@@ -5056,13 +5377,23 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("page.arrow");
         std::fs::write(&path, encode_page(&publication.page_records[0].1).unwrap()).unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
-            .arg("native_output_pages::tests::native_ipc_codec_reads_persisted_bytes_in_fresh_process")
+            .arg("materialized_output_pages::tests::native_ipc_codec_reads_persisted_bytes_in_fresh_process")
             .arg("--nocapture")
             .env(CHILD_PATH, &path)
-            .status().unwrap();
-        assert!(status.success());
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child test failed: stdout={stdout}\nstderr={stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "child test did not actually execute: stdout={stdout}\nstderr={stderr}"
+        );
     }
 
     #[test]
@@ -5606,5 +5937,151 @@ pub(crate) mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[test]
+    fn bag_codec_v3_roundtrips_above_8192_and_lifts_ceiling_to_67m() {
+        let (checkpoint, _schema) = fixture();
+
+        let mk_row = |i: i64, w: i64| row(json!(i), w);
+        // 10,000 rows selects BAG_CODEC_V3 (8,192 rows/page -> 2 pages).
+        let big = DeltaBatch::from_records(vec![mk_row(1, 10_000)]);
+        let pub_v3 =
+            super::publication(&checkpoint, "purchases_by_user", &key(&checkpoint), big).unwrap();
+        assert_eq!(pub_v3.manifest_record.output_encoding, BAG_CODEC_V3);
+        assert_eq!(pub_v3.manifest_record.schema_version, 5);
+        assert_eq!(pub_v3.page_records.len(), 2);
+        assert_eq!(pub_v3.page_records[0].1.row_count, BAG_V3_PAGE_ROWS);
+        assert_eq!(
+            pub_v3.page_records[1].1.row_count,
+            10_000 - BAG_V3_PAGE_ROWS
+        );
+        validate_manifest(&pub_v3.manifest_key, &pub_v3.manifest_record).unwrap();
+        for (pk, page) in &pub_v3.page_records {
+            validate_page(pk, page).unwrap();
+            let decoded = decode_page(&encode_page(page).unwrap(), BAG_CODEC_V3).unwrap();
+            validate_page_binding(&pub_v3.manifest_record, &decoded).unwrap();
+        }
+        // Small bag output stays on BAG_CODEC v2 (512 rows/page).
+        let small = DeltaBatch::from_records(vec![mk_row(1, 513)]);
+        let pub_v2 =
+            super::publication(&checkpoint, "purchases_by_user", &key(&checkpoint), small).unwrap();
+        assert_eq!(pub_v2.manifest_record.output_encoding, BAG_CODEC);
+        assert_eq!(pub_v2.page_records.len(), 2);
+        assert_eq!(pub_v2.page_records[0].1.row_count, PAGE_ROWS);
+
+        // 5,000,000 rows exceeds legacy 4.19M ceiling but fits BAG_CODEC_V3's 67.1M ceiling.
+        let five_m = DeltaBatch::from_records(vec![mk_row(1, 5_000_000)]);
+        assert!(!fits_page_index(&five_m).unwrap());
+        assert!(fits_bag_page_index(&five_m).unwrap());
+
+        // 67,108,865 rows (MAX_PAGES * BAG_V3_PAGE_ROWS + 1) still fails closed.
+        let over =
+            DeltaBatch::from_records(vec![mk_row(1, (MAX_PAGES * BAG_V3_PAGE_ROWS + 1) as i64)]);
+        assert!(!fits_bag_page_index(&over).unwrap());
+        assert!(
+            super::publication(&checkpoint, "purchases_by_user", &key(&checkpoint), over).is_err()
+        );
+    }
+
+    #[test]
+    fn bag_codec_v3_roundtrips_8192_distinct_wide_rows() {
+        let wide_schema = RelationSchema {
+            relation_id: "v_real_refined_join".into(),
+            relation_name: "v_real_refined_join".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: stable_bytes_hash(b"wide-bag-v3-test"),
+            columns: vec![
+                ColumnSchema {
+                    name: "plant_id".into(),
+                    data_type: SqlDataType::Utf8,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "panel_position".into(),
+                    data_type: SqlDataType::Utf8,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "device_id".into(),
+                    data_type: SqlDataType::Utf8,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "timestamp_ns".into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "seq_num".into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "i_out".into(),
+                    data_type: SqlDataType::Float64,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "v_in".into(),
+                    data_type: SqlDataType::Float64,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "v_out".into(),
+                    data_type: SqlDataType::Float64,
+                    nullable: false,
+                },
+                ColumnSchema {
+                    name: "temp".into(),
+                    data_type: SqlDataType::Float64,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![],
+        };
+        let mut checkpoint = crate::tests::test_runtime_checkpoint(Vec::new());
+        checkpoint.identity.view_ids = vec!["v_real_refined_join".into()];
+        let payload = json!({"runtime_kind": "generic_set_ops_v1", "output_schema": wide_schema});
+        let payload = velorix_core::arrow_state::to_state(&payload).unwrap();
+        checkpoint.state_root.content_hash = stable_bytes_hash(payload.as_bytes());
+        checkpoint.state_payload.as_mut().unwrap().payload = payload;
+
+        let mk_wide_row = |i: i64| {
+            let val = json!({
+                "plant_id": "plant-shinsung-1",
+                "panel_position": format!("A1-{:02}", i % 15),
+                "device_id": format!("DEV{:06}", i),
+                "timestamp_ns": 1_720_328_400_000_000_000_i64 + i,
+                "seq_num": i,
+                "i_out": (i as f64) * 0.00631335,
+                "v_in": 38.5 + (i % 10) as f64,
+                "v_out": 36.2 + (i % 10) as f64,
+                "temp": 25.0 + (i % 20) as f64 * 0.25,
+            });
+            DeltaRecord::new(
+                DeltaKey::from_json(json!(format!("k-{i:05}"))),
+                DeltaValue::from_json(val),
+                1,
+            )
+        };
+        let wide_rows = DeltaBatch::from_records((0..8_193_i64).map(mk_wide_row));
+        let pub_v3 = super::publication(
+            &checkpoint,
+            "v_real_refined_join",
+            &key(&checkpoint),
+            wide_rows,
+        )
+        .unwrap();
+        assert_eq!(pub_v3.manifest_record.output_encoding, BAG_CODEC_V3);
+        assert_eq!(pub_v3.page_records.len(), 2);
+        assert_eq!(pub_v3.page_records[0].1.row_count, BAG_V3_PAGE_ROWS);
+        assert_eq!(pub_v3.page_records[1].1.row_count, 1);
+        validate_manifest(&pub_v3.manifest_key, &pub_v3.manifest_record).unwrap();
+        for (pk, page) in &pub_v3.page_records {
+            validate_page(pk, page).unwrap();
+            let decoded = decode_page(&encode_page(page).unwrap(), BAG_CODEC_V3).unwrap();
+            validate_page_binding(&pub_v3.manifest_record, &decoded).unwrap();
+        }
     }
 }

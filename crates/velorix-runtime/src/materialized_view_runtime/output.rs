@@ -1236,6 +1236,14 @@ pub(super) fn materialized_bag_canonical_batch(
     schema: &RelationSchema,
     rows: &DeltaBatch,
 ) -> Result<RecordBatch, StandingProgramRuntimeError> {
+    materialized_bag_canonical_batch_with_limit(schema, rows, 512)
+}
+
+pub(super) fn materialized_bag_canonical_batch_with_limit(
+    schema: &RelationSchema,
+    rows: &DeltaBatch,
+    max_rows: usize,
+) -> Result<RecordBatch, StandingProgramRuntimeError> {
     let mut total = 0usize;
     let mut previous = None;
     for row in rows.records() {
@@ -1245,7 +1253,7 @@ pub(super) fn materialized_bag_canonical_batch(
             .ok_or_else(invalid_runtime_state)?;
         total = total
             .checked_add(copies)
-            .filter(|total| *total <= 512)
+            .filter(|total| *total <= max_rows)
             .ok_or_else(invalid_runtime_state)?;
         let order = encode_kv_ordered(row.key.as_json(), row.value.as_json());
         if previous.as_ref().is_some_and(|previous| previous >= &order) {
@@ -1471,8 +1479,15 @@ mod bag_page_tests {
             &float64_column,
             &[Value::String(FLOAT32_POSITIVE_INFINITY_SENTINEL.into())]
         )
-        .is_err());
-        assert!(output_column_value_array(&float32_column, &[serde_json::json!(1e100)]).is_err());
+        .unwrap_err()
+        .to_string()
+        .contains("invalid"));
+        assert!(
+            output_column_value_array(&float32_column, &[serde_json::json!(1e100)])
+                .unwrap_err()
+                .to_string()
+                .contains("invalid")
+        );
         let underflow =
             output_column_value_array(&float32_column, &[serde_json::json!(1e-100)]).unwrap();
         assert_eq!(

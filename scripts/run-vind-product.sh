@@ -1606,7 +1606,7 @@ case "$meta_backend" in
     [ "$meta_external" = 1 ] || { echo "Rhiza Meta must be supplied externally" >&2; exit 64; }
     ;;
   hiqlite)
-    echo "VELORIX_META_BACKEND=hiqlite was removed; Velorix deployments use the Rhiza KV metadata authority (scripts/run-rhiza-kv-k8s-gate.sh) or the durable object-store authority (oss)" >&2
+    echo "VELORIX_META_BACKEND=hiqlite was removed; Velorix deployments use the Rhiza KV metadata authority (deploy/rhiza-k8s/managed/README.md) or the durable object-store authority (oss)" >&2
     exit 64
     ;;
   *)
@@ -1649,7 +1649,7 @@ if [ "$meta_mode" = "production" ] || [ "$meta_mode" = "prod" ]; then
 fi
 if [ "$ingest_writer_smoke" = "1" ] \
   && { [ "$meta_enabled" != "1" ] || [ "$meta_backend" = "memory" ] || [ "$meta_backend" = "in-memory" ]; }; then
-  echo "VELORIX_INGEST_WRITER_SMOKE=1 requires VELORIX_META_ENABLED=1 and a durable metadata backend with production-safe partition authority; deploy the Rhiza KV metadata authority (scripts/run-rhiza-kv-k8s-gate.sh) or set VELORIX_INGEST_WRITER_SMOKE=0" >&2
+  echo "VELORIX_INGEST_WRITER_SMOKE=1 requires VELORIX_META_ENABLED=1 and a durable metadata backend with production-safe partition authority; deploy the Rhiza KV metadata authority (deploy/rhiza-k8s/managed/README.md) or set VELORIX_INGEST_WRITER_SMOKE=0" >&2
   exit 64
 fi
 

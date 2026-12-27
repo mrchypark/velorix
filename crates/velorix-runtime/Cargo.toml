@@ -30,6 +30,10 @@ default = []
 name = "local_incremental"
 harness = false
 
+[[bench]]
+name = "ranked_map_updates"
+harness = false
+
 [dev-dependencies]
 bigdecimal = "=0.4.10"
 sqllogictest = "=0.29.1"

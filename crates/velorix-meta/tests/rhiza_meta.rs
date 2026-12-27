@@ -1,7 +1,6 @@
 #![cfg(feature = "rhiza-backend")]
 
 use tempfile::tempdir;
-use tokio::time::{sleep, Duration};
 use velorix_meta::rhiza_kv::RhizaKvStore;
 use velorix_meta::rhiza_meta::RhizaKvMetaStore;
 use velorix_meta::{
@@ -23,7 +22,7 @@ use velorix_storage::materialized_view_registry::ActiveMaterializedViewRecord;
 mod common;
 
 #[tokio::test]
-async fn active_view_registry_survives_rhiza_arrow_snapshot_restart() {
+async fn active_view_registry_survives_rhiza_sql_restart() {
     let directory = tempdir().unwrap();
     let store = RhizaKvMetaStore::open(directory.path().display().to_string(), "active-registry")
         .await
@@ -218,10 +217,11 @@ async fn catalog_reserve_commit_and_reopen_are_durable() {
 async fn concurrent_clients_single_native_node_fence_the_other() {
     let directory = tempdir().unwrap();
     let path = directory.path().display().to_string();
-    let first = RhizaKvMetaStore::open(path, "meta-b").await.unwrap();
-    // Rhiza currently permits one open WAL owner per directory; cloning the
-    // facade gives independent concurrent clients over that single native node.
-    let second = first.clone();
+    let kv = RhizaKvStore::open(path, "meta-b").await.unwrap();
+    // Construct two separate RhizaKvMetaStore wrappers with independent
+    // stripes/tick_lock so concurrent writes exercise real Rhiza SQL CAS races.
+    let first = RhizaKvMetaStore::new(kv.clone());
+    let second = RhizaKvMetaStore::new(kv);
     let request = |owner: &str| AcquireStandingRuntimeOwnerRequest {
         tenant_id: "tenant".into(),
         program_id: "program".into(),
@@ -251,10 +251,10 @@ async fn concurrent_clients_single_native_node_fence_the_other() {
     assert_eq!(standing_runtime_owner_token(renewed), acquired);
     let mut foreign = acquired.clone();
     foreign.owner_id = "foreign".into();
-    assert!(second
-        .renew_standing_runtime_owner(foreign, 30_000)
-        .await
-        .is_err());
+    assert!(matches!(
+        second.renew_standing_runtime_owner(foreign, 30_000).await,
+        Err(velorix_meta::MetaStoreError::StandingRuntimeOwnerMismatch)
+    ));
     assert_eq!(
         outcomes
             .iter()
@@ -399,7 +399,7 @@ async fn native_takeover_fences_stale_owner_and_reopens_with_new_epoch() {
             program_id: "program".into(),
             view_id: "view".into(),
             owner_id: "owner-a".into(),
-            ttl_ms: 1,
+            ttl_ms: 2,
         })
         .await
         .unwrap()
@@ -408,7 +408,24 @@ async fn native_takeover_fences_stale_owner_and_reopens_with_new_epoch() {
         other => panic!("unexpected initial owner outcome: {other:?}"),
     };
 
-    sleep(Duration::from_millis(20)).await;
+    // Rhiza uses an operation-driven logical tick (+1 per mutation), not
+    // wall-clock time. With ttl_ms=2: after 1 tick the lease is still held;
+    // after 2 ticks it expires and takeover succeeds.
+    let still_held = store
+        .acquire_standing_runtime_owner(AcquireStandingRuntimeOwnerRequest {
+            tenant_id: "tenant".into(),
+            program_id: "program".into(),
+            view_id: "view".into(),
+            owner_id: "owner-b".into(),
+            ttl_ms: 30_000,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        still_held,
+        AcquireStandingRuntimeOwnerOutcome::Conflict(_)
+    ));
+
     let owner_b = match store
         .acquire_standing_runtime_owner(AcquireStandingRuntimeOwnerRequest {
             tenant_id: "tenant".into(),
@@ -660,7 +677,7 @@ async fn stale_partition_token_is_rejected_without_publishing_checkpoint() {
             key: key.clone(),
             owner_id: "owner".into(),
             current_token: None,
-            ttl_ms: 1,
+            ttl_ms: 2,
         })
         .await
         .unwrap()
@@ -668,7 +685,21 @@ async fn stale_partition_token_is_rejected_without_publishing_checkpoint() {
         AcquirePartitionAuthorityOutcome::Acquired(token) => token,
         other => panic!("unexpected outcome: {other:?}"),
     };
-    sleep(Duration::from_millis(10)).await;
+    // Operation-driven logical clock: after 1 tick ttl_ms=2 is still held.
+    let still_held = store
+        .acquire_partition_authority(AcquirePartitionAuthorityRequest {
+            key: key.clone(),
+            owner_id: "replacement".into(),
+            current_token: None,
+            ttl_ms: 30_000,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        still_held,
+        AcquirePartitionAuthorityOutcome::Conflict(_)
+    ));
+    // After the 2nd logical tick ttl_ms=2 expires and takeover succeeds.
     let replacement = match store
         .acquire_partition_authority(AcquirePartitionAuthorityRequest {
             key: key.clone(),
@@ -903,4 +934,350 @@ async fn relation_reservation_takeover_is_fenced_and_preserves_committed_ranges(
         .unwrap()
         .unwrap();
     assert_eq!(persisted.reservation, committed);
+}
+
+#[tokio::test]
+async fn normalized_active_view_registry_exceeds_128kib_and_migrates_legacy_row() {
+    use serde_json::json;
+    use velorix_meta::CreateActiveViewRecordOutcomeV1;
+    use velorix_meta::CreateActiveViewRecordRequestV1;
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().display().to_string();
+    let kv = RhizaKvStore::open(path.clone(), "meta-avr-norm")
+        .await
+        .unwrap();
+    let scope = ActiveViewRegistryScopeV1 {
+        authority_store_id: "s3://velorix-data/velorix-ha".into(),
+        namespace: "velorix-ha".into(),
+    };
+    let make_large_view = |id: &str| ActiveMaterializedViewRecord {
+        schema_version: 3,
+        view_id: id.into(),
+        spec_hash: format!("velorix-view-spec-sha256-v1:{}", "a".repeat(35 * 1024)),
+        execution_mode: None,
+        api: None,
+        artifact: None,
+        runtime: None,
+        lifecycle: None,
+    };
+
+    let store_a = RhizaKvMetaStore::new(kv.clone());
+    let store_b = RhizaKvMetaStore::new(kv.clone());
+    // Seed 6 views totaling >210 KiB across one namespace (past Rhiza's 128 KiB
+    // per-command limit that rejected the 3rd view in monolithic storage).
+    for i in 0..4 {
+        let rec = make_large_view(&format!("view-{i}"));
+        let outcome = store_a
+            .create_active_view_record(CreateActiveViewRecordRequestV1 {
+                scope: scope.clone(),
+                record: rec,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            CreateActiveViewRecordOutcomeV1::Created(_)
+        ));
+    }
+    let (r4, r5) = tokio::join!(
+        store_a.create_active_view_record(CreateActiveViewRecordRequestV1 {
+            scope: scope.clone(),
+            record: make_large_view("view-4"),
+        }),
+        store_b.create_active_view_record(CreateActiveViewRecordRequestV1 {
+            scope: scope.clone(),
+            record: make_large_view("view-5"),
+        }),
+    );
+    assert!(matches!(
+        r4.unwrap(),
+        CreateActiveViewRecordOutcomeV1::Created(_)
+    ));
+    assert!(matches!(
+        r5.unwrap(),
+        CreateActiveViewRecordOutcomeV1::Created(_)
+    ));
+
+    // Seed a legacy monolithic `active_view_registries` row for a separate scope
+    // and verify ensure_schema() splits it into normalized rows and deletes it.
+    let legacy_scope = ActiveViewRegistryScopeV1 {
+        authority_store_id: "s3://velorix-data/legacy".into(),
+        namespace: "legacy-ns".into(),
+    };
+    let legacy_rec = ActiveMaterializedViewRecord {
+        schema_version: 3,
+        view_id: "legacy-view".into(),
+        spec_hash: "velorix-view-spec-sha256-v1:legacy".into(),
+        execution_mode: None,
+        api: None,
+        artifact: None,
+        runtime: None,
+        lifecycle: None,
+    };
+    let legacy_state = json!({
+        "initialized": true,
+        "snapshot_revision": 7,
+        "records": {
+            "legacy-view": {
+                "generation": 2,
+                "record": legacy_rec
+            }
+        }
+    });
+    let mut legacy_stmt = rhizadb::ManagedSqlStatement::new(
+        "INSERT INTO velorix_meta_entries (section, entry_key, value_json, scope_key, rev) \
+         VALUES ('active_view_registries', ?, ?, '', 1)",
+    );
+    legacy_stmt.args = vec![
+        json!(serde_json::to_string(&legacy_scope).unwrap()),
+        json!(serde_json::to_string(&legacy_state).unwrap()),
+    ];
+    legacy_stmt.expected_rows_affected = Some(1);
+    assert!(kv
+        .sql_execute_batch("seed-legacy-avr", vec![legacy_stmt], None)
+        .await
+        .unwrap());
+
+    drop(store_a);
+    drop(store_b);
+    kv.close().await.unwrap();
+
+    let reopened = RhizaKvMetaStore::open(path, "meta-avr-norm").await.unwrap();
+    let snap = reopened
+        .read_active_view_registry_snapshot(ActiveViewRegistryReadRequestV1 { scope })
+        .await
+        .unwrap();
+    assert!(snap.imported);
+    assert_eq!(snap.snapshot_revision, 6);
+    assert_eq!(snap.records.len(), 6);
+    for (i, entry) in snap.records.iter().enumerate() {
+        assert_eq!(entry.record.view_id, format!("view-{i}"));
+        assert_eq!(entry.generation, 1);
+    }
+
+    let legacy_snap = reopened
+        .read_active_view_registry_snapshot(ActiveViewRegistryReadRequestV1 {
+            scope: legacy_scope,
+        })
+        .await
+        .unwrap();
+    assert!(legacy_snap.imported);
+    assert_eq!(legacy_snap.snapshot_revision, 7);
+    assert_eq!(legacy_snap.records.len(), 1);
+    assert_eq!(legacy_snap.records[0].generation, 2);
+    assert_eq!(legacy_snap.records[0].record, legacy_rec);
+}
+
+#[tokio::test]
+async fn view_bootstrap_lifecycle_promotes_with_active_view_record_on_rhiza() {
+    use velorix_core::standing_program::{
+        RuntimeCheckpointInputCoverageV1, RuntimeCheckpointPartitionCoverageV1,
+        RuntimeCheckpointRelationCoverageV1, RUNTIME_CHECKPOINT_INPUT_COVERAGE_SCHEMA_VERSION_V1,
+    };
+    use velorix_meta::{
+        BeginViewBootstrapOutcome, BeginViewBootstrapRequest, FixViewBootstrapActivationCutOutcome,
+        FixViewBootstrapActivationCutRequest, IngestSourceCutV1, PromoteViewBootstrapOutcome,
+        PromoteViewBootstrapRequest, PromoteViewBootstrapWithActiveViewRecordRequestV1,
+    };
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().display().to_string();
+    let store = RhizaKvMetaStore::open(path.clone(), "meta-bootstrap")
+        .await
+        .unwrap();
+    let scope = ActiveViewRegistryScopeV1 {
+        authority_store_id: "store-boot".into(),
+        namespace: "ns-boot".into(),
+    };
+    let catalog = common::orders_relation_catalog("v1");
+    assert_eq!(
+        store.store_relation_catalog(catalog.clone()).await.unwrap(),
+        StoreRelationCatalogOutcome::Created
+    );
+    let range = IngestRangeReservation {
+        stream_id: "orders-boot-stream".into(),
+        partition_id: 0,
+        start_offset_inclusive: 0,
+        end_offset_exclusive: 5,
+        batch_key: "orders-boot-batch-0".into(),
+        payload_digest: "sha256:boot-payload".into(),
+        relation_id: catalog.relation_schema.relation_id.clone(),
+        relation_version: catalog.relation_schema.relation_version.clone(),
+        schema_fingerprint: catalog.schema_fingerprint.to_string(),
+        writer_epoch: 1,
+    };
+    assert_eq!(
+        store.reserve_ingest_range(range.clone()).await.unwrap(),
+        ReserveIngestRangeOutcome::Reserved
+    );
+    assert_eq!(
+        store.commit_ingest_range(range).await.unwrap(),
+        CommitIngestRangeOutcome::Committed
+    );
+
+    let pointer_for_cut =
+        |epoch: u64, seed: &str, view_generation: u64, plan_hash: &str, cut: &IngestSourceCutV1| {
+            let mut pointer = standing_runtime_checkpoint_pointer(epoch, seed);
+            let coverage = RuntimeCheckpointInputCoverageV1 {
+                schema_version: RUNTIME_CHECKPOINT_INPUT_COVERAGE_SCHEMA_VERSION_V1,
+                view_generation,
+                plan_hash: plan_hash.to_string(),
+                input_catalog_epoch: cut.input_catalog_epoch,
+                relations: cut
+                    .relations
+                    .iter()
+                    .map(|relation| RuntimeCheckpointRelationCoverageV1 {
+                        relation_id: relation.relation.relation_id.clone(),
+                        relation_version: relation.relation.relation_version.clone(),
+                        relation_generation: relation.relation.relation_generation,
+                        schema_fingerprint: relation.relation.schema_fingerprint.clone(),
+                        partitions: relation
+                            .partitions
+                            .iter()
+                            .map(|partition| RuntimeCheckpointPartitionCoverageV1 {
+                                stream_id: partition.stream_id.clone(),
+                                stream_generation: partition.stream_generation,
+                                partition_id: partition.partition_id,
+                                partition_generation: partition.partition_generation,
+                                covered_from_offset_inclusive: partition.base_offset_inclusive,
+                                processed_offset_exclusive: partition.committed_offset_exclusive,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            };
+            pointer.bootstrap_generation = view_generation;
+            pointer.plan_hash = plan_hash.to_string();
+            pointer.coverage_hash = coverage.stable_hash().unwrap();
+            pointer.input_coverage = Some(coverage);
+            pointer
+        };
+
+    let plan_hash = "velorix-logical-view-plan-sha256-v1:boot".to_string();
+    let started = match store
+        .begin_view_bootstrap(BeginViewBootstrapRequest {
+            tenant_id: "tenant".into(),
+            program_id: "program".into(),
+            view_id: "view".into(),
+            plan_hash: plan_hash.clone(),
+            view_spec_json: br#"{"view":"boot"}"#.to_vec(),
+            relations: vec![IngestSourceRelationIdentityV1 {
+                relation_id: catalog.relation_schema.relation_id.clone(),
+                relation_version: catalog.relation_schema.relation_version.clone(),
+                relation_generation: velorix_meta::INGEST_SOURCE_IDENTITY_GENERATION_V1,
+                schema_fingerprint: catalog.schema_fingerprint.to_string(),
+            }],
+            view_inputs: Vec::new(),
+            expected_graph_revision: 0,
+        })
+        .await
+        .unwrap()
+    {
+        BeginViewBootstrapOutcome::Created(control) => control,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    let owner = match store
+        .acquire_standing_runtime_owner(AcquireStandingRuntimeOwnerRequest {
+            tenant_id: "tenant".into(),
+            program_id: "program".into(),
+            view_id: "view".into(),
+            owner_id: "owner-boot".into(),
+            ttl_ms: 30_000,
+        })
+        .await
+        .unwrap()
+    {
+        AcquireStandingRuntimeOwnerOutcome::Acquired(claim) => standing_runtime_owner_token(claim),
+        other => panic!("expected Acquired, got {other:?}"),
+    };
+    let checkpoint = pointer_for_cut(
+        1,
+        "b",
+        started.bootstrap_generation,
+        &plan_hash,
+        &started.bootstrap_cut,
+    );
+    assert!(matches!(
+        store
+            .publish_standing_runtime_checkpoint(PublishStandingRuntimeCheckpointRequest {
+                expected_previous: None,
+                candidate: checkpoint.clone(),
+                owner: owner.clone(),
+                expected_relation_source_cuts: None,
+            })
+            .await
+            .unwrap(),
+        PublishStandingRuntimeCheckpointOutcome::Published
+    ));
+
+    let fixed = store
+        .fix_view_bootstrap_activation_cut(FixViewBootstrapActivationCutRequest {
+            tenant_id: "tenant".into(),
+            program_id: "program".into(),
+            view_id: "view".into(),
+            bootstrap_generation: started.bootstrap_generation,
+            plan_hash: plan_hash.clone(),
+            owner: owner.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        fixed,
+        FixViewBootstrapActivationCutOutcome::Fixed(_)
+    ));
+
+    let initial_record = ActiveMaterializedViewRecord {
+        schema_version: 3,
+        view_id: "view".into(),
+        spec_hash: "velorix-view-spec-sha256-v1:1".into(),
+        execution_mode: None,
+        api: None,
+        artifact: None,
+        runtime: None,
+        lifecycle: None,
+    };
+    store
+        .import_active_view_registry(ImportActiveViewRegistryRequestV1 {
+            scope: scope.clone(),
+            records: vec![initial_record.clone()],
+        })
+        .await
+        .unwrap();
+    let promoted_record = ActiveMaterializedViewRecord {
+        spec_hash: "velorix-view-spec-sha256-v1:2".into(),
+        ..initial_record
+    };
+    let promoted = store
+        .promote_view_bootstrap_with_active_view_record(
+            PromoteViewBootstrapWithActiveViewRecordRequestV1 {
+                bootstrap: PromoteViewBootstrapRequest {
+                    tenant_id: "tenant".into(),
+                    program_id: "program".into(),
+                    view_id: "view".into(),
+                    bootstrap_generation: started.bootstrap_generation,
+                    plan_hash,
+                    checkpoint,
+                    owner,
+                },
+                scope: scope.clone(),
+                expected_generation: 1,
+                record: promoted_record.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(promoted, PromoteViewBootstrapOutcome::Promoted(_)));
+    drop(store);
+
+    let reopened = RhizaKvMetaStore::open(path, "meta-bootstrap")
+        .await
+        .unwrap();
+    let snap = reopened
+        .read_active_view_registry_snapshot(ActiveViewRegistryReadRequestV1 { scope })
+        .await
+        .unwrap();
+    assert_eq!(snap.records.len(), 1);
+    assert_eq!(snap.records[0].generation, 2);
+    assert_eq!(snap.records[0].record, promoted_record);
 }

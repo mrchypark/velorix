@@ -2,7 +2,9 @@
 //! Raw payloads are validated on read; decoded artifacts are admitted only after
 //! canonical validation and rebound to fresh authority by their callers.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::{fs::File, future::Future, path::PathBuf};
 
 use anyhow::{ensure, Context};
@@ -134,40 +136,75 @@ impl MaterializedReadCacheConfig {
     }
 }
 
+const MAX_WARM_META_ENTRIES: usize = 2048;
+pub(crate) const MAX_WARM_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const WARM_RESPONSE_CODEC: &str = "warm-http-response-v1";
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct WarmResponseKey {
+    pub(crate) view_id: String,
+    pub(crate) output_id: Option<String>,
+    pub(crate) page_token: Option<String>,
+    pub(crate) max_rows: Option<usize>,
+    pub(crate) format: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WarmResponseMeta {
+    pub(crate) watch_generation: u64,
+    pub(crate) foyer_key: MaterializedReadCacheKey,
+    pub(crate) content_type: &'static str,
+    pub(crate) logical_epoch: Option<u64>,
+    pub(crate) next_page_token: Option<String>,
+}
+
 pub struct MaterializedReadCache {
     cache: HybridCache<MaterializedReadCacheKey, Vec<u8>>,
     decoded_artifacts: Option<Cache<DecodedArtifactKey, DecodedArtifact>>,
     decoded_output_page_capacity_bytes: usize,
+    // Push-invalidated warm HTTP response index backed by the same HybridCache
+    // so response bodies spill directly to foyer disk L2 under WriteOnInsertion.
+    watch_generation: AtomicU64,
+    watch_active: AtomicBool,
+    warm_meta: Mutex<HashMap<WarmResponseKey, WarmResponseMeta>>,
     // Foyer owns a directory of writable blocks; concurrent processes cannot share it.
     _directory_lock: File,
 }
 
 impl MaterializedReadCache {
+    pub const WORK_SUBDIR: &'static str = "foyer-v1";
+
     pub async fn open(config: MaterializedReadCacheConfig) -> anyhow::Result<Self> {
         config.validate()?;
         std::fs::create_dir_all(&config.directory)
             .context("create materialized read cache directory")?;
+        // Operate inside a child subdirectory so root-owned emptyDir mount roots
+        // never fail chmod(0700) under non-root container UIDs.
+        let work_dir = config.directory.join(Self::WORK_SUBDIR);
+        std::fs::create_dir_all(&work_dir)
+            .context("create materialized read cache work subdirectory")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&config.directory, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::set_permissions(&work_dir, std::fs::Permissions::from_mode(0o700))?;
         }
         let directory_lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(config.directory.join(".velorix-cache.lock"))?;
+            .open(work_dir.join(".velorix-cache.lock"))?;
         directory_lock
             .try_lock()
             .context("materialized read cache directory is already in use")?;
         let block_bytes = (config.disk_bytes / 4).min(16 * 1024 * 1024) / 4096 * 4096;
-        let device = FsDeviceBuilder::new(&config.directory)
+        let device = FsDeviceBuilder::new(&work_dir)
             .with_capacity(config.disk_bytes)
             .build()?;
-        // Decoded artifacts avoid repeated IPC validation/recompression under bounded memory.
-        let decoded_page_memory = config.memory_bytes / 2;
-        let page_cache_memory = config.memory_bytes - decoded_page_memory;
+        // Allocate 1/4 of RAM to decoded artifacts and 3/4 to HybridCache L1 so
+        // WriteOnInsertion spills aggressively to foyer disk L2 under tight RAM.
+        let decoded_page_memory = (config.memory_bytes / 4).max(1);
+        let page_cache_memory = config.memory_bytes.saturating_sub(decoded_page_memory);
         let decoded_artifacts: Option<Cache<DecodedArtifactKey, DecodedArtifact>> =
             (decoded_page_memory > 0).then(|| {
                 Cache::builder(decoded_page_memory)
@@ -204,6 +241,9 @@ impl MaterializedReadCache {
             cache,
             decoded_artifacts,
             decoded_output_page_capacity_bytes: decoded_page_memory,
+            watch_generation: AtomicU64::new(1),
+            watch_active: AtomicBool::new(false),
+            warm_meta: Mutex::new(HashMap::new()),
             _directory_lock: directory_lock,
         })
     }
@@ -389,6 +429,116 @@ impl MaterializedReadCache {
         Ok(())
     }
 
+    /// Insert bytes that the caller has already durably validated or just written to S3.
+    pub(crate) async fn insert_validated(&self, key: MaterializedReadCacheKey, bytes: Vec<u8>) {
+        self.cache.insert(key, bytes);
+    }
+
+    pub(crate) fn set_watch_active(&self, active: bool) {
+        let was_active = self.watch_active.swap(active, Ordering::AcqRel);
+        if !active && was_active {
+            self.bump_watch_generation();
+        }
+    }
+
+    pub(crate) fn bump_watch_generation(&self) {
+        self.watch_generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut meta) = self.warm_meta.lock() {
+            meta.clear();
+        }
+    }
+
+    pub(crate) fn current_watch_generation(&self) -> Option<u64> {
+        if !self.watch_active.load(Ordering::Acquire) {
+            return None;
+        }
+        let gen = self.watch_generation.load(Ordering::Acquire);
+        self.watch_active.load(Ordering::Acquire).then_some(gen)
+    }
+
+    pub(crate) async fn get_warm_response(
+        &self,
+        key: &WarmResponseKey,
+    ) -> Option<(WarmResponseMeta, Vec<u8>)> {
+        let current = self.current_watch_generation()?;
+        let meta = self.warm_meta.lock().ok()?.get(key).cloned()?;
+        if meta.watch_generation != current {
+            return None;
+        }
+        let bytes = match self.cache.get(&meta.foyer_key).await {
+            Ok(Some(entry)) => entry.value().clone(),
+            Ok(None) => return None,
+            Err(_) => {
+                self.remove(&meta.foyer_key);
+                return None;
+            }
+        };
+        if self.current_watch_generation() != Some(meta.watch_generation) {
+            return None;
+        }
+        Some((meta, bytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn put_warm_response(
+        &self,
+        store_id: &str,
+        namespace: &str,
+        key: WarmResponseKey,
+        generation: u64,
+        content_type: &'static str,
+        logical_epoch: Option<u64>,
+        next_page_token: Option<String>,
+        body: Vec<u8>,
+    ) {
+        if body.len() > MAX_WARM_RESPONSE_BYTES
+            || self.current_watch_generation() != Some(generation)
+        {
+            return;
+        }
+        let content_hash = super::stable_bytes_hash(&body);
+        let object_path = format!(
+            "warm/{}/{}/{}/{}/{}",
+            key.view_id,
+            key.output_id.as_deref().unwrap_or("_"),
+            key.page_token.as_deref().unwrap_or("_"),
+            key.max_rows.map_or("_".to_string(), |v| v.to_string()),
+            key.format
+        );
+        let foyer_key = MaterializedReadCacheKey {
+            store_id: store_id.to_owned(),
+            namespace: namespace.to_owned(),
+            tenant_id: "_warm".into(),
+            program_id: "_warm".into(),
+            output_id: key.output_id.clone().unwrap_or_default(),
+            object_path,
+            content_hash,
+            codec: WARM_RESPONSE_CODEC.into(),
+            checkpoint_epoch: logical_epoch.unwrap_or(0),
+            root_hash: generation.to_string(),
+        };
+        self.cache.insert(foyer_key.clone(), body);
+        if self.current_watch_generation() != Some(generation) {
+            self.remove(&foyer_key);
+            return;
+        }
+        if let Ok(mut meta) = self.warm_meta.lock() {
+            if meta.len() >= MAX_WARM_META_ENTRIES {
+                meta.clear();
+            }
+            meta.insert(
+                key,
+                WarmResponseMeta {
+                    watch_generation: generation,
+                    foyer_key,
+                    content_type,
+                    logical_epoch,
+                    next_page_token,
+                },
+            );
+        }
+    }
+
     pub fn remove(&self, key: &MaterializedReadCacheKey) {
         // shortcut: Foyer may retain an in-flight write after remove; validate hits until strict deletion exists.
         self.cache.remove(key);
@@ -498,8 +648,8 @@ mod tests {
             assert!(cache.get(&other, validate).await.is_none(), "field {field}");
         }
         let total_limit = 64 * 1024;
-        assert!(cache.cache.memory().usage() <= total_limit / 2);
-        assert!(cache.decoded_artifacts.as_ref().unwrap().usage() <= total_limit / 2);
+        assert!(cache.cache.memory().usage() <= (total_limit * 3) / 4);
+        assert!(cache.decoded_artifacts.as_ref().unwrap().usage() <= total_limit / 4);
         cache.close().await.unwrap();
     }
 
@@ -511,12 +661,12 @@ mod tests {
         let total_limit = cfg.memory_bytes;
         let cache = MaterializedReadCache::open(cfg).await.unwrap();
 
-        assert_eq!(cache.decoded_output_page_capacity_bytes(), total_limit / 2);
+        assert_eq!(cache.decoded_output_page_capacity_bytes(), total_limit / 4);
         assert!(cache.decoded_output_page_capacity_bytes() > 16 * 1024 * 1024);
         let decoded_usage = cache.decoded_artifacts.as_ref().unwrap().usage();
         let raw_usage = cache.cache.memory().usage();
-        assert!(decoded_usage <= total_limit / 2);
-        assert!(raw_usage <= total_limit / 2);
+        assert!(decoded_usage <= total_limit / 4);
+        assert!(raw_usage <= (total_limit * 3) / 4);
         assert!(decoded_usage.saturating_add(raw_usage) <= total_limit);
         cache.close().await.unwrap();
     }
@@ -613,14 +763,28 @@ mod tests {
     #[tokio::test]
     async fn cache_directory_has_one_writer() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let cache = MaterializedReadCache::open(config(dir.path()))
             .await
             .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            // Parent mount root stays untouched while the child work dir is locked to 0700.
             assert_eq!(
                 std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            assert_eq!(
+                std::fs::metadata(dir.path().join(MaterializedReadCache::WORK_SUBDIR))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o700
             );
         }
@@ -633,6 +797,32 @@ mod tests {
             .await
             .unwrap();
         reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn insert_validated_serves_read_through_without_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = MaterializedReadCache::open(config(dir.path()))
+            .await
+            .unwrap();
+        cache
+            .insert_validated(key(), b"verified payload".to_vec())
+            .await;
+        let fetches = AtomicUsize::new(0);
+        let bytes = cache
+            .read_through(
+                key(),
+                || async {
+                    fetches.fetch_add(1, Ordering::Relaxed);
+                    Ok(b"should not fetch".to_vec())
+                },
+                validate,
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"verified payload");
+        assert_eq!(fetches.load(Ordering::Relaxed), 0);
+        cache.close().await.unwrap();
     }
 
     #[test]
@@ -649,5 +839,85 @@ mod tests {
         cfg.disk_bytes = 8 * 1024 * 1024;
         assert!(cfg.validate().is_ok());
         assert!(!cfg.directory.exists());
+    }
+
+    #[tokio::test]
+    async fn warm_response_requires_active_watch_and_invalidates_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = MaterializedReadCache::open(config(dir.path()))
+            .await
+            .unwrap();
+        let warm_key = WarmResponseKey {
+            view_id: "v_real_5m".into(),
+            output_id: None,
+            page_token: None,
+            max_rows: Some(100),
+            format: "json",
+        };
+        assert!(cache.current_watch_generation().is_none());
+        cache.put_warm_response(
+            "s3-a",
+            "ns",
+            warm_key.clone(),
+            1,
+            "application/json",
+            Some(5),
+            None,
+            b"{\"rows\":[]}".to_vec(),
+        );
+        assert!(cache.get_warm_response(&warm_key).await.is_none());
+
+        cache.set_watch_active(true);
+        let gen1 = cache.current_watch_generation().expect("watch active");
+        cache.put_warm_response(
+            "s3-a",
+            "ns",
+            warm_key.clone(),
+            gen1,
+            "application/json",
+            Some(5),
+            None,
+            b"{\"rows\":[{\"a\":1}]}".to_vec(),
+        );
+        let (meta, body) = cache.get_warm_response(&warm_key).await.expect("warm hit");
+        assert_eq!(meta.watch_generation, gen1);
+        assert_eq!(meta.logical_epoch, Some(5));
+        assert_eq!(meta.content_type, "application/json");
+        assert_eq!(body, b"{\"rows\":[{\"a\":1}]}");
+
+        // Bump generation (root change push): immediate miss and stale put ignored.
+        cache.bump_watch_generation();
+        assert!(cache.get_warm_response(&warm_key).await.is_none());
+        cache.put_warm_response(
+            "s3-a",
+            "ns",
+            warm_key.clone(),
+            gen1,
+            "application/json",
+            Some(6),
+            None,
+            b"stale".to_vec(),
+        );
+        assert!(cache.get_warm_response(&warm_key).await.is_none());
+
+        let gen2 = cache.current_watch_generation().expect("watch active");
+        assert!(gen2 > gen1);
+        cache.put_warm_response(
+            "s3-a",
+            "ns",
+            warm_key.clone(),
+            gen2,
+            "application/json",
+            Some(7),
+            None,
+            b"{\"rows\":[{\"a\":2}]}".to_vec(),
+        );
+        assert!(cache.get_warm_response(&warm_key).await.is_some());
+
+        // Disconnect clears metadata and disables serving.
+        cache.set_watch_active(false);
+        assert!(cache.current_watch_generation().is_none());
+        assert!(cache.get_warm_response(&warm_key).await.is_none());
+        cache.close().await.unwrap();
     }
 }

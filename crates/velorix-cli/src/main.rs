@@ -1728,6 +1728,43 @@ mod tests {
 
     #[test]
     fn s3_checkpoint_fault_matrix_rejects_non_s3_compatible_backend() {
+        let base_path = write_artifact(
+            "s3-checkpoint-fault-matrix-base",
+            valid_s3_checkpoint_fault_matrix(),
+        );
+        let required_flags = [
+            "live_s3_compatible",
+            "delayed_visibility_cases_passed",
+            "retry_fault_cases_passed",
+            "mixed_checkpoint_publish_prevented",
+            "object_refs_verified",
+        ];
+        let required_scenarios = [
+            "object_write_failure",
+            "verification_read_failure",
+            "manifest_write_failure",
+            "metadata_cas_failure",
+            "delayed_visibility",
+            "retry_after_failure",
+        ];
+        let base_result = validate_critique_release_evidence_artifact(
+            &base_path,
+            &["s3_compatible_checkpoint_fault_matrix"],
+            "release-prod",
+            "s3://velorix-release/checkpoints",
+            None,
+            false,
+            &required_flags,
+            &[],
+            &[],
+            &required_scenarios,
+        );
+        fs::remove_file(base_path).ok();
+        assert!(
+            base_result.is_ok(),
+            "baseline fixture must validate cleanly: {base_result:?}"
+        );
+
         let mut artifact = valid_s3_checkpoint_fault_matrix();
         artifact["backend"] = json!("versitygw-only");
         artifact["provider"] = json!("release-object-store");
@@ -1740,27 +1777,18 @@ mod tests {
             "s3://velorix-release/checkpoints",
             None,
             false,
-            &[
-                "live_s3_compatible",
-                "delayed_visibility_cases_passed",
-                "retry_fault_cases_passed",
-                "mixed_checkpoint_publish_prevented",
-                "object_refs_verified",
-            ],
+            &required_flags,
             &[],
             &[],
-            &[
-                "object_write_failure",
-                "verification_read_failure",
-                "manifest_write_failure",
-                "metadata_cas_failure",
-                "delayed_visibility",
-                "retry_after_failure",
-            ],
+            &required_scenarios,
         );
 
         fs::remove_file(path).ok();
-        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("backend") || err.contains("provider") || err.contains("s3"),
+            "unexpected error for non-s3-compatible backend: {err}"
+        );
     }
 
     #[test]
@@ -2579,6 +2607,82 @@ mod tests {
         assert!(
             format!("{error:#}").contains("missing authoritative_backend_time"),
             "the earlier missing-property error must stay intact: {error:#}"
+        );
+    }
+
+    #[test]
+    fn validate_guarded_append_lifecycle_sibling_accepts_dual_binding_kinds_and_rejects_invalid() {
+        let dir = tempdir().expect("create tempdir");
+        let anchor_path = dir.path().join("anchor.json");
+        let sibling_name = "guarded-append.json";
+        let sibling_path = dir.path().join(sibling_name);
+
+        let make_artifact = |binding_kind: &str, subject: &str| {
+            json!({
+                "evidence_kind": "ingest_writer_lease_guarded_append_probe",
+                "status": "pass",
+                "outcome": "appended",
+                "lease_held_through_append": true,
+                "commit_guard_enforced": true,
+                "admission_commit_guard_bound": true,
+                "admission_commit_guard_binding": {
+                    "binding_kind": binding_kind,
+                    "subject": subject
+                }
+            })
+        };
+
+        for valid_kind in ["meta_partition_authority", "kubernetes_partition_lease"] {
+            fs::write(
+                &sibling_path,
+                serde_json::to_vec(&make_artifact(valid_kind, "tenant/view/stream/p0")).unwrap(),
+            )
+            .unwrap();
+            validate_guarded_append_lifecycle_sibling(
+                &anchor_path,
+                sibling_name,
+                "appended",
+                "test",
+            )
+            .unwrap_or_else(|err| panic!("expected {valid_kind} to pass: {err:#}"));
+        }
+
+        for invalid_kind in ["", "unknown_authority"] {
+            fs::write(
+                &sibling_path,
+                serde_json::to_vec(&make_artifact(invalid_kind, "tenant/view/stream/p0")).unwrap(),
+            )
+            .unwrap();
+            let err = validate_guarded_append_lifecycle_sibling(
+                &anchor_path,
+                sibling_name,
+                "appended",
+                "test",
+            )
+            .expect_err("invalid binding_kind must fail");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("meta_partition_authority")
+                    && msg.contains("kubernetes_partition_lease"),
+                "error should list accepted binding kinds: {msg}"
+            );
+        }
+
+        fs::write(
+            &sibling_path,
+            serde_json::to_vec(&make_artifact("meta_partition_authority", "   ")).unwrap(),
+        )
+        .unwrap();
+        let err = validate_guarded_append_lifecycle_sibling(
+            &anchor_path,
+            sibling_name,
+            "appended",
+            "test",
+        )
+        .expect_err("empty subject must fail");
+        assert!(
+            format!("{err:#}").contains("nonempty /admission_commit_guard_binding/subject"),
+            "unexpected error: {err:#}"
         );
     }
 }
@@ -5160,14 +5264,22 @@ fn validate_guarded_append_lifecycle_sibling(
     ] {
         require_sibling_json_true(path, filename, &artifact, pointer, label)?;
     }
-    require_sibling_json_str_eq(
+    let binding_kind = require_sibling_json_str(
         path,
         filename,
         &artifact,
         "/admission_commit_guard_binding/binding_kind",
-        "kubernetes_partition_lease",
         label,
     )?;
+    if !matches!(
+        binding_kind,
+        "meta_partition_authority" | "kubernetes_partition_lease"
+    ) {
+        bail!(
+            "{} {label} sibling {filename} requires /admission_commit_guard_binding/binding_kind to be meta_partition_authority or kubernetes_partition_lease, got {binding_kind}",
+            path.display()
+        );
+    }
     if require_sibling_json_str(
         path,
         filename,

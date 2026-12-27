@@ -214,7 +214,9 @@ use view_dependencies::*;
 const PUBLIC_1_0_MAX_JOIN_INPUT_RELATIONS: usize = 3;
 const PUBLIC_1_0_MAX_TOP_K_LIMIT: usize = 1_000;
 const DEFAULT_MAX_STANDING_RUNTIME_OUTPUT_DELTA_RECORDS: usize = 100_000;
-const DEFAULT_MAX_STANDING_RUNTIME_STATE_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_MAX_STANDING_RUNTIME_STATE_PAYLOAD_BYTES: usize =
+    velorix_core::arrow_state::DEFAULT_MAX_ARROW_STATE_BYTES;
+const DEFAULT_MAX_STANDING_RUNTIME_HOT_STATE_BYTES: usize = 16 * 1024 * 1024;
 const NATIVE_FAMILY_SPEC_PATH_ENV: &str = "VELORIX_NATIVE_FAMILY_SPEC_PATH";
 
 fn validate_native_family_spec_config(path: Option<&std::ffi::OsStr>) -> anyhow::Result<()> {
@@ -256,6 +258,7 @@ pub struct ApiState {
     owner_endpoint: String,
     service_role: worker_role::ServiceRole,
     worker_endpoints: Vec<String>,
+    worker_endpoint_cache: worker_role::WorkerEndpointCache,
     compute_slots: Arc<tokio::sync::Semaphore>,
     max_compute_jobs: usize,
     worker_selection_cursor: Arc<std::sync::atomic::AtomicUsize>,
@@ -273,6 +276,7 @@ pub struct ApiState {
     max_ingest_rows: usize,
     max_standing_runtime_output_delta_records: usize,
     max_standing_runtime_state_payload_bytes: usize,
+    max_standing_runtime_hot_state_bytes: usize,
     max_standing_runtime_state_fragment_bytes: usize,
     max_standing_runtime_expansion_bytes: usize,
     max_standing_runtime_snapshot_bytes: usize,
@@ -1119,6 +1123,7 @@ impl ApiState {
             max_expansion_bytes: self.max_standing_runtime_expansion_bytes,
             max_expansion_rows: self.max_standing_runtime_output_delta_records,
             max_snapshot_bytes: self.max_standing_runtime_snapshot_bytes,
+            max_hot_state_bytes: self.max_standing_runtime_hot_state_bytes,
         }
     }
 
@@ -1162,6 +1167,7 @@ impl ApiState {
             owner_endpoint: "http://127.0.0.1:8080".to_string(),
             service_role: worker_role::ServiceRole::All,
             worker_endpoints: Vec::new(),
+            worker_endpoint_cache: Arc::new(AsyncMutex::new(None)),
             compute_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             max_compute_jobs: 4,
             worker_selection_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1181,6 +1187,7 @@ impl ApiState {
                 DEFAULT_MAX_STANDING_RUNTIME_OUTPUT_DELTA_RECORDS,
             max_standing_runtime_state_payload_bytes:
                 DEFAULT_MAX_STANDING_RUNTIME_STATE_PAYLOAD_BYTES,
+            max_standing_runtime_hot_state_bytes: DEFAULT_MAX_STANDING_RUNTIME_HOT_STATE_BYTES,
             max_standing_runtime_state_fragment_bytes: 4 * 1024 * 1024,
             max_standing_runtime_expansion_bytes: 16 * 1024 * 1024,
             max_standing_runtime_snapshot_bytes: 16 * 1024 * 1024,
@@ -1448,6 +1455,16 @@ impl ApiState {
             ));
         }
         self.max_standing_runtime_state_fragment_bytes = bytes;
+        Ok(self)
+    }
+
+    pub fn with_standing_runtime_hot_state_bytes(mut self, bytes: usize) -> Result<Self, ApiError> {
+        if bytes == 0 {
+            return Err(ApiError::bad_request(
+                "runtime hot state byte limit must be positive",
+            ));
+        }
+        self.max_standing_runtime_hot_state_bytes = bytes;
         Ok(self)
     }
 
@@ -2371,14 +2388,22 @@ pub async fn run_from_env() -> anyhow::Result<()> {
             "VELORIX_STANDING_RUNTIME_MAX_STATE_FRAGMENT_BYTES",
             4 * 1024 * 1024,
         )?)?
+        .with_standing_runtime_hot_state_bytes(parse_positive_usize_env(
+            "VELORIX_STANDING_RUNTIME_HOT_STATE_BYTES",
+            DEFAULT_MAX_STANDING_RUNTIME_HOT_STATE_BYTES,
+        )?)?
         .with_standing_runtime_work_byte_limits(
             parse_positive_usize_env(
                 "VELORIX_STANDING_RUNTIME_MAX_EXPANSION_BYTES",
-                16 * 1024 * 1024,
+                config
+                    .max_standing_runtime_state_payload_bytes
+                    .max(16 * 1024 * 1024),
             )?,
             parse_positive_usize_env(
                 "VELORIX_STANDING_RUNTIME_MAX_SNAPSHOT_BYTES",
-                16 * 1024 * 1024,
+                config
+                    .max_standing_runtime_state_payload_bytes
+                    .max(16 * 1024 * 1024),
             )?,
         )?;
     if let Some(token) = config.api_bearer_token {
@@ -2433,12 +2458,94 @@ pub async fn run_from_env() -> anyhow::Result<()> {
         }
     }
     let materialized_read_cache = state.materialized_read_cache.clone();
+    let background_materialization = config.background_materialization;
     let serve_result = async {
         state
             .restore_standing_program_runtimes_from_active_views_with_legacy_rebuild(true)
             .await
             .map_err(|error| anyhow!(error.to_string()))?;
         let listener = tokio::net::TcpListener::bind(config.bind).await?;
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        // Single unified root-change watcher: keeps MaterializedReadCache warm
+        // responses push-invalidated and wakes background precomputation.
+        let root_watch_task = if let Some(meta) = state.meta_store.clone() {
+            if state.materialized_read_cache.is_some() || background_materialization.enabled {
+                let cache = state.materialized_read_cache.clone();
+                let scheduler = Arc::clone(&state.demand_scheduler);
+                let mut watch_shutdown = shutdown_rx.clone();
+                Some(tokio::spawn(async move {
+                    let mut backoff_ms = 200u64;
+                    loop {
+                        if *watch_shutdown.borrow() {
+                            break;
+                        }
+                        match meta.subscribe_root_changes().await {
+                            Ok(mut rx) => {
+                                backoff_ms = 200;
+                                if let Some(cache) = cache.as_ref() {
+                                    cache.set_watch_active(true);
+                                }
+                                loop {
+                                    tokio::select! {
+                                        event = rx.recv() => {
+                                            match event {
+                                                Some(_) => {
+                                                    if let Some(cache) = cache.as_ref() {
+                                                        cache.bump_watch_generation();
+                                                    }
+                                                    scheduler.notify_root_change();
+                                                }
+                                                None => {
+                                                    if let Some(cache) = cache.as_ref() {
+                                                        cache.set_watch_active(false);
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        changed = watch_shutdown.changed() => {
+                                            if let Some(cache) = cache.as_ref() {
+                                                cache.set_watch_active(false);
+                                            }
+                                            if changed.is_err() || *watch_shutdown.borrow() {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                if let Some(cache) = cache.as_ref() {
+                                    cache.set_watch_active(false);
+                                }
+                            }
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {
+                                backoff_ms = (backoff_ms * 2).min(5_000);
+                            }
+                            changed = watch_shutdown.changed() => {
+                                if changed.is_err() || *watch_shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(cache) = cache.as_ref() {
+                        cache.set_watch_active(false);
+                    }
+                }))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let background_task = state.demand_scheduler.spawn_background(
+            state.clone(),
+            background_materialization,
+            shutdown_rx.clone(),
+        );
         let app = app(state);
         let tls = match config.tls {
             Some(tls) => {
@@ -2456,7 +2563,6 @@ pub async fn run_from_env() -> anyhow::Result<()> {
         };
         let tls_enabled = tls.is_some();
         let tls_handle = axum_server::Handle::new();
-        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let http_app = app.clone();
         let http = async move {
             axum::serve(listener, http_app)
@@ -2485,6 +2591,12 @@ pub async fn run_from_env() -> anyhow::Result<()> {
         // axum-server's error path returns before its connection watchers finish.
         while tls_handle.connection_count() != 0 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        if let Some(task) = background_task {
+            let _ = task.await;
+        }
+        if let Some(task) = root_watch_task {
+            let _ = task.await;
         }
         result
     }
@@ -9413,6 +9525,7 @@ struct ApiConfig {
     worker_endpoints: Vec<String>,
     max_compute_jobs: usize,
     materialized_read_cache: Option<materialized_read_cache::MaterializedReadCacheConfig>,
+    background_materialization: demand_materialization::BackgroundMaterializationConfig,
     tls: Option<ApiTlsConfig>,
     endpoint: String,
     access_key_id: String,
@@ -9610,6 +9723,39 @@ impl ApiConfig {
             relation_ingest_owner_id.as_deref(),
             meta_grpc_endpoint.as_deref(),
         )?;
+        let background_defaults =
+            demand_materialization::BackgroundMaterializationConfig::default();
+        let background_materialization = demand_materialization::BackgroundMaterializationConfig {
+            enabled: parse_bool_env(
+                "VELORIX_BACKGROUND_MATERIALIZATION_ENABLED",
+                background_defaults.enabled,
+            )?,
+            max_concurrency: parse_positive_usize_env(
+                "VELORIX_BACKGROUND_MATERIALIZATION_CONCURRENCY",
+                background_defaults.max_concurrency,
+            )?,
+            max_rows_per_step: parse_positive_usize_env(
+                "VELORIX_BACKGROUND_MATERIALIZATION_MAX_ROWS_PER_STEP",
+                background_defaults.max_rows_per_step,
+            )?,
+            max_bytes_per_step: parse_positive_usize_env(
+                "VELORIX_BACKGROUND_MATERIALIZATION_MAX_BYTES_PER_STEP",
+                background_defaults.max_bytes_per_step,
+            )?,
+            max_duration_ms: parse_positive_u64_env(
+                "VELORIX_BACKGROUND_MATERIALIZATION_MAX_DURATION_MS",
+                background_defaults.max_duration_ms,
+            )?,
+            min_interval_ms: parse_positive_u64_env(
+                "VELORIX_BACKGROUND_MATERIALIZATION_MIN_INTERVAL_MS",
+                background_defaults.min_interval_ms,
+            )?,
+            max_rss_bytes: parse_u64_env(
+                "VELORIX_BACKGROUND_MATERIALIZATION_MAX_RSS_BYTES",
+                background_defaults.max_rss_bytes,
+            )?,
+        };
+        background_materialization.validate()?;
         Ok(Self {
             bind,
             owner_endpoint,
@@ -9617,6 +9763,7 @@ impl ApiConfig {
             worker_endpoints,
             max_compute_jobs,
             materialized_read_cache,
+            background_materialization,
             tls,
             endpoint,
             access_key_id,
@@ -9976,16 +10123,23 @@ fn parse_optional_bearer_token(
     }
 }
 
-fn parse_bool_env(name: &str, default: bool) -> anyhow::Result<bool> {
-    match env::var(name) {
-        Ok(value) => match value.trim() {
+fn parse_bool_env_value(name: &str, raw: Option<&str>, default: bool) -> anyhow::Result<bool> {
+    match raw {
+        Some(value) => match value.trim() {
             "1" | "true" => Ok(true),
             "0" | "false" => Ok(false),
             other => Err(anyhow!(
                 "{name} must be 0, 1, true, or false; got `{other}`"
             )),
         },
-        Err(env::VarError::NotPresent) => Ok(default),
+        None => Ok(default),
+    }
+}
+
+fn parse_bool_env(name: &str, default: bool) -> anyhow::Result<bool> {
+    match env::var(name) {
+        Ok(value) => parse_bool_env_value(name, Some(&value), default),
+        Err(env::VarError::NotPresent) => parse_bool_env_value(name, None, default),
         Err(error) => Err(anyhow!("invalid {name}: {error}")),
     }
 }

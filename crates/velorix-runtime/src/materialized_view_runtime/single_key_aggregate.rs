@@ -1514,10 +1514,18 @@ mod tests {
 
         let mut corrupt = restored.clone();
         corrupt["estimate"] = serde_json::json!(999.0);
-        assert!(validate_approx_quantile_checkpoint(&corrupt, 0.5).is_err());
+        assert!(matches!(
+            validate_approx_quantile_checkpoint(&corrupt, 0.5),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
         corrupt = restored;
         corrupt["algorithm"] = serde_json::json!("exact-median");
-        assert!(validate_approx_quantile_checkpoint(&corrupt, 0.5).is_err());
+        assert!(matches!(
+            validate_approx_quantile_checkpoint(&corrupt, 0.5),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
     }
 
     #[test]
@@ -1558,8 +1566,16 @@ mod tests {
             approx_quantile_estimate(&bag, 0.5).unwrap().as_f64(),
             Some(12.5)
         );
-        assert!(approx_quantile_estimate(&bag, f64::NAN).is_err());
-        assert!(approx_quantile_estimate(&bag, 1.1).is_err());
+        assert!(matches!(
+            approx_quantile_estimate(&bag, f64::NAN),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
+        assert!(matches!(
+            approx_quantile_estimate(&bag, 1.1),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
         assert!(
             approx_quantile_estimate(&[serde_json::json!({"value": 1.0, "weight": -1})], 0.5)
                 .is_err()
@@ -1782,7 +1798,16 @@ mod tests {
             let mut checkpoint = runtime.checkpoint().unwrap();
             checkpoint.state_root.content_hash = stable_bytes_hash(payload.as_bytes());
             checkpoint.state_payload.as_mut().unwrap().payload = payload;
-            assert!(SingleKeySumCountRuntime::restore(checkpoint).is_err());
+            let err = SingleKeySumCountRuntime::restore(checkpoint)
+                .expect_err("corrupt avg state must fail restore");
+            assert!(
+                matches!(
+                    err,
+                    StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                        | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+                ),
+                "unexpected error: {err}"
+            );
         }
     }
 
@@ -2559,13 +2584,25 @@ mod tests {
 
     #[test]
     fn float_accumulator_rejects_nonfinite_without_mutating_state() {
-        assert!(aggregate_sum_as_f64(&serde_json::json!("NaN")).is_err());
-        assert!(aggregate_sum_as_f64(&serde_json::json!("inf")).is_err());
+        assert!(matches!(
+            aggregate_sum_as_f64(&serde_json::json!("NaN")),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
+        assert!(matches!(
+            aggregate_sum_as_f64(&serde_json::json!("inf")),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
         let mut row = Map::new();
         row.insert("sum".into(), zeroed_filtered_avg_value());
         update_filtered_avg_value(&mut row, "sum", 1.25, 2).unwrap();
         let before = row.clone();
-        assert!(update_filtered_avg_value(&mut row, "sum", f64::INFINITY, 1).is_err());
+        assert!(matches!(
+            update_filtered_avg_value(&mut row, "sum", f64::INFINITY, 1),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. })
+        ));
         assert_eq!(row, before);
         update_filtered_avg_value(&mut row, "sum", 1.25, -2).unwrap();
         assert_eq!(row["sum"]["sum"].as_f64(), Some(0.0));
@@ -2675,10 +2712,30 @@ mod tests {
             let mut bounded = SingleKeySumCountRuntime::restore_with_limits(empty.clone(), limits).unwrap();
             let key = EpochIdempotencyKey::new("budget-1").unwrap();
             let input = purchases_input(&catalog, 0, 1, "alice", 10);
-            assert!(bounded.apply_changes(1, key.clone(), vec![input.clone()]).is_err());
+            let apply_err = bounded
+                .apply_changes(1, key.clone(), vec![input.clone()])
+                .expect_err("over-budget apply must fail");
+            assert!(
+                matches!(
+                    apply_err,
+                    StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                        | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+                ),
+                "unexpected apply error: {apply_err}"
+            );
             assert_eq!(bounded.checkpoint().unwrap(), empty);
             runtime.apply_changes(1, key, vec![input]).unwrap();
-            assert!(SingleKeySumCountRuntime::restore_with_limits(runtime.checkpoint().unwrap(), limits).is_err());
+            let restore_err =
+                SingleKeySumCountRuntime::restore_with_limits(runtime.checkpoint().unwrap(), limits)
+                    .expect_err("lower restore limit must fail");
+            assert!(
+                matches!(
+                    restore_err,
+                    StandingProgramRuntimeError::InvalidProgramIdentity { .. }
+                        | StandingProgramRuntimeError::InvalidProgramIdentityDynamic { .. }
+                ),
+                "unexpected restore error: {restore_err}"
+            );
         }
     }
 

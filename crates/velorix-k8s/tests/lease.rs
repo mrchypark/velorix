@@ -366,3 +366,144 @@ fn temp_store() -> (TempDir, Arc<dyn ObjectStore>) {
     let store = LocalFileSystem::new_with_prefix(temp_dir.path()).unwrap();
     (temp_dir, Arc::new(store))
 }
+
+fn mock_kube_client<F>(handler: F) -> kube::Client
+where
+    F: Fn(http::Request<kube::client::Body>) -> (http::StatusCode, serde_json::Value)
+        + Send
+        + Sync
+        + 'static,
+{
+    let handler = Arc::new(handler);
+    let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+        let handler = Arc::clone(&handler);
+        async move {
+            let (status, body) = handler(request);
+            Ok::<_, std::convert::Infallible>(
+                http::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(kube::client::Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+        }
+    });
+    kube::client::ClientBuilder::new(service, "default").build()
+}
+
+fn status_failure(code: u16, reason: &str, message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Status",
+        "metadata": {},
+        "status": "Failure",
+        "reason": reason,
+        "message": message,
+        "code": code,
+    })
+}
+
+#[tokio::test]
+async fn kube_lease_api_get_maps_404_to_none_and_200_to_some() {
+    use velorix_k8s::lease::KubeLeaseApi;
+
+    let not_found_api = KubeLeaseApi::new(mock_kube_client(|req| {
+        assert_eq!(req.method(), http::Method::GET);
+        assert!(
+            req.uri()
+                .path()
+                .ends_with("/namespaces/analytics/leases/velorix-p0"),
+            "unexpected uri: {}",
+            req.uri()
+        );
+        (
+            http::StatusCode::NOT_FOUND,
+            status_failure(404, "NotFound", "lease not found"),
+        )
+    }));
+    assert_eq!(
+        not_found_api.get("analytics", "velorix-p0").await.unwrap(),
+        None
+    );
+
+    let expected_lease = lease_with_spec(LeaseSpec {
+        holder_identity: Some("worker-a".to_string()),
+        ..LeaseSpec::default()
+    });
+    let expected_json = serde_json::to_value(&expected_lease).unwrap();
+    let ok_api = KubeLeaseApi::new(mock_kube_client(move |_| {
+        (http::StatusCode::OK, expected_json.clone())
+    }));
+    assert_eq!(
+        ok_api.get("default", "velorix-test").await.unwrap(),
+        Some(expected_lease)
+    );
+}
+
+#[tokio::test]
+async fn kube_lease_api_maps_409_to_write_conflict_missing_namespace_and_500() {
+    use velorix_k8s::lease::KubeLeaseApi;
+
+    let conflict_api = KubeLeaseApi::new(mock_kube_client(|req| {
+        assert!(
+            req.method() == http::Method::POST || req.method() == http::Method::PUT,
+            "unexpected method: {}",
+            req.method()
+        );
+        (
+            http::StatusCode::CONFLICT,
+            status_failure(409, "AlreadyExists", "lease conflict"),
+        )
+    }));
+    let lease = lease_with_spec(LeaseSpec::default());
+    assert_eq!(
+        conflict_api.create(lease.clone()).await.unwrap_err(),
+        KubernetesLeaseError::WriteConflict
+    );
+    assert_eq!(
+        conflict_api
+            .replace("velorix-test", lease.clone())
+            .await
+            .unwrap_err(),
+        KubernetesLeaseError::WriteConflict
+    );
+
+    let mut no_ns = lease;
+    no_ns.metadata.namespace = None;
+    assert_eq!(
+        conflict_api.create(no_ns.clone()).await.unwrap_err(),
+        KubernetesLeaseError::InvalidLeaseBody {
+            field: "metadata.namespace"
+        }
+    );
+    assert_eq!(
+        conflict_api
+            .replace("velorix-test", no_ns)
+            .await
+            .unwrap_err(),
+        KubernetesLeaseError::InvalidLeaseBody {
+            field: "metadata.namespace"
+        }
+    );
+
+    let server_err_api = KubeLeaseApi::new(mock_kube_client(|_| {
+        (
+            http::StatusCode::INTERNAL_SERVER_ERROR,
+            status_failure(500, "InternalError", "apiserver boom"),
+        )
+    }));
+    let err = server_err_api
+        .get("default", "velorix-test")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            KubernetesLeaseError::Api {
+                operation: "get",
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+}

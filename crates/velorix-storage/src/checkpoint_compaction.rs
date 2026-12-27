@@ -140,12 +140,14 @@ pub fn plan_compaction(
     let mut current_size: u64 = 0;
     let mut group_index = 0;
 
+    let mut merged_removed = 0usize;
     for (hash, size) in small_segments.drain(..) {
         current_group.push(hash.clone());
         current_size += size;
 
         if current_size >= target_bytes as u64 {
             if current_group.len() > 1 {
+                merged_removed += current_group.len() - 1;
                 let output = format!("merged_{}", group_index);
                 plan.add_merge(current_group.clone(), output);
                 plan.total_input_bytes += current_size;
@@ -159,13 +161,14 @@ pub fn plan_compaction(
 
     // Handle remaining small segments
     if current_group.len() > 1 {
+        merged_removed += current_group.len() - 1;
         let output = format!("merged_{}", group_index);
         plan.add_merge(current_group, output);
         plan.total_input_bytes += current_size;
         plan.total_output_bytes += current_size;
     }
 
-    plan.segment_count_after = segments.len() - plan.action_count();
+    plan.segment_count_after = segments.len().saturating_sub(merged_removed);
     plan.compute_savings();
     plan
 }
@@ -190,8 +193,12 @@ mod tests {
         ];
 
         let plan = plan_compaction(&segments, 4000);
-        // All segments are small (< 4000), should be merged
-        assert!(plan.action_count() > 0);
+        // All 3 small segments (< 4000) merge into 1 segment.
+        assert_eq!(plan.action_count(), 1);
+        assert_eq!(plan.segment_count_before, 3);
+        assert_eq!(plan.segment_count_after, 1);
+        assert_eq!(plan.total_input_bytes, 3500);
+        assert_eq!(plan.total_output_bytes, 3500);
     }
 
     #[test]
