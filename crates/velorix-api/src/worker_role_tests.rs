@@ -94,10 +94,27 @@ async fn equal_idle_workers_rotate_for_sequential_declarations() {
             2,
         )
         .unwrap();
-    let first = rotated_endpoints(&state)[0].clone();
-    let second = rotated_endpoints(&state)[0].clone();
+    let first = rotated_endpoints(&state).await[0].clone();
+    let second = rotated_endpoints(&state).await[0].clone();
     assert_ne!(first, second);
-    assert_eq!(first, *rotated_endpoints(&state)[0]);
+    assert_eq!(first, rotated_endpoints(&state).await[0]);
+}
+
+#[tokio::test]
+async fn resolve_endpoints_keeps_ip_literals_and_handles_dns_fallback() {
+    let inputs = vec![
+        "http://127.0.0.1:8080".into(),
+        "http://localhost:8080".into(),
+        "http://nonexistent.invalid:8080".into(),
+    ];
+    let resolved = resolve_endpoints(&inputs).await;
+    assert!(resolved.iter().any(|u| u == "http://127.0.0.1:8080"));
+    assert!(resolved
+        .iter()
+        .any(|u| u == "http://nonexistent.invalid:8080"));
+    assert!(resolved
+        .iter()
+        .all(|u| u.starts_with("http://") && u.ends_with(":8080")));
 }
 
 #[tokio::test]

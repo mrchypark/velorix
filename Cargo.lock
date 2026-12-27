@@ -4202,9 +4202,9 @@ dependencies = [
 
 [[package]]
 name = "rhizadb"
-version = "0.55.0"
+version = "0.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2dd77ce60c3731aa4fd933c700c630994104869a75f161a1e3e773f22453e8ce"
+checksum = "67b020bc1b791a140f768d864772466f735a3cc12cf3b88b228306ca86fac11f"
 dependencies = [
  "base64 0.23.1",
  "serde",

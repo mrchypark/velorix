@@ -428,13 +428,17 @@ fn stable_serialized_hash<T: Serialize>(
     })?;
     Ok(stable_bytes_hash(&bytes))
 }
-pub fn stable_bytes_hash(bytes: &[u8]) -> String {
+pub fn stable_bytes_sha256(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+pub fn stable_bytes_hash(bytes: &[u8]) -> String {
+    let digest = stable_bytes_sha256(bytes);
     format!(
         "sha256:{}",
-        hasher
-            .finalize()
+        digest
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()

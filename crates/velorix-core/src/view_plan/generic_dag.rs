@@ -69,6 +69,60 @@ pub enum GenericDagAggregateV1 {
         percentile_bits: u64,
         descending: bool,
     },
+    BoolAnd {
+        input: GenericDagExprV1,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        distinct: bool,
+    },
+    BoolOr {
+        input: GenericDagExprV1,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        distinct: bool,
+    },
+    BitAnd {
+        input: GenericDagExprV1,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        distinct: bool,
+    },
+    BitOr {
+        input: GenericDagExprV1,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        distinct: bool,
+    },
+    BitXor {
+        input: GenericDagExprV1,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        distinct: bool,
+    },
+    VarPop {
+        input: GenericDagExprV1,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        distinct: bool,
+    },
+    VarSamp {
+        input: GenericDagExprV1,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        distinct: bool,
+    },
+    StddevPop {
+        input: GenericDagExprV1,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        distinct: bool,
+    },
+    StddevSamp {
+        input: GenericDagExprV1,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        distinct: bool,
+    },
+    StringAgg {
+        input: GenericDagExprV1,
+        delimiter: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        distinct: bool,
+    },
+    AnyValue {
+        input: GenericDagExprV1,
+    },
 }
 
 impl GenericDagAggregateV1 {
@@ -78,8 +132,18 @@ impl GenericDagAggregateV1 {
             | Self::Sum { distinct, .. }
             | Self::Min { distinct, .. }
             | Self::Max { distinct, .. }
-            | Self::Avg { distinct, .. } => *distinct,
-            Self::Median { .. } | Self::PercentileCont { .. } => false,
+            | Self::Avg { distinct, .. }
+            | Self::BoolAnd { distinct, .. }
+            | Self::BoolOr { distinct, .. }
+            | Self::BitAnd { distinct, .. }
+            | Self::BitOr { distinct, .. }
+            | Self::BitXor { distinct, .. }
+            | Self::VarPop { distinct, .. }
+            | Self::VarSamp { distinct, .. }
+            | Self::StddevPop { distinct, .. }
+            | Self::StddevSamp { distinct, .. }
+            | Self::StringAgg { distinct, .. } => *distinct,
+            Self::Median { .. } | Self::PercentileCont { .. } | Self::AnyValue { .. } => false,
         }
     }
 }
@@ -100,6 +164,7 @@ pub enum GenericDagJoinKindV1 {
     Full,
     LeftSemi,
     LeftAnti,
+    LeftMark,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -115,6 +180,7 @@ pub struct GenericDagOrderSpecV1 {
 pub enum GenericDagWindowFrameUnitsV1 {
     Rows,
     Range,
+    Groups,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -141,27 +207,42 @@ pub enum GenericDagAnalyticFuncV1 {
     RowNumber,
     Rank,
     DenseRank,
+    Ntile {
+        buckets: u64,
+    },
+    PercentRank,
+    CumeDist,
     Lag {
         input: usize,
         offset: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_value: Option<ScalarLiteralV1>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ignore_nulls: bool,
     },
     Lead {
         input: usize,
         offset: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_value: Option<ScalarLiteralV1>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ignore_nulls: bool,
     },
     FirstValue {
         input: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ignore_nulls: bool,
     },
     LastValue {
         input: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ignore_nulls: bool,
     },
     NthValue {
         input: usize,
         n: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ignore_nulls: bool,
     },
     Sum {
         input: usize,
@@ -197,6 +278,7 @@ pub struct GenericDagWindowExprV1 {
 pub enum GenericDagWindowKindV1 {
     Tumble { size_ns: i64 },
     Hop { slide_ns: i64, size_ns: i64 },
+    Cumulate { step_ns: i64, size_ns: i64 },
 }
 
 pub const NATIVE_DAG_MAX_HOP_FANOUT: i128 = 1_024;
@@ -235,6 +317,10 @@ pub enum GenericDagNodeKindV1 {
         join_kind: GenericDagJoinKindV1,
         left_keys: Vec<usize>,
         right_keys: Vec<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter_sql: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter_backend_id: Option<String>,
     },
     UnionAll {
         inputs: Vec<String>,
@@ -1505,16 +1591,24 @@ fn validate_runtime_generic_dag_structure(
                     let arg_ordinal = match &window.func {
                         GenericDagAnalyticFuncV1::RowNumber
                         | GenericDagAnalyticFuncV1::Rank
-                        | GenericDagAnalyticFuncV1::DenseRank => None,
+                        | GenericDagAnalyticFuncV1::DenseRank
+                        | GenericDagAnalyticFuncV1::PercentRank
+                        | GenericDagAnalyticFuncV1::CumeDist => None,
+                        GenericDagAnalyticFuncV1::Ntile { buckets } => {
+                            if *buckets == 0 {
+                                return invalid_logical_plan("NTILE buckets must be >= 1");
+                            }
+                            None
+                        }
                         GenericDagAnalyticFuncV1::Lag { input, .. }
                         | GenericDagAnalyticFuncV1::Lead { input, .. }
-                        | GenericDagAnalyticFuncV1::FirstValue { input }
-                        | GenericDagAnalyticFuncV1::LastValue { input }
+                        | GenericDagAnalyticFuncV1::FirstValue { input, .. }
+                        | GenericDagAnalyticFuncV1::LastValue { input, .. }
                         | GenericDagAnalyticFuncV1::Sum { input }
                         | GenericDagAnalyticFuncV1::Min { input }
                         | GenericDagAnalyticFuncV1::Max { input }
                         | GenericDagAnalyticFuncV1::Avg { input } => Some(*input),
-                        GenericDagAnalyticFuncV1::NthValue { input, n } => {
+                        GenericDagAnalyticFuncV1::NthValue { input, n, .. } => {
                             if *n == 0 {
                                 return invalid_logical_plan("NTH_VALUE argument n must be >= 1");
                             }
@@ -1527,18 +1621,37 @@ fn validate_runtime_generic_dag_structure(
                             "runtime generic DAG analytic window function input out of bounds",
                         );
                     }
-                    if matches!(window.frame.units, GenericDagWindowFrameUnitsV1::Range)
-                        && (matches!(
-                            window.frame.start,
-                            GenericDagWindowBoundV1::Preceding { .. }
-                                | GenericDagWindowBoundV1::Following { .. }
-                        ) || matches!(
-                            window.frame.end,
-                            GenericDagWindowBoundV1::Preceding { .. }
-                                | GenericDagWindowBoundV1::Following { .. }
-                        ))
-                    {
-                        return invalid_logical_plan("RANGE frame offset bounds are not supported");
+                    let has_range_offset =
+                        matches!(window.frame.units, GenericDagWindowFrameUnitsV1::Range)
+                            && (matches!(
+                                window.frame.start,
+                                GenericDagWindowBoundV1::Preceding { .. }
+                                    | GenericDagWindowBoundV1::Following { .. }
+                            ) || matches!(
+                                window.frame.end,
+                                GenericDagWindowBoundV1::Preceding { .. }
+                                    | GenericDagWindowBoundV1::Following { .. }
+                            ));
+                    if has_range_offset {
+                        let valid_order = window.order_by.len() == 1
+                            && matches!(
+                                in_fields[window.order_by[0].ordinal].data_type,
+                                SqlDataType::Int8
+                                    | SqlDataType::Int16
+                                    | SqlDataType::Int32
+                                    | SqlDataType::Int64
+                                    | SqlDataType::UInt8
+                                    | SqlDataType::UInt16
+                                    | SqlDataType::UInt32
+                                    | SqlDataType::UInt64
+                                    | SqlDataType::Date
+                                    | SqlDataType::Timestamp { timezone: None }
+                            );
+                        if !valid_order {
+                            return invalid_logical_plan(
+                                "RANGE frame offset bounds require a single integer, date, or timestamp ORDER BY key",
+                            );
+                        }
                     }
                     let frame_valid = match (window.frame.start, window.frame.end) {
                         (GenericDagWindowBoundV1::UnboundedFollowing, _)
@@ -1613,6 +1726,19 @@ fn validate_runtime_generic_dag_structure(
                         if fanout > NATIVE_DAG_MAX_HOP_FANOUT {
                             return invalid_logical_plan(
                                 "HOP fanout exceeds maximum of 1024 windows per row",
+                            );
+                        }
+                    }
+                    GenericDagWindowKindV1::Cumulate { step_ns, size_ns } => {
+                        if *step_ns <= 0 || *size_ns <= 0 || *size_ns < *step_ns {
+                            return invalid_logical_plan(
+                                "CUMULATE requires positive step_ns and size_ns >= step_ns",
+                            );
+                        }
+                        let fanout = ((i128::from(*size_ns) - 1) / i128::from(*step_ns)) + 1;
+                        if fanout > NATIVE_DAG_MAX_HOP_FANOUT {
+                            return invalid_logical_plan(
+                                "CUMULATE fanout exceeds maximum of 1024 windows per row",
                             );
                         }
                     }
@@ -1789,7 +1915,18 @@ fn validate_runtime_generic_dag_structure(
                         | GenericDagAggregateV1::Max { input, .. }
                         | GenericDagAggregateV1::Avg { input, .. }
                         | GenericDagAggregateV1::Median { input }
-                        | GenericDagAggregateV1::PercentileCont { input, .. } => Some(input),
+                        | GenericDagAggregateV1::PercentileCont { input, .. }
+                        | GenericDagAggregateV1::BoolAnd { input, .. }
+                        | GenericDagAggregateV1::BoolOr { input, .. }
+                        | GenericDagAggregateV1::BitAnd { input, .. }
+                        | GenericDagAggregateV1::BitOr { input, .. }
+                        | GenericDagAggregateV1::BitXor { input, .. }
+                        | GenericDagAggregateV1::VarPop { input, .. }
+                        | GenericDagAggregateV1::VarSamp { input, .. }
+                        | GenericDagAggregateV1::StddevPop { input, .. }
+                        | GenericDagAggregateV1::StddevSamp { input, .. }
+                        | GenericDagAggregateV1::StringAgg { input, .. }
+                        | GenericDagAggregateV1::AnyValue { input } => Some(input),
                     };
                     if let Some(expr) = expr {
                         if expr
@@ -1823,7 +1960,14 @@ fn validate_runtime_generic_dag_structure(
                 join_kind,
                 left_keys,
                 right_keys,
+                filter_sql,
+                filter_backend_id,
             } => {
+                if filter_sql.is_some() != filter_backend_id.is_some() {
+                    return invalid_logical_plan(
+                        "runtime generic DAG join filter_sql and filter_backend_id must both be set",
+                    );
+                }
                 let (Some(lf), Some(rf)) = (node_fields.get(left), node_fields.get(right)) else {
                     return invalid_logical_plan("runtime generic DAG join input missing");
                 };
@@ -1840,6 +1984,18 @@ fn validate_runtime_generic_dag_structure(
                 }
                 let expected_len = match join_kind {
                     GenericDagJoinKindV1::LeftSemi | GenericDagJoinKindV1::LeftAnti => lf.len(),
+                    GenericDagJoinKindV1::LeftMark => {
+                        if node
+                            .fields
+                            .last()
+                            .is_none_or(|f| f.data_type != SqlDataType::Bool || f.nullable)
+                        {
+                            return invalid_logical_plan(
+                                "runtime generic DAG left_mark output must end with non-null bool",
+                            );
+                        }
+                        lf.len() + 1
+                    }
                     _ => lf.len() + rf.len(),
                 };
                 if node.fields.len() != expected_len {
@@ -2154,7 +2310,113 @@ fn aggregates_equal(a: &GenericDagAggregateV1, b: &GenericDagAggregateV1) -> boo
         (
             GenericDagAggregateV1::Median { input: a },
             GenericDagAggregateV1::Median { input: b },
+        )
+        | (
+            GenericDagAggregateV1::AnyValue { input: a },
+            GenericDagAggregateV1::AnyValue { input: b },
         ) => expressions_equal(a, b),
+        (
+            GenericDagAggregateV1::BoolAnd {
+                input: a,
+                distinct: ad,
+            },
+            GenericDagAggregateV1::BoolAnd {
+                input: b,
+                distinct: bd,
+            },
+        )
+        | (
+            GenericDagAggregateV1::BoolOr {
+                input: a,
+                distinct: ad,
+            },
+            GenericDagAggregateV1::BoolOr {
+                input: b,
+                distinct: bd,
+            },
+        )
+        | (
+            GenericDagAggregateV1::BitAnd {
+                input: a,
+                distinct: ad,
+            },
+            GenericDagAggregateV1::BitAnd {
+                input: b,
+                distinct: bd,
+            },
+        )
+        | (
+            GenericDagAggregateV1::BitOr {
+                input: a,
+                distinct: ad,
+            },
+            GenericDagAggregateV1::BitOr {
+                input: b,
+                distinct: bd,
+            },
+        )
+        | (
+            GenericDagAggregateV1::BitXor {
+                input: a,
+                distinct: ad,
+            },
+            GenericDagAggregateV1::BitXor {
+                input: b,
+                distinct: bd,
+            },
+        )
+        | (
+            GenericDagAggregateV1::VarPop {
+                input: a,
+                distinct: ad,
+            },
+            GenericDagAggregateV1::VarPop {
+                input: b,
+                distinct: bd,
+            },
+        )
+        | (
+            GenericDagAggregateV1::VarSamp {
+                input: a,
+                distinct: ad,
+            },
+            GenericDagAggregateV1::VarSamp {
+                input: b,
+                distinct: bd,
+            },
+        )
+        | (
+            GenericDagAggregateV1::StddevPop {
+                input: a,
+                distinct: ad,
+            },
+            GenericDagAggregateV1::StddevPop {
+                input: b,
+                distinct: bd,
+            },
+        )
+        | (
+            GenericDagAggregateV1::StddevSamp {
+                input: a,
+                distinct: ad,
+            },
+            GenericDagAggregateV1::StddevSamp {
+                input: b,
+                distinct: bd,
+            },
+        ) => ad == bd && expressions_equal(a, b),
+        (
+            GenericDagAggregateV1::StringAgg {
+                input: a,
+                delimiter: da,
+                distinct: ad,
+            },
+            GenericDagAggregateV1::StringAgg {
+                input: b,
+                delimiter: db,
+                distinct: bd,
+            },
+        ) => da == db && ad == bd && expressions_equal(a, b),
         _ => false,
     }
 }
@@ -2239,6 +2501,8 @@ fn nodes_equal(a: &GenericDagNodeV1, b: &GenericDagNodeV1) -> bool {
                 join_kind: ak,
                 left_keys: alk,
                 right_keys: ark,
+                filter_sql: af,
+                filter_backend_id: ab,
             },
             GenericDagNodeKindV1::Join {
                 left: bl,
@@ -2246,8 +2510,10 @@ fn nodes_equal(a: &GenericDagNodeV1, b: &GenericDagNodeV1) -> bool {
                 join_kind: bk,
                 left_keys: blk,
                 right_keys: brk,
+                filter_sql: bf,
+                filter_backend_id: bb,
             },
-        ) => al == bl && ar == br && ak == bk && alk == blk && ark == brk,
+        ) => al == bl && ar == br && ak == bk && alk == blk && ark == brk && af == bf && ab == bb,
         (
             GenericDagNodeKindV1::Aggregate {
                 input: ai,

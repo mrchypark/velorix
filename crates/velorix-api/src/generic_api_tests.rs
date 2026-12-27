@@ -1334,7 +1334,9 @@ async fn public_native_dag_admits_integer_sum_and_rejects_float_sum() {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap())
+        let val = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()}));
+        (status, val)
     }
     async fn demand(router: &Router, path: &str) -> (StatusCode, Value) {
         for _ in 0..64 {
@@ -1349,9 +1351,10 @@ async fn public_native_dag_admits_integer_sum_and_rejects_float_sum() {
         }
         panic!("demand did not complete: {path}");
     }
-    let meta = Arc::new(tests::DurableCapabilityMetaStore::new(
-        velorix_control::meta_admin::InMemoryMetaStore::default(),
-    ));
+    let meta: Arc<dyn velorix_control::meta_admin::MetaStore> =
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            velorix_control::meta_admin::InMemoryMetaStore::default(),
+        ));
     let store = Arc::new(object_store::memory::InMemory::new());
     let state = tests::test_authoritative_api_state_with_store(
         store.clone(),
@@ -1605,7 +1608,9 @@ async fn public_native_dag_integer_avg_recovers_and_updates_exactly() {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap())
+        let val = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()}));
+        (status, val)
     }
 
     async fn demand_bits(router: &Router, expected: u64) {
@@ -1629,9 +1634,10 @@ async fn public_native_dag_integer_avg_recovers_and_updates_exactly() {
         Arc::new(object_store::memory::InMemory::new()),
         counts.clone(),
     ));
-    let meta = Arc::new(tests::DurableCapabilityMetaStore::new(
-        velorix_control::meta_admin::InMemoryMetaStore::default(),
-    ));
+    let meta: Arc<dyn velorix_control::meta_admin::MetaStore> =
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            velorix_control::meta_admin::InMemoryMetaStore::default(),
+        ));
     let state = tests::test_authoritative_api_state_with_store(
         store.clone(),
         "exact-avg-owner",
@@ -2688,7 +2694,9 @@ async fn public_window_sum_keeps_empty_filtered_null_and_zero_groups_after_fresh
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap())
+        let val = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()}));
+        (status, val)
     }
     async fn query(router: &Router) -> Value {
         for _ in 0..64 {
@@ -2708,9 +2716,10 @@ async fn public_window_sum_keeps_empty_filtered_null_and_zero_groups_after_fresh
         Arc::new(object_store::memory::InMemory::new()),
         counts.clone(),
     ));
-    let meta = Arc::new(tests::DurableCapabilityMetaStore::new(
-        velorix_control::meta_admin::InMemoryMetaStore::default(),
-    ));
+    let meta: Arc<dyn velorix_control::meta_admin::MetaStore> =
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            velorix_control::meta_admin::InMemoryMetaStore::default(),
+        ));
     let state = tests::test_authoritative_api_state_with_store(
         store.clone(),
         "window-sum-source",
@@ -2839,7 +2848,9 @@ async fn public_native_dag_legacy_declaration_rejects_before_bootstrap() {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap())
+        let val = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()}));
+        (status, val)
     }
     let meta = Arc::new(velorix_control::meta_admin::InMemoryMetaStore::default());
     let state = tests::with_initialized_active_view_meta_store(
@@ -2963,7 +2974,9 @@ async fn phase3_native_dag_view_on_view_demand_and_recovery() {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap())
+        let val = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()}));
+        (status, val)
     }
     async fn query(router: &Router, view_id: &str) -> (StatusCode, Value) {
         for _ in 0..8 {
@@ -2982,9 +2995,10 @@ async fn phase3_native_dag_view_on_view_demand_and_recovery() {
     }
 
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let meta = Arc::new(tests::DurableCapabilityMetaStore::new(
-        velorix_control::meta_admin::InMemoryMetaStore::default(),
-    ));
+    let meta: Arc<dyn velorix_control::meta_admin::MetaStore> =
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            velorix_control::meta_admin::InMemoryMetaStore::default(),
+        ));
     let state = tests::test_authoritative_api_state_with_store(
         store.clone(),
         "native-dag-vov",
@@ -3194,7 +3208,9 @@ async fn phase3_multistage_event_time_watermark_propagation_and_recovery() {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap())
+        let val = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()}));
+        (status, val)
     }
     async fn query(router: &Router, view_id: &str) -> (StatusCode, Value) {
         for _ in 0..8 {
@@ -3213,9 +3229,10 @@ async fn phase3_multistage_event_time_watermark_propagation_and_recovery() {
     }
 
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let meta = Arc::new(tests::DurableCapabilityMetaStore::new(
-        velorix_control::meta_admin::InMemoryMetaStore::default(),
-    ));
+    let meta: Arc<dyn velorix_control::meta_admin::MetaStore> =
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            velorix_control::meta_admin::InMemoryMetaStore::default(),
+        ));
     let state = tests::test_authoritative_api_state_with_store(
         store.clone(),
         "native-dag-multistage-wm",
@@ -3470,5 +3487,471 @@ async fn phase3_multistage_event_time_watermark_propagation_and_recovery() {
     assert_eq!(
         s1_header_after.output_event_time_watermarks[0].watermark_ns,
         20_000_000_000i64
+    );
+}
+
+#[tokio::test]
+async fn native_dag_tumble_expression_view_supports_correction_horizon_and_rejects_invalid_shapes()
+{
+    use tower::ServiceExt;
+    async fn post(router: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let val = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()}));
+        (status, val)
+    }
+    async fn query(router: &Router, view_id: &str) -> (StatusCode, Value) {
+        for _ in 0..8 {
+            let response = post(
+                router,
+                &format!("/v1/views/{view_id}/query"),
+                json!({"response_format":"json"}),
+            )
+            .await;
+            if response.0 == StatusCode::ACCEPTED {
+                continue;
+            }
+            return response;
+        }
+        panic!("view query for {view_id} did not complete");
+    }
+
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let meta: Arc<dyn velorix_control::meta_admin::MetaStore> =
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            velorix_control::meta_admin::InMemoryMetaStore::default(),
+        ));
+    let state =
+        tests::test_authoritative_api_state_with_store(store, "native-dag-expr-corr", meta).await;
+    let router = app(state.clone());
+
+    let create_rel = post(
+        &router,
+        "/v1/relations",
+        json!({
+            "catalog": {
+                "relation_schema": {
+                    "relation_id": "panel_metrics",
+                    "relation_name": "panel_metrics",
+                    "relation_version": "v1",
+                    "columns": [
+                        {"column_id": "panel_position", "name": "panel_position", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                        {"column_id": "timestamp_ns", "name": "timestamp_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                        {"column_id": "v_out", "name": "v_out", "logical_type": {"kind": "float64"}, "physical_arrow_type": {"kind": "float64"}, "nullable": false, "ordinal": 2},
+                        {"column_id": "i_out", "name": "i_out", "logical_type": {"kind": "float64"}, "physical_arrow_type": {"kind": "float64"}, "nullable": false, "ordinal": 3}
+                    ],
+                    "primary_key_column_ids": [],
+                    "allowed_operations": ["insert"],
+                    "event_time_column_id": "timestamp_ns"
+                },
+                "adapter_id": "incremental-adapter-generic-v1"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(create_rel.0, StatusCode::CREATED, "{create_rel:?}");
+
+    let corr_sql = "SELECT panel_position, window_start, window_end, SUM(v_out * i_out) AS sum_p, COUNT(*) AS cnt FROM TUMBLE(panel_metrics, timestamp_ns, INTERVAL '300 seconds') GROUP BY panel_position, window_start, window_end";
+    let req = json!({
+        "view_id": "v_panel_expr_corr",
+        "input_relation_id": "panel_metrics",
+        "input_relation_version": "v1",
+        "sql": corr_sql,
+        "correction_horizon_ns": 600_000_000_000i64,
+        "response_formats": ["json"]
+    });
+    let created = post(&router, "/v1/views", req.clone()).await;
+    assert_eq!(created.0, StatusCode::CREATED, "{created:?}");
+
+    // Duplicate registration with same correction_horizon_ns returns 200 OK.
+    let dup = post(&router, "/v1/views", req.clone()).await;
+    assert_eq!(dup.0, StatusCode::OK, "{dup:?}");
+
+    // Conflicting correction_horizon_ns returns 409 Conflict.
+    let mut conflict_req = req;
+    conflict_req["correction_horizon_ns"] = json!(601_000_000_000i64);
+    let conflict = post(&router, "/v1/views", conflict_req).await;
+    assert_eq!(conflict.0, StatusCode::CONFLICT, "{conflict:?}");
+
+    // Non-windowed arithmetic aggregate with correction_horizon_ns must fail closed with 400.
+    let invalid = post(
+        &router,
+        "/v1/views",
+        json!({
+            "view_id": "v_panel_expr_non_window",
+            "input_relation_id": "panel_metrics",
+            "input_relation_version": "v1",
+            "sql": "SELECT panel_position, SUM(v_out * i_out) AS sum_p FROM panel_metrics GROUP BY panel_position",
+            "correction_horizon_ns": 600_000_000_000i64,
+            "response_formats": ["json"]
+        }),
+    )
+    .await;
+    assert_eq!(invalid.0, StatusCode::BAD_REQUEST, "{invalid:?}");
+    assert!(
+        invalid.1["error"]
+            .as_str()
+            .unwrap()
+            .contains("correction_horizon_ns"),
+        "{invalid:?}"
+    );
+
+    // Ingest initial row in [0, 300s) and advance watermark to 700s -> emitted, output wm = 100s.
+    let ing1 = post(
+        &router,
+        "/v1/relations/panel_metrics/ingest",
+        json!({
+            "relation_id": "panel_metrics",
+            "relation_version": "v1",
+            "stream_id": "pm-s1",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "event_time_watermark": {
+                "event_time_column_id": "timestamp_ns",
+                "max_observed_event_time_ns": 700_000_000_000i64,
+                "watermark_ns": 700_000_000_000i64
+            },
+            "rows": [
+                {"panel_position": "A1-01", "timestamp_ns": 60_000_000_000i64, "v_out": 20.0, "i_out": 2.5}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ing1.0, StatusCode::CREATED, "{ing1:?}");
+
+    let (st1, body1) = query(&router, "v_panel_expr_corr").await;
+    assert_eq!(st1, StatusCode::OK, "{body1:?}");
+    assert_eq!(
+        body1["rows"].as_array().unwrap(),
+        &vec![json!({
+            "panel_position": "A1-01",
+            "window_start": 0i64,
+            "window_end": 300_000_000_000i64,
+            "sum_p": 50.0,
+            "cnt": 1
+        })]
+    );
+
+    // Late row within horizon updates [0, 300s) accurately.
+    let ing2 = post(
+        &router,
+        "/v1/relations/panel_metrics/ingest",
+        json!({
+            "relation_id": "panel_metrics",
+            "relation_version": "v1",
+            "stream_id": "pm-s1",
+            "partition_id": 0,
+            "start_offset_inclusive": 1,
+            "event_time_watermark": {
+                "event_time_column_id": "timestamp_ns",
+                "max_observed_event_time_ns": 700_000_000_000i64,
+                "watermark_ns": 700_000_000_000i64
+            },
+            "rows": [
+                {"panel_position": "A1-01", "timestamp_ns": 120_000_000_000i64, "v_out": 10.0, "i_out": 3.0}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ing2.0, StatusCode::CREATED, "{ing2:?}");
+
+    let (st2, body2) = query(&router, "v_panel_expr_corr").await;
+    assert_eq!(st2, StatusCode::OK, "{body2:?}");
+    assert_eq!(
+        body2["rows"].as_array().unwrap(),
+        &vec![json!({
+            "panel_position": "A1-01",
+            "window_start": 0i64,
+            "window_end": 300_000_000_000i64,
+            "sum_p": 80.0,
+            "cnt": 2
+        })]
+    );
+
+    let active = tests::read_test_active_view(&state, "v_panel_expr_corr")
+        .await
+        .unwrap();
+    let identity = active_standing_runtime_identity(&active).unwrap();
+    let header = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+        &state,
+        identity,
+        "v_panel_expr_corr",
+    )
+    .await
+    .unwrap()
+    .expect("checkpoint header for v_panel_expr_corr");
+    assert_eq!(header.output_event_time_watermarks.len(), 1);
+    assert_eq!(
+        header.output_event_time_watermarks[0].watermark_ns,
+        100_000_000_000i64
+    );
+}
+
+#[tokio::test]
+async fn public_query_expansion_100x_views_admit_ingest_query_and_recover() {
+    use tower::ServiceExt;
+    async fn post(router: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let val = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()}));
+        (status, val)
+    }
+    async fn query(router: &Router, view_id: &str) -> (StatusCode, Value) {
+        for _ in 0..8 {
+            let response = post(
+                router,
+                &format!("/v1/views/{view_id}/query"),
+                json!({"response_format":"json"}),
+            )
+            .await;
+            if response.0 == StatusCode::ACCEPTED {
+                continue;
+            }
+            return response;
+        }
+        panic!("view query for {view_id} did not complete");
+    }
+
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let meta: Arc<dyn velorix_control::meta_admin::MetaStore> =
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            velorix_control::meta_admin::InMemoryMetaStore::default(),
+        ));
+    let mut state = tests::test_authoritative_api_state_with_store(
+        Arc::clone(&store),
+        "qx100-api",
+        Arc::clone(&meta),
+    )
+    .await;
+    state.public_view_feature_policy = PublicViewFeaturePolicyV1 {
+        event_time_windows: FeatureAdmissionModeV1::Enabled,
+        analytic_windows: FeatureAdmissionModeV1::Enabled,
+    };
+    let router = app(state.clone());
+
+    let r1 = post(
+        &router,
+        "/v1/relations",
+        json!({
+            "catalog": {
+                "relation_schema": {
+                    "relation_id": "qx_ev",
+                    "relation_name": "qx_ev",
+                    "relation_version": "v1",
+                    "columns": [
+                        {"column_id": "k", "name": "k", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                        {"column_id": "ts", "name": "ts", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                        {"column_id": "v", "name": "v", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": true, "ordinal": 2},
+                        {"column_id": "flag", "name": "flag", "logical_type": {"kind": "bool"}, "physical_arrow_type": {"kind": "boolean"}, "nullable": false, "ordinal": 3},
+                        {"column_id": "tag", "name": "tag", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 4}
+                    ],
+                    "primary_key_column_ids": [],
+                    "allowed_operations": ["insert"],
+                    "event_time_column_id": "ts"
+                },
+                "adapter_id": "incremental-adapter-generic-v1"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(r1.0, StatusCode::CREATED, "{r1:?}");
+    assert_eq!(
+        post(
+            &router,
+            "/v1/relations",
+            json!({
+                "catalog": {
+                    "relation_schema": {
+                        "relation_id": "qx_sp",
+                        "relation_name": "qx_sp",
+                        "relation_version": "v1",
+                        "columns": [
+                            {"column_id": "k", "name": "k", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                            {"column_id": "start_ts", "name": "start_ts", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                            {"column_id": "end_ts", "name": "end_ts", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 2},
+                            {"column_id": "lbl", "name": "lbl", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 3}
+                        ],
+                        "primary_key_column_ids": [],
+                        "allowed_operations": ["insert"]
+                    },
+                    "adapter_id": "incremental-adapter-generic-v1"
+                }
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    let views = [
+        (
+            "v_qx_stats",
+            json!([{"relation_id":"qx_ev","relation_version":"v1"}]),
+            "SELECT k, BOOL_AND(flag) AS all_ok, STDDEV_POP(v) AS sd, STRING_AGG(tag, ',') AS tags FROM qx_ev GROUP BY k",
+        ),
+        (
+            "v_qx_cumulate",
+            json!([{"relation_id":"qx_ev","relation_version":"v1"}]),
+            "SELECT k, window_start, window_end, COUNT(*) AS cnt FROM CUMULATE(qx_ev, ts, INTERVAL '300 seconds', INTERVAL '600 seconds') GROUP BY k, window_start, window_end",
+        ),
+        (
+            "v_qx_nonequi",
+            json!([
+                {"relation_id":"qx_ev","relation_version":"v1"},
+                {"relation_id":"qx_sp","relation_version":"v1"}
+            ]),
+            "SELECT e.k, e.ts, s.lbl FROM qx_ev e LEFT JOIN qx_sp s ON e.k = s.k AND e.ts >= s.start_ts AND e.ts < s.end_ts",
+        ),
+        (
+            "v_qx_values_join",
+            json!([{"relation_id":"qx_ev","relation_version":"v1"}]),
+            "SELECT e.k, e.v, l.mult FROM qx_ev e INNER JOIN (VALUES ('a', 2), ('b', 3)) AS l(k, mult) ON e.k = l.k",
+        ),
+        (
+            "v_qx_distinct_on",
+            json!([{"relation_id":"qx_ev","relation_version":"v1"}]),
+            "SELECT DISTINCT ON (k) k, ts, v FROM qx_ev ORDER BY k, ts DESC",
+        ),
+    ];
+    for (view_id, rels, sql) in views {
+        let res = post(
+            &router,
+            "/v1/views",
+            json!({
+                "view_id": view_id,
+                "input_relation_refs": rels,
+                "sql": sql,
+                "response_formats": ["json"]
+            }),
+        )
+        .await;
+        assert_eq!(res.0, StatusCode::CREATED, "{view_id}: {res:?}");
+    }
+
+    let s = 1_000_000_000_i64;
+    assert_eq!(
+        post(
+            &router,
+            "/v1/relations/qx_ev/ingest",
+            json!({
+                "relation_id": "qx_ev",
+                "relation_version": "v1",
+                "stream_id": "s1",
+                "partition_id": 0,
+                "start_offset_inclusive": 0,
+                "event_time_watermark": {
+                    "event_time_column_id": "ts",
+                    "max_observed_event_time_ns": 1_000 * s,
+                    "watermark_ns": 1_000 * s
+                },
+                "rows": [
+                    {"k": "a", "ts": 60 * s, "v": 10, "flag": true, "tag": "t1"},
+                    {"k": "a", "ts": 400 * s, "v": 20, "flag": false, "tag": "t2"},
+                    {"k": "b", "ts": 100 * s, "v": 30, "flag": true, "tag": "t3"}
+                ]
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        post(
+            &router,
+            "/v1/relations/qx_sp/ingest",
+            json!({
+                "relation_id": "qx_sp",
+                "relation_version": "v1",
+                "stream_id": "s2",
+                "partition_id": 0,
+                "start_offset_inclusive": 0,
+                "rows": [
+                    {"k": "a", "start_ts": 0, "end_ts": 200 * s, "lbl": "early"}
+                ]
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    // Query fresh ApiState over same Meta + ObjectStore to prove checkpoint recovery.
+    let mut recovered_state =
+        tests::test_authoritative_api_state_with_store(store, "qx100-api-rec", meta).await;
+    recovered_state.public_view_feature_policy = PublicViewFeaturePolicyV1 {
+        event_time_windows: FeatureAdmissionModeV1::Enabled,
+        analytic_windows: FeatureAdmissionModeV1::Enabled,
+    };
+    let rec_router = app(recovered_state);
+
+    let (st_stats, body_stats) = query(&rec_router, "v_qx_stats").await;
+    assert_eq!(st_stats, StatusCode::OK, "{body_stats:?}");
+    let stats_rows = body_stats["rows"].as_array().unwrap();
+    assert_eq!(stats_rows.len(), 2, "{stats_rows:?}");
+
+    let (st_cum, body_cum) = query(&rec_router, "v_qx_cumulate").await;
+    assert_eq!(st_cum, StatusCode::OK, "{body_cum:?}");
+    let cum_rows = body_cum["rows"].as_array().unwrap();
+    assert_eq!(
+        cum_rows,
+        &[
+            json!({"k": "a", "window_start": 0, "window_end": 300 * s, "cnt": 1}),
+            json!({"k": "a", "window_start": 0, "window_end": 600 * s, "cnt": 2}),
+            json!({"k": "b", "window_start": 0, "window_end": 300 * s, "cnt": 1}),
+            json!({"k": "b", "window_start": 0, "window_end": 600 * s, "cnt": 1}),
+        ],
+        "{body_cum:?}"
+    );
+
+    let (st_ne, body_ne) = query(&rec_router, "v_qx_nonequi").await;
+    assert_eq!(st_ne, StatusCode::OK, "{body_ne:?}");
+    assert_eq!(body_ne["rows"].as_array().unwrap().len(), 3, "{body_ne:?}");
+
+    let (st_val, body_val) = query(&rec_router, "v_qx_values_join").await;
+    assert_eq!(st_val, StatusCode::OK, "{body_val:?}");
+    assert_eq!(
+        body_val["rows"].as_array().unwrap().len(),
+        3,
+        "{body_val:?}"
+    );
+
+    let (st_don, body_don) = query(&rec_router, "v_qx_distinct_on").await;
+    assert_eq!(st_don, StatusCode::OK, "{body_don:?}");
+    assert_eq!(
+        body_don["rows"].as_array().unwrap().len(),
+        2,
+        "{body_don:?}"
     );
 }

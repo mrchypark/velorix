@@ -20,6 +20,13 @@ pub(super) enum QueryResponseFormat {
 }
 
 impl QueryResponseFormat {
+    pub(super) fn cache_tag(self) -> &'static str {
+        match self {
+            Self::Arrow => "arrow",
+            Self::Json => "json",
+        }
+    }
+
     pub fn negotiate(headers: &HeaderMap) -> Result<Self, ApiError> {
         if !headers.contains_key(header::ACCEPT) {
             return Ok(Self::Arrow);
@@ -284,13 +291,36 @@ pub(super) fn apply_response_schema(
     Ok(response)
 }
 
+pub(super) struct EncodedHttpQueryResponse {
+    pub(super) content_type: &'static str,
+    pub(super) logical_epoch: u64,
+    pub(super) next_page_token: Option<String>,
+    pub(super) body: Vec<u8>,
+}
+
 impl QueryBatchResponse {
+    #[cfg(test)]
     pub fn into_http_response(
         self,
         format: QueryResponseFormat,
         policy: QueryPolicy,
         json_rows: impl FnOnce(&[RecordBatch]) -> Result<Vec<Value>, ApiError>,
     ) -> Result<Response, ApiError> {
+        let parts = self.into_http_response_parts(format, policy, json_rows)?;
+        build_http_response(
+            parts.content_type,
+            parts.logical_epoch,
+            parts.next_page_token,
+            parts.body,
+        )
+    }
+
+    pub fn into_http_response_parts(
+        self,
+        format: QueryResponseFormat,
+        policy: QueryPolicy,
+        json_rows: impl FnOnce(&[RecordBatch]) -> Result<Vec<Value>, ApiError>,
+    ) -> Result<EncodedHttpQueryResponse, ApiError> {
         let row_count = self.batches.iter().fold(0usize, |count, batch| {
             count.saturating_add(batch.num_rows())
         });
@@ -353,26 +383,39 @@ impl QueryBatchResponse {
                 "application/json"
             }
         };
-        let mut response = (
-            [
-                (header::CONTENT_TYPE, content_type),
-                (header::VARY, "Accept"),
-            ],
-            output.bytes,
-        )
-            .into_response();
-        response.headers_mut().insert(
-            "x-velorix-logical-epoch",
-            HeaderValue::from(self.logical_epoch),
-        );
-        if let Some(token) = self.next_page_token {
-            response.headers_mut().insert(
-                "x-velorix-next-page-token",
-                HeaderValue::from_str(&token).map_err(ApiError::internal)?,
-            );
-        }
-        Ok(response)
+        Ok(EncodedHttpQueryResponse {
+            content_type,
+            logical_epoch: self.logical_epoch,
+            next_page_token: self.next_page_token,
+            body: output.bytes,
+        })
     }
+}
+
+pub(super) fn build_http_response(
+    content_type: &'static str,
+    logical_epoch: u64,
+    next_page_token: Option<String>,
+    bytes: Vec<u8>,
+) -> Result<Response, ApiError> {
+    let mut response = (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::VARY, "Accept"),
+        ],
+        bytes,
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert("x-velorix-logical-epoch", HeaderValue::from(logical_epoch));
+    if let Some(token) = next_page_token {
+        response.headers_mut().insert(
+            "x-velorix-next-page-token",
+            HeaderValue::from_str(&token).map_err(ApiError::internal)?,
+        );
+    }
+    Ok(response)
 }
 
 struct BoundedOutput {

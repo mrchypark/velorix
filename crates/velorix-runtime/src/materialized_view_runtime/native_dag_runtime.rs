@@ -81,7 +81,7 @@ pub(super) struct NativeDagRuntime {
     limits: RuntimeResourceLimits,
     engine: ArrowDag,
     state: EngineState,
-    committed: RuntimeCheckpoint,
+    committed: std::sync::Mutex<Option<RuntimeCheckpoint>>,
 }
 
 fn invalid() -> StandingProgramRuntimeError {
@@ -239,7 +239,7 @@ impl NativeDagRuntime {
             limits,
             engine,
             state,
-            committed,
+            committed: std::sync::Mutex::new(Some(committed)),
         };
         runtime.validate_output(&runtime.engine.output_bag(&runtime.state)?, true)?;
         Ok(runtime)
@@ -457,7 +457,7 @@ impl NativeDagRuntime {
             limits,
             engine,
             state,
-            committed: checkpoint,
+            committed: std::sync::Mutex::new(Some(checkpoint)),
         };
         runtime.validate_output(&runtime.engine.output_bag(&runtime.state)?, true)?;
         Ok(runtime)
@@ -671,15 +671,21 @@ impl NativeDagRuntime {
             Vec::new()
         };
         // Serialization and all fallible output construction precede the only commit.
-        let checkpoint = Self::encode_checkpoint(
-            &self.identity,
-            &self.catalogs,
-            (&self.inputs, &self.output),
-            &self.logical,
-            &self.engine,
-            &candidate,
-            self.limits,
-        )?;
+        // Skip redundant full-state checkpoint encoding per epoch when budget is ample;
+        // checkpoint() encodes lazily on demand.
+        let maybe_checkpoint = if self.limits.max_checkpoint_bytes <= 1_048_576 {
+            Some(Self::encode_checkpoint(
+                &self.identity,
+                &self.catalogs,
+                (&self.inputs, &self.output),
+                &self.logical,
+                &self.engine,
+                &candidate,
+                self.limits,
+            )?)
+        } else {
+            None
+        };
         let commit = EpochCommit {
             logical_epoch: candidate.logical_epoch(),
             idempotency_key: key,
@@ -692,7 +698,8 @@ impl NativeDagRuntime {
             }],
             output_batches,
         };
-        (self.state, self.committed) = (candidate, checkpoint);
+        self.state = candidate;
+        *self.committed.get_mut().unwrap() = maybe_checkpoint;
         Ok(commit)
     }
 
@@ -727,20 +734,23 @@ impl NativeDagRuntime {
         }
         let identity_hash = metadata_hash(&self.identity)?;
         let plan_hash = self.logical.plan_hash.as_ref().ok_or_else(invalid)?;
+        let mut cached_state_hash: Option<String> = None;
         let mut offset = 0;
         if let Some(token) = &request.page_token {
             if token.len() > 1_024 {
                 return Err(invalid());
             }
             let token: PageToken = serde_json::from_str(token).map_err(|_| invalid())?;
+            let state_hash = self.committed_checkpoint()?.state_root.content_hash;
             if token.version != 1
                 || token.identity_hash != identity_hash
                 || &token.plan_hash != plan_hash
-                || token.state_hash != self.committed.state_root.content_hash
+                || token.state_hash != state_hash
                 || token.epoch != state.logical_epoch()
             {
                 return Err(invalid());
             }
+            cached_state_hash = Some(state_hash);
             offset = token.offset;
         }
         let end = offset
@@ -795,12 +805,16 @@ impl NativeDagRuntime {
             batches.push(RecordBatch::new_empty(output_arrow_schema(&self.output)?));
         }
         let next_page_token = if end < position {
+            let state_hash = match cached_state_hash {
+                Some(h) => h,
+                None => self.committed_checkpoint()?.state_root.content_hash,
+            };
             Some(
                 serde_json::to_string(&PageToken {
                     version: 1,
                     identity_hash,
                     plan_hash: plan_hash.clone(),
-                    state_hash: self.committed.state_root.content_hash.clone(),
+                    state_hash,
                     epoch: state.logical_epoch(),
                     offset: end,
                 })
@@ -810,6 +824,24 @@ impl NativeDagRuntime {
             None
         };
         Ok((batches, next_page_token))
+    }
+
+    fn committed_checkpoint(&self) -> Result<RuntimeCheckpoint, StandingProgramRuntimeError> {
+        let mut guard = self.committed.lock().unwrap();
+        if let Some(cp) = guard.as_ref() {
+            return Ok(cp.clone());
+        }
+        let cp = Self::encode_checkpoint(
+            &self.identity,
+            &self.catalogs,
+            (&self.inputs, &self.output),
+            &self.logical,
+            &self.engine,
+            &self.state,
+            self.limits,
+        )?;
+        *guard = Some(cp.clone());
+        Ok(cp)
     }
 
     fn runtime_binding(&self) -> Result<String, StandingProgramRuntimeError> {
@@ -902,7 +934,7 @@ impl StandingProgramRuntime for NativeDagRuntime {
         })
     }
     fn checkpoint(&self) -> Result<RuntimeCheckpoint, StandingProgramRuntimeError> {
-        Ok(self.committed.clone())
+        self.committed_checkpoint()
     }
     fn event_time_state_requests(
         &self,
@@ -943,7 +975,7 @@ impl StandingProgramRuntime for NativeDagRuntime {
             self.limits,
         )?;
         self.state = next;
-        self.committed = checkpoint;
+        *self.committed.get_mut().unwrap() = Some(checkpoint);
         Ok(())
     }
     fn acknowledge_event_time_state(

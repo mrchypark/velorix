@@ -399,6 +399,8 @@ pub(super) struct DemandOutcome {
     pub(super) read_bytes: usize,
     pub(super) remaining_rows: u64,
     pub(super) dependency_mode: String,
+    #[serde(skip)]
+    pub(super) checkpoint_record: Option<Arc<StandingRuntimeCheckpointRecord>>,
 }
 
 /// Resolve only the requested view's transitive dependencies. Repeated edges
@@ -533,6 +535,7 @@ pub(super) async fn materialize_demand_with_snapshot(
             read_bytes: 0,
             remaining_rows: 1,
             dependency_mode: "full_closure".into(),
+            checkpoint_record: None,
         }),
     }
 }
@@ -609,6 +612,7 @@ async fn materialize_demand_with_snapshot_inner(
                 read_bytes: used_bytes,
                 remaining_rows: 1,
                 dependency_mode: "full_closure".into(),
+                checkpoint_record: None,
             });
         }
         step.budget.max_duration_ms = request.budget.max_duration_ms - elapsed;
@@ -706,6 +710,7 @@ async fn fresh_complete_demand_preflight(
             read_bytes: 0,
             remaining_rows: 0,
             dependency_mode: "full_closure".into(),
+            checkpoint_record: Some(Arc::new(record)),
         }));
     }
     if active
@@ -889,6 +894,7 @@ async fn fresh_complete_demand_preflight(
         read_bytes: 0,
         remaining_rows: 0,
         dependency_mode: if narrow { "scope" } else { "full_closure" }.into(),
+        checkpoint_record: Some(previous),
     }))
 }
 
@@ -1034,6 +1040,7 @@ async fn materialize_no_input_demand(
             read_bytes: 0,
             remaining_rows: 0,
             dependency_mode: "full_closure".into(),
+            checkpoint_record: Some(Arc::new(record)),
         });
     }
     let progress = DemandCheckpoint {
@@ -1077,6 +1084,7 @@ async fn materialize_no_input_demand(
         read_bytes: 0,
         remaining_rows: 0,
         dependency_mode: "full_closure".into(),
+        checkpoint_record: Some(Arc::new(checkpoint)),
     })
 }
 
@@ -1429,6 +1437,7 @@ pub(super) async fn materialize_source_demand(
             read_bytes: migration_bytes,
             remaining_rows: 0,
             dependency_mode: mode.into(),
+            checkpoint_record: previous.clone().map(Arc::new),
         });
     }
     view_dependencies::demand_stage(
@@ -1768,6 +1777,7 @@ pub(super) async fn materialize_source_demand(
         read_bytes,
         remaining_rows,
         dependency_mode: mode.into(),
+        checkpoint_record: None,
     })
 }
 
@@ -2246,12 +2256,68 @@ pub(super) enum DemandAction {
     Resume,
 }
 
-/// Foreground demand has precedence at checkpoint boundaries. Explicit work
-/// yields instead of entering a background queue or interrupting a commit.
+/// Resource-bounded background precomputation configuration.
+/// Default is intentionally OFF (`demand-only`) as a compute-cost optimization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BackgroundMaterializationConfig {
+    pub(super) enabled: bool,
+    pub(super) max_concurrency: usize,
+    pub(super) max_rows_per_step: usize,
+    pub(super) max_bytes_per_step: usize,
+    pub(super) max_duration_ms: u64,
+    pub(super) min_interval_ms: u64,
+    pub(super) max_rss_bytes: u64,
+}
+
+impl Default for BackgroundMaterializationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_concurrency: 1,
+            max_rows_per_step: 100_000,
+            max_bytes_per_step: 64 * 1024 * 1024,
+            max_duration_ms: 2_000,
+            min_interval_ms: 1_000,
+            max_rss_bytes: 0,
+        }
+    }
+}
+
+impl BackgroundMaterializationConfig {
+    pub(super) fn validate(&self) -> anyhow::Result<()> {
+        if self.enabled
+            && (self.max_concurrency == 0
+                || self.max_rows_per_step == 0
+                || self.max_bytes_per_step == 0
+                || self.max_duration_ms == 0
+                || self.min_interval_ms == 0)
+        {
+            anyhow::bail!("background materialization limits must be positive when enabled");
+        }
+        Ok(())
+    }
+}
+
+fn current_process_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        Some(resident_pages.saturating_mul(4096))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Foreground demand has precedence at checkpoint boundaries. Explicit and
+/// background work yields instead of interrupting a commit or starving queries.
 #[derive(Default)]
 pub(super) struct DemandScheduler {
     foreground: AtomicUsize,
     step: Arc<AsyncMutex<()>>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 pub(super) struct DemandTurn {
@@ -2273,6 +2339,10 @@ impl DemandScheduler {
         ForegroundDemand(Arc::clone(self))
     }
 
+    pub(super) fn notify_root_change(&self) {
+        self.wake.notify_one();
+    }
+
     pub(super) fn explicit_turn(self: &Arc<Self>) -> Option<DemandTurn> {
         if self.foreground.load(Ordering::Acquire) != 0 {
             return None;
@@ -2282,6 +2352,104 @@ impl DemandScheduler {
             return None;
         }
         Some(DemandTurn { _step: step })
+    }
+
+    /// Spawn the single resource-bounded background precomputation loop on
+    /// `DemandScheduler` when explicitly enabled on a compute-capable role.
+    pub(super) fn spawn_background(
+        self: &Arc<Self>,
+        state: ApiState,
+        config: BackgroundMaterializationConfig,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if !config.enabled || !state.allows_local_materialization() {
+            return None;
+        }
+        let scheduler = Arc::clone(self);
+        Some(tokio::spawn(async move {
+            let interval = std::time::Duration::from_millis(config.min_interval_ms);
+            let demand = DemandRequest {
+                scope: None,
+                budget: DemandBudget {
+                    batch_limit: 1,
+                    max_rows: config.max_rows_per_step,
+                    max_bytes: config.max_bytes_per_step,
+                    max_duration_ms: config.max_duration_ms,
+                },
+            };
+            loop {
+                tokio::select! {
+                    _ = scheduler.wake.notified() => {}
+                    _ = tokio::time::sleep(interval) => {}
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+                if *shutdown.borrow() {
+                    break;
+                }
+                if scheduler.foreground.load(Ordering::Acquire) != 0 {
+                    continue;
+                }
+                if config.max_rss_bytes > 0
+                    && current_process_rss_bytes().is_some_and(|rss| rss >= config.max_rss_bytes)
+                {
+                    continue;
+                }
+                let Some(_turn) = scheduler.explicit_turn() else {
+                    continue;
+                };
+                let Ok(snapshot) = ActiveViewReadSnapshot::load(&state).await else {
+                    continue;
+                };
+                let mut more_work = false;
+                let mut started = 0usize;
+                for active in snapshot.views().iter().cloned() {
+                    if *shutdown.borrow() || scheduler.foreground.load(Ordering::Acquire) != 0 {
+                        break;
+                    }
+                    if active.lifecycle.admission_status
+                        != MaterializedViewAdmissionStatus::Admitted
+                    {
+                        continue;
+                    }
+                    if !ingest_epoch::is_demand_managed_view_with_snapshot(
+                        &state,
+                        &active,
+                        Some(&snapshot),
+                    )
+                    .await
+                    .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    if started >= config.max_concurrency {
+                        more_work = true;
+                        break;
+                    }
+                    started += 1;
+                    if let Ok(outcome) = materialize_demand_with_snapshot(
+                        &state,
+                        &active,
+                        &demand,
+                        DemandOrder::Forward,
+                        false,
+                        Some(snapshot.clone()),
+                    )
+                    .await
+                    {
+                        if !outcome.complete {
+                            more_work = true;
+                        }
+                    }
+                }
+                if more_work && !*shutdown.borrow() {
+                    tokio::time::sleep(interval).await;
+                }
+            }
+        }))
     }
 }
 
@@ -2306,6 +2474,22 @@ mod tests {
 
         drop(boundary);
         assert!(scheduler.explicit_turn().is_some());
+    }
+
+    #[test]
+    fn background_materialization_defaults_off_and_validates() {
+        let cfg = BackgroundMaterializationConfig::default();
+        assert!(!cfg.enabled);
+        assert!(cfg.validate().is_ok());
+
+        let mut bad = cfg;
+        bad.enabled = true;
+        bad.max_rows_per_step = 0;
+        assert!(bad.validate().is_err());
+
+        let mut valid = cfg;
+        valid.enabled = true;
+        assert!(valid.validate().is_ok());
     }
 
     #[test]

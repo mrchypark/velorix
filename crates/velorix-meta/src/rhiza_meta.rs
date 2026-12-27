@@ -125,6 +125,10 @@ pub struct RhizaKvMetaStore {
     /// When enabled, publishes a best-effort zero-consensus QUIC ephemeral
     /// wakeup on [`META_ROOT_CHANGED_TOPIC`] after each applied commit.
     root_notifications: bool,
+    /// In-process broadcast sender fed immediately by every committed write on
+    /// this node so `subscribe_root_changes` remains live even when managed
+    /// `rhizadb 0.55.1` omits `nextSub` initialization (`handle_exhausted`).
+    local_root_tx: tokio::sync::broadcast::Sender<crate::MetaRootChangeEvent>,
     /// Forces one simulated CAS conflict for the retry regression test.
     #[cfg(test)]
     conflict_once: Arc<AtomicBool>,
@@ -163,12 +167,14 @@ impl RhizaKvMetaStore {
     pub fn from_sql_store(sql: RhizaSqlStateStore) -> Self {
         let stripes = (0..STRIPE_COUNT).map(|_| Mutex::new(())).collect();
         let graph_sync_locks = (0..STRIPE_COUNT).map(|_| Mutex::new(())).collect();
+        let (local_root_tx, _) = tokio::sync::broadcast::channel(256);
         Self {
             sql,
             stripes: Arc::new(stripes),
             tick_lock: Arc::new(Mutex::new(())),
             graph_sync_locks: Arc::new(graph_sync_locks),
             root_notifications: true,
+            local_root_tx,
             #[cfg(test)]
             conflict_once: Arc::new(AtomicBool::new(false)),
         }
@@ -661,6 +667,11 @@ impl RhizaKvMetaStore {
             };
             match committed {
                 SqlCommitOutcome::Applied(new_clock) => {
+                    let event = crate::MetaRootChangeEvent {
+                        operation: operation.to_owned(),
+                        logical_tick: new_clock.logical_tick,
+                    };
+                    let _ = self.local_root_tx.send(event);
                     if self.root_notifications {
                         let payload = serde_json::json!({
                             "operation": operation,
@@ -668,7 +679,7 @@ impl RhizaKvMetaStore {
                         })
                         .to_string()
                         .into_bytes();
-                        // Best-effort zero-consensus QUIC ephemeral wakeup (v0.55.0).
+                        // Best-effort zero-consensus QUIC ephemeral wakeup (v0.55.1).
                         let _ = self
                             .sql
                             .kv()
@@ -1754,10 +1765,12 @@ impl MetaStore for RhizaKvMetaStore {
     ///   cross-node wakeup.
     /// - Rhiza `watch_tables` on `velorix_meta_clock` & `velorix_meta_entries`
     ///   so local commits always wake subscribers even without ephemeral hints.
+    /// - In-process broadcast + 50ms local SQLite tick fallback when managed
+    ///   `rhizadb 0.55.1` returns `handle_exhausted` for native subscriptions.
     async fn subscribe_root_changes(
         &self,
     ) -> Result<mpsc::Receiver<crate::MetaRootChangeEvent>, MetaStoreError> {
-        let mut ephemeral = self.subscribe_ephemeral_root_hints(64).await?;
+        let mut ephemeral = self.subscribe_ephemeral_root_hints(64).await.ok();
         let mut tables = self
             .watch_tables(
                 vec![
@@ -1766,32 +1779,58 @@ impl MetaStore for RhizaKvMetaStore {
                 ],
                 64,
             )
-            .await?;
+            .await
+            .ok();
+        let mut local_rx = self.local_root_tx.subscribe();
         let sql = self.sql.clone();
         let (tx, rx) = mpsc::channel(64);
+        let initial_tick = if tables.is_none() {
+            sql.clock_local_tick().await.ok().flatten().unwrap_or(0)
+        } else {
+            0
+        };
         tokio::spawn(async move {
-            let mut eph_open = true;
-            let mut tbl_open = true;
-            while eph_open || tbl_open {
+            let mut last_tick = initial_tick;
+            let mut poll = tokio::time::interval(std::time::Duration::from_millis(50));
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                if tx.is_closed() {
+                    break;
+                }
+                let use_poll = tables.is_none();
+                let use_eph = ephemeral.is_some();
+                let use_tbl = tables.is_some();
                 tokio::select! {
-                    msg = ephemeral.recv(), if eph_open => {
+                    msg = async {
+                        match ephemeral.as_mut() {
+                            Some(s) => s.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if use_eph => {
                         match msg {
                             Some(bytes) => {
                                 if let Ok(event) =
                                     serde_json::from_slice::<crate::MetaRootChangeEvent>(&bytes)
                                 {
+                                    last_tick = last_tick.max(event.logical_tick);
                                     if tx.send(event).await.is_err() {
                                         break;
                                     }
                                 }
                             }
-                            None => eph_open = false,
+                            None => ephemeral = None,
                         }
                     }
-                    tip = tables.recv(), if tbl_open => {
+                    tip = async {
+                        match tables.as_mut() {
+                            Some(s) => s.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if use_tbl => {
                         match tip {
                             Some(_tip_slot) => {
                                 let tick = sql.clock_local_tick().await.ok().flatten().unwrap_or(0);
+                                last_tick = last_tick.max(tick);
                                 let event = crate::MetaRootChangeEvent {
                                     operation: "rhiza_table_commit".into(),
                                     logical_tick: tick,
@@ -1800,7 +1839,43 @@ impl MetaStore for RhizaKvMetaStore {
                                     break;
                                 }
                             }
-                            None => tbl_open = false,
+                            None => tables = None,
+                        }
+                    }
+                    local = local_rx.recv(), if use_poll => {
+                        match local {
+                            Ok(event) => {
+                                last_tick = last_tick.max(event.logical_tick);
+                                if tx.send(event).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                let tick = sql.clock_local_tick().await.ok().flatten().unwrap_or(last_tick);
+                                last_tick = last_tick.max(tick);
+                                let event = crate::MetaRootChangeEvent {
+                                    operation: "rhiza_local_lagged".into(),
+                                    logical_tick: tick,
+                                };
+                                if tx.send(event).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    _ = poll.tick(), if use_poll => {
+                        if let Ok(Some(tick)) = sql.clock_local_tick().await {
+                            if tick > last_tick {
+                                last_tick = tick;
+                                let event = crate::MetaRootChangeEvent {
+                                    operation: "rhiza_local_tick_advance".into(),
+                                    logical_tick: tick,
+                                };
+                                if tx.send(event).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }

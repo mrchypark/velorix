@@ -163,23 +163,40 @@ impl RhizaSqlStateStore {
             ));
         }
 
-        // Migrate legacy 3-column velorix_meta_entries (v0.7.0 / v0.8.0) by
-        // adding `scope_key` and `rev` and backfilling secondary scope keys.
-        let cols = self
+        // Migrate legacy 3-column velorix_meta_entries (v0.7.0 / v0.8.0) using
+        // standard SQL column probes (managed Rhiza blocks PRAGMA table_info).
+        let (has_scope, has_rev) = if self
             .kv
-            .sql_query("PRAGMA table_info(velorix_meta_entries)", json!([]), true)
-            .await?;
-        let mut has_scope = false;
-        let mut has_rev = false;
-        for row in &cols.rows {
-            if let Some(name) = row.get(1).and_then(Value::as_str) {
-                match name {
-                    "scope_key" => has_scope = true,
-                    "rev" => has_rev = true,
-                    _ => {}
-                }
-            }
-        }
+            .sql_query(
+                "SELECT scope_key, rev FROM velorix_meta_entries LIMIT 0",
+                json!([]),
+                true,
+            )
+            .await
+            .is_ok()
+        {
+            (true, true)
+        } else {
+            let scope_ok = self
+                .kv
+                .sql_query(
+                    "SELECT scope_key FROM velorix_meta_entries LIMIT 0",
+                    json!([]),
+                    true,
+                )
+                .await
+                .is_ok();
+            let rev_ok = self
+                .kv
+                .sql_query(
+                    "SELECT rev FROM velorix_meta_entries LIMIT 0",
+                    json!([]),
+                    true,
+                )
+                .await
+                .is_ok();
+            (scope_ok, rev_ok)
+        };
         for (missing, ddl) in [
             (
                 !has_scope,
@@ -441,8 +458,11 @@ impl RhizaSqlStateStore {
                 }
                 Ok(Some(parse_u64(&row[0], "logical_tick")?))
             }
-            Err(RhizaKvError::Operation { ref message, .. })
-                if message.contains("no such table") =>
+            Err(RhizaKvError::Operation {
+                ref code,
+                ref message,
+            }) if message.contains("no such table")
+                || (!self.schema_ready.load(Ordering::Acquire) && code == "invalid_request") =>
             {
                 Ok(None)
             }
@@ -454,6 +474,9 @@ impl RhizaSqlStateStore {
     /// Returns `Ok(None)` when the schema has not been initialized yet or no
     /// metadata commit has occurred.
     pub async fn clock(&self) -> Result<Option<MetaClockRow>, SqlStoreError> {
+        if !self.schema_ready.load(Ordering::Acquire) {
+            self.ensure_schema().await?;
+        }
         let result = self
             .kv
             .sql_query(

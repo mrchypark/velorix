@@ -345,6 +345,7 @@ impl From<DemandStepRpcOutcome> for demand_materialization::DemandOutcome {
             read_bytes: outcome.read_bytes,
             remaining_rows: outcome.remaining_rows,
             dependency_mode: outcome.dependency_mode,
+            checkpoint_record: None,
         }
     }
 }
@@ -1390,6 +1391,7 @@ fn pending_outcome() -> demand_materialization::DemandOutcome {
         read_bytes: 0,
         remaining_rows: 1,
         dependency_mode: "full_closure".into(),
+        checkpoint_record: None,
     }
 }
 
@@ -1461,6 +1463,7 @@ mod tests {
             read_bytes: 2048,
             remaining_rows: 0,
             dependency_mode: "full_closure".into(),
+            checkpoint_record: None,
         };
         let encoded = serde_json::to_vec(&DemandStepRpcOutcome::from(outcome)).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
