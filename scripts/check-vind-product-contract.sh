@@ -3962,14 +3962,13 @@ checks["public 1.0 gate split: event-time public, analytic experimental, partial
 
 checks["SQL admission corpus rejects unsupported views without metadata or runtime binding"] = (
     "rest_sql_admission_corpus_fails_closed_without_metadata_or_runtime_binding" in api
+    and "corpus_order_using_operator" in api
+    and "corpus_cast_array" in api
+    and "corpus_cast_format" in api
     and "corpus_tumble_window" in api
     and "corpus_hop_window" in api
     and "corpus_session_window" in api
-    and "corpus_rollup" in api
-    and "corpus_mixed_union_all_distinct" in api
-    and "corpus_cross_join" in api
-    and "corpus_non_equi_join" in api
-    and "corpus_three_table_join" in api
+    and "corpus_offset_expression" in api
     and "should not leave view metadata" in api
     and "should not leave runtime binding" in api
 )

@@ -7512,6 +7512,619 @@ async fn rest_unsupported_join_sql_admission_fails_closed_without_creating_view(
 }
 
 #[tokio::test]
+async fn rest_materialization_rejects_output_delta_over_runtime_budget() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_api_state_with_store(store, "api-test-runtime-budget-owner", false)
+        .await
+        .with_standing_runtime_budget_limits(1, DEFAULT_MAX_STANDING_RUNTIME_STATE_PAYLOAD_BYTES);
+    let router = app(state);
+
+    let relation_response = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({
+            "catalog": public_catalog_fixture(&test_scores_catalog())
+        }),
+    )
+    .await;
+    assert_eq!(relation_response.0, StatusCode::CREATED);
+
+    let view_request = CreateViewRequest {
+        view_id: "budgeted_scores_by_user".to_string(),
+        url_path: Some("/scores/budgeted".to_string()),
+        output_relation_id: None,
+        input_relation_id: "scores".to_string(),
+        input_relation_version: "2026-05-24.v1".to_string(),
+        input_relation_refs: Vec::new(),
+        input_relations: Vec::new(),
+        sql: "select user_id, sum(score) as sum, count(*) as count from scores where score > 0 group by user_id".to_string(),
+        source_kind: SqlSourceKind::StandingView,
+        output_relation_ids: Vec::new(),
+        sql_template: None,
+        description: Some("runtime output delta budget proof".to_string()),
+        request: Vec::new(),
+        response_schema: None,
+        response_formats: vec!["json".to_string()],
+        query_policy_id: None,
+        correction_horizon_ns: None,
+    };
+    let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
+    assert_eq!(view_response.0, StatusCode::CREATED);
+
+    let ingest_response = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/scores/ingest",
+        json!({
+            "relation_version": "2026-05-24.v1",
+            "stream_id": "budgeted-scores-stream",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "rows": [
+                {"user_id": "alice", "score": 10},
+                {"user_id": "bob", "score": 20}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(
+        ingest_response.0,
+        StatusCode::CREATED,
+        "{ingest_response:?}"
+    );
+
+    let backfill_response = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/budgeted_scores_by_user/backfill",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        backfill_response.0,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{backfill_response:?}"
+    );
+    assert!(backfill_response.1["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("output delta record count 2 exceeds configured limit 1"));
+
+    let query_response = call_json(
+        &router,
+        Method::GET,
+        "/v1/views/budgeted_scores_by_user/query?epoch=1",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        query_response.0,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{query_response:?}"
+    );
+    assert!(query_response.1["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("MATERIALIZATION_LAG"));
+}
+
+#[tokio::test]
+async fn rest_late_view_query_reports_materialization_lag_without_blocking_later_ingest() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_api_state_with_store(store, "api-test-late-view-owner", false).await;
+    let router = app(state);
+
+    let relation_response = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({
+            "catalog": public_catalog_fixture(&test_scores_catalog())
+        }),
+    )
+    .await;
+    assert_eq!(relation_response.0, StatusCode::CREATED);
+
+    let first_ingest = call_json(
+        &router,
+        Method::POST,
+        "/v1/ingest",
+        json!({
+            "relation_id": "scores",
+            "relation_version": "2026-05-24.v1",
+            "stream_id": "scores-stream",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "rows": [
+                {"user_id": "alice", "score": 10},
+                {"user_id": "alice", "score": 3},
+                {"user_id": "bob", "score": 4}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(first_ingest.0, StatusCode::CREATED);
+
+    let view_request = CreateViewRequest {
+        view_id: "late_scores_by_user".to_string(),
+        url_path: Some("/scores/late-by-user".to_string()),
+        output_relation_id: None,
+        input_relation_id: "scores".to_string(),
+        input_relation_version: "2026-05-24.v1".to_string(),
+        input_relation_refs: Vec::new(),
+        input_relations: Vec::new(),
+        sql: "select user_id, sum(score) as sum, count(*) as count from scores where score > 0 group by user_id".to_string(),
+        source_kind: SqlSourceKind::StandingView,
+        output_relation_ids: Vec::new(),
+        sql_template: None,
+        description: Some("late-created score totals".to_string()),
+        request: Vec::new(),
+        response_schema: None,
+        response_formats: vec!["json".to_string()],
+        query_policy_id: None,
+        correction_horizon_ns: None,
+    };
+    let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
+    assert_eq!(
+        view_response.0,
+        StatusCode::CREATED,
+        "late view creation response: {}",
+        view_response.1
+    );
+    assert_eq!(view_response.1["query_enabled"], false);
+
+    let query_response = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/late_scores_by_user/query",
+        json!({"epoch": 1}),
+    )
+    .await;
+    assert_eq!(
+        query_response.0,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "late view query response: {}",
+        query_response.1
+    );
+    assert!(query_response.1["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("MATERIALIZATION_LAG"));
+
+    let second_ingest = call_json(
+        &router,
+        Method::POST,
+        "/v1/ingest",
+        json!({
+            "relation_id": "scores",
+            "relation_version": "2026-05-24.v1",
+            "stream_id": "scores-stream",
+            "partition_id": 0,
+            "start_offset_inclusive": 3,
+            "rows": [
+                {"user_id": "bob", "score": 6}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(
+        second_ingest.0,
+        StatusCode::CREATED,
+        "late view must not block later ingest: {}",
+        second_ingest.1
+    );
+
+    let full_backfill =
+        call_query_until_ok(&router, "/v1/views/late_scores_by_user/backfill", json!({})).await;
+    assert_eq!(full_backfill.0, StatusCode::OK, "{full_backfill:?}");
+    assert_eq!(
+        full_backfill.1["materialization"]["complete"], true,
+        "{full_backfill:?}"
+    );
+    assert_eq!(
+        full_backfill.1["materialization"]["status"], "complete",
+        "{full_backfill:?}"
+    );
+
+    let materialized_query = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/late_scores_by_user/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        materialized_query.0,
+        StatusCode::OK,
+        "{materialized_query:?}"
+    );
+    assert_eq!(
+        materialized_query.1["rows"],
+        json!([
+            {"user_id": "alice", "sum": 13, "count": 2},
+            {"user_id": "bob", "sum": 10, "count": 2}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn rest_late_view_backfill_rejects_offset_range_scope() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_api_state_with_store(store, "api-test-range-backfill-owner", false)
+        .await
+        .with_experimental_advanced_view_features(true);
+    let router = app(state);
+
+    let relation_response = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({
+            "catalog": public_catalog_fixture(&test_scores_catalog())
+        }),
+    )
+    .await;
+    assert_eq!(relation_response.0, StatusCode::CREATED);
+
+    for (start, rows) in [
+        (
+            0,
+            json!([
+                {"user_id": "alice", "score": 10},
+                {"user_id": "bob", "score": 4}
+            ]),
+        ),
+        (
+            2,
+            json!([
+                {"user_id": "alice", "score": 2}
+            ]),
+        ),
+    ] {
+        let ingest_response = call_json(
+            &router,
+            Method::POST,
+            "/v1/ingest",
+            json!({
+                "relation_id": "scores",
+                "relation_version": "2026-05-24.v1",
+                "stream_id": "scores-stream",
+                "partition_id": 0,
+                "start_offset_inclusive": start,
+                "rows": rows
+            }),
+        )
+        .await;
+        assert_eq!(ingest_response.0, StatusCode::CREATED);
+    }
+
+    let view_request = CreateViewRequest {
+        view_id: "late_scores_range_backfill".to_string(),
+        url_path: Some("/scores/range-backfill".to_string()),
+        output_relation_id: None,
+        input_relation_id: "scores".to_string(),
+        input_relation_version: "2026-05-24.v1".to_string(),
+        input_relation_refs: Vec::new(),
+        input_relations: Vec::new(),
+        sql: "select user_id, sum(score) as sum, count(*) as count from scores where score > 0 group by user_id".to_string(),
+        source_kind: SqlSourceKind::StandingView,
+        output_relation_ids: Vec::new(),
+        sql_template: None,
+        description: Some("late-created score totals with range backfill".to_string()),
+        request: Vec::new(),
+        response_schema: None,
+        response_formats: vec!["json".to_string()],
+        query_policy_id: None,
+        correction_horizon_ns: None,
+    };
+    let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
+    assert_eq!(view_response.0, StatusCode::CREATED);
+    assert_eq!(view_response.1["query_enabled"], false);
+
+    let range_backfill = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/late_scores_range_backfill/backfill",
+        json!({
+            "mode": "sync",
+            "range": {
+                "relation_id": "scores",
+                "relation_version": "2026-05-24.v1",
+                "stream_id": "scores-stream",
+                "partition_id": 0,
+                "start_offset_inclusive": 0,
+                "end_offset_exclusive": 2
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        range_backfill.0,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "range backfill response: {}",
+        range_backfill.1
+    );
+
+    let full_backfill = call_query_until_ok(
+        &router,
+        "/v1/views/late_scores_range_backfill/backfill",
+        json!({}),
+    )
+    .await;
+    assert_eq!(full_backfill.0, StatusCode::OK);
+    assert_eq!(
+        full_backfill.1["materialization"]["complete"], true,
+        "{full_backfill:?}"
+    );
+    assert_eq!(
+        full_backfill.1["materialization"]["status"], "complete",
+        "{full_backfill:?}"
+    );
+
+    let query_response = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/late_scores_range_backfill/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(query_response.0, StatusCode::OK);
+    assert_eq!(
+        query_response.1["rows"],
+        json!([
+            {"user_id": "alice", "sum": 12, "count": 2},
+            {"user_id": "bob", "sum": 4, "count": 1}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn rest_late_view_backfill_rejects_predicate_request_scope() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_api_state_with_store(store, "api-test-predicate-backfill-owner", false)
+        .await
+        .with_experimental_advanced_view_features(true);
+    let router = app(state);
+
+    let relation_response = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({
+            "catalog": public_catalog_fixture(&test_scores_catalog())
+        }),
+    )
+    .await;
+    assert_eq!(relation_response.0, StatusCode::CREATED);
+
+    for (start, rows) in [
+        (
+            0,
+            json!([
+                {"user_id": "alice", "score": 10},
+                {"user_id": "bob", "score": 4}
+            ]),
+        ),
+        (
+            2,
+            json!([
+                {"user_id": "alice", "score": 2}
+            ]),
+        ),
+    ] {
+        let ingest_response = call_json(
+            &router,
+            Method::POST,
+            "/v1/ingest",
+            json!({
+                "relation_id": "scores",
+                "relation_version": "2026-05-24.v1",
+                "stream_id": "scores-stream",
+                "partition_id": 0,
+                "start_offset_inclusive": start,
+                "rows": rows
+            }),
+        )
+        .await;
+        assert_eq!(ingest_response.0, StatusCode::CREATED);
+    }
+
+    let view_request = CreateViewRequest {
+        view_id: "late_scores_predicate_backfill".to_string(),
+        url_path: Some("/scores/predicate-backfill".to_string()),
+        output_relation_id: None,
+        input_relation_id: "scores".to_string(),
+        input_relation_version: "2026-05-24.v1".to_string(),
+        input_relation_refs: Vec::new(),
+        input_relations: Vec::new(),
+        sql: "select user_id, sum(score) as sum, count(*) as count from scores where score > 0 group by user_id".to_string(),
+        source_kind: SqlSourceKind::StandingView,
+        output_relation_ids: Vec::new(),
+        sql_template: None,
+        description: None,
+        request: Vec::new(),
+        response_schema: None,
+        response_formats: vec!["json".to_string()],
+        query_policy_id: None,
+        correction_horizon_ns: None,
+    };
+    let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
+    assert_eq!(view_response.0, StatusCode::CREATED);
+    assert_eq!(view_response.1["query_enabled"], false);
+
+    let scoped_backfill = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/late_scores_predicate_backfill/backfill",
+        json!({
+            "mode": "sync",
+            "scope": {
+                "where": "score > 9"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        scoped_backfill.0,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "predicate backfill response: {}",
+        scoped_backfill.1
+    );
+
+    let full_backfill = call_query_until_ok(
+        &router,
+        "/v1/views/late_scores_predicate_backfill/backfill",
+        json!({}),
+    )
+    .await;
+    assert_eq!(full_backfill.0, StatusCode::OK);
+    assert_eq!(
+        full_backfill.1["materialization"]["complete"], true,
+        "{full_backfill:?}"
+    );
+    assert_eq!(
+        full_backfill.1["materialization"]["status"], "complete",
+        "{full_backfill:?}"
+    );
+
+    let query_response = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/late_scores_predicate_backfill/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(query_response.0, StatusCode::OK);
+    assert_eq!(
+        query_response.1["rows"],
+        json!([
+            {"user_id": "alice", "sum": 12, "count": 2},
+            {"user_id": "bob", "sum": 4, "count": 1}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn rest_late_view_background_backfill_request_fails_closed() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_api_state_with_store(store, "api-test-background-backfill-owner", false)
+        .await
+        .with_experimental_advanced_view_features(true);
+    let router = app(state);
+
+    let relation_response = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({
+            "catalog": public_catalog_fixture(&test_scores_catalog())
+        }),
+    )
+    .await;
+    assert_eq!(relation_response.0, StatusCode::CREATED);
+
+    for (start, rows) in [
+        (
+            0,
+            json!([
+                {"user_id": "alice", "score": 10}
+            ]),
+        ),
+        (
+            1,
+            json!([
+                {"user_id": "bob", "score": 4}
+            ]),
+        ),
+    ] {
+        let ingest = call_json(
+            &router,
+            Method::POST,
+            "/v1/ingest",
+            json!({
+                "relation_id": "scores",
+                "relation_version": "2026-05-24.v1",
+                "stream_id": "scores-stream",
+                "partition_id": 0,
+                "start_offset_inclusive": start,
+                "rows": rows
+            }),
+        )
+        .await;
+        assert_eq!(ingest.0, StatusCode::CREATED);
+    }
+
+    let view_request = CreateViewRequest {
+        view_id: "late_scores_background".to_string(),
+        url_path: None,
+        output_relation_id: None,
+        input_relation_id: "scores".to_string(),
+        input_relation_version: "2026-05-24.v1".to_string(),
+        input_relation_refs: Vec::new(),
+        input_relations: Vec::new(),
+        sql: "select user_id, sum(score) as sum, count(*) as count from scores where score > 0 group by user_id".to_string(),
+        source_kind: SqlSourceKind::StandingView,
+        output_relation_ids: Vec::new(),
+        sql_template: None,
+        description: None,
+        request: Vec::new(),
+        response_schema: None,
+        response_formats: vec!["json".to_string()],
+        query_policy_id: None,
+        correction_horizon_ns: None,
+    };
+    let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
+    assert_eq!(view_response.0, StatusCode::CREATED);
+    assert_eq!(view_response.1["query_enabled"], false);
+
+    let scheduled = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/late_scores_background/backfill",
+        json!({"mode": "background", "batch_limit": 1, "pause_ms": 1}),
+    )
+    .await;
+    assert_eq!(
+        scheduled.0,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "scheduled response: {}",
+        scheduled.1
+    );
+
+    let full_backfill = call_query_until_ok(
+        &router,
+        "/v1/views/late_scores_background/backfill",
+        json!({}),
+    )
+    .await;
+    assert_eq!(full_backfill.0, StatusCode::OK);
+    assert_eq!(
+        full_backfill.1["materialization"]["complete"], true,
+        "{full_backfill:?}"
+    );
+    assert_eq!(
+        full_backfill.1["materialization"]["status"], "complete",
+        "{full_backfill:?}"
+    );
+    let query_response = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/late_scores_background/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(query_response.0, StatusCode::OK, "{query_response:?}");
+    assert_eq!(
+        query_response.1["rows"],
+        json!([
+            {"user_id": "alice", "sum": 10, "count": 1},
+            {"user_id": "bob", "sum": 4, "count": 1}
+        ])
+    );
+}
+
+#[tokio::test]
 async fn rest_sql_admission_corpus_fails_closed_without_metadata_or_runtime_binding() {
     let state = test_api_state_with_store(
         Arc::new(InMemory::new()),
