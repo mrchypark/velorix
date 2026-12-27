@@ -2607,7 +2607,7 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_demand_mo
         .map_err(ApiError::bad_request)?;
     let result = async {
         cold_window_state::prepare_event_time_state(state, &runtime, &input_batches).await?;
-        let mut result = apply_standing_runtime_changes_and_checkpoint_many_pure(
+        let output_deltas = apply_standing_runtime_changes_many_pure(
             Arc::clone(&runtime),
             lower_bound_epoch,
             idempotency_key,
@@ -2615,15 +2615,23 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_demand_mo
             demand_mode,
         )
         .await?;
-        result.staged_event_time_state =
+        let staged_event_time_state =
             cold_window_state::persist_event_time_state(state, &runtime).await?;
-        if !result.staged_event_time_state.is_empty() {
-            result.checkpoint = runtime
+        let runtime_for_cp = Arc::clone(&runtime);
+        let checkpoint = tokio::task::spawn_blocking(move || {
+            runtime_for_cp
                 .lock()
                 .map_err(|_| ApiError::internal("standing runtime lock poisoned"))?
                 .checkpoint()
-                .map_err(ApiError::bad_request)?;
-        }
+                .map_err(ApiError::bad_request)
+        })
+        .await
+        .map_err(ApiError::internal)??;
+        let result = StandingRuntimeApplyResult {
+            checkpoint,
+            output_deltas,
+            staged_event_time_state,
+        };
         validate_standing_runtime_budget(&result.output_deltas, &result.checkpoint, budget_limits)?;
         Ok(result)
     }
@@ -2641,13 +2649,13 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_demand_mo
     result
 }
 
-async fn apply_standing_runtime_changes_and_checkpoint_many_pure(
+async fn apply_standing_runtime_changes_many_pure(
     runtime: SharedStandingRuntime,
     lower_bound_epoch: u64,
     idempotency_key: EpochIdempotencyKey,
     input_batches: Vec<RelationInputBatch>,
     demand_mode: Option<velorix_core::standing_program::DemandFrontierMode>,
-) -> Result<StandingRuntimeApplyResult, ApiError> {
+) -> Result<Vec<ViewOutputDelta>, ApiError> {
     tokio::task::spawn_blocking(move || {
         let mut runtime = runtime
             .lock()
@@ -2664,12 +2672,7 @@ async fn apply_standing_runtime_changes_and_checkpoint_many_pure(
             None => runtime.apply_changes_delta_only(logical_epoch, idempotency_key, input_batches),
         }
         .map_err(ApiError::bad_request)?;
-        let checkpoint = runtime.checkpoint().map_err(ApiError::bad_request)?;
-        Ok(StandingRuntimeApplyResult {
-            checkpoint,
-            output_deltas: commit.output_deltas,
-            staged_event_time_state: Vec::new(),
-        })
+        Ok(commit.output_deltas)
     })
     .await
     .map_err(ApiError::internal)?
