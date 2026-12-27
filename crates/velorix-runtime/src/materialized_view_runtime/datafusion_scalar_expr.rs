@@ -4388,7 +4388,11 @@ pub async fn try_plan_datafusion_generic_dag_view_with_correction_horizon(
                             let Some(e) = col_ref_expr(&in_id, ord, &in_fields[ord]) else {
                                 return Ok(None);
                             };
-                            if !is_numeric_scalar_type(e.program.root.result_type) {
+                            let p = f64::from_bits(percentile_bits);
+                            if !super::exact_percentile::numeric_type(e.program.root.result_type)
+                                || !p.is_finite()
+                                || !(0.0..=1.0).contains(&p)
+                            {
                                 return Ok(None);
                             }
                             GenericDagAggregateV1::PercentileCont {
