@@ -755,6 +755,8 @@ async fn publication_state(store: Arc<dyn ObjectStore>, meta: Arc<InMemoryMetaSt
     )
     .await
     .unwrap();
+    let wrapped_meta: Arc<dyn MetaStore> =
+        Arc::new(tests::DurableCapabilityMetaStore::from_arc(meta.clone()));
     let state = ApiState::from_validated_authority_with_ingest_admission_startup(
         authority,
         "synthetic-owner",
@@ -763,8 +765,17 @@ async fn publication_state(store: Arc<dyn ObjectStore>, meta: Arc<InMemoryMetaSt
     .await
     .unwrap()
     .with_view_bootstrap_meta_store(meta.clone())
-    .with_meta_store(meta.clone());
-    tests::with_initialized_active_view_meta_store(state, meta).await
+    .with_meta_store(wrapped_meta.clone())
+    .with_authoritative_relation_ingest(
+        "synthetic-owner",
+        "synthetic_namespace",
+        "synthetic_store",
+        "memory",
+        "synthetic-publication",
+        30_000,
+    )
+    .unwrap();
+    tests::with_initialized_active_view_meta_store(state, wrapped_meta).await
 }
 
 fn publication_schema(checkpoint: &RuntimeCheckpoint) -> RelationSchema {

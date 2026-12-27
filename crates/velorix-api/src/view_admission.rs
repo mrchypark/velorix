@@ -96,10 +96,7 @@ pub(super) async fn create_view(
         );
     }
     let source_free_published = has_published_inputs && history_spec.input_relations.is_empty();
-    let demand_managed = state.authoritative_relation_ingest_enabled()
-        || spec.input_relations.is_empty()
-        || source_free_published;
-    let metadata_only = demand_managed && (!has_published_inputs || source_free_published);
+    let metadata_only = !has_published_inputs || source_free_published;
     validate_materialized_runtime_spec_admission(&spec)?;
     if spec.input_relations.is_empty() && state.meta_store.is_none() {
         return Err(ApiError::service_unavailable(
@@ -113,9 +110,6 @@ pub(super) async fn create_view(
         .into_iter()
         .find(|active| active.spec.view_id == spec.view_id && active.spec_hash == spec_hash);
     if state.service_role != worker_role::ServiceRole::All {
-        if !demand_managed {
-            return Err(ApiError::bad_request("split declaration requires authoritative demand mode; legacy execution requires all role"));
-        }
         if let Some(existing) = existing.as_ref() {
             worker_role::validate_compute_view(&state, existing).await?;
         }
@@ -186,11 +180,6 @@ pub(super) async fn create_view(
         ..
     }) = runtime_binding.logical_plan.as_ref()
     {
-        if !demand_managed {
-            return Err(ApiError::bad_request(
-                "native DAG declaration requires metadata-only demand materialization",
-            ));
-        }
         if embedded != &catalogs
             || &plan.output_schema != only_output_relation_for_runtime_binding(&spec)?
         {
@@ -224,28 +213,14 @@ pub(super) async fn create_view(
         metadata_only,
     )
     .await?;
-    // Legacy history detection decodes source envelopes. Both it and producer
-    // baseline proofs must run only after this consumer owns a renewable claim.
-    let requires_backfill = if metadata_only {
-        false
-    } else {
-        admission_lease
+    // History detection only runs when validating non-metadata-only published inputs.
+    if !metadata_only {
+        let _ = admission_lease
             .while_owned(standing_runtime_create_requires_backfill(
                 &state,
                 &history_spec,
             ))
-            .await?
-    };
-    if !demand_managed {
-        for input in &resolved_inputs {
-            if let ResolvedAdmissionInputV1::PublishedView { producer, .. } = input {
-                if view_query_availability(&producer.lifecycle) {
-                    admission_lease
-                        .while_owned(bootstrap_legacy_view_if_empty(&state, producer))
-                        .await?;
-                }
-            }
-        }
+            .await?;
     }
     if existing.is_none() {
         input_bindings = admission_lease
@@ -278,19 +253,7 @@ pub(super) async fn create_view(
     for candidate in &candidate_edges {
         validate_view_dependency_graph_with_candidate(&existing_edges, candidate)?;
     }
-    let pending_runtime = if existing.is_some() || demand_managed {
-        None
-    } else {
-        admission_lease.ensure_owned()?;
-        build_standing_runtime_for_runtime_binding(
-            &state,
-            &spec,
-            &runtime_binding,
-            &catalogs,
-            &spec.input_relations,
-            &spec.output_relations,
-        )?
-    };
+    let pending_runtime: Option<Box<dyn StandingProgramRuntime + Send>> = None;
     let execution_mode = MaterializedViewExecutionMode::StandingRuntime;
     admission_lease.ensure_owned()?;
     let bootstrap = admission_lease
@@ -312,14 +275,7 @@ pub(super) async fn create_view(
         "backfill_required: materialization is deferred until a query or explicit backfill"
             .to_string(),
     ));
-    let mut lifecycle = if demand_managed {
-        deferred_lifecycle.clone()
-    } else {
-        lifecycle_for_create_view_execution(
-            &execution_mode,
-            requires_backfill && !has_published_inputs,
-        )
-    };
+    let mut lifecycle = deferred_lifecycle.clone();
     let outcome = if let Some(existing) = existing.as_ref() {
         // Registration is immutable. An identical retry may reconcile lifecycle,
         // but must not replace captured bindings or reset completed/paused work.
@@ -344,8 +300,7 @@ pub(super) async fn create_view(
             ));
         }
         lifecycle = current.lifecycle.clone();
-        if demand_managed
-            && view_query_availability(&lifecycle)
+        if view_query_availability(&lifecycle)
             && read_latest_standing_runtime_checkpoint_header(&state, identity, &spec.view_id)
                 .await?
                 .is_none()
@@ -396,17 +351,6 @@ pub(super) async fn create_view(
             ))
             .await?
     };
-    if !demand_managed && has_published_inputs && view_query_availability(&lifecycle) {
-        let active = view_dependencies::read_active_from_meta(&state, &spec.view_id).await?;
-        bootstrap_legacy_view_if_empty(&state, &active).await?;
-        drain_published_view_dependencies(&state).await?;
-        activate_authoritative_view_bootstrap(
-            &state,
-            &runtime_binding.standing_program_identity,
-            &spec.view_id,
-        )
-        .await?;
-    }
     let (status, outcome_text) = match outcome {
         RegisterMaterializedViewOutcome::Created => (StatusCode::CREATED, "created"),
         RegisterMaterializedViewOutcome::Duplicate => (StatusCode::OK, "duplicate"),
@@ -1282,11 +1226,10 @@ async fn restore_standing_runtime_resident_locked_inner(
     }
     // Preserve the source-first reconciliation rule: missing durable state is
     // not permission to silently perform an initial backfill on a cache miss.
-    if state.authoritative_relation_ingest_enabled()
-        && active
-            .runtime
-            .as_ref()
-            .is_some_and(|binding| !view_has_published_view_inputs(binding))
+    if active
+        .runtime
+        .as_ref()
+        .is_some_and(|binding| !view_has_published_view_inputs(binding))
         && read_latest_standing_runtime_checkpoint(state, identity, &active.spec.view_id)
             .await?
             .is_none()

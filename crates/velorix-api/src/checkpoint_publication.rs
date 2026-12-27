@@ -1398,221 +1398,159 @@ async fn standing_runtime_checkpoint_with_authoritative_input_coverage(
         checkpoint.input_coverage = Some(coverage);
         return Ok(checkpoint);
     }
-    if state.authoritative_relation_ingest_enabled() {
-        let Some(relation_ingest) = state.relation_ingest_config.as_ref() else {
-            return Err(ApiError::service_unavailable(
-                "authoritative relation ingest configuration is unavailable",
-            ));
-        };
-        let mut relations = Vec::new();
-        for relation in &control.bootstrap_cut.relations {
-            let mut partitions = Vec::new();
-            let frontiers = checkpoint.input_frontiers.iter().filter(|frontier| {
-                frontier.relation_id == relation.relation.relation_id
-                    && frontier.relation_version == relation.relation.relation_version
-            });
-            for frontier in frontiers {
-                let captured = captured_source_cuts
-                    .and_then(|cuts| cuts.iter().find(|cut| cut.relation == relation.relation));
-                if captured_source_cuts.is_some() && captured.is_none() {
-                    return Err(ApiError::bad_request(
-                        "captured demand source cut is missing a bootstrapped relation",
-                    ));
-                }
-                let cut = if let Some(captured) = captured {
-                    captured.cut.clone()
-                } else {
-                    meta_store
-                        .capture_relation_ingest_source_cut(CaptureRelationIngestSourceCutRequest {
-                            authority: RelationPartitionAuthorityKey {
-                                namespace: relation_ingest.namespace.clone(),
-                                relation_id: relation.relation.relation_id.clone(),
-                                stream_id: frontier.stream_id.clone(),
-                                partition_id: frontier.partition_id,
-                            },
-                            relation_version: relation.relation.relation_version.clone(),
-                            schema_fingerprint: relation.relation.schema_fingerprint.clone(),
-                        })
-                        .await
-                        .map_err(meta_error_to_api)?
-                };
-                if cut.schema_version != RELATION_INGEST_SOURCE_CUT_SCHEMA_VERSION_V1
-                    || cut.namespace != relation_ingest.namespace
-                    || cut.relation_id != relation.relation.relation_id
-                {
-                    return Err(ApiError::service_unavailable(format!(
-                        "authoritative relation source cut identity is invalid for `{}`",
-                        relation.relation.relation_id
-                    )));
-                }
-                let Some(partition) = cut.partitions.iter().find(|partition| {
-                    partition.stream_id == frontier.stream_id
-                        && partition.partition_id == frontier.partition_id
-                }) else {
-                    return Err(ApiError::service_unavailable(format!(
-                        "authoritative relation source cut is missing runtime frontier {}/{}/p={} for view `{view_id}`",
-                        relation.relation.relation_id, frontier.stream_id, frontier.partition_id
-                    )));
-                };
-                if partition.committed_offset_exclusive < frontier.committed_offset_exclusive
-                    || (frontier.committed_offset_exclusive > partition.base_offset_inclusive
-                        && partition.publications.is_empty())
-                {
-                    return Err(ApiError::service_unavailable(format!(
-                        "authoritative relation source cut does not cover runtime frontier {}/{}/p={} through offset {} for view `{view_id}`",
-                        relation.relation.relation_id,
-                        frontier.stream_id,
-                        frontier.partition_id,
-                        frontier.committed_offset_exclusive
-                    )));
-                }
-                let already_covered = previous_record
-                    .and_then(|record| record.checkpoint.input_coverage.as_ref())
-                    .and_then(|coverage| {
-                        coverage.relations.iter().find(|covered| {
-                            covered.relation_id == relation.relation.relation_id
-                                && covered.relation_version == relation.relation.relation_version
-                        })
-                    })
-                    .and_then(|covered| {
-                        covered.partitions.iter().find(|partition| {
-                            partition.stream_id == frontier.stream_id
-                                && partition.partition_id == frontier.partition_id
-                        })
-                    })
-                    .map_or(partition.base_offset_inclusive, |covered| {
-                        covered.processed_offset_exclusive
-                    });
-                for publication in &partition.publications {
-                    if publication.end_offset_exclusive > frontier.committed_offset_exclusive
-                        || publication.end_offset_exclusive <= already_covered
-                    {
-                        continue;
-                    }
-                    let proof_matches = validated_publications.iter().any(|proof| {
-                        proof.matches(
-                            &relation.relation,
-                            &frontier.stream_id,
-                            frontier.partition_id,
-                            publication,
-                        )
-                    });
-                    let has_persisted_proof =
-                        |progress: &demand_materialization::DemandCheckpoint| {
-                            let artifact = demand_source::DemandSourceArtifact {
-                                relation: relation.relation.clone(),
-                                stream_id: frontier.stream_id.clone(),
-                                partition_id: frontier.partition_id,
-                                publication: publication.clone(),
-                            };
-                            demand_source::demand_source_artifact_key(&artifact)
-                                .ok()
-                                .and_then(|key| progress.artifacts.get(&key))
-                                .is_some_and(|entry| {
-                                    entry.artifact_hash == publication.object_digest
-                                        && entry.applied.is_complete()
-                                        && entry.source_watermark.is_some()
-                                })
-                        };
-                    let durable_demand_proof = demand_progress.is_some_and(has_persisted_proof)
-                        || previous_record
-                            .and_then(|record| record.demand_materialization.as_ref())
-                            .is_some_and(has_persisted_proof);
-                    if !proof_matches && !durable_demand_proof {
-                        super::recovery::validate_relation_publication_ref(
-                            state,
-                            &relation.relation.relation_id,
-                            &relation.relation.relation_version,
-                            &relation.relation.schema_fingerprint,
-                            &frontier.stream_id,
-                            frontier.partition_id,
-                            publication,
-                        )
-                        .await?;
-                    }
-                }
-                partitions.push(RuntimeCheckpointPartitionCoverageV1 {
-                    stream_id: partition.stream_id.clone(),
-                    stream_generation: 1,
-                    partition_id: partition.partition_id,
-                    partition_generation: 1,
-                    covered_from_offset_inclusive: partition.base_offset_inclusive,
-                    processed_offset_exclusive: frontier.committed_offset_exclusive,
-                });
+    let Some(relation_ingest) = state.relation_ingest_config.as_ref() else {
+        return Err(ApiError::service_unavailable(
+            "authoritative relation ingest configuration is unavailable",
+        ));
+    };
+    let mut relations = Vec::new();
+    for relation in &control.bootstrap_cut.relations {
+        let mut partitions = Vec::new();
+        let frontiers = checkpoint.input_frontiers.iter().filter(|frontier| {
+            frontier.relation_id == relation.relation.relation_id
+                && frontier.relation_version == relation.relation.relation_version
+        });
+        for frontier in frontiers {
+            let captured = captured_source_cuts
+                .and_then(|cuts| cuts.iter().find(|cut| cut.relation == relation.relation));
+            if captured_source_cuts.is_some() && captured.is_none() {
+                return Err(ApiError::bad_request(
+                    "captured demand source cut is missing a bootstrapped relation",
+                ));
             }
-            relations.push(RuntimeCheckpointRelationCoverageV1 {
-                relation_id: relation.relation.relation_id.clone(),
-                relation_version: relation.relation.relation_version.clone(),
-                relation_generation: relation.relation.relation_generation,
-                schema_fingerprint: relation.relation.schema_fingerprint.clone(),
-                partitions,
-            });
-        }
-        let coverage = RuntimeCheckpointInputCoverageV1 {
-            schema_version: RUNTIME_CHECKPOINT_INPUT_COVERAGE_SCHEMA_VERSION_V1,
-            view_generation: control.bootstrap_generation,
-            plan_hash: control.plan_hash,
-            input_catalog_epoch: control.bootstrap_cut.input_catalog_epoch,
-            relations,
-        }
-        .canonicalized()
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
-        let mut checkpoint = checkpoint.clone();
-        checkpoint.input_coverage = Some(coverage);
-        return Ok(checkpoint);
-    }
-    let coverage_cut = meta_store
-        .capture_ingest_source_cut(CaptureIngestSourceCutRequest {
-            relations: control
-                .bootstrap_cut
-                .relations
-                .iter()
-                .map(|relation| relation.relation.clone())
-                .collect(),
-        })
-        .await
-        .map_err(meta_error_to_api)?;
-    let relations = coverage_cut
-        .relations
-        .iter()
-        .map(|relation_cut| {
-            let partitions = relation_cut
-                .partitions
-                .iter()
-                .map(|partition_cut| RuntimeCheckpointPartitionCoverageV1 {
-                    stream_id: partition_cut.stream_id.clone(),
-                    stream_generation: partition_cut.stream_generation,
-                    partition_id: partition_cut.partition_id,
-                    partition_generation: partition_cut.partition_generation,
-                    covered_from_offset_inclusive: partition_cut.base_offset_inclusive,
-                    processed_offset_exclusive: checkpoint
-                        .input_frontiers
-                        .iter()
-                        .find(|frontier| {
-                            frontier.relation_id == relation_cut.relation.relation_id
-                                && frontier.relation_version
-                                    == relation_cut.relation.relation_version
-                                && frontier.stream_id == partition_cut.stream_id
-                                && frontier.partition_id == partition_cut.partition_id
-                        })
-                        .map(|frontier| frontier.committed_offset_exclusive)
-                        .unwrap_or(partition_cut.base_offset_inclusive),
+            let cut = if let Some(captured) = captured {
+                captured.cut.clone()
+            } else {
+                meta_store
+                    .capture_relation_ingest_source_cut(CaptureRelationIngestSourceCutRequest {
+                        authority: RelationPartitionAuthorityKey {
+                            namespace: relation_ingest.namespace.clone(),
+                            relation_id: relation.relation.relation_id.clone(),
+                            stream_id: frontier.stream_id.clone(),
+                            partition_id: frontier.partition_id,
+                        },
+                        relation_version: relation.relation.relation_version.clone(),
+                        schema_fingerprint: relation.relation.schema_fingerprint.clone(),
+                    })
+                    .await
+                    .map_err(meta_error_to_api)?
+            };
+            if cut.schema_version != RELATION_INGEST_SOURCE_CUT_SCHEMA_VERSION_V1
+                || cut.namespace != relation_ingest.namespace
+                || cut.relation_id != relation.relation.relation_id
+            {
+                return Err(ApiError::service_unavailable(format!(
+                    "authoritative relation source cut identity is invalid for `{}`",
+                    relation.relation.relation_id
+                )));
+            }
+            let Some(partition) = cut.partitions.iter().find(|partition| {
+                partition.stream_id == frontier.stream_id
+                    && partition.partition_id == frontier.partition_id
+            }) else {
+                return Err(ApiError::service_unavailable(format!(
+                    "authoritative relation source cut is missing runtime frontier {}/{}/p={} for view `{view_id}`",
+                    relation.relation.relation_id, frontier.stream_id, frontier.partition_id
+                )));
+            };
+            if partition.committed_offset_exclusive < frontier.committed_offset_exclusive
+                || (frontier.committed_offset_exclusive > partition.base_offset_inclusive
+                    && partition.publications.is_empty())
+            {
+                return Err(ApiError::service_unavailable(format!(
+                    "authoritative relation source cut does not cover runtime frontier {}/{}/p={} through offset {} for view `{view_id}`",
+                    relation.relation.relation_id,
+                    frontier.stream_id,
+                    frontier.partition_id,
+                    frontier.committed_offset_exclusive
+                )));
+            }
+            let already_covered = previous_record
+                .and_then(|record| record.checkpoint.input_coverage.as_ref())
+                .and_then(|coverage| {
+                    coverage.relations.iter().find(|covered| {
+                        covered.relation_id == relation.relation.relation_id
+                            && covered.relation_version == relation.relation.relation_version
+                    })
                 })
-                .collect();
-            RuntimeCheckpointRelationCoverageV1 {
-                relation_id: relation_cut.relation.relation_id.clone(),
-                relation_version: relation_cut.relation.relation_version.clone(),
-                relation_generation: relation_cut.relation.relation_generation,
-                schema_fingerprint: relation_cut.relation.schema_fingerprint.clone(),
-                partitions,
+                .and_then(|covered| {
+                    covered.partitions.iter().find(|partition| {
+                        partition.stream_id == frontier.stream_id
+                            && partition.partition_id == frontier.partition_id
+                    })
+                })
+                .map_or(partition.base_offset_inclusive, |covered| {
+                    covered.processed_offset_exclusive
+                });
+            for publication in &partition.publications {
+                if publication.end_offset_exclusive > frontier.committed_offset_exclusive
+                    || publication.end_offset_exclusive <= already_covered
+                {
+                    continue;
+                }
+                let proof_matches = validated_publications.iter().any(|proof| {
+                    proof.matches(
+                        &relation.relation,
+                        &frontier.stream_id,
+                        frontier.partition_id,
+                        publication,
+                    )
+                });
+                let has_persisted_proof = |progress: &demand_materialization::DemandCheckpoint| {
+                    let artifact = demand_source::DemandSourceArtifact {
+                        relation: relation.relation.clone(),
+                        stream_id: frontier.stream_id.clone(),
+                        partition_id: frontier.partition_id,
+                        publication: publication.clone(),
+                    };
+                    demand_source::demand_source_artifact_key(&artifact)
+                        .ok()
+                        .and_then(|key| progress.artifacts.get(&key))
+                        .is_some_and(|entry| {
+                            entry.artifact_hash == publication.object_digest
+                                && entry.applied.is_complete()
+                                && entry.source_watermark.is_some()
+                        })
+                };
+                let durable_demand_proof = demand_progress.is_some_and(has_persisted_proof)
+                    || previous_record
+                        .and_then(|record| record.demand_materialization.as_ref())
+                        .is_some_and(has_persisted_proof);
+                if !proof_matches && !durable_demand_proof {
+                    super::recovery::validate_relation_publication_ref(
+                        state,
+                        &relation.relation.relation_id,
+                        &relation.relation.relation_version,
+                        &relation.relation.schema_fingerprint,
+                        &frontier.stream_id,
+                        frontier.partition_id,
+                        publication,
+                    )
+                    .await?;
+                }
             }
-        })
-        .collect();
+            partitions.push(RuntimeCheckpointPartitionCoverageV1 {
+                stream_id: partition.stream_id.clone(),
+                stream_generation: 1,
+                partition_id: partition.partition_id,
+                partition_generation: 1,
+                covered_from_offset_inclusive: partition.base_offset_inclusive,
+                processed_offset_exclusive: frontier.committed_offset_exclusive,
+            });
+        }
+        relations.push(RuntimeCheckpointRelationCoverageV1 {
+            relation_id: relation.relation.relation_id.clone(),
+            relation_version: relation.relation.relation_version.clone(),
+            relation_generation: relation.relation.relation_generation,
+            schema_fingerprint: relation.relation.schema_fingerprint.clone(),
+            partitions,
+        });
+    }
     let coverage = RuntimeCheckpointInputCoverageV1 {
         schema_version: RUNTIME_CHECKPOINT_INPUT_COVERAGE_SCHEMA_VERSION_V1,
         view_generation: control.bootstrap_generation,
         plan_hash: control.plan_hash,
-        input_catalog_epoch: coverage_cut.input_catalog_epoch,
+        input_catalog_epoch: control.bootstrap_cut.input_catalog_epoch,
         relations,
     }
     .canonicalized()

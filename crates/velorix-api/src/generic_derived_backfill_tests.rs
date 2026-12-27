@@ -690,7 +690,10 @@ async fn legacy_derived_checkpoint_upgrade_case(late_catchup: bool) {
         &state,
         "baseline_copy",
         &active.spec_hash,
-        lifecycle_for_create_view_execution(&MaterializedViewExecutionMode::StandingRuntime, true),
+        MaterializedViewLifecycleStatus::standing_runtime_deploying(Some(
+            "backfill_required: materialization is deferred until a query or explicit backfill"
+                .to_string(),
+        )),
     )
     .await
     .unwrap();
@@ -933,22 +936,14 @@ async fn empty_root_global_aggregate_chain_bootstraps_and_updates_automatically(
 
 #[tokio::test]
 async fn shared_physical_root_history_defers_even_empty_published_branches() {
-    shared_root_history_case(true).await;
+    shared_root_history_case().await;
 }
 
-#[tokio::test]
-async fn legacy_ingest_eagerly_bootstraps_empty_historical_derived_baselines() {
-    shared_root_history_case(false).await;
-}
-
-async fn shared_root_history_case(authoritative: bool) {
+async fn shared_root_history_case() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let meta: Arc<dyn MetaStore> =
         Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
-    let mut state = test_authoritative_api_state_with_store(store, "shared-root-owner", meta).await;
-    if !authoritative {
-        state.relation_ingest_mode = RelationIngestMode::Legacy;
-    }
+    let state = test_authoritative_api_state_with_store(store, "shared-root-owner", meta).await;
     let router = app(state.clone());
     post(
         &router,
@@ -981,16 +976,6 @@ async fn shared_root_history_case(authoritative: bool) {
         {"relation_id":"branch_two","relation_version":"v1"}],
         "sql":"SELECT user_id, score FROM branch_one UNION ALL SELECT user_id, score FROM branch_two",
         "response_formats":["json"]}), StatusCode::CREATED).await;
-    if !authoritative {
-        let response = post(
-            &router,
-            "/v1/views/empty_union/query",
-            json!({}),
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(response["rows"], json!([]));
-    }
     let active = tests::read_test_active_view(&state, "empty_union")
         .await
         .unwrap();
@@ -1001,10 +986,9 @@ async fn shared_root_history_case(authoritative: bool) {
     )
     .await
     .unwrap();
-    assert_eq!(
+    assert!(
         checkpoint.is_none(),
-        authoritative,
-        "only authoritative declaration defers materialization"
+        "authoritative declaration defers materialization"
     );
     post(
         &router,

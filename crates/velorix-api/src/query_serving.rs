@@ -59,25 +59,14 @@ fn uses_demand_query(epoch: Option<u64>, token: Option<&str>) -> bool {
 }
 
 async fn validate_explicit_materialization(
-    state: &ApiState,
-    active: &ActiveMaterializedView,
+    _state: &ApiState,
+    _active: &ActiveMaterializedView,
     request: &QueryViewRequest,
     explicit: bool,
-    snapshot: Option<&ActiveViewReadSnapshot>,
+    _snapshot: Option<&ActiveViewReadSnapshot>,
 ) -> Result<(), ApiError> {
     if !explicit {
         return Ok(());
-    }
-    if !state.authoritative_relation_ingest_enabled()
-        && !view_admission::is_verified_source_free_plan(active)
-        && !view_dependencies::is_source_free_published_closure_with_snapshot(
-            state, active, snapshot,
-        )
-        .await?
-    {
-        return Err(ApiError::bad_request(
-            "explicit materialization requires authoritative relation ingest",
-        ));
     }
     if request.epoch.is_some() || request.page_token.is_some() {
         return Err(ApiError::bad_request(
@@ -1147,31 +1136,6 @@ fn view_query_json_rows(
         Some(schema) => materialized_rows_to_api_rows(&rows, schema),
         None => Ok(rows),
     }
-}
-
-async fn query_active_view_output_batches_impl(
-    state: ApiState,
-    active: ActiveMaterializedView,
-    requested_output_id: Option<String>,
-    request_sql: Option<String>,
-    parameters: BTreeMap<String, Value>,
-    page_request: SnapshotPageRequest,
-    use_view_api_metadata: bool,
-) -> Result<ViewQueryBatches, ApiError> {
-    query_active_view_output_batches_certified(
-        state,
-        active,
-        requested_output_id,
-        request_sql,
-        parameters,
-        QueryReadAuthority {
-            page: page_request,
-            certified_epoch: None,
-            admitted: None,
-        },
-        use_view_api_metadata,
-    )
-    .await
 }
 
 struct QueryReadAuthority {
