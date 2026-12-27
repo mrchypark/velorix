@@ -583,8 +583,11 @@ impl NativeDagRuntime {
                 return Err(invalid());
             }
             for (field, expected) in change.rows.schema().fields().iter().zip(&output.columns) {
+                let type_ok = field.data_type() == &arrow_type(&expected.data_type)?
+                    || (expected.data_type == SqlDataType::Utf8
+                        && matches!(field.data_type(), DataType::LargeUtf8 | DataType::Utf8View));
                 if field.name() != &expected.name
-                    || field.data_type() != &arrow_type(&expected.data_type)?
+                    || !type_ok
                     || field.is_nullable() != expected.nullable
                 {
                     return Err(invalid());
@@ -1126,6 +1129,22 @@ fn array_value(array: &dyn Array, row: usize) -> Result<Value, StandingProgramRu
             array
                 .as_any()
                 .downcast_ref::<StringArray>()
+                .ok_or_else(invalid)?
+                .value(row)
+                .to_owned(),
+        ),
+        DataType::LargeUtf8 => Value::String(
+            array
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .ok_or_else(invalid)?
+                .value(row)
+                .to_owned(),
+        ),
+        DataType::Utf8View => Value::String(
+            array
+                .as_any()
+                .downcast_ref::<StringViewArray>()
                 .ok_or_else(invalid)?
                 .value(row)
                 .to_owned(),

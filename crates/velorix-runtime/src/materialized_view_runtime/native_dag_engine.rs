@@ -127,36 +127,6 @@ fn stage_real_roots(
                 .ok_or("source weight must be Int64")?
                 .clone();
             let rows = batch.project(&visible).map_err(|error| error.to_string())?;
-            // Validate the catalog layout first; DAG nodes store logical strings as Utf8.
-            let rows = if rows
-                .columns()
-                .iter()
-                .any(|a| a.data_type() == &DataType::Utf8View)
-            {
-                let fields = rows
-                    .schema()
-                    .fields()
-                    .iter()
-                    .map(|f| {
-                        if f.data_type() == &DataType::Utf8View {
-                            f.as_ref().clone().with_data_type(DataType::Utf8)
-                        } else {
-                            f.as_ref().clone()
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let arrays = rows
-                    .columns()
-                    .iter()
-                    .zip(&fields)
-                    .map(|(a, f)| arrow::compute::cast(a, f.data_type()))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| e.to_string())?;
-                RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new(fields)), arrays)
-                    .map_err(|e| e.to_string())?
-            } else {
-                rows
-            };
             staged
                 .inputs
                 .entry(source.clone())
@@ -798,9 +768,17 @@ impl ArrowSchedule {
                 .fields
                 .iter()
                 .map(|field| {
-                    super::output::arrow_data_type(&field.data_type)
-                        .map(|data_type| Field::new(&field.name, data_type, field.nullable))
-                        .map_err(|error| error.to_string())
+                    let data_type = match field.physical_arrow_type.as_ref() {
+                        Some(velorix_core::relation::ArrowPhysicalTypeV1::LargeUtf8) => {
+                            DataType::LargeUtf8
+                        }
+                        Some(velorix_core::relation::ArrowPhysicalTypeV1::Utf8View) => {
+                            DataType::Utf8View
+                        }
+                        _ => super::output::arrow_data_type(&field.data_type)
+                            .map_err(|error| error.to_string())?,
+                    };
+                    Ok::<_, String>(Field::new(&field.name, data_type, field.nullable))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let schema = Arc::new(Schema::new(fields));
@@ -11577,25 +11555,44 @@ fn transform_batch(
     let mut remaining = *budget.remaining_bytes;
     let result = match &node.op {
         NodeOp::Scan(_) | NodeOp::UnionAll { .. } => {
-            if matches!(&node.op, NodeOp::Scan(_))
-                && (batch.rows.schema().fields().len() != node.schema.fields().len()
-                    || batch
-                        .rows
-                        .schema()
-                        .fields()
-                        .iter()
-                        .zip(node.schema.fields())
-                        .any(|(a, b)| {
-                            a.data_type() != b.data_type() || a.is_nullable() != b.is_nullable()
-                        }))
-            {
-                return Err("source batch schema mismatch".into());
-            }
+            let columns = if matches!(&node.op, NodeOp::Scan(_)) {
+                if batch.rows.schema().fields().len() != node.schema.fields().len() {
+                    return Err("source batch schema mismatch".into());
+                }
+                let mut cols = Vec::with_capacity(node.schema.fields().len());
+                for ((actual_field, expected_field), col) in batch
+                    .rows
+                    .schema()
+                    .fields()
+                    .iter()
+                    .zip(node.schema.fields())
+                    .zip(batch.rows.columns())
+                {
+                    if actual_field.is_nullable() != expected_field.is_nullable() {
+                        return Err("source batch schema mismatch".into());
+                    }
+                    if actual_field.data_type() == expected_field.data_type() {
+                        cols.push(Arc::clone(col));
+                    } else if matches!(
+                        (actual_field.data_type(), expected_field.data_type()),
+                        (DataType::Utf8View, DataType::Utf8)
+                    ) {
+                        cols.push(
+                            arrow::compute::cast(col, &DataType::Utf8)
+                                .map_err(|e| e.to_string())?,
+                        );
+                    } else {
+                        return Err("source batch schema mismatch".into());
+                    }
+                }
+                cols
+            } else {
+                batch.rows.columns().to_vec()
+            };
             let (rows, bytes) = batch_work(batch, None, None)?;
             reserve_work(rows, bytes, &mut rows_used, &mut remaining, limits)?;
             ChangeBatch::new(
-                RecordBatch::try_new(node.schema.clone(), batch.rows.columns().to_vec())
-                    .map_err(|e| e.to_string())?,
+                RecordBatch::try_new(node.schema.clone(), columns).map_err(|e| e.to_string())?,
                 batch.weights.clone(),
             )
         }

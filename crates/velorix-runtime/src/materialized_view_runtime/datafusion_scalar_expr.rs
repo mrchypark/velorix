@@ -2809,11 +2809,40 @@ pub async fn try_plan_datafusion_generic_dag_view_with_correction_horizon(
         Some(transformed.data)
     }
 
+    fn physical_arrow_override(
+        dt: &arrow::datatypes::DataType,
+    ) -> Option<velorix_core::relation::ArrowPhysicalTypeV1> {
+        use arrow::datatypes::DataType;
+        use velorix_core::relation::ArrowPhysicalTypeV1;
+        match dt {
+            DataType::LargeUtf8 => Some(ArrowPhysicalTypeV1::LargeUtf8),
+            DataType::Utf8View => Some(ArrowPhysicalTypeV1::Utf8View),
+            _ => None,
+        }
+    }
+
+    fn physical_arrow_override_from_catalog(
+        pt: &velorix_core::relation::ArrowPhysicalTypeV1,
+    ) -> Option<velorix_core::relation::ArrowPhysicalTypeV1> {
+        use velorix_core::relation::ArrowPhysicalTypeV1;
+        match pt {
+            ArrowPhysicalTypeV1::LargeUtf8 => Some(ArrowPhysicalTypeV1::LargeUtf8),
+            ArrowPhysicalTypeV1::Utf8View => Some(ArrowPhysicalTypeV1::Utf8View),
+            _ => None,
+        }
+    }
+
     fn node_arrow_schema(fields: &[GenericDagFieldV1]) -> Option<SchemaRef> {
+        use arrow::datatypes::DataType;
+        use velorix_core::relation::ArrowPhysicalTypeV1;
         let arrow_fields = fields
             .iter()
             .map(|f| {
-                let dt = sql_to_arrow_data_type(&f.data_type)?;
+                let dt = match f.physical_arrow_type.as_ref() {
+                    Some(ArrowPhysicalTypeV1::LargeUtf8) => DataType::LargeUtf8,
+                    Some(ArrowPhysicalTypeV1::Utf8View) => DataType::Utf8View,
+                    _ => sql_to_arrow_data_type(&f.data_type)?,
+                };
                 Some(arrow::datatypes::Field::new(f.name.clone(), dt, f.nullable))
             })
             .collect::<Option<Vec<_>>>()?;
@@ -2886,26 +2915,48 @@ pub async fn try_plan_datafusion_generic_dag_view_with_correction_horizon(
             node_id: &str,
             specs: Vec<(String, SqlDataType, bool)>,
         ) -> Vec<GenericDagFieldV1> {
+            self.make_unique_fields_with_physical(
+                node_id,
+                specs
+                    .into_iter()
+                    .map(|(name, dt, nullable)| (name, dt, nullable, None))
+                    .collect(),
+            )
+        }
+
+        fn make_unique_fields_with_physical(
+            &self,
+            node_id: &str,
+            specs: Vec<(
+                String,
+                SqlDataType,
+                bool,
+                Option<velorix_core::relation::ArrowPhysicalTypeV1>,
+            )>,
+        ) -> Vec<GenericDagFieldV1> {
             let mut seen = std::collections::BTreeSet::new();
             specs
                 .into_iter()
                 .enumerate()
-                .map(|(ord, (base_name, data_type, nullable))| {
-                    let mut name = base_name.clone();
-                    if !seen.insert(name.to_ascii_lowercase()) {
-                        name = format!("{base_name}_{ord}");
-                        seen.insert(name.to_ascii_lowercase());
-                    }
-                    GenericDagFieldV1 {
-                        id: GenericDagFieldIdV1 {
-                            node_id: node_id.to_string(),
-                            ordinal: ord as u32,
-                        },
-                        name,
-                        data_type,
-                        nullable,
-                    }
-                })
+                .map(
+                    |(ord, (base_name, data_type, nullable, physical_arrow_type))| {
+                        let mut name = base_name.clone();
+                        if !seen.insert(name.to_ascii_lowercase()) {
+                            name = format!("{base_name}_{ord}");
+                            seen.insert(name.to_ascii_lowercase());
+                        }
+                        GenericDagFieldV1 {
+                            id: GenericDagFieldIdV1 {
+                                node_id: node_id.to_string(),
+                                ordinal: ord as u32,
+                            },
+                            name,
+                            data_type,
+                            nullable,
+                            physical_arrow_type,
+                        }
+                    },
+                )
                 .collect()
         }
 
@@ -2924,11 +2975,11 @@ pub async fn try_plan_datafusion_generic_dag_view_with_correction_horizon(
                     reason: e.to_string(),
                 })?;
             let node_id = self.fresh_id("filter");
-            let fields = self.make_unique_fields(
+            let fields = self.make_unique_fields_with_physical(
                 &node_id,
                 input_fields
                     .into_iter()
-                    .map(|f| (f.name, f.data_type, f.nullable))
+                    .map(|f| (f.name, f.data_type, f.nullable, f.physical_arrow_type))
                     .collect(),
             );
             self.nodes.push(GenericDagNodeV1 {
@@ -2964,9 +3015,14 @@ pub async fn try_plan_datafusion_generic_dag_view_with_correction_horizon(
                 let Some(sql_dt) = arrow_data_type_to_sql(f.data_type()) else {
                     return Ok(None);
                 };
-                specs.push((f.name().clone(), sql_dt, f.is_nullable()));
+                specs.push((
+                    f.name().clone(),
+                    sql_dt,
+                    f.is_nullable(),
+                    physical_arrow_override(f.data_type()),
+                ));
             }
-            let fields = self.make_unique_fields(&node_id, specs);
+            let fields = self.make_unique_fields_with_physical(&node_id, specs);
             self.nodes.push(GenericDagNodeV1 {
                 node_id: node_id.clone(),
                 fields: fields.clone(),
@@ -3152,19 +3208,28 @@ pub async fn try_plan_datafusion_generic_dag_view_with_correction_horizon(
                         self.watermark_sources
                             .insert(cat.relation_schema.relation_id.clone());
                         let scan_id = self.fresh_id("scan");
-                        let source_column_ids: Vec<String> = cat
+                        let visible_cols: Vec<_> = cat
                             .relation_schema
                             .columns
                             .iter()
                             .filter(|c| c.column_id != cat.relation_schema.weight_column_id)
-                            .map(|c| c.column_id.clone())
                             .collect();
+                        let source_column_ids: Vec<String> =
+                            visible_cols.iter().map(|c| c.column_id.clone()).collect();
                         let specs = input_rel
                             .columns
                             .iter()
-                            .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
+                            .zip(&visible_cols)
+                            .map(|(c, vc)| {
+                                (
+                                    c.name.clone(),
+                                    c.data_type.clone(),
+                                    c.nullable,
+                                    physical_arrow_override_from_catalog(&vc.physical_arrow_type),
+                                )
+                            })
                             .collect();
-                        let fields = self.make_unique_fields(&scan_id, specs);
+                        let fields = self.make_unique_fields_with_physical(&scan_id, specs);
                         self.nodes.push(GenericDagNodeV1 {
                             node_id: scan_id.clone(),
                             fields: fields.clone(),
@@ -3191,19 +3256,28 @@ pub async fn try_plan_datafusion_generic_dag_view_with_correction_horizon(
                         self.input_relations.push(input_rel.clone());
                     }
                     let scan_id = self.fresh_id("scan");
-                    let source_column_ids: Vec<String> = cat
+                    let visible_cols: Vec<_> = cat
                         .relation_schema
                         .columns
                         .iter()
                         .filter(|c| c.column_id != cat.relation_schema.weight_column_id)
-                        .map(|c| c.column_id.clone())
                         .collect();
+                    let source_column_ids: Vec<String> =
+                        visible_cols.iter().map(|c| c.column_id.clone()).collect();
                     let specs = input_rel
                         .columns
                         .iter()
-                        .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
+                        .zip(&visible_cols)
+                        .map(|(c, vc)| {
+                            (
+                                c.name.clone(),
+                                c.data_type.clone(),
+                                c.nullable,
+                                physical_arrow_override_from_catalog(&vc.physical_arrow_type),
+                            )
+                        })
                         .collect();
-                    let fields = self.make_unique_fields(&scan_id, specs);
+                    let fields = self.make_unique_fields_with_physical(&scan_id, specs);
                     self.nodes.push(GenericDagNodeV1 {
                         node_id: scan_id.clone(),
                         fields: fields.clone(),
@@ -5706,11 +5780,18 @@ pub async fn try_plan_datafusion_generic_dag_view_with_correction_horizon(
             return Ok(None);
         };
         let gate_id = builder.fresh_id("wm_gate");
-        let gate_fields = builder.make_unique_fields(
+        let gate_fields = builder.make_unique_fields_with_physical(
             &gate_id,
             root_fields
                 .iter()
-                .map(|f| (f.name.clone(), f.data_type.clone(), f.nullable))
+                .map(|f| {
+                    (
+                        f.name.clone(),
+                        f.data_type.clone(),
+                        f.nullable,
+                        f.physical_arrow_type.clone(),
+                    )
+                })
                 .collect(),
         );
         builder.nodes.push(GenericDagNodeV1 {
@@ -5737,7 +5818,7 @@ pub async fn try_plan_datafusion_generic_dag_view_with_correction_horizon(
         .map(|(df_f, node_f)| ColumnSchema {
             name: df_f.name().clone(),
             data_type: node_f.data_type.clone(),
-            nullable: df_f.is_nullable(),
+            nullable: node_f.nullable,
         })
         .collect();
     if out_columns
@@ -5746,11 +5827,19 @@ pub async fn try_plan_datafusion_generic_dag_view_with_correction_horizon(
     {
         return Ok(None);
     }
-    let out_fields = builder.make_unique_fields(
+    let out_fields = builder.make_unique_fields_with_physical(
         &out_id,
         out_columns
             .iter()
-            .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
+            .zip(&root_fields)
+            .map(|(c, node_f)| {
+                (
+                    c.name.clone(),
+                    c.data_type.clone(),
+                    c.nullable,
+                    node_f.physical_arrow_type.clone(),
+                )
+            })
             .collect(),
     );
     builder.nodes.push(GenericDagNodeV1 {

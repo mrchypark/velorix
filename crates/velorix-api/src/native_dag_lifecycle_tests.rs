@@ -2118,7 +2118,7 @@ async fn check_scalar_string_recovery(tag_type: ArrowPhysicalTypeV1, expected: &
     .await;
     assert_eq!(bad.0, StatusCode::BAD_REQUEST, "{bad:?}");
 
-    // LargeUtf8 + Utf8View automatically route through DataFusionScalar.
+    // LargeUtf8 + Utf8View route directly through NativeDag with physical_arrow_type metadata.
     let created = call_json(
         &router,
         Method::POST,
