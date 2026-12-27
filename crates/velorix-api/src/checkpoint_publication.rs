@@ -625,6 +625,7 @@ async fn persist_standing_runtime_checkpoint_inner(
                 .map_err(ApiError::bad_request)?;
         }
     }
+    trim_process_allocator();
     if let Some(timer) = timer.as_mut() {
         timer.mark("checkpoint_pointer");
     }
@@ -652,6 +653,21 @@ async fn persist_standing_runtime_checkpoint_inner(
 
     Ok(write_summary)
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(super) fn trim_process_allocator() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint that returns free
+    // heap pages from allocator arenas back to the OS kernel.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub(super) fn trim_process_allocator() {}
 
 async fn authenticated_demand_retry_output(
     state: &ApiState,

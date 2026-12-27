@@ -4406,19 +4406,47 @@ async fn native_dag_windowed_group_cold_hydration_only_touches_active_buckets(
         }
         let refs: Vec<_> = exported.iter().map(|o| o.reference.clone()).collect();
         for o in &exported {
-            if o.reference.window_key.starts_with("grp:") {
+            if o.reference.window_key.starts_with("grpw:") {
                 total_spilled_grp += 1;
+            } else {
+                assert!(
+                    !o.reference.window_key.starts_with("grp:"),
+                    "windowed group must use grpw: chunks, got {}",
+                    o.reference.window_key
+                );
             }
             store.insert(o.reference.state_root.object_key.clone(), o.payload.clone());
         }
         rt.stage_event_time_state(&refs)?;
         rt.acknowledge_event_time_state(&refs)?;
     }
-    assert!(
-        total_spilled_grp > 500,
-        "expected most of 1,024 buckets spilled, got {total_spilled_grp}"
+    assert_eq!(
+        total_spilled_grp, 16,
+        "expected 16 window-partitioned sub-buckets spilled for window 1, got {total_spilled_grp}"
     );
-    // Ingest 1 single panel -> must request AT MOST 2 cold chunks (1 grp + 1 wg), NOT 500+!
+    // Ingest rows in a NEW window (360s) -> must request ZERO grpw: chunks from closed window 1!
+    let e_next_win: Vec<(String, i64, i64, i64)> = (0..100)
+        .map(|i| (format!("P{i:05}"), 360 * s, i as i64 + 1, 1))
+        .collect();
+    let next_win_reqs = rt.event_time_state_requests(&[RelationInputBatch {
+        encoding: velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
+        relation_id: "win_hyd_events".to_owned(),
+        relation_version: "v1".to_owned(),
+        stream_id: "s".to_owned(),
+        partition_id: 0,
+        schema_fingerprint: events.schema_fingerprint.to_string(),
+        start_offset_inclusive: e1.len() as u64,
+        end_offset_exclusive: (e1.len() + e_next_win.len()) as u64,
+        event_time_watermark: wm(700 * s),
+        batches: vec![mk(&e_next_win)],
+    }])?;
+    assert!(
+        next_win_reqs
+            .iter()
+            .all(|r| !r.window_key.starts_with("grpw:") && !r.window_key.starts_with("grp:")),
+        "new window must not re-hydrate closed window group chunks, got {next_win_reqs:?}"
+    );
+    // Ingest 1 single panel in closed window 1 -> must request AT MOST 2 cold chunks (1 grpw + 1 wg), NOT 16!
     let e2 = vec![("P00042".to_owned(), 60 * s, 99, 1)];
     let reqs = rt.event_time_state_requests(&[RelationInputBatch {
         encoding: velorix_core::standing_program::RelationInputEncodingV1::SourceRelationV1,
@@ -4434,7 +4462,7 @@ async fn native_dag_windowed_group_cold_hydration_only_touches_active_buckets(
     }])?;
     let grp_reqs = reqs
         .iter()
-        .filter(|r| r.window_key.starts_with("grp:"))
+        .filter(|r| r.window_key.starts_with("grpw:"))
         .count();
     assert_eq!(
         grp_reqs, 1,

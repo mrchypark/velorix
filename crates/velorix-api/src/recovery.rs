@@ -222,6 +222,7 @@ pub(super) async fn migrate_legacy_single_key_runtime(
         .map_err(|_| ApiError::internal("legacy runtime rebuild lock poisoned"))?
         .acknowledge_event_time_state(&apply_result.staged_event_time_state)
         .map_err(ApiError::bad_request)?;
+    checkpoint_publication::trim_process_allocator();
     let runtime = Arc::try_unwrap(shared_runtime)
         .map_err(|_| ApiError::internal("legacy runtime rebuild runtime still referenced"))?
         .into_inner()

@@ -994,17 +994,21 @@ impl StandingProgramRuntime for NativeDagRuntime {
         let mut next = self.state.clone();
         self.engine
             .stage_cold_chunks(&binding, &mut next, references)?;
-        let checkpoint = Self::encode_checkpoint(
-            &self.identity,
-            &self.catalogs,
-            (&self.inputs, &self.output),
-            &self.logical,
-            &self.engine,
-            &next,
-            self.limits,
-        )?;
+        let maybe_checkpoint = if self.limits.max_checkpoint_bytes <= 1_048_576 {
+            Some(Self::encode_checkpoint(
+                &self.identity,
+                &self.catalogs,
+                (&self.inputs, &self.output),
+                &self.logical,
+                &self.engine,
+                &next,
+                self.limits,
+            )?)
+        } else {
+            None
+        };
         self.state = next;
-        *self.committed.get_mut().unwrap() = Some(checkpoint);
+        *self.committed.get_mut().unwrap() = maybe_checkpoint;
         Ok(())
     }
     fn acknowledge_event_time_state(
@@ -1012,7 +1016,11 @@ impl StandingProgramRuntime for NativeDagRuntime {
         references: &[EventTimeStateRef],
     ) -> Result<(), StandingProgramRuntimeError> {
         self.engine
-            .acknowledge_cold_chunks(&mut self.state, references)
+            .acknowledge_cold_chunks(&mut self.state, references)?;
+        if self.limits.max_checkpoint_bytes > 1_048_576 {
+            *self.committed.get_mut().unwrap() = None;
+        }
+        Ok(())
     }
     fn restore(checkpoint: RuntimeCheckpoint) -> Result<Self, StandingProgramRuntimeError> {
         Self::restore_with_limits(checkpoint, RuntimeResourceLimits::default())
