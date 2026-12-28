@@ -550,6 +550,15 @@ async fn materialize_demand_with_snapshot_inner(
 ) -> Result<DemandOutcome, ApiError> {
     let started = std::time::Instant::now();
     let snapshot = match pinned_snapshot {
+        Some(snapshot)
+            if !target
+                .runtime
+                .as_ref()
+                .is_some_and(view_has_published_view_inputs)
+                && snapshot.view(&target.spec.view_id).is_some() =>
+        {
+            snapshot
+        }
         Some(snapshot) => {
             ActiveViewReadSnapshot::resolve_demand_closure(
                 state,
@@ -854,7 +863,29 @@ async fn fresh_complete_demand_preflight(
         scope_hash(None)?
     };
     for artifact in &artifacts {
-        let key = demand_source::demand_source_artifact_key_validated(artifact)?;
+        let key = if let Some(cache) = state.materialized_read_cache.as_ref() {
+            let cache_key = materialized_read_cache::DemandArtifactKeyCacheKey {
+                relation_id: artifact.relation.relation_id.clone(),
+                relation_version: artifact.relation.relation_version.clone(),
+                schema_fingerprint: artifact.relation.schema_fingerprint.clone(),
+                stream_id: artifact.stream_id.clone(),
+                partition_id: artifact.partition_id,
+                object_key: artifact.publication.object_key.clone(),
+                object_digest: artifact.publication.object_digest.clone(),
+                request_id: artifact.publication.request_id.clone(),
+                start_offset_inclusive: artifact.publication.start_offset_inclusive,
+                end_offset_exclusive: artifact.publication.end_offset_exclusive,
+            };
+            if let Some(hit) = cache.demand_artifact_key(&cache_key) {
+                hit
+            } else {
+                let computed = demand_source::demand_source_artifact_key_validated(artifact)?;
+                cache.insert_demand_artifact_key(cache_key, computed.clone());
+                computed
+            }
+        } else {
+            demand_source::demand_source_artifact_key_validated(artifact)?
+        };
         let rows = artifact
             .publication
             .end_offset_exclusive
@@ -1365,7 +1396,29 @@ pub(super) async fn materialize_source_demand(
     };
     let mut keyed = Vec::with_capacity(artifacts.len());
     for artifact in &artifacts {
-        let key = demand_source::demand_source_artifact_key_validated(artifact)?;
+        let key = if let Some(cache) = state.materialized_read_cache.as_ref() {
+            let cache_key = materialized_read_cache::DemandArtifactKeyCacheKey {
+                relation_id: artifact.relation.relation_id.clone(),
+                relation_version: artifact.relation.relation_version.clone(),
+                schema_fingerprint: artifact.relation.schema_fingerprint.clone(),
+                stream_id: artifact.stream_id.clone(),
+                partition_id: artifact.partition_id,
+                object_key: artifact.publication.object_key.clone(),
+                object_digest: artifact.publication.object_digest.clone(),
+                request_id: artifact.publication.request_id.clone(),
+                start_offset_inclusive: artifact.publication.start_offset_inclusive,
+                end_offset_exclusive: artifact.publication.end_offset_exclusive,
+            };
+            if let Some(hit) = cache.demand_artifact_key(&cache_key) {
+                hit
+            } else {
+                let computed = demand_source::demand_source_artifact_key_validated(artifact)?;
+                cache.insert_demand_artifact_key(cache_key, computed.clone());
+                computed
+            }
+        } else {
+            demand_source::demand_source_artifact_key_validated(artifact)?
+        };
         let rows = artifact
             .publication
             .end_offset_exclusive

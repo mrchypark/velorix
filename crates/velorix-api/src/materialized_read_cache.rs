@@ -250,6 +250,33 @@ impl ValidatedSqlCacheKey {
     }
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct DemandArtifactKeyCacheKey {
+    pub(crate) relation_id: String,
+    pub(crate) relation_version: String,
+    pub(crate) schema_fingerprint: String,
+    pub(crate) stream_id: String,
+    pub(crate) partition_id: u32,
+    pub(crate) object_key: String,
+    pub(crate) object_digest: String,
+    pub(crate) request_id: String,
+    pub(crate) start_offset_inclusive: u64,
+    pub(crate) end_offset_exclusive: u64,
+}
+
+impl DemandArtifactKeyCacheKey {
+    fn weight(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.relation_id.capacity())
+            .saturating_add(self.relation_version.capacity())
+            .saturating_add(self.schema_fingerprint.capacity())
+            .saturating_add(self.stream_id.capacity())
+            .saturating_add(self.object_key.capacity())
+            .saturating_add(self.object_digest.capacity())
+            .saturating_add(self.request_id.capacity())
+    }
+}
+
 pub struct MaterializedReadCache {
     cache: HybridCache<MaterializedReadCacheKey, CachedBytes>,
     decoded_artifacts: Option<Cache<DecodedArtifactKey, DecodedArtifact>>,
@@ -260,6 +287,11 @@ pub struct MaterializedReadCache {
     // Memory-only cache of SQL queries whose DataFusion logical plan & policy
     // checks already succeeded for a given schema fingerprint + policy hash.
     validated_sql: Cache<ValidatedSqlCacheKey, ()>,
+    // Memory-only cache of decoded immutable StandingViewSpec values by spec_hash.
+    decoded_view_specs: Cache<MaterializedReadCacheKey, Arc<super::StandingViewSpec>>,
+    // Memory-only cache of demand source artifact keys to avoid re-hashing
+    // every historical artifact on every query preflight.
+    demand_artifact_keys: Cache<DemandArtifactKeyCacheKey, String>,
     // Push-invalidated warm HTTP response index backed by the same HybridCache
     // so response bodies spill directly to foyer disk L2 under WriteOnInsertion.
     watch_generation: AtomicU64,
@@ -348,12 +380,30 @@ impl MaterializedReadCache {
             .with_shards(4)
             .with_weighter(|key: &ValidatedSqlCacheKey, _: &()| key.weight())
             .build();
+        let decoded_view_specs = Cache::builder(4 * 1024 * 1024)
+            .with_name("velorix-decoded-view-specs")
+            .with_shards(4)
+            .with_weighter(
+                |key: &MaterializedReadCacheKey, _spec: &Arc<super::StandingViewSpec>| {
+                    key.weight().saturating_add(4096)
+                },
+            )
+            .build();
+        let demand_artifact_keys = Cache::builder(2 * 1024 * 1024)
+            .with_name("velorix-demand-artifact-keys")
+            .with_shards(4)
+            .with_weighter(|key: &DemandArtifactKeyCacheKey, value: &String| {
+                key.weight().saturating_add(value.capacity())
+            })
+            .build();
         Ok(Self {
             cache,
             decoded_artifacts,
             decoded_output_page_capacity_bytes: decoded_page_memory,
             epoch_warm_responses,
             validated_sql,
+            decoded_view_specs,
+            demand_artifact_keys,
             watch_generation: AtomicU64::new(1),
             watch_active: AtomicBool::new(false),
             warm_meta: Mutex::new(HashMap::new()),
@@ -549,6 +599,7 @@ impl MaterializedReadCache {
         validate: impl Fn(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
         validate(&bytes)?;
+        self.decoded_view_specs.remove(&key);
         self.cache
             .insert(key, CachedBytes(bytes::Bytes::from(bytes)));
         Ok(())
@@ -560,6 +611,7 @@ impl MaterializedReadCache {
         key: MaterializedReadCacheKey,
         bytes: impl Into<bytes::Bytes>,
     ) {
+        self.decoded_view_specs.remove(&key);
         self.cache.insert(key, CachedBytes(bytes.into()));
     }
 
@@ -640,6 +692,33 @@ impl MaterializedReadCache {
         self.validated_sql.insert(key, ());
     }
 
+    pub(crate) fn decoded_view_spec(
+        &self,
+        key: &MaterializedReadCacheKey,
+    ) -> Option<Arc<super::StandingViewSpec>> {
+        self.decoded_view_specs
+            .get(key)
+            .map(|entry| Arc::clone(entry.value()))
+    }
+
+    pub(crate) fn insert_decoded_view_spec(
+        &self,
+        key: MaterializedReadCacheKey,
+        spec: Arc<super::StandingViewSpec>,
+    ) {
+        self.decoded_view_specs.insert(key, spec);
+    }
+
+    pub(crate) fn demand_artifact_key(&self, key: &DemandArtifactKeyCacheKey) -> Option<String> {
+        self.demand_artifact_keys
+            .get(key)
+            .map(|entry| entry.value().clone())
+    }
+
+    pub(crate) fn insert_demand_artifact_key(&self, key: DemandArtifactKeyCacheKey, value: String) {
+        self.demand_artifact_keys.insert(key, value);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn put_warm_response(
         &self,
@@ -703,6 +782,7 @@ impl MaterializedReadCache {
 
     pub fn remove(&self, key: &MaterializedReadCacheKey) {
         // shortcut: Foyer may retain an in-flight write after remove; validate hits until strict deletion exists.
+        self.decoded_view_specs.remove(key);
         self.cache.remove(key);
     }
 

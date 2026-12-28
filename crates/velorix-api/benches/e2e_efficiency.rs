@@ -1144,6 +1144,107 @@ async fn run() -> BenchResult<()> {
     Ok(())
 }
 
+async fn run_scale() -> BenchResult<()> {
+    let mut workloads = Vec::new();
+    let mut total_s3 = ObjectMetrics::default();
+    let (_tmp, metered, router) = build_env().await?;
+    create_readings_relation(&router, "readings_scale").await?;
+    create_view(
+        &router,
+        "v_panel_scale",
+        "SELECT panel_id, COUNT(*) AS cnt, SUM(power * 1) AS total_power FROM readings_scale GROUP BY panel_id",
+        vec![json!({"relation_id": "readings_scale", "relation_version": "v1"})],
+    )
+    .await?;
+
+    let s3_before = metered.snapshot();
+    let (cpu_before, _) = process_usage();
+    let wall_start = Instant::now();
+    let mut offset = 0u64;
+    let mut ingest_samples = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let t = Instant::now();
+        offset = ingest_rows(
+            &router,
+            "readings_scale",
+            "scale-stream",
+            offset,
+            readings_rows(offset, 1_000, 100),
+        )
+        .await?;
+        ingest_samples.push(t.elapsed().as_secs_f64() * 1_000.0);
+    }
+    let (_, retries_202, mat_ms) = query_until_ok(
+        &router,
+        "/v1/views/v_panel_scale/query",
+        json!({"max_rows": 200, "materialization": {"budget": {"batch_limit": 32, "max_rows": 30000, "max_bytes": 67108864, "max_duration_ms": 30000}}}),
+    )
+    .await?;
+    let ingest_mat_wall = wall_start.elapsed().as_secs_f64() * 1_000.0;
+    let (cpu_after, rss) = process_usage();
+    let s3 = metered.snapshot().delta(&s3_before);
+    total_s3.add(&s3);
+    let mut mat_samples = vec![mat_ms];
+    workloads.push(make_workload(
+        "scale_20k_ingest_and_algebraic_materialize",
+        20,
+        20_000,
+        retries_202,
+        ingest_mat_wall,
+        (cpu_after - cpu_before).max(0.0),
+        &mut mat_samples,
+        s3,
+        rss,
+    ));
+
+    let s3_before = metered.snapshot();
+    let (cpu_q_before, _) = process_usage();
+    let q_start = Instant::now();
+    let mut q_samples = Vec::with_capacity(200);
+    for i in 0..200 {
+        let body = if i < 100 {
+            json!({"max_rows": 100})
+        } else {
+            json!({"max_rows": 100, "sql": "SELECT panel_id, cnt, total_power FROM v_panel_scale WHERE panel_id < 20"})
+        };
+        let (_, _, ms) = query_until_ok(&router, "/v1/views/v_panel_scale/query", body).await?;
+        q_samples.push(ms);
+    }
+    let q_wall = q_start.elapsed().as_secs_f64() * 1_000.0;
+    let (cpu_q_after, q_rss) = process_usage();
+    let q_s3 = metered.snapshot().delta(&s3_before);
+    total_s3.add(&q_s3);
+    workloads.push(make_workload(
+        "scale_200_warm_queries",
+        200,
+        20_000,
+        0,
+        q_wall,
+        (cpu_q_after - cpu_q_before).max(0.0),
+        &mut q_samples,
+        q_s3,
+        q_rss,
+    ));
+
+    let (_, peak_rss_bytes) = process_usage();
+    let report = BenchReport {
+        schema_version: 1,
+        benchmark: "e2e_efficiency_scale",
+        peak_rss_bytes,
+        total_wall_ms: ingest_mat_wall + q_wall,
+        total_cpu_ms: (cpu_after - cpu_before).max(0.0) + (cpu_q_after - cpu_q_before).max(0.0),
+        total_s3,
+        workloads,
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
 fn main() -> BenchResult<()> {
-    tokio::runtime::Runtime::new()?.block_on(run())
+    let scale = std::env::args().any(|arg| arg == "--scale");
+    if scale {
+        tokio::runtime::Runtime::new()?.block_on(run_scale())
+    } else {
+        tokio::runtime::Runtime::new()?.block_on(run())
+    }
 }

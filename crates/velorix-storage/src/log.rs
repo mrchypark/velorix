@@ -71,6 +71,7 @@ struct ImmutableObjectCache {
     transitions: HashMap<CacheMetaKey, Arc<RangeAdmissionIndexTransitionRecordV1>>,
     transitions_by_etag: HashMap<WriteThroughKey, Arc<RangeAdmissionIndexTransitionRecordV1>>,
     batch_headers_by_etag: HashMap<WriteThroughKey, Arc<IngestEnvelopeHeader>>,
+    relation_catalogs: HashMap<(String, String), Arc<VelorixRelationCatalogV1>>,
     committed_validations: HashSet<(CacheMetaKey, CacheMetaKey)>,
 }
 
@@ -145,6 +146,17 @@ impl ImmutableObjectCache {
             self.batch_headers_by_etag.clear();
         }
         self.batch_headers_by_etag.insert(key, value);
+    }
+
+    fn insert_relation_catalog(
+        &mut self,
+        key: (String, String),
+        value: Arc<VelorixRelationCatalogV1>,
+    ) {
+        if self.relation_catalogs.len() >= INGEST_OBJECT_CACHE_MAX_ENTRIES {
+            self.relation_catalogs.clear();
+        }
+        self.relation_catalogs.insert(key, value);
     }
 
     fn insert_committed_validation(&mut self, pair: (CacheMetaKey, CacheMetaKey)) {
@@ -2138,17 +2150,35 @@ impl IngestLog {
     async fn catalog_validated_batch(&self, payload: Bytes) -> Result<IngestBatch, IngestLogError> {
         let envelope = IngestEnvelope::decode(payload.clone())?;
         let header = envelope.header();
-        let catalog = match &self.relation_catalog {
-            Some(registry) => {
-                registry
-                    .read(&header.relation_id, &header.relation_version)
-                    .await?
-            }
-            None => {
-                RelationCatalogRegistry::new(Arc::clone(&self.store))
-                    .read(&header.relation_id, &header.relation_version)
-                    .await?
-            }
+        let catalog_key = (header.relation_id.clone(), header.relation_version.clone());
+        let cached_catalog = self
+            .object_cache
+            .lock()
+            .unwrap()
+            .relation_catalogs
+            .get(&catalog_key)
+            .cloned();
+        let catalog = if let Some(cached) = cached_catalog {
+            cached
+        } else {
+            let loaded = match &self.relation_catalog {
+                Some(registry) => {
+                    registry
+                        .read(&header.relation_id, &header.relation_version)
+                        .await?
+                }
+                None => {
+                    RelationCatalogRegistry::new(Arc::clone(&self.store))
+                        .read(&header.relation_id, &header.relation_version)
+                        .await?
+                }
+            };
+            let arc = Arc::new(loaded);
+            self.object_cache
+                .lock()
+                .unwrap()
+                .insert_relation_catalog(catalog_key, Arc::clone(&arc));
+            arc
         };
 
         if header.schema_fingerprint != catalog.schema_fingerprint.as_str() {
@@ -2686,10 +2716,12 @@ impl IngestLog {
         ),
         IngestLogError,
     > {
-        // Single consistent pass over v1/ingest-admission and v1/ingest for
-        // transitions, expired-orphan detection, indexed admissions, and active
-        // admissions. Cross-writer safety still relies on the index CAS.
-        let (admission_entries, expiry_decisions) = self.list_admission_namespace_entries().await?;
+        // Single consistent pass over v1/ingest-admission, v1/ingest-admission-index,
+        // and v1/ingest in parallel. Cross-writer safety still relies on the index CAS.
+        let ((admission_entries, expiry_decisions), (_, committed_by_key)) = futures::try_join!(
+            self.list_admission_namespace_entries(),
+            self.list_committed_with_meta()
+        )?;
         let mut expired_conflict = None;
         if let Some(target_key) = check_expired_admission_key {
             if let Some((_, entry)) = admission_entries
@@ -2722,7 +2754,6 @@ impl IngestLog {
                 Some(&materialized_by_key),
             )
             .await?;
-        let (_, committed_by_key) = self.list_committed_with_meta().await?;
 
         let mut indexed_expired_admission_keys = HashSet::new();
         let mut indexed_admissions = Vec::new();
