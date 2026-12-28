@@ -52,6 +52,10 @@ pub(super) struct StandingRuntimeCheckpointPersistContext {
     pub(super) expected_relation_source_cuts: Option<Vec<RelationIngestSourceIdentityCutV1>>,
     pub(super) validated_relation_publications: Vec<recovery::ValidatedRelationPublication>,
     pub(super) staged_event_time_state: Vec<EventTimeStateRef>,
+    pub(super) precomputed_native_dag_output: Option<(
+        RelationSchema,
+        Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
+    )>,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +86,7 @@ impl StandingRuntimeCheckpointPersistContext {
             expected_relation_source_cuts: None,
             validated_relation_publications: Vec::new(),
             staged_event_time_state: Vec::new(),
+            precomputed_native_dag_output: None,
         }
     }
 
@@ -116,6 +121,17 @@ impl StandingRuntimeCheckpointPersistContext {
 
     pub(super) fn with_event_time_state(mut self, references: Vec<EventTimeStateRef>) -> Self {
         self.staged_event_time_state = references;
+        self
+    }
+
+    pub(super) fn with_precomputed_native_dag_output(
+        mut self,
+        output: Option<(
+            RelationSchema,
+            Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
+        )>,
+    ) -> Self {
+        self.precomputed_native_dag_output = output;
         self
     }
 
@@ -2408,12 +2424,18 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_demand_mo
         let staged_event_time_state =
             cold_window_state::persist_event_time_state(state, &runtime).await?;
         let runtime_for_cp = Arc::clone(&runtime);
-        let checkpoint = tokio::task::spawn_blocking(move || {
-            runtime_for_cp
+        let (checkpoint, precomputed_native_dag_output) = tokio::task::spawn_blocking(move || {
+            let guard = runtime_for_cp
                 .lock()
-                .map_err(|_| ApiError::internal("standing runtime lock poisoned"))?
-                .checkpoint()
-                .map_err(ApiError::bad_request)
+                .map_err(|_| ApiError::internal("standing runtime lock poisoned"))?;
+            let checkpoint = guard.checkpoint().map_err(ApiError::bad_request)?;
+            let precomputed_native_dag_output =
+                velorix_runtime::materialized_view_runtime::native_dag_live_output_batches(
+                    guard.as_ref(),
+                )
+                .transpose()
+                .map_err(ApiError::bad_request)?;
+            Ok::<_, ApiError>((checkpoint, precomputed_native_dag_output))
         })
         .await
         .map_err(ApiError::internal)??;
@@ -2421,6 +2443,7 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_demand_mo
             checkpoint,
             output_deltas,
             staged_event_time_state,
+            precomputed_native_dag_output,
         };
         validate_standing_runtime_budget(&result.output_deltas, &result.checkpoint, budget_limits)?;
         Ok(result)

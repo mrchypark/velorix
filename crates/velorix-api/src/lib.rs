@@ -683,6 +683,10 @@ struct StandingRuntimeApplyResult {
     checkpoint: RuntimeCheckpoint,
     output_deltas: Vec<ViewOutputDelta>,
     staged_event_time_state: Vec<EventTimeStateRef>,
+    precomputed_native_dag_output: Option<(
+        RelationSchema,
+        Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
+    )>,
 }
 
 #[derive(Clone, Debug)]

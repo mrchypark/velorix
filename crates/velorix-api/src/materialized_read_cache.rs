@@ -277,6 +277,9 @@ impl DemandArtifactKeyCacheKey {
     }
 }
 
+type ScopeEligibleColumnsKey = (String, String, String);
+type ScopeEligibleColumnsValue = Option<Arc<Vec<String>>>;
+
 pub struct MaterializedReadCache {
     cache: HybridCache<MaterializedReadCacheKey, CachedBytes>,
     decoded_artifacts: Option<Cache<DecodedArtifactKey, DecodedArtifact>>,
@@ -292,6 +295,8 @@ pub struct MaterializedReadCache {
     // Memory-only cache of demand source artifact keys to avoid re-hashing
     // every historical artifact on every query preflight.
     demand_artifact_keys: Cache<DemandArtifactKeyCacheKey, String>,
+    // Memory-only cache of eligible scope columns keyed by (view_id, spec_hash, input_fingerprint).
+    scope_eligible_columns: Cache<ScopeEligibleColumnsKey, ScopeEligibleColumnsValue>,
     // Push-invalidated warm HTTP response index backed by the same HybridCache
     // so response bodies spill directly to foyer disk L2 under WriteOnInsertion.
     watch_generation: AtomicU64,
@@ -396,6 +401,19 @@ impl MaterializedReadCache {
                 key.weight().saturating_add(value.capacity())
             })
             .build();
+        let scope_eligible_columns = Cache::builder(1024 * 1024)
+            .with_name("velorix-scope-eligible-columns")
+            .with_shards(4)
+            .with_weighter(
+                |key: &ScopeEligibleColumnsKey, value: &ScopeEligibleColumnsValue| {
+                    key.0
+                        .capacity()
+                        .saturating_add(key.1.capacity())
+                        .saturating_add(key.2.capacity())
+                        .saturating_add(value.as_ref().map_or(0, |cols| cols.len() * 32))
+                },
+            )
+            .build();
         Ok(Self {
             cache,
             decoded_artifacts,
@@ -404,6 +422,7 @@ impl MaterializedReadCache {
             validated_sql,
             decoded_view_specs,
             demand_artifact_keys,
+            scope_eligible_columns,
             watch_generation: AtomicU64::new(1),
             watch_active: AtomicBool::new(false),
             warm_meta: Mutex::new(HashMap::new()),
@@ -717,6 +736,23 @@ impl MaterializedReadCache {
 
     pub(crate) fn insert_demand_artifact_key(&self, key: DemandArtifactKeyCacheKey, value: String) {
         self.demand_artifact_keys.insert(key, value);
+    }
+
+    pub(crate) fn scope_eligible_columns(
+        &self,
+        key: &ScopeEligibleColumnsKey,
+    ) -> Option<ScopeEligibleColumnsValue> {
+        self.scope_eligible_columns
+            .get(key)
+            .map(|entry| entry.value().clone())
+    }
+
+    pub(crate) fn insert_scope_eligible_columns(
+        &self,
+        key: ScopeEligibleColumnsKey,
+        value: ScopeEligibleColumnsValue,
+    ) {
+        self.scope_eligible_columns.insert(key, value);
     }
 
     #[allow(clippy::too_many_arguments)]

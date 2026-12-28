@@ -234,6 +234,13 @@ impl NativeDagRuntime {
         Ok(records)
     }
 
+    pub(super) fn live_output_change_batches(
+        &self,
+    ) -> Result<(RelationSchema, Vec<ChangeBatch>), StandingProgramRuntimeError> {
+        let changes = self.engine.live_output_change_batches(&self.state)?;
+        Ok((self.output.clone(), changes))
+    }
+
     pub(super) fn new_with_limits(
         identity: StandingProgramIdentity,
         catalogs: Vec<VelorixRelationCatalogV1>,
@@ -888,6 +895,9 @@ impl NativeDagRuntime {
 impl StandingProgramRuntime for NativeDagRuntime {
     fn program_identity(&self) -> &StandingProgramIdentity {
         &self.identity
+    }
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
     fn input_schemas(&self) -> Vec<RelationSchema> {
         self.inputs.clone()

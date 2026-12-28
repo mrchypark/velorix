@@ -175,6 +175,15 @@ pub struct IngestLog {
 }
 
 #[derive(Clone, Debug)]
+enum CachedPartitionRangeIndex {
+    Committed(RangeAdmissionIndexState),
+    PendingCommit {
+        state: RangeAdmissionIndexState,
+        pending_batch_key: ObjectKey,
+    },
+}
+
+#[derive(Clone, Debug)]
 struct DurableIngestAdmission {
     log: IngestLog,
     reserve_before_committed_overlap: bool,
@@ -187,6 +196,10 @@ struct DurableIngestAdmission {
     /// authoritative cross-process fences (exact-key GET, range-admission
     /// index CAS, metadata reservation cut) are unchanged.
     committed_cache: Arc<Mutex<Option<Arc<[IngestBatchDescriptor]>>>>,
+    /// Optimistic per-partition range-admission index head cache, populated only
+    /// when all active admissions for that partition are already committed.
+    /// PutMode::Create on the transition key remains the cross-writer CAS fence.
+    range_index_cache: Arc<Mutex<HashMap<(String, u32), CachedPartitionRangeIndex>>>,
     /// Hot path metrics for detecting LIST on data paths.
     pub hot_path_metrics: crate::hot_path_metrics::HotPathMetrics,
 }
@@ -658,6 +671,7 @@ impl DurableIngestAdmission {
             log,
             reserve_before_committed_overlap,
             committed_cache: Arc::new(Mutex::new(None)),
+            range_index_cache: Arc::new(Mutex::new(HashMap::new())),
             hot_path_metrics: crate::hot_path_metrics::HotPathMetrics::new(),
         }
     }
@@ -756,6 +770,16 @@ impl DurableIngestAdmission {
         descriptor: IngestBatchDescriptor,
         commit_guard: Option<&dyn IngestCommitGuard>,
     ) -> Result<AppendValidatedEnvelopeOutcome, IngestLogError> {
+        if self
+            .committed_descriptors()
+            .await?
+            .iter()
+            .any(|committed| committed.object_key == descriptor.object_key)
+        {
+            if let Some(existing) = self.log.existing_batch_conflict(&batch).await? {
+                return Ok(existing);
+            }
+        }
         match self
             .reserve_then_materialize_admission(&batch, commit_guard)
             .await?
@@ -909,6 +933,18 @@ impl DurableIngestAdmission {
                 *cache = Some(new_vec.into_boxed_slice().into());
             }
         }
+        if let Ok(mut range_cache) = self.range_index_cache.lock() {
+            let key = (descriptor.stream_id.clone(), descriptor.partition_id);
+            match range_cache.remove(&key) {
+                Some(CachedPartitionRangeIndex::PendingCommit {
+                    state,
+                    pending_batch_key,
+                }) if pending_batch_key == descriptor.object_key => {
+                    range_cache.insert(key, CachedPartitionRangeIndex::Committed(state));
+                }
+                _ => {}
+            }
+        }
     }
 
     async fn indexed_or_committed_overlap_conflict(
@@ -945,17 +981,106 @@ impl DurableIngestAdmission {
         &self,
         record: &DurableIngestAdmissionRecordV1,
     ) -> Result<AdmissionReservationOutcome, IngestLogError> {
+        let partition_key = (record.stream_id.clone(), record.partition_id);
+        let cached_committed = {
+            let guard = self.range_index_cache.lock().unwrap();
+            match guard.get(&partition_key) {
+                Some(CachedPartitionRangeIndex::Committed(state))
+                    if state.indexed_expired_admission_keys.is_empty() =>
+                {
+                    Some(state.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(mut cached_state) = cached_committed {
+            if matches!(
+                admission_conflict(&cached_state.active_admissions, record)?,
+                AdmissionReservationOutcome::Admitted
+            ) {
+                let transition = range_admission_index_transition(record, &cached_state)?;
+                let transition_key = range_admission_index_transition_key(
+                    &transition.stream_id,
+                    transition.partition_id,
+                    &transition.previous_state_digest,
+                )?;
+                let bytes = Bytes::from(serde_json::to_vec(&transition)?);
+                let bytes_len = bytes.len() as u64;
+                match self
+                    .log
+                    .store
+                    .put_opts(
+                        &Path::from(transition_key.as_str()),
+                        bytes.into(),
+                        PutMode::Create.into(),
+                    )
+                    .await
+                {
+                    Ok(result) => {
+                        transition.apply_to_state(&mut cached_state)?;
+                        if let Some(etag_key) = write_through_key(
+                            transition_key.as_str(),
+                            result.e_tag.as_deref(),
+                            bytes_len,
+                        ) {
+                            self.log
+                                .object_cache
+                                .lock()
+                                .unwrap()
+                                .insert_transition_by_etag(etag_key, Arc::new(transition));
+                        }
+                        self.range_index_cache.lock().unwrap().insert(
+                            partition_key,
+                            CachedPartitionRangeIndex::PendingCommit {
+                                state: cached_state,
+                                pending_batch_key: record.batch_key.clone(),
+                            },
+                        );
+                        return Ok(AdmissionReservationOutcome::Admitted);
+                    }
+                    Err(object_store::Error::AlreadyExists { .. }) => {
+                        self.range_index_cache
+                            .lock()
+                            .unwrap()
+                            .remove(&partition_key);
+                    }
+                    Err(error) => {
+                        self.range_index_cache
+                            .lock()
+                            .unwrap()
+                            .remove(&partition_key);
+                        return Err(error.into());
+                    }
+                }
+            } else {
+                self.range_index_cache
+                    .lock()
+                    .unwrap()
+                    .remove(&partition_key);
+            }
+        }
+
         for _ in 0..INGEST_ADMISSION_INDEX_MAX_ADVANCES {
-            let (state, expired_conflict) = self
+            let (mut state, expired_conflict, all_active_committed) = self
                 .log
                 .load_range_admission_index_state_with_expiry_check(record)
                 .await?;
             if let Some(conflict) = expired_conflict {
+                self.range_index_cache
+                    .lock()
+                    .unwrap()
+                    .remove(&partition_key);
                 return Ok(conflict);
             }
             match admission_conflict(&state.active_admissions, record)? {
                 AdmissionReservationOutcome::Admitted => {}
-                outcome => return Ok(outcome),
+                outcome => {
+                    self.range_index_cache
+                        .lock()
+                        .unwrap()
+                        .remove(&partition_key);
+                    return Ok(outcome);
+                }
             }
 
             let transition = range_admission_index_transition(record, &state)?;
@@ -977,6 +1102,9 @@ impl DurableIngestAdmission {
                 .await
             {
                 Ok(result) => {
+                    if all_active_committed {
+                        transition.apply_to_state(&mut state)?;
+                    }
                     if let Some(etag_key) = write_through_key(
                         transition_key.as_str(),
                         result.e_tag.as_deref(),
@@ -988,10 +1116,34 @@ impl DurableIngestAdmission {
                             .unwrap()
                             .insert_transition_by_etag(etag_key, Arc::new(transition));
                     }
+                    let mut guard = self.range_index_cache.lock().unwrap();
+                    if all_active_committed {
+                        guard.insert(
+                            partition_key,
+                            CachedPartitionRangeIndex::PendingCommit {
+                                state,
+                                pending_batch_key: record.batch_key.clone(),
+                            },
+                        );
+                    } else {
+                        guard.remove(&partition_key);
+                    }
                     return Ok(AdmissionReservationOutcome::Admitted);
                 }
-                Err(object_store::Error::AlreadyExists { .. }) => continue,
-                Err(error) => return Err(error.into()),
+                Err(object_store::Error::AlreadyExists { .. }) => {
+                    self.range_index_cache
+                        .lock()
+                        .unwrap()
+                        .remove(&partition_key);
+                    continue;
+                }
+                Err(error) => {
+                    self.range_index_cache
+                        .lock()
+                        .unwrap()
+                        .remove(&partition_key);
+                    return Err(error.into());
+                }
             }
         }
 
@@ -1091,6 +1243,10 @@ impl DurableIngestAdmission {
         expired_reason: &str,
         operator_id: &str,
     ) -> Result<DurableIngestAdmissionExpiryDecisionRecordV1, IngestLogError> {
+        self.range_index_cache
+            .lock()
+            .unwrap()
+            .remove(&(stream_id.to_string(), partition_id));
         let admission_record_key = ObjectKey::ingest_admission_record(
             stream_id,
             partition_id,
@@ -2442,7 +2598,7 @@ impl IngestLog {
                 })?;
                 expiries.push(self.load_expiry_object(&object).await?);
             } else {
-                return Err(IngestLogError::MalformedIngestAdmissionRecord {
+                return Err(IngestLogError::MalformedIngestAdmissionExpiryDecision {
                     key: object.location.to_string(),
                     reason: "unexpected object under v1/ingest-admission".to_string(),
                 });
@@ -2674,6 +2830,7 @@ impl IngestLog {
         (
             RangeAdmissionIndexState,
             Option<AdmissionReservationOutcome>,
+            bool,
         ),
         IngestLogError,
     > {
@@ -2700,7 +2857,7 @@ impl IngestLog {
             None,
         )
         .await
-        .map(|(state, _)| state)
+        .map(|(state, _, _)| state)
     }
 
     async fn load_range_admission_index_state_for_partition_inner(
@@ -2713,6 +2870,7 @@ impl IngestLog {
         (
             RangeAdmissionIndexState,
             Option<AdmissionReservationOutcome>,
+            bool,
         ),
         IngestLogError,
     > {
@@ -2824,7 +2982,13 @@ impl IngestLog {
             transition.apply_to_state(&mut state)?;
         }
 
-        Ok((state, expired_conflict))
+        let all_active_committed = state.indexed_expired_admission_keys.is_empty()
+            && state
+                .active_admissions
+                .iter()
+                .all(|admission| committed_by_key.contains_key(&admission.batch_key));
+
+        Ok((state, expired_conflict, all_active_committed))
     }
 
     async fn reconstruct_range_admission_index_active_records(

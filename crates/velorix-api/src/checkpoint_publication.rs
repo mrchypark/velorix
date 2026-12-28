@@ -78,6 +78,7 @@ async fn persist_standing_runtime_checkpoint_inner(
         expected_relation_source_cuts,
         validated_relation_publications,
         staged_event_time_state,
+        mut precomputed_native_dag_output,
     } = context;
     let previous_record = match previous_record {
         Some(record) => Some(record),
@@ -375,18 +376,24 @@ async fn persist_standing_runtime_checkpoint_inner(
                         .flatten()
                         .is_some_and(|kind| kind == "native_dag_v1")
                 });
-                let snapshot_checkpoint = checkpoint.clone();
-                let limits = state.runtime_resource_limits();
                 let streamed = if is_native_dag {
-                    let (schema, batches) = tokio::task::spawn_blocking(move || {
-                        velorix_runtime::materialized_view_runtime::native_dag_checkpoint_output_batches_with_limits(
-                            &snapshot_checkpoint,
-                            limits,
-                        )
-                        .map_err(|error| ApiError::internal(error.to_string()))
-                    })
-                    .await
-                    .map_err(ApiError::internal)??;
+                    let (schema, batches) = if let Some(precomputed) =
+                        precomputed_native_dag_output.take()
+                    {
+                        precomputed
+                    } else {
+                        let snapshot_checkpoint = checkpoint.clone();
+                        let limits = state.runtime_resource_limits();
+                        tokio::task::spawn_blocking(move || {
+                            velorix_runtime::materialized_view_runtime::native_dag_checkpoint_output_batches_with_limits(
+                                &snapshot_checkpoint,
+                                limits,
+                            )
+                            .map_err(|error| ApiError::internal(error.to_string()))
+                        })
+                        .await
+                        .map_err(ApiError::internal)??
+                    };
                     has_bag_output = true;
                     Box::pin(
                         materialized_output_pages::publish_bag_output_pages_from_batches(
@@ -400,6 +407,8 @@ async fn persist_standing_runtime_checkpoint_inner(
                     )
                     .await
                 } else {
+                    let snapshot_checkpoint = checkpoint.clone();
+                    let limits = state.runtime_resource_limits();
                     let maybe_bag = tokio::task::spawn_blocking(move || {
                         velorix_runtime::materialized_view_runtime::bag_checkpoint_published_output_with_limits(
                             &snapshot_checkpoint,

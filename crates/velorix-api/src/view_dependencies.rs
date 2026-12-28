@@ -474,6 +474,19 @@ pub(super) async fn read_active_view_registry_snapshot(
     Ok(snapshot)
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) fn validate_active_view_registry_snapshot(
     snapshot: &ActiveViewRegistrySnapshotV1,
 ) -> Result<(), ApiError> {
@@ -482,8 +495,9 @@ pub(super) fn validate_active_view_registry_snapshot(
             "active-view Meta registry has not been imported; explicit migration is required",
         ));
     }
-    let encoded = serde_json::to_vec(snapshot).map_err(ApiError::internal)?;
-    if encoded.len() > MAX_ACTIVE_VIEW_REGISTRY_SNAPSHOT_BYTES {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, snapshot).map_err(ApiError::internal)?;
+    if counter.0 > MAX_ACTIVE_VIEW_REGISTRY_SNAPSHOT_BYTES {
         return Err(ApiError::internal(format!(
             "active-view Meta registry snapshot exceeds {} bytes",
             MAX_ACTIVE_VIEW_REGISTRY_SNAPSHOT_BYTES
@@ -509,7 +523,7 @@ pub(super) async fn load_active_view_record_with_cache_status(
         let key = active_view_spec_cache_key(state, registry, &record.view_id, &record.spec_hash)?;
         if let Some(spec) = cache.decoded_view_spec(&key) {
             let active = registry
-                .active_view_from_spec(record, (*spec).clone())
+                .active_view_from_validated_spec(record, (*spec).clone())
                 .map_err(materialized_view_registry_error_to_api)?;
             return Ok((active, true));
         }
@@ -538,7 +552,7 @@ pub(super) async fn load_active_view_record_with_cache_status(
             .map_err(materialized_view_registry_error_to_api)?;
         cache.insert_decoded_view_spec(key, Arc::new(spec.clone()));
         let active = registry
-            .active_view_from_spec(record, spec)
+            .active_view_from_validated_spec(record, spec)
             .map_err(materialized_view_registry_error_to_api)?;
         Ok((active, cache_hit))
     } else {

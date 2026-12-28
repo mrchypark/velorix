@@ -367,10 +367,22 @@ impl DemandCheckpoint {
     }
 }
 
+fn full_scope_hash() -> &'static str {
+    static FULL_SCOPE_HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FULL_SCOPE_HASH.get_or_init(|| {
+        stable_bytes_hash(
+            &serde_json::to_vec(&(1u32, None::<&str>)).expect("static full scope tuple"),
+        )
+    })
+}
+
 pub(super) fn scope_hash(scope: Option<&str>) -> Result<String, ApiError> {
-    Ok(stable_bytes_hash(
-        &serde_json::to_vec(&(1u32, scope)).map_err(ApiError::internal)?,
-    ))
+    match scope {
+        None => Ok(full_scope_hash().to_owned()),
+        Some(scope) => Ok(stable_bytes_hash(
+            &serde_json::to_vec(&(1u32, Some(scope))).map_err(ApiError::internal)?,
+        )),
+    }
 }
 
 pub(super) fn source_prep_diagnostic(
@@ -817,50 +829,83 @@ async fn fresh_complete_demand_preflight(
 
     let _coverage_stage = DemandQueryStageTimer::new("demand_coverage_scope_validation");
     let scope_sql = request.scope.as_ref().map(|scope| scope.predicate.as_str());
-    let requested_scope = scope_hash(scope_sql)?;
-    let full_scope_hash = scope_hash(None)?;
+    let full_scope = full_scope_hash();
+    let requested_scope = match scope_sql {
+        None => None,
+        Some(_) => Some(scope_hash(scope_sql)?),
+    };
+    let requested_scope_ref = requested_scope.as_deref().unwrap_or(full_scope);
     let cut_hash = stable_bytes_hash(&serde_json::to_vec(&cuts).map_err(ApiError::internal)?);
     if !progress.certificates.iter().any(|certificate| {
         certificate.captured_cut_hash == cut_hash
-            && (certificate.scope_hash == requested_scope
-                || (progress.full_complete && certificate.scope_hash == full_scope_hash))
+            && (certificate.scope_hash == requested_scope_ref
+                || (progress.full_complete && certificate.scope_hash == full_scope))
     }) {
         return Ok(None);
     }
 
-    let mut dependencies = scope_dependencies::ScopeDependencies::for_active(active)?;
-    if let Some(dependencies) = dependencies.as_mut() {
-        let [input] = active.spec.input_relations.as_slice() else {
-            return Ok(None);
+    let (narrow, scan_scope): (bool, &str) = if let Some(sql) = scope_sql {
+        let eligible_columns = if let (Some(cache), [input]) = (
+            state.materialized_read_cache.as_ref(),
+            active.spec.input_relations.as_slice(),
+        ) {
+            let cache_key = (
+                active.spec.view_id.clone(),
+                active.spec_hash.clone(),
+                input.schema_fingerprint.clone(),
+            );
+            if let Some(cached) = cache.scope_eligible_columns(&cache_key) {
+                cached
+            } else {
+                let mut dependencies = scope_dependencies::ScopeDependencies::for_active(active)?;
+                if let Some(dependencies) = dependencies.as_mut() {
+                    let Some(catalog) = batch.relation_catalogs.iter().find(|catalog| {
+                        catalog.relation_schema.relation_id == input.relation_id
+                            && catalog.relation_schema.relation_version == input.relation_version
+                    }) else {
+                        return Ok(None);
+                    };
+                    dependencies.bind_source_catalog(catalog)?;
+                }
+                let cols =
+                    dependencies.map(|deps| Arc::new(deps.eligible_known_columns().to_vec()));
+                cache.insert_scope_eligible_columns(cache_key, cols.clone());
+                cols
+            }
+        } else {
+            let mut dependencies = scope_dependencies::ScopeDependencies::for_active(active)?;
+            if let Some(dependencies) = dependencies.as_mut() {
+                let [input] = active.spec.input_relations.as_slice() else {
+                    return Ok(None);
+                };
+                let Some(catalog) = batch.relation_catalogs.iter().find(|catalog| {
+                    catalog.relation_schema.relation_id == input.relation_id
+                        && catalog.relation_schema.relation_version == input.relation_version
+                }) else {
+                    return Ok(None);
+                };
+                dependencies.bind_source_catalog(catalog)?;
+            }
+            dependencies.map(|deps| Arc::new(deps.eligible_known_columns().to_vec()))
         };
-        let Some(catalog) = batch.relation_catalogs.iter().find(|catalog| {
-            catalog.relation_schema.relation_id == input.relation_id
-                && catalog.relation_schema.relation_version == input.relation_version
-        }) else {
-            return Ok(None);
+        let output_schema = active
+            .spec
+            .output_relations
+            .first()
+            .ok_or_else(|| ApiError::bad_request("demand output schema unavailable"))?;
+        let predicate = scope_dependencies::parse_predicate(sql, &[], output_schema)
+            .unwrap_or(velorix_core::query::PagePredicate::Unknown);
+        let narrow = eligible_columns
+            .as_deref()
+            .is_some_and(|cols| predicate_columns_known(&predicate, cols));
+        let scan_scope = if narrow {
+            requested_scope_ref
+        } else {
+            full_scope
         };
-        dependencies.bind_source_catalog(catalog)?;
-    }
-    let output_schema = active
-        .spec
-        .output_relations
-        .first()
-        .ok_or_else(|| ApiError::bad_request("demand output schema unavailable"))?;
-    let predicate = scope_sql.map(|sql| {
-        scope_dependencies::parse_predicate(sql, &[], output_schema)
-            .unwrap_or(velorix_core::query::PagePredicate::Unknown)
-    });
-    let narrow =
-        dependencies
-            .as_ref()
-            .zip(predicate.as_ref())
-            .is_some_and(|(dependencies, predicate)| {
-                predicate_columns_known(predicate, dependencies.eligible_known_columns())
-            });
-    let scan_scope = if narrow {
-        requested_scope.clone()
+        (narrow, scan_scope)
     } else {
-        scope_hash(None)?
+        (false, full_scope)
     };
     for artifact in &artifacts {
         let key = if let Some(cache) = state.materialized_read_cache.as_ref() {
@@ -908,7 +953,7 @@ async fn fresh_complete_demand_preflight(
                 && !(narrow
                     && entry
                         .inspected
-                        .get(&scan_scope)
+                        .get(scan_scope)
                         .is_some_and(ProcessedSpans::is_complete))
             {
                 return Ok(None);
@@ -1344,31 +1389,37 @@ pub(super) async fn materialize_source_demand(
             "persisted demand identity does not match active view",
         ));
     }
-    let mut dependencies = scope_dependencies::ScopeDependencies::for_active(active)?;
-    if let Some(dependencies) = dependencies.as_mut() {
-        let [input] = active.spec.input_relations.as_slice() else {
-            return Err(ApiError::bad_request(
-                "source dependency proof requires one input",
-            ));
-        };
-        let catalog = relation_catalogs
-            .iter()
-            .find(|catalog| {
-                catalog.relation_schema.relation_id == input.relation_id
-                    && catalog.relation_schema.relation_version == input.relation_version
-            })
-            .ok_or_else(|| ApiError::bad_request("metadata batch omitted relation catalog"))?;
-        dependencies.bind_source_catalog(catalog)?;
-    }
-    let output_schema = active
-        .spec
-        .output_relations
-        .first()
-        .ok_or_else(|| ApiError::bad_request("demand output schema unavailable"))?;
-    let predicate = scope_sql.map(|sql| {
-        scope_dependencies::parse_predicate(sql, &[], output_schema)
-            .unwrap_or(velorix_core::query::PagePredicate::Unknown)
-    });
+    let (narrow, dependencies, predicate) = if let Some(sql) = scope_sql {
+        let mut dependencies = scope_dependencies::ScopeDependencies::for_active(active)?;
+        if let Some(dependencies) = dependencies.as_mut() {
+            let [input] = active.spec.input_relations.as_slice() else {
+                return Err(ApiError::bad_request(
+                    "source dependency proof requires one input",
+                ));
+            };
+            let catalog = relation_catalogs
+                .iter()
+                .find(|catalog| {
+                    catalog.relation_schema.relation_id == input.relation_id
+                        && catalog.relation_schema.relation_version == input.relation_version
+                })
+                .ok_or_else(|| ApiError::bad_request("metadata batch omitted relation catalog"))?;
+            dependencies.bind_source_catalog(catalog)?;
+        }
+        let output_schema = active
+            .spec
+            .output_relations
+            .first()
+            .ok_or_else(|| ApiError::bad_request("demand output schema unavailable"))?;
+        let predicate = scope_dependencies::parse_predicate(sql, &[], output_schema)
+            .unwrap_or(velorix_core::query::PagePredicate::Unknown);
+        let narrow = dependencies.as_ref().is_some_and(|dependencies| {
+            predicate_columns_known(&predicate, dependencies.eligible_known_columns())
+        });
+        (narrow, dependencies, Some(predicate))
+    } else {
+        (false, None, None)
+    };
     // Watermark-sensitive operators must observe each original atomic ingest
     // unit in causal order, including its watermark and late-row decisions.
     let causal_event_time = active
@@ -1381,18 +1432,11 @@ pub(super) async fn materialize_source_demand(
                 VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { .. }
             )
         });
-    let narrow =
-        dependencies
-            .as_ref()
-            .zip(predicate.as_ref())
-            .is_some_and(|(dependencies, predicate)| {
-                predicate_columns_known(predicate, dependencies.eligible_known_columns())
-            });
     let mode = if narrow { "scope" } else { "full_closure" };
     let scan_scope = if narrow {
         requested_scope.clone()
     } else {
-        scope_hash(None)?
+        full_scope_hash().to_owned()
     };
     let mut keyed = Vec::with_capacity(artifacts.len());
     for artifact in &artifacts {
@@ -2317,7 +2361,8 @@ async fn commit_demand_unit_inner(
                 .with_published_relation(published_relation_binding_for_active_view(active)?)
                 .with_producer_logical_plan(
                     active.runtime.as_ref().and_then(|r| r.logical_plan.clone()),
-                );
+                )
+                .with_precomputed_native_dag_output(applied.precomputed_native_dag_output);
         if let Some(cuts) = publication.source_cuts {
             context = context.with_expected_relation_source_cuts(cuts);
         }

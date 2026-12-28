@@ -5645,6 +5645,21 @@ impl ArrowDag {
             checkpoint,
         )
     }
+
+    /// Materialize output ChangeBatches directly from in-memory EngineState,
+    /// avoiding ArrowDag reconstruction and ZSTD decompression on checkpoint publish.
+    pub(super) fn live_output_change_batches(
+        &self,
+        state: &EngineState,
+    ) -> Result<Vec<ChangeBatch>, velorix_core::standing_program::StandingProgramRuntimeError> {
+        let output_schema = &self.schedule.nodes[&self.schedule.output].schema;
+        let mut out_rows: Vec<&StoredRow> = Vec::new();
+        for bag in state.output.values() {
+            out_rows.extend(bag.values());
+        }
+        rows_to_change_batches(&out_rows, output_schema, self.limits.max_snapshot_bytes)
+            .map_err(engine_error)
+    }
 }
 
 pub(super) fn checkpoint_output_with_schema(
