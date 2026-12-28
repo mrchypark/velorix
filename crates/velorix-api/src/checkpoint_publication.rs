@@ -600,8 +600,9 @@ async fn persist_standing_runtime_checkpoint_inner(
                 if let Some(cache) = state.materialized_read_cache.as_ref() {
                     if let Ok(key) = checkpoint_read_cache_key(state, &checkpoint_path) {
                         let encoded_size = bytes.len() as u64;
+                        let manifest_hash = stable_bytes_hash(&bytes);
                         let mut cached_record = record.clone();
-                        cached_record.manifest_hash = stable_bytes_hash(&bytes);
+                        cached_record.manifest_hash = manifest_hash.clone();
                         let tenant_id = cached_record.checkpoint.identity.tenant_id.clone();
                         let program_id = cached_record.checkpoint.identity.program_id.clone();
                         let view_id = cached_record.view_id.clone();
@@ -616,6 +617,7 @@ async fn persist_standing_runtime_checkpoint_inner(
                             &key.codec,
                             Arc::new(cached_record),
                             encoded_size,
+                            manifest_hash,
                         );
                     }
                 }
@@ -4271,6 +4273,44 @@ pub(super) enum CachedCheckpointRecordRead {
     },
 }
 
+pub(super) async fn read_cached_checkpoint_record_with_manifest_hash(
+    state: &ApiState,
+    path: &ObjectPath,
+    max_bytes: u64,
+    expected_schema_hash: Option<&str>,
+    expected_manifest_hash: &str,
+) -> Result<CachedCheckpointRecordRead, ApiError> {
+    let Some(cache) = &state.materialized_read_cache else {
+        return Ok(CachedCheckpointRecordRead::Miss);
+    };
+    if !path.as_ref().ends_with(".checkpoint.arrow") {
+        return Ok(CachedCheckpointRecordRead::Miss);
+    }
+    let key = checkpoint_read_cache_key(state, path)?;
+    let (_, parts) = ObjectKey::parse_standing_runtime_checkpoint(path.to_string())
+        .map_err(ApiError::bad_request)?;
+    let Some((record, size, manifest_hash)) = cache.decoded_checkpoint_record_with_manifest_hash(
+        &key,
+        &parts.tenant_id,
+        &parts.program_id,
+        &parts.view_id,
+        expected_schema_hash,
+        &key.codec,
+    ) else {
+        return Ok(CachedCheckpointRecordRead::Miss);
+    };
+    if manifest_hash != expected_manifest_hash {
+        return Ok(CachedCheckpointRecordRead::Miss);
+    }
+    if size > max_bytes {
+        return Ok(CachedCheckpointRecordRead::OverBudget { size });
+    }
+    if let Some(account) = &state.materialized_read_cache_hit_accountant {
+        account(path.as_ref(), size)?;
+    }
+    Ok(CachedCheckpointRecordRead::Hit { record, size })
+}
+
 pub(super) async fn read_cached_checkpoint_record(
     state: &ApiState,
     path: &ObjectPath,
@@ -4344,7 +4384,14 @@ pub(super) async fn read_cached_checkpoint_record(
         ));
     }
     let record = std::sync::Arc::new(record);
-    cache_decoded_checkpoint_record(state, &key, &parts, &record, size);
+    cache_decoded_checkpoint_record(
+        state,
+        &key,
+        &parts,
+        &record,
+        size,
+        stable_bytes_hash(&bytes),
+    );
     Ok(CachedCheckpointRecordRead::Hit { record, size })
 }
 
@@ -4403,7 +4450,14 @@ pub(super) async fn read_uncached_checkpoint_record(
     let record = std::sync::Arc::new(record);
     let (_, parts) = ObjectKey::parse_standing_runtime_checkpoint(path.to_string())
         .map_err(ApiError::bad_request)?;
-    cache_decoded_checkpoint_record(state, &key, &parts, &record, bytes.len() as u64);
+    cache_decoded_checkpoint_record(
+        state,
+        &key,
+        &parts,
+        &record,
+        bytes.len() as u64,
+        stable_bytes_hash(&bytes),
+    );
     if let Some(cache) = &state.materialized_read_cache {
         cache
             .insert(key, bytes.clone(), |candidate| {
@@ -4424,6 +4478,7 @@ fn cache_decoded_checkpoint_record(
     parts: &StandingRuntimeCheckpointKeyParts,
     record: &std::sync::Arc<StandingRuntimeCheckpointRecord>,
     encoded_size: u64,
+    manifest_hash: String,
 ) {
     if let Some(cache) = &state.materialized_read_cache {
         cache.cache_decoded_checkpoint_record(
@@ -4434,6 +4489,7 @@ fn cache_decoded_checkpoint_record(
             &key.codec,
             std::sync::Arc::clone(record),
             encoded_size,
+            manifest_hash,
         );
     }
 }

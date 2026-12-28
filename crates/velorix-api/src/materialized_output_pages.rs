@@ -1465,6 +1465,7 @@ struct EncodedBagPageChunk {
     stats: Vec<ColumnStats>,
     page: StandingRuntimeOutputPageRecord,
     encoded: Option<Vec<u8>>,
+    decoded_page: Option<DecodedOutputPage>,
 }
 
 fn encode_bag_page_chunk(
@@ -1507,11 +1508,32 @@ fn encode_bag_page_chunk(
     let batch = compact_batch_with_payload(&header.output_encoding, &page_rows)?;
     let bytes = ipc_bytes_from_header(&header, &batch)?;
     header.page_content_hash = stable_bytes_hash(&bytes);
-    let (page, encoded) = if encode_bytes {
-        (header, Some(bytes))
+    let (page, encoded, decoded_page) = if encode_bytes {
+        let expanded_json_bytes = expanded_page_json_bytes(&page_rows.rows)?;
+        let n = meta.schema.columns.len();
+        let output_schema = arrow_schema_from_incremental_relation_schema(meta.schema)?;
+        let typed = RecordBatch::try_new(output_schema, batch.columns()[..n].to_vec())
+            .map_err(ApiError::bad_request)?;
+        let decoded = DecodedOutputPage {
+            record: header.clone(),
+            binding: CachedPageBinding {
+                family: page_rows.family,
+                schema_fingerprint: page_rows.schema_fingerprint,
+                checkpoint_content_hash: page_rows.checkpoint_content_hash,
+                schema: page_rows.schema,
+                page_stats: Some(stats.clone()),
+            },
+            rows: page_rows.rows,
+            validated_row_count: row_count,
+            expanded_source_bytes: batch.get_array_memory_size(),
+            typed: Some(typed),
+            encoded_bytes: bytes.len() as u64,
+            expanded_json_bytes,
+        };
+        (header, Some(bytes), Some(decoded))
     } else {
         header.published_output = serde_json::to_value(page_rows).map_err(ApiError::internal)?;
-        (header, None)
+        (header, None, None)
     };
     let key = ObjectKey::standing_runtime_output_page(
         &page.tenant_id,
@@ -1535,6 +1557,7 @@ fn encode_bag_page_chunk(
         stats,
         page,
         encoded,
+        decoded_page,
     })
 }
 
@@ -1717,7 +1740,7 @@ impl<'a> StreamingBagPageWriter<'a> {
         let view_id_owned = self.view_id.to_string();
         let logical_epoch = self.checkpoint.logical_epoch;
         let cp_hash = self.checkpoint.state_root.content_hash.clone();
-        let (key, page_ref, stats, bytes) = tokio::task::spawn_blocking(move || {
+        let (key, page_ref, stats, bytes, decoded_page) = tokio::task::spawn_blocking(move || {
             let chunk = encode_bag_page_chunk(
                 PageChunkMeta {
                     spec,
@@ -1738,6 +1761,7 @@ impl<'a> StreamingBagPageWriter<'a> {
                 chunk.page_ref,
                 chunk.stats,
                 chunk.encoded.expect("encoded page bytes"),
+                chunk.decoded_page,
             ))
         })
         .await
@@ -1761,7 +1785,21 @@ impl<'a> StreamingBagPageWriter<'a> {
                 checkpoint_epoch: self.checkpoint.logical_epoch,
                 root_hash: String::new(),
             };
-            cache.insert_validated(cache_key, bytes).await;
+            cache.insert_validated(cache_key.clone(), bytes).await;
+            if let Some(decoded_page) = decoded_page {
+                if cache.decoded_output_page_weight_bytes(
+                    &cache_key,
+                    &self.index.schema.schema_fingerprint,
+                    &decoded_page,
+                ) <= cache.decoded_output_page_capacity_bytes()
+                {
+                    cache.cache_decoded_output_page(
+                        &cache_key,
+                        &self.index.schema.schema_fingerprint,
+                        Arc::new(decoded_page),
+                    );
+                }
+            }
         }
         self.page_stats.push(stats);
         self.pages.push(page_ref);

@@ -220,8 +220,15 @@ pub(super) struct ActiveViewReadSnapshot {
 
 impl ActiveViewReadSnapshot {
     pub(super) async fn load(state: &ApiState) -> Result<Self, ApiError> {
-        let started = std::time::Instant::now();
         let snapshot = read_active_view_registry_snapshot(state).await?;
+        Self::from_registry_snapshot(state, snapshot).await
+    }
+
+    pub(super) async fn from_registry_snapshot(
+        state: &ApiState,
+        snapshot: ActiveViewRegistrySnapshotV1,
+    ) -> Result<Self, ApiError> {
+        let started = std::time::Instant::now();
         let revision = snapshot.snapshot_revision;
         let records = snapshot
             .records
@@ -464,13 +471,59 @@ pub(super) async fn read_active_view_registry_snapshot(
     let meta_store = state.meta_store.as_ref().ok_or_else(|| {
         ApiError::internal("active-view Meta registry is required; S3 fallback is disabled")
     })?;
+    let scope = active_view_registry_scope(state);
     let snapshot = meta_store
         .read_active_view_registry_snapshot(ActiveViewRegistryReadRequestV1 {
-            scope: active_view_registry_scope(state),
+            scope: scope.clone(),
         })
         .await
         .map_err(meta_error_to_api)?;
-    validate_active_view_registry_snapshot(&snapshot)?;
+    if let Some(cache) = state.materialized_read_cache.as_ref() {
+        if !snapshot.imported {
+            return Err(ApiError::conflict(
+                "active-view Meta registry has not been imported; explicit migration is required",
+            ));
+        }
+        let mut ids = BTreeSet::new();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        for versioned in &snapshot.records {
+            if versioned.generation == 0 || !ids.insert(versioned.record.view_id.as_str()) {
+                return Err(ApiError::internal(
+                    "active-view Meta registry snapshot contains an invalid or duplicate record",
+                ));
+            }
+            versioned.record.view_id.hash(&mut hasher);
+            versioned.generation.hash(&mut hasher);
+            versioned.record.spec_hash.hash(&mut hasher);
+            versioned
+                .record
+                .api
+                .as_ref()
+                .and_then(|api| api.url_path.as_deref())
+                .hash(&mut hasher);
+            versioned
+                .record
+                .runtime
+                .as_ref()
+                .and_then(|r| r.logical_plan.as_ref())
+                .and_then(|p| p.plan_hash.as_deref())
+                .hash(&mut hasher);
+        }
+        let cache_key = (
+            scope.authority_store_id,
+            scope.namespace,
+            snapshot.snapshot_revision,
+            snapshot.records.len(),
+            hasher.finish(),
+        );
+        if !cache.is_validated_registry_snapshot(&cache_key) {
+            validate_active_view_registry_snapshot(&snapshot)?;
+            cache.insert_validated_registry_snapshot(cache_key);
+        }
+    } else {
+        validate_active_view_registry_snapshot(&snapshot)?;
+    }
     Ok(snapshot)
 }
 

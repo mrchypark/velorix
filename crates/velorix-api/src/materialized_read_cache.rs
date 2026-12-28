@@ -87,6 +87,7 @@ enum DecodedArtifact {
         record: Arc<super::StandingRuntimeCheckpointRecord>,
         heap_weight_bytes: usize,
         encoded_size: u64,
+        manifest_hash: String,
     },
 }
 
@@ -279,6 +280,7 @@ impl DemandArtifactKeyCacheKey {
 
 type ScopeEligibleColumnsKey = (String, String, String);
 type ScopeEligibleColumnsValue = Option<Arc<Vec<String>>>;
+type ValidatedRegistrySnapshotKey = (String, String, u64, usize, u64);
 
 pub struct MaterializedReadCache {
     cache: HybridCache<MaterializedReadCacheKey, CachedBytes>,
@@ -297,6 +299,8 @@ pub struct MaterializedReadCache {
     demand_artifact_keys: Cache<DemandArtifactKeyCacheKey, String>,
     // Memory-only cache of eligible scope columns keyed by (view_id, spec_hash, input_fingerprint).
     scope_eligible_columns: Cache<ScopeEligibleColumnsKey, ScopeEligibleColumnsValue>,
+    // Memory-only cache of validated ActiveViewRegistrySnapshotV1 size-checks.
+    validated_registry_snapshots: Cache<ValidatedRegistrySnapshotKey, ()>,
     // Push-invalidated warm HTTP response index backed by the same HybridCache
     // so response bodies spill directly to foyer disk L2 under WriteOnInsertion.
     watch_generation: AtomicU64,
@@ -414,6 +418,15 @@ impl MaterializedReadCache {
                 },
             )
             .build();
+        let validated_registry_snapshots = Cache::builder(256 * 1024)
+            .with_name("velorix-validated-registry-snapshots")
+            .with_shards(4)
+            .with_weighter(|key: &ValidatedRegistrySnapshotKey, _: &()| {
+                std::mem::size_of::<ValidatedRegistrySnapshotKey>()
+                    .saturating_add(key.0.capacity())
+                    .saturating_add(key.1.capacity())
+            })
+            .build();
         Ok(Self {
             cache,
             decoded_artifacts,
@@ -423,6 +436,7 @@ impl MaterializedReadCache {
             decoded_view_specs,
             demand_artifact_keys,
             scope_eligible_columns,
+            validated_registry_snapshots,
             watch_generation: AtomicU64::new(1),
             watch_active: AtomicBool::new(false),
             warm_meta: Mutex::new(HashMap::new()),
@@ -502,6 +516,26 @@ impl MaterializedReadCache {
         expected_output_schema_hash: Option<&str>,
         record_codec: &str,
     ) -> Option<(Arc<super::StandingRuntimeCheckpointRecord>, u64)> {
+        self.decoded_checkpoint_record_with_manifest_hash(
+            source,
+            tenant_id,
+            program_id,
+            view_id,
+            expected_output_schema_hash,
+            record_codec,
+        )
+        .map(|(record, size, _)| (record, size))
+    }
+
+    pub(crate) fn decoded_checkpoint_record_with_manifest_hash(
+        &self,
+        source: &MaterializedReadCacheKey,
+        tenant_id: &str,
+        program_id: &str,
+        view_id: &str,
+        expected_output_schema_hash: Option<&str>,
+        record_codec: &str,
+    ) -> Option<(Arc<super::StandingRuntimeCheckpointRecord>, u64, String)> {
         let key = DecodedArtifactKey::CheckpointRecord {
             source: source.clone(),
             tenant_id: tenant_id.to_owned(),
@@ -515,12 +549,13 @@ impl MaterializedReadCache {
             DecodedArtifact::CheckpointRecord {
                 record,
                 encoded_size,
+                manifest_hash,
                 ..
             } if expected_output_schema_hash.is_none_or(|expected| {
                 record.checkpoint.identity.output_schema_hash == expected
             }) =>
             {
-                Some((Arc::clone(record), *encoded_size))
+                Some((Arc::clone(record), *encoded_size, manifest_hash.clone()))
             }
             DecodedArtifact::OutputPage(_) => None,
             _ => None,
@@ -545,6 +580,7 @@ impl MaterializedReadCache {
         record_codec: &str,
         record: Arc<super::StandingRuntimeCheckpointRecord>,
         encoded_size: u64,
+        manifest_hash: String,
     ) {
         let Some(cache) = &self.decoded_artifacts else {
             return;
@@ -557,6 +593,7 @@ impl MaterializedReadCache {
         let heap_weight_bytes = std::mem::size_of::<DecodedArtifact>()
             .saturating_add(std::mem::size_of_val(record.as_ref()))
             .saturating_add(decoded_size)
+            .saturating_add(manifest_hash.capacity())
             .saturating_add(usize::try_from(encoded_size).unwrap_or(usize::MAX));
         cache.insert(
             DecodedArtifactKey::CheckpointRecord {
@@ -570,6 +607,7 @@ impl MaterializedReadCache {
                 record,
                 heap_weight_bytes,
                 encoded_size,
+                manifest_hash,
             },
         );
     }
@@ -753,6 +791,17 @@ impl MaterializedReadCache {
         value: ScopeEligibleColumnsValue,
     ) {
         self.scope_eligible_columns.insert(key, value);
+    }
+
+    pub(crate) fn is_validated_registry_snapshot(
+        &self,
+        key: &ValidatedRegistrySnapshotKey,
+    ) -> bool {
+        self.validated_registry_snapshots.get(key).is_some()
+    }
+
+    pub(crate) fn insert_validated_registry_snapshot(&self, key: ValidatedRegistrySnapshotKey) {
+        self.validated_registry_snapshots.insert(key, ());
     }
 
     #[allow(clippy::too_many_arguments)]
