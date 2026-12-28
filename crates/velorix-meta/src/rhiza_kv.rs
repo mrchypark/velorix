@@ -1,6 +1,6 @@
 //! Embedded Rhiza SQL / Graph / PubSub transport backed by `rhizadb::App`.
 pub use rhizadb::WriteDurability;
-use serde_json::{json, Value};
+use serde_json::Value;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
