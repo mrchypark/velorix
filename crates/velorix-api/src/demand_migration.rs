@@ -40,38 +40,67 @@ pub(super) async fn read_checkpoint_from_pointer(
         return Ok((None, 0));
     };
     let path = ObjectPath::from(pointer.checkpoint_key.clone());
-    let size = match checkpoint_publication::cached_checkpoint_size(state, &path).await {
-        Some(size) => size,
-        None => {
-            state
-                .store
-                .head(&path)
+    let (mut record, mut charged) =
+        match checkpoint_publication::read_cached_checkpoint_record_with_manifest_hash(
+            state,
+            &path,
+            u64::try_from(max_bytes).unwrap_or(u64::MAX),
+            Some(&identity.output_schema_hash),
+            &pointer.manifest_hash,
+        )
+        .await?
+        {
+            checkpoint_publication::CachedCheckpointRecordRead::Hit { record, size } => (
+                (*record).clone(),
+                usize::try_from(size).map_err(ApiError::bad_request)?,
+            ),
+            checkpoint_publication::CachedCheckpointRecordRead::OverBudget { size } => {
+                return Err(ApiError {
+                    status: StatusCode::PAYLOAD_TOO_LARGE,
+                    message: "checkpoint authentication exceeds demand budget".into(),
+                    details: Some(json!({"code":"DEMAND_MIGRATION_BUDGET_REQUIRED",
+                    "required_min_bytes":size,"supplied_max_bytes":max_bytes})),
+                    retryable_materialization: false,
+                });
+            }
+            checkpoint_publication::CachedCheckpointRecordRead::Miss => {
+                let size = match checkpoint_publication::cached_checkpoint_size(state, &path).await
+                {
+                    Some(size) => size,
+                    None => {
+                        state
+                            .store
+                            .head(&path)
+                            .await
+                            .map_err(ApiError::internal)?
+                            .size
+                    }
+                };
+                if size > max_bytes as u64 {
+                    return Err(ApiError {
+                        status: StatusCode::PAYLOAD_TOO_LARGE,
+                        message: "checkpoint authentication exceeds demand budget".into(),
+                        details: Some(json!({"code":"DEMAND_MIGRATION_BUDGET_REQUIRED",
+                        "required_min_bytes":size,"supplied_max_bytes":max_bytes})),
+                        retryable_materialization: false,
+                    });
+                }
+                let bytes = checkpoint_fragments::read_bounded(
+                    state,
+                    &path,
+                    usize::try_from(size).map_err(ApiError::bad_request)?,
+                )
                 .await
-                .map_err(ApiError::internal)?
-                .size
-        }
-    };
-    if size > max_bytes as u64 {
-        return Err(ApiError {
-            status: StatusCode::PAYLOAD_TOO_LARGE,
-            message: "checkpoint authentication exceeds demand budget".into(),
-            details: Some(json!({"code":"DEMAND_MIGRATION_BUDGET_REQUIRED",
-                "required_min_bytes":size,"supplied_max_bytes":max_bytes})),
-            retryable_materialization: false,
-        });
-    }
-    let bytes = checkpoint_fragments::read_bounded(
-        state,
-        &path,
-        usize::try_from(size).map_err(ApiError::bad_request)?,
-    )
-    .await
-    .map_err(|_| insufficient("checkpoint size changed"))?;
-    if bytes.len() as u64 != size || stable_bytes_hash(&bytes) != pointer.manifest_hash {
-        return Err(insufficient("checkpoint commitment mismatch"));
-    }
-    let mut record =
-        standing_runtime_checkpoint_record_from_slice(&bytes).map_err(ApiError::bad_request)?;
+                .map_err(|_| insufficient("checkpoint size changed"))?;
+                if bytes.len() as u64 != size || stable_bytes_hash(&bytes) != pointer.manifest_hash
+                {
+                    return Err(insufficient("checkpoint commitment mismatch"));
+                }
+                let record = standing_runtime_checkpoint_record_from_slice(&bytes)
+                    .map_err(ApiError::bad_request)?;
+                (record, bytes.len())
+            }
+        };
     if record.checkpoint_key.is_empty() {
         record.checkpoint_key = pointer.checkpoint_key.clone();
     }
@@ -102,7 +131,6 @@ pub(super) async fn read_checkpoint_from_pointer(
             ));
         }
     }
-    let mut charged = bytes.len();
     if record.demand_materialization.is_none() {
         // Missing durable operator state must never enter recovery's source
         // rebuild branch. Reserve restoration reads before any mutation.
@@ -153,7 +181,7 @@ pub(super) async fn read_checkpoint_from_pointer(
         // factory restoration, and committed-pointer bookkeeping.
         let restore_reads = root_size
             .checked_add(fragment_bytes as u64)
-            .and_then(|n| n.checked_add(bytes.len() as u64))
+            .and_then(|n| n.checked_add(charged as u64))
             .and_then(|n| n.checked_mul(3))
             .ok_or_else(|| insufficient("restore byte count overflow"))?;
         let required = required

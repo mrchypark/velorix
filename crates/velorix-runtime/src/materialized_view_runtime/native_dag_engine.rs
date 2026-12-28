@@ -704,6 +704,7 @@ pub(crate) struct ArrowSchedule {
     nodes: BTreeMap<String, Node>,
     order: Vec<String>,
     sources: BTreeMap<SourceId, SchemaRef>,
+    append_only_sources: BTreeSet<SourceId>,
     output: String,
 }
 
@@ -1242,7 +1243,23 @@ impl ArrowSchedule {
                 op,
             });
         }
-        Self::new(nodes, plan.output_node_id.clone(), max_nodes)
+        let mut schedule = Self::new(nodes, plan.output_node_id.clone(), max_nodes)?;
+        schedule.append_only_sources = catalogs
+            .iter()
+            .filter(|catalog| {
+                let ops = &catalog.relation_schema.allowed_operations;
+                !ops.is_empty()
+                    && ops
+                        .iter()
+                        .all(|op| matches!(op, velorix_core::relation::RelationOperationV1::Insert))
+            })
+            .map(|catalog| SourceId {
+                relation_id: catalog.relation_schema.relation_id.clone(),
+                relation_version: catalog.relation_schema.relation_version.clone(),
+                schema_fingerprint: catalog.schema_fingerprint.as_str().to_string(),
+            })
+            .collect();
+        Ok(schedule)
     }
 
     pub(crate) fn new(nodes: Vec<Node>, output: String, max_nodes: usize) -> Result<Self, String> {
@@ -1586,6 +1603,7 @@ impl ArrowSchedule {
             nodes: by_id,
             order,
             sources,
+            append_only_sources: BTreeSet::new(),
             output,
         })
     }
@@ -1713,6 +1731,47 @@ impl ArrowSchedule {
             }
         }
         false
+    }
+
+    fn is_append_only_upstream(&self, node_id: &str) -> bool {
+        let mut stack = vec![node_id];
+        let mut visited = BTreeSet::new();
+        while let Some(current) = stack.pop() {
+            if !visited.insert(current) {
+                return false;
+            }
+            let Some(node) = self.nodes.get(current) else {
+                return false;
+            };
+            match &node.op {
+                NodeOp::Scan(source) => {
+                    if !self.append_only_sources.contains(source) {
+                        return false;
+                    }
+                }
+                NodeOp::Values { .. } => {}
+                NodeOp::Project { input, .. }
+                | NodeOp::TypedFilter { input, .. }
+                | NodeOp::TypedProject { input, .. }
+                | NodeOp::DataFusionFilter { input, .. }
+                | NodeOp::DataFusionProject { input, .. }
+                | NodeOp::EventTimeWindowAssign { input, .. }
+                | NodeOp::WatermarkGate { input, .. } => stack.push(input),
+                NodeOp::UnionAll { left, right } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                NodeOp::Join { .. }
+                | NodeOp::GroupAggregate { .. }
+                | NodeOp::AnalyticWindow { .. }
+                | NodeOp::GlobalCount { .. } => return false,
+            }
+        }
+        true
+    }
+
+    fn allows_algebraic_group(&self, node_id: &str) -> bool {
+        self.has_upstream_window_assign(node_id) || self.is_append_only_upstream(node_id)
     }
 
     fn group_window_key_position(&self, input: &str, group_ordinals: &[usize]) -> Option<usize> {
@@ -2097,7 +2156,7 @@ impl ArrowSchedule {
                             aggregates,
                             outputs,
                             bindings,
-                            allow_algebraic: self.has_upstream_window_assign(input),
+                            allow_algebraic: self.allows_algebraic_group(input),
                             window_key_pos,
                         },
                         &staged[input],
@@ -4185,7 +4244,7 @@ fn encode_rows_ipc(rows: &[&StoredRow], schema: &SchemaRef) -> Result<ColumnarBa
     let ipc_schema = Arc::new(Schema::new(fields));
     let options = IpcWriteOptions::default()
         .try_with_compression(Some(CompressionType::ZSTD))
-        .and_then(|o| o.try_with_compression_level(Some(3)))
+        .and_then(|o| o.try_with_compression_level(Some(1)))
         .map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     let mut uncompressed_bytes = 0u64;
@@ -4501,7 +4560,7 @@ fn encode_group_state_v2<'a>(
         })?;
         let options = IpcWriteOptions::default()
             .try_with_compression(Some(CompressionType::ZSTD))
-            .and_then(|o| o.try_with_compression_level(Some(3)))
+            .and_then(|o| o.try_with_compression_level(Some(1)))
             .map_err(|e| e.to_string())?;
         let mut bytes = Vec::new();
         {
@@ -5570,90 +5629,120 @@ impl ArrowDag {
         body.sources_ipc.clear();
         velorix_core::arrow_state::to_state(&body).unwrap()
     }
-
     /// Extract checkpoint-bound output without reconstructing source state.
     pub(super) fn checkpoint_output(
         &self,
         payload: &velorix_core::arrow_state::ArrowState,
         checkpoint: &velorix_core::standing_program::RuntimeCheckpoint,
     ) -> Result<Vec<ChangeBatch>, velorix_core::standing_program::StandingProgramRuntimeError> {
-        self.limits.validate_checkpoint(payload)?;
-        if ["sources", "counts", "applied", "groups"]
-            .iter()
-            .any(|name| !payload.has_non_null_field(name))
-        {
-            return Err(engine_error("missing native DAG checkpoint body"));
-        }
-        let field = |name| engine_error(format!("missing or invalid engine field {name}"));
-        let codec: String = payload
-            .field("codec")
-            .map_err(|_| field("codec"))?
-            .ok_or_else(|| field("codec"))?;
-        let plan: String = payload
-            .field("plan_hash")
-            .map_err(|_| field("plan_hash"))?
-            .ok_or_else(|| field("plan_hash"))?;
-        let physical: String = payload
-            .field("physical_hash")
-            .map_err(|_| field("physical_hash"))?
-            .ok_or_else(|| field("physical_hash"))?;
-        let epoch: u64 = payload
-            .field("epoch")
-            .map_err(|_| field("epoch"))?
-            .ok_or_else(|| field("epoch"))?;
-        let frontiers: Vec<RelationFrontier> = payload
-            .field("frontiers")
-            .map_err(|_| field("frontiers"))?
-            .ok_or_else(|| field("frontiers"))?;
-        let event_frontiers: Vec<InputEventTimeFrontier> = payload
-            .field("event_frontiers")
-            .map_err(|_| field("event_frontiers"))?
-            .ok_or_else(|| field("event_frontiers"))?;
-        if codec != velorix_core::view_plan::NATIVE_DAG_STATE_CODEC_V1
-            || plan != self.plan_hash
-            || physical != self.physical_hash
-            || epoch != checkpoint.logical_epoch
-            || frontiers != checkpoint.input_frontiers
-            || event_frontiers != checkpoint.input_event_time_frontiers
-        {
-            return Err(engine_error("native DAG checkpoint identity mismatch"));
-        }
-        let state_format_version: u32 = payload
-            .field("state_format_version")
-            .map_err(|_| field("state_format_version"))?
-            .unwrap_or(0);
-        if state_format_version != 0 && state_format_version != STATE_FORMAT_VERSION_V2 {
-            return Err(engine_error("unsupported native DAG state format version"));
-        }
         let schema = &self.schedule.nodes[&self.schedule.output].schema;
-        if payload.has_non_null_field("output_ipc") {
-            let encoded: ColumnarBagV2 = payload
-                .field_bounded(
-                    "output_ipc",
-                    self.limits.max_snapshot_bytes.saturating_add(4096),
-                )
-                .map_err(|_| field("output_ipc"))?
-                .ok_or_else(|| field("output_ipc"))?;
-            return decode_change_batches_ipc(&encoded, schema, self.limits.max_snapshot_bytes)
-                .map_err(engine_error);
-        }
-        let mut output = BTreeMap::new();
-        let rows: Vec<StoredRow> = payload
-            .field_bounded("output", self.limits.max_snapshot_bytes)
-            .map_err(|_| field("output"))?
-            .ok_or_else(|| field("output"))?;
-        for row in rows {
-            let batch = row_batch(&row, schema).map_err(engine_error)?;
-            let key = row_key(&batch, 0).map_err(engine_error)?;
-            if output.insert(key, row).is_some() {
-                return Err(engine_error("duplicate checkpoint output"));
-            }
-        }
-        let row_refs: Vec<&StoredRow> = output.values().collect();
-        rows_to_change_batches(&row_refs, schema, self.limits.max_snapshot_bytes)
-            .map_err(engine_error)
+        checkpoint_output_with_schema(
+            &self.plan_hash,
+            &self.physical_hash,
+            schema,
+            self.limits,
+            payload,
+            checkpoint,
+        )
     }
 
+    /// Materialize output ChangeBatches directly from in-memory EngineState,
+    /// avoiding ArrowDag reconstruction and ZSTD decompression on checkpoint publish.
+    pub(super) fn live_output_change_batches(
+        &self,
+        state: &EngineState,
+    ) -> Result<Vec<ChangeBatch>, velorix_core::standing_program::StandingProgramRuntimeError> {
+        let output_schema = &self.schedule.nodes[&self.schedule.output].schema;
+        let mut out_rows: Vec<&StoredRow> = Vec::new();
+        for bag in state.output.values() {
+            out_rows.extend(bag.values());
+        }
+        rows_to_change_batches(&out_rows, output_schema, self.limits.max_snapshot_bytes)
+            .map_err(engine_error)
+    }
+}
+
+pub(super) fn checkpoint_output_with_schema(
+    expected_plan_hash: &str,
+    expected_physical_hash: &str,
+    schema: &SchemaRef,
+    limits: super::RuntimeResourceLimits,
+    payload: &velorix_core::arrow_state::ArrowState,
+    checkpoint: &velorix_core::standing_program::RuntimeCheckpoint,
+) -> Result<Vec<ChangeBatch>, velorix_core::standing_program::StandingProgramRuntimeError> {
+    limits.validate_checkpoint(payload)?;
+    if ["sources", "counts", "applied", "groups"]
+        .iter()
+        .any(|name| !payload.has_non_null_field(name))
+    {
+        return Err(engine_error("missing native DAG checkpoint body"));
+    }
+    let field = |name| engine_error(format!("missing or invalid engine field {name}"));
+    let codec: String = payload
+        .field("codec")
+        .map_err(|_| field("codec"))?
+        .ok_or_else(|| field("codec"))?;
+    let plan: String = payload
+        .field("plan_hash")
+        .map_err(|_| field("plan_hash"))?
+        .ok_or_else(|| field("plan_hash"))?;
+    let physical: String = payload
+        .field("physical_hash")
+        .map_err(|_| field("physical_hash"))?
+        .ok_or_else(|| field("physical_hash"))?;
+    let epoch: u64 = payload
+        .field("epoch")
+        .map_err(|_| field("epoch"))?
+        .ok_or_else(|| field("epoch"))?;
+    let frontiers: Vec<RelationFrontier> = payload
+        .field("frontiers")
+        .map_err(|_| field("frontiers"))?
+        .ok_or_else(|| field("frontiers"))?;
+    let event_frontiers: Vec<InputEventTimeFrontier> = payload
+        .field("event_frontiers")
+        .map_err(|_| field("event_frontiers"))?
+        .ok_or_else(|| field("event_frontiers"))?;
+    if codec != velorix_core::view_plan::NATIVE_DAG_STATE_CODEC_V1
+        || plan != expected_plan_hash
+        || physical != expected_physical_hash
+        || epoch != checkpoint.logical_epoch
+        || frontiers != checkpoint.input_frontiers
+        || event_frontiers != checkpoint.input_event_time_frontiers
+    {
+        return Err(engine_error("native DAG checkpoint identity mismatch"));
+    }
+    let state_format_version: u32 = payload
+        .field("state_format_version")
+        .map_err(|_| field("state_format_version"))?
+        .unwrap_or(0);
+    if state_format_version != 0 && state_format_version != STATE_FORMAT_VERSION_V2 {
+        return Err(engine_error("unsupported native DAG state format version"));
+    }
+    if payload.has_non_null_field("output_ipc") {
+        let encoded: ColumnarBagV2 = payload
+            .field_bounded("output_ipc", limits.max_snapshot_bytes.saturating_add(4096))
+            .map_err(|_| field("output_ipc"))?
+            .ok_or_else(|| field("output_ipc"))?;
+        return decode_change_batches_ipc(&encoded, schema, limits.max_snapshot_bytes)
+            .map_err(engine_error);
+    }
+    let mut output = BTreeMap::new();
+    let rows: Vec<StoredRow> = payload
+        .field_bounded("output", limits.max_snapshot_bytes)
+        .map_err(|_| field("output"))?
+        .ok_or_else(|| field("output"))?;
+    for row in rows {
+        let batch = row_batch(&row, schema).map_err(engine_error)?;
+        let key = row_key(&batch, 0).map_err(engine_error)?;
+        if output.insert(key, row).is_some() {
+            return Err(engine_error("duplicate checkpoint output"));
+        }
+    }
+    let row_refs: Vec<&StoredRow> = output.values().collect();
+    rows_to_change_batches(&row_refs, schema, limits.max_snapshot_bytes).map_err(engine_error)
+}
+
+impl ArrowDag {
     pub(super) fn encode_state(
         &self,
         state: &EngineState,
@@ -6459,7 +6548,7 @@ impl ArrowDag {
                 aggregates,
                 outputs,
                 bindings,
-                allow_algebraic: self.schedule.has_upstream_window_assign(input),
+                allow_algebraic: self.schedule.allows_algebraic_group(input),
                 window_key_pos: self
                     .schedule
                     .group_window_key_position(input, group_ordinals),
@@ -12325,6 +12414,7 @@ struct SnapshotReplay<'a> {
     watermark_gates: BTreeMap<String, WatermarkGateState>,
     event_frontiers: Vec<InputEventTimeFrontier>,
     output: RowBag,
+    output_replay_steps: usize,
 }
 
 impl<'a> SnapshotReplay<'a> {
@@ -12357,7 +12447,7 @@ impl<'a> SnapshotReplay<'a> {
                             aggregates,
                             outputs,
                             bindings,
-                            allow_algebraic: engine.schedule.has_upstream_window_assign(input),
+                            allow_algebraic: engine.schedule.allows_algebraic_group(input),
                             window_key_pos: None,
                         };
                         let bag = if is_algebraic_group_plan(&plan) {
@@ -12395,6 +12485,7 @@ impl<'a> SnapshotReplay<'a> {
             watermark_gates: BTreeMap::new(),
             event_frontiers: event_frontiers.to_vec(),
             output: RowBag::new(),
+            output_replay_steps: 0,
         }
     }
 
@@ -12416,7 +12507,10 @@ impl<'a> SnapshotReplay<'a> {
                 std::slice::from_ref(batch),
                 self.engine.limits,
             )?;
-            self.cap_state()?;
+            self.output_replay_steps += 1;
+            if self.output_replay_steps.is_multiple_of(256) {
+                self.cap_state()?;
+            }
         }
         for (node, port) in self.edges.get(id).cloned().unwrap_or_default() {
             self.push(SnapshotEvent::Batch {
@@ -12543,6 +12637,7 @@ impl<'a> SnapshotReplay<'a> {
         {
             return Err("incomplete snapshot graph".into());
         }
+        self.cap_state()?;
         Ok(self)
     }
 
@@ -12594,10 +12689,7 @@ impl<'a> SnapshotReplay<'a> {
                                 aggregates,
                                 outputs,
                                 bindings,
-                                allow_algebraic: self
-                                    .engine
-                                    .schedule
-                                    .has_upstream_window_assign(input),
+                                allow_algebraic: self.engine.schedule.allows_algebraic_group(input),
                                 window_key_pos: None,
                             };
                             if is_algebraic_group_plan(&plan) {
@@ -12685,7 +12777,10 @@ impl<'a> SnapshotReplay<'a> {
                                     )?;
                                 }
                             }
-                            self.cap_state()?;
+                            self.output_replay_steps += 1;
+                            if self.output_replay_steps.is_multiple_of(256) {
+                                self.cap_state()?;
+                            }
                         }
                         NodeOp::GlobalCount { count_column, .. } => {
                             let (rows, bytes) = batch_work(&batch, None, None)?;
@@ -12939,7 +13034,7 @@ impl<'a> SnapshotReplay<'a> {
                             aggregates,
                             outputs,
                             bindings,
-                            allow_algebraic: self.engine.schedule.has_upstream_window_assign(input),
+                            allow_algebraic: self.engine.schedule.allows_algebraic_group(input),
                             window_key_pos: None,
                         };
                         let (row, extrema_update) = if let Some(acc) = &group.algebraic {
@@ -12974,7 +13069,10 @@ impl<'a> SnapshotReplay<'a> {
                                 .ok_or("snapshot group vanished")?
                                 .extrema = extrema;
                         }
-                        self.cap_state()?;
+                        self.output_replay_steps += 1;
+                        if self.output_replay_steps.is_multiple_of(256) {
+                            self.cap_state()?;
+                        }
                         self.emit(&node, &ChangeBatch::new(row, Int64Array::from(vec![1]))?)?;
                         self.push(SnapshotEvent::GroupNext {
                             node,

@@ -538,18 +538,96 @@ impl StandingProgramRuntime for CrossJoinRuntime {
         }
         let has_retraction = left_deltas.iter().any(|(_, w)| *w < 0);
         let mut touched_pairs = BTreeMap::new();
-        let mut direct_records = Vec::new();
+        let mut direct_records = Vec::with_capacity(
+            left_deltas
+                .len()
+                .saturating_mul(self.right_rows.len())
+                .min(16_384),
+        );
         let mut op_count = 0u64;
-        for (left_row, dw_left) in &left_deltas {
-            for right_row in self.right_rows.values() {
-                let weight = match dw_left.checked_mul(right_row.weight) {
-                    Some(w) => w,
-                    None => {
-                        Self::rollback_side(&mut self.left_rows, left_rollback);
-                        return Err(invalid_runtime_state());
+        // Pre-resolve projection column names once per epoch so inner Cartesian
+        // loops never repeat `BTreeMap` lookups by column_id.
+        let left_proj_cols: Vec<(&str, &str)> = self
+            .plan
+            .projection
+            .iter()
+            .filter(|item| item.side == CrossJoinSideV1::Left)
+            .map(|item| (item.output_name.as_str(), item.column_id.as_str()))
+            .collect();
+        let right_proj_cols: Vec<(&str, &str)> = self
+            .plan
+            .projection
+            .iter()
+            .filter(|item| item.side == CrossJoinSideV1::Right)
+            .map(|item| (item.output_name.as_str(), item.column_id.as_str()))
+            .collect();
+        if !has_retraction && !left_deltas.is_empty() && !self.right_rows.is_empty() {
+            let right_vals: Vec<(i64, Vec<&Value>)> = self
+                .right_rows
+                .values()
+                .map(|r| {
+                    let mut vals = Vec::with_capacity(right_proj_cols.len());
+                    for &(_, col_id) in &right_proj_cols {
+                        vals.push(r.values.get(col_id).ok_or_else(invalid_runtime_state)?);
                     }
-                };
-                if has_retraction {
+                    Ok((r.weight, vals))
+                })
+                .collect::<Result<Vec<_>, StandingProgramRuntimeError>>()
+                .inspect_err(|_| {
+                    Self::rollback_side(&mut self.left_rows, left_rollback.clone());
+                })?;
+            for (left_row, dw_left) in &left_deltas {
+                let mut lvals = Vec::with_capacity(left_proj_cols.len());
+                for &(_, col_id) in &left_proj_cols {
+                    match left_row.values.get(col_id) {
+                        Some(v) => lvals.push(v),
+                        None => {
+                            Self::rollback_side(&mut self.left_rows, left_rollback);
+                            return Err(invalid_runtime_state());
+                        }
+                    }
+                }
+                for (rw, rvals) in &right_vals {
+                    let weight = match dw_left.checked_mul(*rw) {
+                        Some(w) => w,
+                        None => {
+                            Self::rollback_side(&mut self.left_rows, left_rollback);
+                            return Err(invalid_runtime_state());
+                        }
+                    };
+                    if weight != 0 {
+                        op_count = op_count.saturating_add(1);
+                        if op_count > self.plan.resource_contract.max_pairs_per_epoch {
+                            Self::rollback_side(&mut self.left_rows, left_rollback);
+                            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                                field: "cross_join_resource_contract",
+                            });
+                        }
+                        let mut output = serde_json::Map::with_capacity(self.plan.projection.len());
+                        for ((out_name, _), val) in left_proj_cols.iter().zip(lvals.iter()) {
+                            output.insert((*out_name).to_string(), (*val).clone());
+                        }
+                        for ((out_name, _), val) in right_proj_cols.iter().zip(rvals.iter()) {
+                            output.insert((*out_name).to_string(), (*val).clone());
+                        }
+                        direct_records.push(DeltaRecord::new(
+                            DeltaKey::from_json(Value::Object(output)),
+                            DeltaValue::from_json(Value::Object(serde_json::Map::new())),
+                            weight,
+                        ));
+                    }
+                }
+            }
+        } else if has_retraction {
+            for (left_row, dw_left) in &left_deltas {
+                for right_row in self.right_rows.values() {
+                    let weight = match dw_left.checked_mul(right_row.weight) {
+                        Some(w) => w,
+                        None => {
+                            Self::rollback_side(&mut self.left_rows, left_rollback);
+                            return Err(invalid_runtime_state());
+                        }
+                    };
                     if let Err(err) = self.emit_cross_pair(
                         left_row,
                         right_row,
@@ -560,33 +638,6 @@ impl StandingProgramRuntime for CrossJoinRuntime {
                         Self::rollback_side(&mut self.left_rows, left_rollback);
                         return Err(err);
                     }
-                } else if weight != 0 {
-                    op_count = op_count.saturating_add(1);
-                    if op_count > self.plan.resource_contract.max_pairs_per_epoch {
-                        Self::rollback_side(&mut self.left_rows, left_rollback);
-                        return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                            field: "cross_join_resource_contract",
-                        });
-                    }
-                    let mut output = serde_json::Map::new();
-                    for item in &self.plan.projection {
-                        let value = match item.side {
-                            CrossJoinSideV1::Left => left_row
-                                .values
-                                .get(&item.column_id)
-                                .ok_or_else(invalid_runtime_state)?,
-                            CrossJoinSideV1::Right => right_row
-                                .values
-                                .get(&item.column_id)
-                                .ok_or_else(invalid_runtime_state)?,
-                        };
-                        output.insert(item.output_name.clone(), value.clone());
-                    }
-                    direct_records.push(DeltaRecord::new(
-                        DeltaKey::from_json(Value::Object(output)),
-                        DeltaValue::from_json(Value::Object(serde_json::Map::new())),
-                        weight,
-                    ));
                 }
             }
         }
@@ -626,17 +677,83 @@ impl StandingProgramRuntime for CrossJoinRuntime {
                 }
             }
         }
-        for (right_row, dw_right) in &right_deltas {
-            for left_row in self.left_rows.values() {
-                let weight = match left_row.weight.checked_mul(*dw_right) {
-                    Some(w) => w,
-                    None => {
-                        Self::rollback_side(&mut self.right_rows, right_rollback);
-                        Self::rollback_side(&mut self.left_rows, left_rollback);
-                        return Err(invalid_runtime_state());
+        if !right_has_retraction && !right_deltas.is_empty() && !self.left_rows.is_empty() {
+            let left_vals: Vec<(i64, Vec<&Value>)> = match self
+                .left_rows
+                .values()
+                .map(|l| {
+                    let mut vals = Vec::with_capacity(left_proj_cols.len());
+                    for &(_, col_id) in &left_proj_cols {
+                        vals.push(l.values.get(col_id).ok_or_else(invalid_runtime_state)?);
                     }
-                };
-                if right_has_retraction {
+                    Ok((l.weight, vals))
+                })
+                .collect::<Result<Vec<_>, StandingProgramRuntimeError>>()
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    Self::rollback_side(&mut self.right_rows, right_rollback);
+                    Self::rollback_side(&mut self.left_rows, left_rollback);
+                    return Err(err);
+                }
+            };
+            direct_records.reserve(right_deltas.len().saturating_mul(left_vals.len()));
+            for (right_row, dw_right) in &right_deltas {
+                let mut rvals = Vec::with_capacity(right_proj_cols.len());
+                for &(_, col_id) in &right_proj_cols {
+                    match right_row.values.get(col_id) {
+                        Some(v) => rvals.push(v),
+                        None => {
+                            Self::rollback_side(&mut self.right_rows, right_rollback);
+                            Self::rollback_side(&mut self.left_rows, left_rollback);
+                            return Err(invalid_runtime_state());
+                        }
+                    }
+                }
+                for (lw, lvals) in &left_vals {
+                    let weight = match lw.checked_mul(*dw_right) {
+                        Some(w) => w,
+                        None => {
+                            Self::rollback_side(&mut self.right_rows, right_rollback);
+                            Self::rollback_side(&mut self.left_rows, left_rollback);
+                            return Err(invalid_runtime_state());
+                        }
+                    };
+                    if weight != 0 {
+                        op_count = op_count.saturating_add(1);
+                        if op_count > self.plan.resource_contract.max_pairs_per_epoch {
+                            Self::rollback_side(&mut self.right_rows, right_rollback);
+                            Self::rollback_side(&mut self.left_rows, left_rollback);
+                            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                                field: "cross_join_resource_contract",
+                            });
+                        }
+                        let mut output = serde_json::Map::with_capacity(self.plan.projection.len());
+                        for ((out_name, _), val) in left_proj_cols.iter().zip(lvals.iter()) {
+                            output.insert((*out_name).to_string(), (*val).clone());
+                        }
+                        for ((out_name, _), val) in right_proj_cols.iter().zip(rvals.iter()) {
+                            output.insert((*out_name).to_string(), (*val).clone());
+                        }
+                        direct_records.push(DeltaRecord::new(
+                            DeltaKey::from_json(Value::Object(output)),
+                            DeltaValue::from_json(Value::Object(serde_json::Map::new())),
+                            weight,
+                        ));
+                    }
+                }
+            }
+        } else if right_has_retraction {
+            for (right_row, dw_right) in &right_deltas {
+                for left_row in self.left_rows.values() {
+                    let weight = match left_row.weight.checked_mul(*dw_right) {
+                        Some(w) => w,
+                        None => {
+                            Self::rollback_side(&mut self.right_rows, right_rollback);
+                            Self::rollback_side(&mut self.left_rows, left_rollback);
+                            return Err(invalid_runtime_state());
+                        }
+                    };
                     if let Err(err) = self.emit_cross_pair(
                         left_row,
                         right_row,
@@ -648,43 +765,51 @@ impl StandingProgramRuntime for CrossJoinRuntime {
                         Self::rollback_side(&mut self.left_rows, left_rollback);
                         return Err(err);
                     }
-                } else if weight != 0 {
-                    op_count = op_count.saturating_add(1);
-                    if op_count > self.plan.resource_contract.max_pairs_per_epoch {
-                        Self::rollback_side(&mut self.right_rows, right_rollback);
-                        Self::rollback_side(&mut self.left_rows, left_rollback);
-                        return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                            field: "cross_join_resource_contract",
-                        });
-                    }
-                    let mut output = serde_json::Map::new();
-                    for item in &self.plan.projection {
-                        let value = match item.side {
-                            CrossJoinSideV1::Left => left_row
-                                .values
-                                .get(&item.column_id)
-                                .ok_or_else(invalid_runtime_state)?,
-                            CrossJoinSideV1::Right => right_row
-                                .values
-                                .get(&item.column_id)
-                                .ok_or_else(invalid_runtime_state)?,
-                        };
-                        output.insert(item.output_name.clone(), value.clone());
-                    }
-                    direct_records.push(DeltaRecord::new(
-                        DeltaKey::from_json(Value::Object(output)),
-                        DeltaValue::from_json(Value::Object(serde_json::Map::new())),
-                        weight,
-                    ));
                 }
             }
         }
-        let next_batch = match self.build_published_batch() {
-            Ok(batch) => batch,
-            Err(err) => {
-                Self::rollback_side(&mut self.right_rows, right_rollback);
-                Self::rollback_side(&mut self.left_rows, left_rollback);
-                return Err(err);
+        let next_batch = if !right_has_retraction {
+            // Insert-only fast path: if starting from empty, build straight from
+            // pre-resolved `&Value` slices; otherwise append delta batch via concat_batches.
+            if direct_records.is_empty() {
+                self.published_batch.clone()
+            } else if self.published_batch.num_rows() == 0 {
+                match self.build_published_batch() {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        Self::rollback_side(&mut self.right_rows, right_rollback);
+                        Self::rollback_side(&mut self.left_rows, left_rollback);
+                        return Err(err);
+                    }
+                }
+            } else {
+                let schema = self.published_batch.schema();
+                let delta_res = materialized_delta_refs_to_record_batch(
+                    &self.output_schema,
+                    direct_records.iter(),
+                    Some(&[]),
+                )
+                .and_then(|delta_batch| {
+                    arrow::compute::concat_batches(&schema, [&self.published_batch, &delta_batch])
+                        .map_err(|_| invalid_runtime_state())
+                });
+                match delta_res {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        Self::rollback_side(&mut self.right_rows, right_rollback);
+                        Self::rollback_side(&mut self.left_rows, left_rollback);
+                        return Err(err);
+                    }
+                }
+            }
+        } else {
+            match self.build_published_batch() {
+                Ok(batch) => batch,
+                Err(err) => {
+                    Self::rollback_side(&mut self.right_rows, right_rollback);
+                    Self::rollback_side(&mut self.left_rows, left_rollback);
+                    return Err(err);
+                }
             }
         };
         let output_delta = if right_has_retraction {

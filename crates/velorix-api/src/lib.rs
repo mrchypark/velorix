@@ -249,6 +249,7 @@ pub struct ApiState {
     materialized_read_cache_hit_accountant: Option<MaterializedReadCacheHitAccountant>,
     materialized_read_cache_store_id: String,
     capabilities: Arc<AuthoritativeObjectStoreCapabilitiesV1>,
+    startup_components: Arc<OperatorAuthorityStartupComponents>,
     ingest_writer: Arc<DeployedIngestWriterRuntime<ObjectStoreAuthorityRef>>,
     meta_store: Option<Arc<dyn MetaStore>>,
     view_bootstrap_meta_store: Option<Arc<dyn MetaStore>>,
@@ -261,6 +262,8 @@ pub struct ApiState {
     compute_slots: Arc<tokio::sync::Semaphore>,
     max_compute_jobs: usize,
     worker_selection_cursor: Arc<std::sync::atomic::AtomicUsize>,
+    http_client: reqwest::Client,
+    fast_connect_http_client: reqwest::Client,
     relation_ingest_config: Option<RelationIngestApiConfig>,
     relation_ingest_publishers: Arc<Mutex<HashMap<String, RelationIngestPublisher>>>,
     relation_ingest_startup_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
@@ -680,6 +683,10 @@ struct StandingRuntimeApplyResult {
     checkpoint: RuntimeCheckpoint,
     output_deltas: Vec<ViewOutputDelta>,
     staged_event_time_state: Vec<EventTimeStateRef>,
+    precomputed_native_dag_output: Option<(
+        RelationSchema,
+        Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
+    )>,
 }
 
 #[derive(Clone, Debug)]
@@ -1125,6 +1132,7 @@ impl ApiState {
         let components = OperatorAuthorityStartupComponents::from_validated_authority(validated);
         let store = components.store();
         let capabilities = Arc::new(components.capabilities().clone());
+        let startup_components = Arc::new(components.clone());
         let ingest_writer = if reconstruct_ingest_admission {
             DeployedIngestWriterRuntime::from_startup_components(&components)
                 .await
@@ -1140,6 +1148,7 @@ impl ApiState {
             materialized_read_cache_hit_accountant: None,
             materialized_read_cache_store_id: components.authority().store_id.clone(),
             capabilities,
+            startup_components,
             ingest_writer: Arc::new(ingest_writer),
             meta_store: None,
             view_bootstrap_meta_store: None,
@@ -1152,6 +1161,15 @@ impl ApiState {
             compute_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             max_compute_jobs: 4,
             worker_selection_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            http_client: reqwest::Client::builder()
+                .pool_max_idle_per_host(16)
+                .build()
+                .map_err(ApiError::internal)?,
+            fast_connect_http_client: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_millis(500))
+                .pool_max_idle_per_host(16)
+                .build()
+                .map_err(ApiError::internal)?,
             relation_ingest_config: None,
             relation_ingest_publishers: Arc::new(Mutex::new(HashMap::new())),
             relation_ingest_startup_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -1307,28 +1325,40 @@ impl ApiState {
         {
             return Ok(publisher);
         }
-        let publisher = RelationIngestPublisher::from_store(
-            Arc::clone(meta_store),
-            ObjectStoreAuthorityRef {
-                store_id: config.authority_store_id.clone(),
-                namespace: config.namespace.clone(),
-            },
-            Arc::clone(&self.store),
-            &config.backend_name,
-            &config.probe_prefix,
-            RelationIngestPublisherConfig {
-                namespace: config.namespace.clone(),
-                relation_id: request.relation_id.clone(),
-                relation_version: request.relation_version.clone(),
-                schema_fingerprint: catalog.schema_fingerprint.as_str().to_string(),
-                stream_id: request.stream_id.clone(),
-                partition_id: request.partition_id,
-                owner_id: config.owner_id.clone(),
-                authority_ttl_ms: config.authority_ttl_ms,
-            },
-        )
-        .await
-        .map_err(relation_ingest_publisher_error_to_api)?;
+        let publisher_config = RelationIngestPublisherConfig {
+            namespace: config.namespace.clone(),
+            relation_id: request.relation_id.clone(),
+            relation_version: request.relation_version.clone(),
+            schema_fingerprint: catalog.schema_fingerprint.as_str().to_string(),
+            stream_id: request.stream_id.clone(),
+            partition_id: request.partition_id,
+            owner_id: config.owner_id.clone(),
+            authority_ttl_ms: config.authority_ttl_ms,
+        };
+        let publisher = if config.authority_store_id == self.startup_components.authority().store_id
+            && config.namespace == self.startup_components.authority().namespace
+        {
+            RelationIngestPublisher::new(
+                Arc::clone(meta_store),
+                &self.startup_components,
+                publisher_config,
+            )
+            .map_err(relation_ingest_publisher_error_to_api)?
+        } else {
+            RelationIngestPublisher::from_store(
+                Arc::clone(meta_store),
+                ObjectStoreAuthorityRef {
+                    store_id: config.authority_store_id.clone(),
+                    namespace: config.namespace.clone(),
+                },
+                Arc::clone(&self.store),
+                &config.backend_name,
+                &config.probe_prefix,
+                publisher_config,
+            )
+            .await
+            .map_err(relation_ingest_publisher_error_to_api)?
+        };
         match publisher.start().await {
             Ok(_) => {}
             Err(RelationIngestPublisherError::AuthorityConflict { current })

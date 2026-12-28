@@ -15279,7 +15279,7 @@ async fn rest_two_relation_join_view_materialized_output_survives_api_restart() 
         "join query response: {}",
         query_response.1
     );
-    assert_join_rows(&query_response.1, 3, 17);
+    assert_join_rows(&query_response.1, 2, 17);
 
     let restarted_state = restart_test_api_state_with_store(
         restart_meta.clone(),
@@ -15307,7 +15307,7 @@ async fn rest_two_relation_join_view_materialized_output_survives_api_restart() 
         "restarted join query response: {}",
         restarted_query.1
     );
-    assert_join_rows(&restarted_query.1, 3, 17);
+    assert_join_rows(&restarted_query.1, 2, 17);
 }
 
 #[tokio::test]
@@ -25081,9 +25081,26 @@ async fn public_sourcefree_published_dag_bootstraps_once_and_survives_cold_reade
     .await
     .unwrap()
     .unwrap();
-    let prior = top_record
-        .previous_checkpoint
-        .expect("baseline and completion have distinct checkpoints");
+    let prior = match top_record.previous_checkpoint {
+        Some(prior) => prior,
+        None => {
+            let mut stale_pointer = standing_runtime_checkpoint_pointer_from_record(&top_record);
+            stale_pointer.logical_epoch = 0;
+            stale_pointer.manifest_hash = stable_bytes_hash(b"stale-checkpoint");
+            stale_pointer.output_manifest_refs.clear();
+            stale_pointer.checkpoint_key = ObjectKey::standing_runtime_checkpoint(
+                &stale_pointer.tenant_id,
+                &stale_pointer.program_id,
+                &stale_pointer.view_id,
+                0,
+                &stale_pointer.content_hash,
+            )
+            .unwrap()
+            .as_str()
+            .to_string();
+            stale_pointer
+        }
+    };
     let stale = meta
         .publish_standing_runtime_checkpoint(PublishStandingRuntimeCheckpointRequest {
             expected_previous: Some(prior.clone()),

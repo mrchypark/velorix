@@ -844,6 +844,19 @@ pub(super) async fn register_materialized_view_execution(
     registry
         .active_view_from_spec_bytes(record.clone(), &stored_spec_bytes)
         .map_err(materialized_view_registry_error_to_api)?;
+    if let Some(cache) = state.materialized_read_cache.as_ref() {
+        if let Ok(key) = view_dependencies::active_view_spec_cache_key(
+            state,
+            &registry,
+            &spec.view_id,
+            &record.spec_hash,
+        ) {
+            cache
+                .insert_validated(key.clone(), bytes::Bytes::from(stored_spec_bytes))
+                .await;
+            cache.insert_decoded_view_spec(key, Arc::new(spec.clone()));
+        }
+    }
     let meta_store = state.meta_store.as_ref().ok_or_else(|| {
         ApiError::internal("active-view Meta registry is required; S3 fallback is disabled")
     })?;

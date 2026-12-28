@@ -895,13 +895,8 @@ async fn forward_demand_step(
         .push("views")
         .push(view_id)
         .push("demand-step");
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_millis(timeout_ms.clamp(1, 500)))
-        .build()
-        .map_err(|error| {
-            ApiError::service_unavailable(format!("failed to build owner RPC client: {error}"))
-        })?;
-    let mut call = client
+    let mut call = state
+        .fast_connect_http_client
         .post(url)
         .timeout(std::time::Duration::from_millis(timeout_ms.max(1)))
         .json(request);

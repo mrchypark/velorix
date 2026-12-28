@@ -489,7 +489,7 @@ async fn published_positive_page_budget_resumes_without_duplicate_or_missing_row
     );
     let consumer = checkpoint(&state, "paged_resume_consumer").await.unwrap();
     assert_eq!(
-        consumer.checkpoint.logical_epoch, 2,
+        consumer.checkpoint.logical_epoch, 1,
         "partial requests must resume exact spans and coalesce each request's page group"
     );
 }

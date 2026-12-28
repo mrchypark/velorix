@@ -367,10 +367,22 @@ impl DemandCheckpoint {
     }
 }
 
+fn full_scope_hash() -> &'static str {
+    static FULL_SCOPE_HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FULL_SCOPE_HASH.get_or_init(|| {
+        stable_bytes_hash(
+            &serde_json::to_vec(&(1u32, None::<&str>)).expect("static full scope tuple"),
+        )
+    })
+}
+
 pub(super) fn scope_hash(scope: Option<&str>) -> Result<String, ApiError> {
-    Ok(stable_bytes_hash(
-        &serde_json::to_vec(&(1u32, scope)).map_err(ApiError::internal)?,
-    ))
+    match scope {
+        None => Ok(full_scope_hash().to_owned()),
+        Some(scope) => Ok(stable_bytes_hash(
+            &serde_json::to_vec(&(1u32, Some(scope))).map_err(ApiError::internal)?,
+        )),
+    }
 }
 
 pub(super) fn source_prep_diagnostic(
@@ -550,6 +562,15 @@ async fn materialize_demand_with_snapshot_inner(
 ) -> Result<DemandOutcome, ApiError> {
     let started = std::time::Instant::now();
     let snapshot = match pinned_snapshot {
+        Some(snapshot)
+            if !target
+                .runtime
+                .as_ref()
+                .is_some_and(view_has_published_view_inputs)
+                && snapshot.view(&target.spec.view_id).is_some() =>
+        {
+            snapshot
+        }
         Some(snapshot) => {
             ActiveViewReadSnapshot::resolve_demand_closure(
                 state,
@@ -722,8 +743,7 @@ async fn fresh_complete_demand_preflight(
     }
 
     use super::demand_source::{
-        demand_source_artifact_key, demand_source_artifacts_from_cuts,
-        demand_source_relation_identities,
+        demand_source_artifacts_from_cuts, demand_source_relation_identities,
     };
 
     let Some(identity) = active_standing_runtime_identity(active) else {
@@ -809,50 +829,108 @@ async fn fresh_complete_demand_preflight(
 
     let _coverage_stage = DemandQueryStageTimer::new("demand_coverage_scope_validation");
     let scope_sql = request.scope.as_ref().map(|scope| scope.predicate.as_str());
-    let requested_scope = scope_hash(scope_sql)?;
+    let full_scope = full_scope_hash();
+    let requested_scope = match scope_sql {
+        None => None,
+        Some(_) => Some(scope_hash(scope_sql)?),
+    };
+    let requested_scope_ref = requested_scope.as_deref().unwrap_or(full_scope);
     let cut_hash = stable_bytes_hash(&serde_json::to_vec(&cuts).map_err(ApiError::internal)?);
     if !progress.certificates.iter().any(|certificate| {
-        certificate.scope_hash == requested_scope && certificate.captured_cut_hash == cut_hash
+        certificate.captured_cut_hash == cut_hash
+            && (certificate.scope_hash == requested_scope_ref
+                || (progress.full_complete && certificate.scope_hash == full_scope))
     }) {
         return Ok(None);
     }
 
-    let mut dependencies = scope_dependencies::ScopeDependencies::for_active(active)?;
-    if let Some(dependencies) = dependencies.as_mut() {
-        let [input] = active.spec.input_relations.as_slice() else {
-            return Ok(None);
+    let (narrow, scan_scope): (bool, &str) = if let Some(sql) = scope_sql {
+        let eligible_columns = if let (Some(cache), [input]) = (
+            state.materialized_read_cache.as_ref(),
+            active.spec.input_relations.as_slice(),
+        ) {
+            let cache_key = (
+                active.spec.view_id.clone(),
+                active.spec_hash.clone(),
+                input.schema_fingerprint.clone(),
+            );
+            if let Some(cached) = cache.scope_eligible_columns(&cache_key) {
+                cached
+            } else {
+                let mut dependencies = scope_dependencies::ScopeDependencies::for_active(active)?;
+                if let Some(dependencies) = dependencies.as_mut() {
+                    let Some(catalog) = batch.relation_catalogs.iter().find(|catalog| {
+                        catalog.relation_schema.relation_id == input.relation_id
+                            && catalog.relation_schema.relation_version == input.relation_version
+                    }) else {
+                        return Ok(None);
+                    };
+                    dependencies.bind_source_catalog(catalog)?;
+                }
+                let cols =
+                    dependencies.map(|deps| Arc::new(deps.eligible_known_columns().to_vec()));
+                cache.insert_scope_eligible_columns(cache_key, cols.clone());
+                cols
+            }
+        } else {
+            let mut dependencies = scope_dependencies::ScopeDependencies::for_active(active)?;
+            if let Some(dependencies) = dependencies.as_mut() {
+                let [input] = active.spec.input_relations.as_slice() else {
+                    return Ok(None);
+                };
+                let Some(catalog) = batch.relation_catalogs.iter().find(|catalog| {
+                    catalog.relation_schema.relation_id == input.relation_id
+                        && catalog.relation_schema.relation_version == input.relation_version
+                }) else {
+                    return Ok(None);
+                };
+                dependencies.bind_source_catalog(catalog)?;
+            }
+            dependencies.map(|deps| Arc::new(deps.eligible_known_columns().to_vec()))
         };
-        let Some(catalog) = batch.relation_catalogs.iter().find(|catalog| {
-            catalog.relation_schema.relation_id == input.relation_id
-                && catalog.relation_schema.relation_version == input.relation_version
-        }) else {
-            return Ok(None);
+        let output_schema = active
+            .spec
+            .output_relations
+            .first()
+            .ok_or_else(|| ApiError::bad_request("demand output schema unavailable"))?;
+        let predicate = scope_dependencies::parse_predicate(sql, &[], output_schema)
+            .unwrap_or(velorix_core::query::PagePredicate::Unknown);
+        let narrow = eligible_columns
+            .as_deref()
+            .is_some_and(|cols| predicate_columns_known(&predicate, cols));
+        let scan_scope = if narrow {
+            requested_scope_ref
+        } else {
+            full_scope
         };
-        dependencies.bind_source_catalog(catalog)?;
-    }
-    let output_schema = active
-        .spec
-        .output_relations
-        .first()
-        .ok_or_else(|| ApiError::bad_request("demand output schema unavailable"))?;
-    let predicate = scope_sql.map(|sql| {
-        scope_dependencies::parse_predicate(sql, &[], output_schema)
-            .unwrap_or(velorix_core::query::PagePredicate::Unknown)
-    });
-    let narrow =
-        dependencies
-            .as_ref()
-            .zip(predicate.as_ref())
-            .is_some_and(|(dependencies, predicate)| {
-                predicate_columns_known(predicate, dependencies.eligible_known_columns())
-            });
-    let scan_scope = if narrow {
-        requested_scope.clone()
+        (narrow, scan_scope)
     } else {
-        scope_hash(None)?
+        (false, full_scope)
     };
     for artifact in &artifacts {
-        let key = demand_source_artifact_key(artifact)?;
+        let key = if let Some(cache) = state.materialized_read_cache.as_ref() {
+            let cache_key = materialized_read_cache::DemandArtifactKeyCacheKey {
+                relation_id: artifact.relation.relation_id.clone(),
+                relation_version: artifact.relation.relation_version.clone(),
+                schema_fingerprint: artifact.relation.schema_fingerprint.clone(),
+                stream_id: artifact.stream_id.clone(),
+                partition_id: artifact.partition_id,
+                object_key: artifact.publication.object_key.clone(),
+                object_digest: artifact.publication.object_digest.clone(),
+                request_id: artifact.publication.request_id.clone(),
+                start_offset_inclusive: artifact.publication.start_offset_inclusive,
+                end_offset_exclusive: artifact.publication.end_offset_exclusive,
+            };
+            if let Some(hit) = cache.demand_artifact_key(&cache_key) {
+                hit
+            } else {
+                let computed = demand_source::demand_source_artifact_key_validated(artifact)?;
+                cache.insert_demand_artifact_key(cache_key, computed.clone());
+                computed
+            }
+        } else {
+            demand_source::demand_source_artifact_key_validated(artifact)?
+        };
         let rows = artifact
             .publication
             .end_offset_exclusive
@@ -875,12 +953,12 @@ async fn fresh_complete_demand_preflight(
                 && !(narrow
                     && entry
                         .inspected
-                        .get(&scan_scope)
+                        .get(scan_scope)
                         .is_some_and(ProcessedSpans::is_complete))
             {
                 return Ok(None);
             }
-        } else if !narrow || !covered_by_frontier {
+        } else if !(narrow || progress.full_complete) || !covered_by_frontier {
             return Ok(None);
         }
     }
@@ -1201,8 +1279,8 @@ pub(super) async fn materialize_source_demand(
     compute_slot: ComputeSlot,
 ) -> Result<DemandOutcome, ApiError> {
     use super::demand_source::{
-        demand_source_artifact_key, demand_source_artifacts_from_cuts,
-        demand_source_relation_identities, load_demand_source_artifact,
+        demand_source_artifacts_from_cuts, demand_source_relation_identities,
+        load_demand_source_artifact,
     };
     state.require_local_materialization()?;
     request.budget.validate()?;
@@ -1311,31 +1389,37 @@ pub(super) async fn materialize_source_demand(
             "persisted demand identity does not match active view",
         ));
     }
-    let mut dependencies = scope_dependencies::ScopeDependencies::for_active(active)?;
-    if let Some(dependencies) = dependencies.as_mut() {
-        let [input] = active.spec.input_relations.as_slice() else {
-            return Err(ApiError::bad_request(
-                "source dependency proof requires one input",
-            ));
-        };
-        let catalog = relation_catalogs
-            .iter()
-            .find(|catalog| {
-                catalog.relation_schema.relation_id == input.relation_id
-                    && catalog.relation_schema.relation_version == input.relation_version
-            })
-            .ok_or_else(|| ApiError::bad_request("metadata batch omitted relation catalog"))?;
-        dependencies.bind_source_catalog(catalog)?;
-    }
-    let output_schema = active
-        .spec
-        .output_relations
-        .first()
-        .ok_or_else(|| ApiError::bad_request("demand output schema unavailable"))?;
-    let predicate = scope_sql.map(|sql| {
-        scope_dependencies::parse_predicate(sql, &[], output_schema)
-            .unwrap_or(velorix_core::query::PagePredicate::Unknown)
-    });
+    let (narrow, dependencies, predicate) = if let Some(sql) = scope_sql {
+        let mut dependencies = scope_dependencies::ScopeDependencies::for_active(active)?;
+        if let Some(dependencies) = dependencies.as_mut() {
+            let [input] = active.spec.input_relations.as_slice() else {
+                return Err(ApiError::bad_request(
+                    "source dependency proof requires one input",
+                ));
+            };
+            let catalog = relation_catalogs
+                .iter()
+                .find(|catalog| {
+                    catalog.relation_schema.relation_id == input.relation_id
+                        && catalog.relation_schema.relation_version == input.relation_version
+                })
+                .ok_or_else(|| ApiError::bad_request("metadata batch omitted relation catalog"))?;
+            dependencies.bind_source_catalog(catalog)?;
+        }
+        let output_schema = active
+            .spec
+            .output_relations
+            .first()
+            .ok_or_else(|| ApiError::bad_request("demand output schema unavailable"))?;
+        let predicate = scope_dependencies::parse_predicate(sql, &[], output_schema)
+            .unwrap_or(velorix_core::query::PagePredicate::Unknown);
+        let narrow = dependencies.as_ref().is_some_and(|dependencies| {
+            predicate_columns_known(&predicate, dependencies.eligible_known_columns())
+        });
+        (narrow, dependencies, Some(predicate))
+    } else {
+        (false, None, None)
+    };
     // Watermark-sensitive operators must observe each original atomic ingest
     // unit in causal order, including its watermark and late-row decisions.
     let causal_event_time = active
@@ -1348,22 +1432,37 @@ pub(super) async fn materialize_source_demand(
                 VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { .. }
             )
         });
-    let narrow =
-        dependencies
-            .as_ref()
-            .zip(predicate.as_ref())
-            .is_some_and(|(dependencies, predicate)| {
-                predicate_columns_known(predicate, dependencies.eligible_known_columns())
-            });
     let mode = if narrow { "scope" } else { "full_closure" };
     let scan_scope = if narrow {
         requested_scope.clone()
     } else {
-        scope_hash(None)?
+        full_scope_hash().to_owned()
     };
     let mut keyed = Vec::with_capacity(artifacts.len());
     for artifact in &artifacts {
-        let key = demand_source_artifact_key(artifact)?;
+        let key = if let Some(cache) = state.materialized_read_cache.as_ref() {
+            let cache_key = materialized_read_cache::DemandArtifactKeyCacheKey {
+                relation_id: artifact.relation.relation_id.clone(),
+                relation_version: artifact.relation.relation_version.clone(),
+                schema_fingerprint: artifact.relation.schema_fingerprint.clone(),
+                stream_id: artifact.stream_id.clone(),
+                partition_id: artifact.partition_id,
+                object_key: artifact.publication.object_key.clone(),
+                object_digest: artifact.publication.object_digest.clone(),
+                request_id: artifact.publication.request_id.clone(),
+                start_offset_inclusive: artifact.publication.start_offset_inclusive,
+                end_offset_exclusive: artifact.publication.end_offset_exclusive,
+            };
+            if let Some(hit) = cache.demand_artifact_key(&cache_key) {
+                hit
+            } else {
+                let computed = demand_source::demand_source_artifact_key_validated(artifact)?;
+                cache.insert_demand_artifact_key(cache_key, computed.clone());
+                computed
+            }
+        } else {
+            demand_source::demand_source_artifact_key_validated(artifact)?
+        };
         let rows = artifact
             .publication
             .end_offset_exclusive
@@ -1583,31 +1682,7 @@ pub(super) async fn materialize_source_demand(
         processed_rows += count as u64;
         units += 1;
     }
-    if units > 0 {
-        operation_guard = commit_demand_unit_locked(
-            state,
-            active,
-            previous.take(),
-            progress.clone(),
-            selected_inputs,
-            DemandPublication {
-                source_cuts: Some(cuts.clone()),
-                compute_slot: compute_slot.clone(),
-                validated_source_publications: validated_source_publications.clone(),
-                ..DemandPublication::default()
-            },
-            Arc::clone(&lease),
-            operation_guard,
-        )
-        .await?;
-        previous = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
-            state,
-            identity,
-            &active.spec.view_id,
-        )
-        .await?;
-    }
-    let remaining_rows = keyed.iter().try_fold(0u64, |sum, (key, _)| {
+    let remaining_rows_before_commit = keyed.iter().try_fold(0u64, |sum, (key, _)| {
         let entry = &progress.artifacts[key];
         let inspected = entry
             .inspected
@@ -1616,44 +1691,19 @@ pub(super) async fn materialize_source_demand(
         sum.checked_add(entry.applied.rows_total() - inspected)
             .ok_or_else(|| ApiError::bad_request("demand remaining row count overflow"))
     })?;
-    let complete = remaining_rows == 0;
+    let can_coalesce = units > 0
+        && remaining_rows_before_commit == 0
+        && !causal_event_time
+        && progress.event_time_replay_id.is_none()
+        && keyed.iter().all(|(key, _)| {
+            let entry = &progress.artifacts[key];
+            entry.applied.is_complete() && entry.source_watermark.is_some()
+        });
     let mut checkpoint_epoch = None;
-    if complete {
-        progress.full_complete = keyed
-            .iter()
-            .all(|(key, _)| progress.artifacts[key].applied.is_complete());
-        if progress.full_complete || causal_event_time {
-            // Legacy sparse progress may have applied rows without retaining
-            // envelope watermark evidence. Reauthenticate before advancing a
-            // frontier; the source loader charges the complete immutable unit.
-            for (key, artifact) in &keyed {
-                lease.ensure_owned()?;
-                if progress.artifacts[key].source_watermark.is_none() {
-                    if !source_prep_traced {
-                        source_prep_diagnostic(&lease)?;
-                        source_prep_traced = true;
-                    }
-                    let (input, bytes, proof) = lease
-                        .while_owned(load_demand_source_artifact(
-                            state,
-                            artifact,
-                            request.budget.max_bytes.saturating_sub(read_bytes),
-                        ))
-                        .await?;
-                    validated_source_publications.push(proof);
-                    read_bytes = read_bytes
-                        .checked_add(bytes)
-                        .ok_or_else(|| ApiError::bad_request("demand read byte overflow"))?;
-                    progress
-                        .artifacts
-                        .get_mut(key)
-                        .expect("reconciled artifact")
-                        .source_watermark = Some(DemandSourceWatermark {
-                        watermark: input.event_time_watermark,
-                    });
-                }
-            }
-        }
+    let complete = remaining_rows_before_commit == 0;
+    let remaining_rows = remaining_rows_before_commit;
+    if can_coalesce {
+        progress.full_complete = true;
         progress
             .certificates
             .retain(|certificate| certificate.scope_hash != requested_scope);
@@ -1662,53 +1712,43 @@ pub(super) async fn materialize_source_demand(
             scope_hash: requested_scope,
             captured_cut_hash: cut_hash,
         });
-        if causal_event_time {
-            let mut readiness = Vec::new();
-            for cut in &cuts {
-                for partition in &cut.cut.partitions {
-                    if let Some(watermark) = source_cut_watermark(
-                        &progress,
-                        &keyed,
-                        &cut.relation.relation_id,
-                        &partition.stream_id,
-                        partition.partition_id,
-                    )? {
-                        readiness.push(velorix_core::standing_program::InputEventTimeFrontier {
-                            relation_id: cut.relation.relation_id.clone(),
-                            relation_version: cut.relation.relation_version.clone(),
-                            schema_fingerprint: cut.relation.schema_fingerprint.clone(),
-                            stream_id: partition.stream_id.clone(),
-                            partition_id: partition.partition_id,
-                            event_time_column_id: watermark.event_time_column_id,
-                            max_observed_event_time_ns: watermark.max_observed_event_time_ns,
-                            watermark_ns: watermark.watermark_ns,
-                        });
-                    }
-                }
+        // Advance partition frontiers directly on the final selected batch for
+        // each partition so row application, frontier advancement, and the
+        // DemandCertificate land in one atomic checkpoint commit.
+        for cut in &cuts {
+            let catalog = relation_catalogs
+                .iter()
+                .find(|catalog| {
+                    catalog.relation_schema.relation_id == cut.relation.relation_id
+                        && catalog.relation_schema.relation_version == cut.relation.relation_version
+                })
+                .ok_or_else(|| ApiError::bad_request("demand source catalog missing"))?;
+            let logical_schema =
+                catalog_input_relation_schema(catalog).map_err(ApiError::bad_request)?;
+            if catalog.schema_fingerprint.as_str() != cut.relation.schema_fingerprint.as_str()
+                || !active.spec.input_relations.contains(&logical_schema)
+            {
+                return Err(ApiError::bad_request(
+                    "demand source catalog identity mismatch",
+                ));
             }
-            progress.event_time_output_readiness = readiness;
-        }
-        let inputs = if progress.full_complete {
-            let mut inputs = Vec::new();
-            for cut in &cuts {
-                let catalog = relation_catalogs
-                    .iter()
-                    .find(|catalog| {
-                        catalog.relation_schema.relation_id == cut.relation.relation_id
-                            && catalog.relation_schema.relation_version
-                                == cut.relation.relation_version
-                    })
-                    .ok_or_else(|| ApiError::bad_request("demand source catalog missing"))?;
-                let logical_schema =
-                    catalog_input_relation_schema(catalog).map_err(ApiError::bad_request)?;
-                if catalog.schema_fingerprint.as_str() != cut.relation.schema_fingerprint.as_str()
-                    || !active.spec.input_relations.contains(&logical_schema)
-                {
-                    return Err(ApiError::bad_request(
-                        "demand source catalog identity mismatch",
-                    ));
-                }
-                for partition in &cut.cut.partitions {
+            for partition in &cut.cut.partitions {
+                let watermark = source_cut_watermark(
+                    &progress,
+                    &keyed,
+                    &cut.relation.relation_id,
+                    &partition.stream_id,
+                    partition.partition_id,
+                )?;
+                if let Some(last) = selected_inputs.iter_mut().rev().find(|input| {
+                    input.relation_id == cut.relation.relation_id
+                        && input.relation_version == cut.relation.relation_version
+                        && input.stream_id == partition.stream_id
+                        && input.partition_id == partition.partition_id
+                }) {
+                    last.end_offset_exclusive = partition.committed_offset_exclusive;
+                    last.event_time_watermark = watermark;
+                } else {
                     let frontier = previous
                         .as_ref()
                         .and_then(|record| {
@@ -1719,7 +1759,7 @@ pub(super) async fn materialize_source_demand(
                             })
                         })
                         .map_or(0, |frontier| frontier.committed_offset_exclusive);
-                    inputs.push(RelationInputBatch {
+                    selected_inputs.push(RelationInputBatch {
                         relation_id: cut.relation.relation_id.clone(),
                         relation_version: cut.relation.relation_version.clone(),
                         stream_id: partition.stream_id.clone(),
@@ -1727,28 +1767,19 @@ pub(super) async fn materialize_source_demand(
                         schema_fingerprint: cut.relation.schema_fingerprint.clone(),
                         start_offset_inclusive: frontier,
                         end_offset_exclusive: partition.committed_offset_exclusive,
-                        event_time_watermark: source_cut_watermark(
-                            &progress,
-                            &keyed,
-                            &cut.relation.relation_id,
-                            &partition.stream_id,
-                            partition.partition_id,
-                        )?,
+                        event_time_watermark: watermark,
                         encoding: RelationInputEncodingV1::SourceRelationV1,
                         batches: vec![empty_source_batch_from_internal_catalog(catalog)?],
                     });
                 }
             }
-            inputs
-        } else {
-            Vec::new()
-        };
+        }
         operation_guard = commit_demand_unit_locked(
             state,
             active,
             previous,
             progress,
-            inputs,
+            selected_inputs,
             DemandPublication {
                 source_cuts: Some(cuts),
                 compute_slot: compute_slot.clone(),
@@ -1766,6 +1797,185 @@ pub(super) async fn materialize_source_demand(
         )
         .await?
         .map(|record| record.checkpoint.logical_epoch);
+    } else {
+        if units > 0 {
+            operation_guard = commit_demand_unit_locked(
+                state,
+                active,
+                previous.take(),
+                progress.clone(),
+                selected_inputs,
+                DemandPublication {
+                    source_cuts: Some(cuts.clone()),
+                    compute_slot: compute_slot.clone(),
+                    validated_source_publications: validated_source_publications.clone(),
+                    ..DemandPublication::default()
+                },
+                Arc::clone(&lease),
+                operation_guard,
+            )
+            .await?;
+            previous = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+                state,
+                identity,
+                &active.spec.view_id,
+            )
+            .await?;
+        }
+        if complete {
+            progress.full_complete = keyed
+                .iter()
+                .all(|(key, _)| progress.artifacts[key].applied.is_complete());
+            if progress.full_complete || causal_event_time {
+                // Legacy sparse progress may have applied rows without retaining
+                // envelope watermark evidence. Reauthenticate before advancing a
+                // frontier; the source loader charges the complete immutable unit.
+                for (key, artifact) in &keyed {
+                    lease.ensure_owned()?;
+                    if progress.artifacts[key].source_watermark.is_none() {
+                        if !source_prep_traced {
+                            source_prep_diagnostic(&lease)?;
+                            source_prep_traced = true;
+                        }
+                        let (input, bytes, proof) = lease
+                            .while_owned(load_demand_source_artifact(
+                                state,
+                                artifact,
+                                request.budget.max_bytes.saturating_sub(read_bytes),
+                            ))
+                            .await?;
+                        validated_source_publications.push(proof);
+                        read_bytes = read_bytes
+                            .checked_add(bytes)
+                            .ok_or_else(|| ApiError::bad_request("demand read byte overflow"))?;
+                        progress
+                            .artifacts
+                            .get_mut(key)
+                            .expect("reconciled artifact")
+                            .source_watermark = Some(DemandSourceWatermark {
+                            watermark: input.event_time_watermark,
+                        });
+                    }
+                }
+            }
+            progress
+                .certificates
+                .retain(|certificate| certificate.scope_hash != requested_scope);
+            progress.certificates.push(DemandCertificate {
+                scope_sql: scope_sql.map(str::to_owned),
+                scope_hash: requested_scope,
+                captured_cut_hash: cut_hash,
+            });
+            if causal_event_time {
+                let mut readiness = Vec::new();
+                for cut in &cuts {
+                    for partition in &cut.cut.partitions {
+                        if let Some(watermark) = source_cut_watermark(
+                            &progress,
+                            &keyed,
+                            &cut.relation.relation_id,
+                            &partition.stream_id,
+                            partition.partition_id,
+                        )? {
+                            readiness.push(
+                                velorix_core::standing_program::InputEventTimeFrontier {
+                                    relation_id: cut.relation.relation_id.clone(),
+                                    relation_version: cut.relation.relation_version.clone(),
+                                    schema_fingerprint: cut.relation.schema_fingerprint.clone(),
+                                    stream_id: partition.stream_id.clone(),
+                                    partition_id: partition.partition_id,
+                                    event_time_column_id: watermark.event_time_column_id,
+                                    max_observed_event_time_ns: watermark
+                                        .max_observed_event_time_ns,
+                                    watermark_ns: watermark.watermark_ns,
+                                },
+                            );
+                        }
+                    }
+                }
+                progress.event_time_output_readiness = readiness;
+            }
+            let inputs = if progress.full_complete {
+                let mut inputs = Vec::new();
+                for cut in &cuts {
+                    let catalog = relation_catalogs
+                        .iter()
+                        .find(|catalog| {
+                            catalog.relation_schema.relation_id == cut.relation.relation_id
+                                && catalog.relation_schema.relation_version
+                                    == cut.relation.relation_version
+                        })
+                        .ok_or_else(|| ApiError::bad_request("demand source catalog missing"))?;
+                    let logical_schema =
+                        catalog_input_relation_schema(catalog).map_err(ApiError::bad_request)?;
+                    if catalog.schema_fingerprint.as_str()
+                        != cut.relation.schema_fingerprint.as_str()
+                        || !active.spec.input_relations.contains(&logical_schema)
+                    {
+                        return Err(ApiError::bad_request(
+                            "demand source catalog identity mismatch",
+                        ));
+                    }
+                    for partition in &cut.cut.partitions {
+                        let frontier = previous
+                            .as_ref()
+                            .and_then(|record| {
+                                record.checkpoint.input_frontiers.iter().find(|frontier| {
+                                    frontier.relation_id == cut.relation.relation_id
+                                        && frontier.stream_id == partition.stream_id
+                                        && frontier.partition_id == partition.partition_id
+                                })
+                            })
+                            .map_or(0, |frontier| frontier.committed_offset_exclusive);
+                        inputs.push(RelationInputBatch {
+                            relation_id: cut.relation.relation_id.clone(),
+                            relation_version: cut.relation.relation_version.clone(),
+                            stream_id: partition.stream_id.clone(),
+                            partition_id: partition.partition_id,
+                            schema_fingerprint: cut.relation.schema_fingerprint.clone(),
+                            start_offset_inclusive: frontier,
+                            end_offset_exclusive: partition.committed_offset_exclusive,
+                            event_time_watermark: source_cut_watermark(
+                                &progress,
+                                &keyed,
+                                &cut.relation.relation_id,
+                                &partition.stream_id,
+                                partition.partition_id,
+                            )?,
+                            encoding: RelationInputEncodingV1::SourceRelationV1,
+                            batches: vec![empty_source_batch_from_internal_catalog(catalog)?],
+                        });
+                    }
+                }
+                inputs
+            } else {
+                Vec::new()
+            };
+            operation_guard = commit_demand_unit_locked(
+                state,
+                active,
+                previous,
+                progress,
+                inputs,
+                DemandPublication {
+                    source_cuts: Some(cuts),
+                    compute_slot: compute_slot.clone(),
+                    validated_source_publications,
+                    ..DemandPublication::default()
+                },
+                Arc::clone(&lease),
+                operation_guard,
+            )
+            .await?;
+            checkpoint_epoch =
+                checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+                    state,
+                    identity,
+                    &active.spec.view_id,
+                )
+                .await?
+                .map(|record| record.checkpoint.logical_epoch);
+        }
     }
     drop(operation_guard);
     Ok(DemandOutcome {
@@ -2151,7 +2361,8 @@ async fn commit_demand_unit_inner(
                 .with_published_relation(published_relation_binding_for_active_view(active)?)
                 .with_producer_logical_plan(
                     active.runtime.as_ref().and_then(|r| r.logical_plan.clone()),
-                );
+                )
+                .with_precomputed_native_dag_output(applied.precomputed_native_dag_output);
         if let Some(cuts) = publication.source_cuts {
             context = context.with_expected_relation_source_cuts(cuts);
         }

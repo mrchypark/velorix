@@ -54,10 +54,30 @@ async fn read_budgeted(
     remaining: usize,
     header: bool,
 ) -> Result<Vec<u8>, ApiError> {
-    // shortcut: publication reads enforce header/aggregate budgets against GET metadata; revisit with a cache preserving those checks and lineage commitments.
+    const HEADER_LIMIT: u64 = 16 * 1024 * 1024;
+    let max_allowed = if header {
+        HEADER_LIMIT.min(remaining as u64)
+    } else {
+        remaining as u64
+    };
+    if let Some(cache) = state.materialized_read_cache.as_ref() {
+        if let Ok(key) = super::checkpoint_publication::checkpoint_read_cache_key(state, path) {
+            if let Some(bytes) = cache
+                .get_bytes(&key, |raw| {
+                    let size = raw.len() as u64;
+                    if (header && size > HEADER_LIMIT) || size > remaining as u64 {
+                        return Err(());
+                    }
+                    Ok(())
+                })
+                .await
+            {
+                return Ok(bytes.to_vec());
+            }
+        }
+    }
     let object = state.store.get(path).await.map_err(ApiError::internal)?;
     let size = object.meta.size;
-    const HEADER_LIMIT: u64 = 16 * 1024 * 1024;
     if header && size > HEADER_LIMIT {
         return Err(budget_required(
             "checkpoint_header_bytes",
@@ -75,7 +95,7 @@ async fn read_budgeted(
             consumed.saturating_add(size),
         ));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(size.min(max_allowed) as usize);
     let mut stream = object.into_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(ApiError::internal)?;
@@ -90,6 +110,13 @@ async fn read_budgeted(
     }
     if bytes.len() as u64 != size {
         return Err(invalid("object is truncated"));
+    }
+    if let Some(cache) = state.materialized_read_cache.as_ref() {
+        if let Ok(key) = super::checkpoint_publication::checkpoint_read_cache_key(state, path) {
+            cache
+                .insert_validated(key, bytes::Bytes::from(bytes.clone()))
+                .await;
+        }
     }
     Ok(bytes)
 }

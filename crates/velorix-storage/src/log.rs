@@ -29,7 +29,7 @@ use crate::{
         AuthoritativeObjectStoreCapabilityError, ObjectStoreCapabilityError,
         ObjectStoreCapabilityProfile,
     },
-    ingest_envelope::{IngestEnvelope, IngestEnvelopeError},
+    ingest_envelope::{IngestEnvelope, IngestEnvelopeError, IngestEnvelopeHeader},
     object_key::{ObjectKey, ObjectKeyError},
     relation_catalog_registry::{RelationCatalogRegistry, RelationCatalogRegistryError},
 };
@@ -48,6 +48,7 @@ type AdmissionLockMap = HashMap<(String, u32), Arc<AsyncMutex<()>>>;
 const INGEST_OBJECT_CACHE_MAX_ENTRIES: usize = 16_384;
 
 type CacheMetaKey = (String, Option<String>, u64, i64);
+type WriteThroughKey = (String, String, u64);
 
 fn cache_meta_key(meta: &object_store::ObjectMeta) -> CacheMetaKey {
     (
@@ -58,11 +59,19 @@ fn cache_meta_key(meta: &object_store::ObjectMeta) -> CacheMetaKey {
     )
 }
 
+fn write_through_key(location: &str, e_tag: Option<&str>, size: u64) -> Option<WriteThroughKey> {
+    e_tag.map(|tag| (location.to_string(), tag.to_string(), size))
+}
+
 #[derive(Default, Debug)]
 struct ImmutableObjectCache {
     admissions: HashMap<CacheMetaKey, Arc<(Bytes, DurableIngestAdmissionRecordV1)>>,
+    admissions_by_etag: HashMap<WriteThroughKey, Arc<(Bytes, DurableIngestAdmissionRecordV1)>>,
     expiries: HashMap<CacheMetaKey, Arc<DurableIngestAdmissionExpiryDecisionRecordV1>>,
     transitions: HashMap<CacheMetaKey, Arc<RangeAdmissionIndexTransitionRecordV1>>,
+    transitions_by_etag: HashMap<WriteThroughKey, Arc<RangeAdmissionIndexTransitionRecordV1>>,
+    batch_headers_by_etag: HashMap<WriteThroughKey, Arc<IngestEnvelopeHeader>>,
+    relation_catalogs: HashMap<(String, String), Arc<VelorixRelationCatalogV1>>,
     committed_validations: HashSet<(CacheMetaKey, CacheMetaKey)>,
 }
 
@@ -75,7 +84,21 @@ impl ImmutableObjectCache {
         if self.admissions.len() >= INGEST_OBJECT_CACHE_MAX_ENTRIES {
             self.admissions.clear();
         }
+        if let Some(etag_key) = write_through_key(&key.0, key.1.as_deref(), key.2) {
+            self.insert_admission_by_etag(etag_key, Arc::clone(&value));
+        }
         self.admissions.insert(key, value);
+    }
+
+    fn insert_admission_by_etag(
+        &mut self,
+        key: WriteThroughKey,
+        value: Arc<(Bytes, DurableIngestAdmissionRecordV1)>,
+    ) {
+        if self.admissions_by_etag.len() >= INGEST_OBJECT_CACHE_MAX_ENTRIES {
+            self.admissions_by_etag.clear();
+        }
+        self.admissions_by_etag.insert(key, value);
     }
 
     fn insert_expiry(
@@ -97,7 +120,43 @@ impl ImmutableObjectCache {
         if self.transitions.len() >= INGEST_OBJECT_CACHE_MAX_ENTRIES {
             self.transitions.clear();
         }
+        if let Some(etag_key) = write_through_key(&key.0, key.1.as_deref(), key.2) {
+            self.insert_transition_by_etag(etag_key, Arc::clone(&value));
+        }
         self.transitions.insert(key, value);
+    }
+
+    fn insert_transition_by_etag(
+        &mut self,
+        key: WriteThroughKey,
+        value: Arc<RangeAdmissionIndexTransitionRecordV1>,
+    ) {
+        if self.transitions_by_etag.len() >= INGEST_OBJECT_CACHE_MAX_ENTRIES {
+            self.transitions_by_etag.clear();
+        }
+        self.transitions_by_etag.insert(key, value);
+    }
+
+    fn insert_batch_header_by_etag(
+        &mut self,
+        key: WriteThroughKey,
+        value: Arc<IngestEnvelopeHeader>,
+    ) {
+        if self.batch_headers_by_etag.len() >= INGEST_OBJECT_CACHE_MAX_ENTRIES {
+            self.batch_headers_by_etag.clear();
+        }
+        self.batch_headers_by_etag.insert(key, value);
+    }
+
+    fn insert_relation_catalog(
+        &mut self,
+        key: (String, String),
+        value: Arc<VelorixRelationCatalogV1>,
+    ) {
+        if self.relation_catalogs.len() >= INGEST_OBJECT_CACHE_MAX_ENTRIES {
+            self.relation_catalogs.clear();
+        }
+        self.relation_catalogs.insert(key, value);
     }
 
     fn insert_committed_validation(&mut self, pair: (CacheMetaKey, CacheMetaKey)) {
@@ -116,6 +175,15 @@ pub struct IngestLog {
 }
 
 #[derive(Clone, Debug)]
+enum CachedPartitionRangeIndex {
+    Committed(RangeAdmissionIndexState),
+    PendingCommit {
+        state: RangeAdmissionIndexState,
+        pending_batch_key: ObjectKey,
+    },
+}
+
+#[derive(Clone, Debug)]
 struct DurableIngestAdmission {
     log: IngestLog,
     reserve_before_committed_overlap: bool,
@@ -128,6 +196,10 @@ struct DurableIngestAdmission {
     /// authoritative cross-process fences (exact-key GET, range-admission
     /// index CAS, metadata reservation cut) are unchanged.
     committed_cache: Arc<Mutex<Option<Arc<[IngestBatchDescriptor]>>>>,
+    /// Optimistic per-partition range-admission index head cache, populated only
+    /// when all active admissions for that partition are already committed.
+    /// PutMode::Create on the transition key remains the cross-writer CAS fence.
+    range_index_cache: Arc<Mutex<HashMap<(String, u32), CachedPartitionRangeIndex>>>,
     /// Hot path metrics for detecting LIST on data paths.
     pub hot_path_metrics: crate::hot_path_metrics::HotPathMetrics,
 }
@@ -599,6 +671,7 @@ impl DurableIngestAdmission {
             log,
             reserve_before_committed_overlap,
             committed_cache: Arc::new(Mutex::new(None)),
+            range_index_cache: Arc::new(Mutex::new(HashMap::new())),
             hot_path_metrics: crate::hot_path_metrics::HotPathMetrics::new(),
         }
     }
@@ -697,10 +770,16 @@ impl DurableIngestAdmission {
         descriptor: IngestBatchDescriptor,
         commit_guard: Option<&dyn IngestCommitGuard>,
     ) -> Result<AppendValidatedEnvelopeOutcome, IngestLogError> {
-        if let Some(existing) = self.log.existing_batch_conflict(&batch).await? {
-            return Ok(existing);
+        if self
+            .committed_descriptors()
+            .await?
+            .iter()
+            .any(|committed| committed.object_key == descriptor.object_key)
+        {
+            if let Some(existing) = self.log.existing_batch_conflict(&batch).await? {
+                return Ok(existing);
+            }
         }
-
         match self
             .reserve_then_materialize_admission(&batch, commit_guard)
             .await?
@@ -732,9 +811,6 @@ impl DurableIngestAdmission {
         &self,
         record: &DurableIngestAdmissionRecordV1,
     ) -> Result<AdmissionReservationOutcome, IngestLogError> {
-        if let Some(conflict) = self.expired_materialized_admission_conflict(record).await? {
-            return Ok(conflict);
-        }
         let mut duplicate = false;
         match self.reserve_range_admission_index(record).await? {
             AdmissionReservationOutcome::Admitted => {}
@@ -801,35 +877,6 @@ impl DurableIngestAdmission {
             .await
     }
 
-    async fn expired_materialized_admission_conflict(
-        &self,
-        record: &DurableIngestAdmissionRecordV1,
-    ) -> Result<Option<AdmissionReservationOutcome>, IngestLogError> {
-        let expiry_decisions = self.log.list_admission_expiry_decisions().await?;
-        let Some((existing_bytes, existing)) = self
-            .log
-            .list_admission_record_bodies()
-            .await?
-            .into_iter()
-            .find(|(_, existing)| existing.admission_record_key == record.admission_record_key)
-        else {
-            return Ok(None);
-        };
-
-        if expiry_decisions
-            .iter()
-            .any(|decision| decision.expires_admission(&existing_bytes, &existing))
-            && !self.log.object_exists(&existing.batch_key).await?
-        {
-            return Ok(Some(AdmissionReservationOutcome::Conflict {
-                object_key: existing.batch_key,
-                reason: "admission_expired",
-            }));
-        }
-
-        Ok(None)
-    }
-
     async fn committed_overlap_conflict(
         &self,
         descriptor: &IngestBatchDescriptor,
@@ -886,6 +933,18 @@ impl DurableIngestAdmission {
                 *cache = Some(new_vec.into_boxed_slice().into());
             }
         }
+        if let Ok(mut range_cache) = self.range_index_cache.lock() {
+            let key = (descriptor.stream_id.clone(), descriptor.partition_id);
+            match range_cache.remove(&key) {
+                Some(CachedPartitionRangeIndex::PendingCommit {
+                    state,
+                    pending_batch_key,
+                }) if pending_batch_key == descriptor.object_key => {
+                    range_cache.insert(key, CachedPartitionRangeIndex::Committed(state));
+                }
+                _ => {}
+            }
+        }
     }
 
     async fn indexed_or_committed_overlap_conflict(
@@ -922,11 +981,106 @@ impl DurableIngestAdmission {
         &self,
         record: &DurableIngestAdmissionRecordV1,
     ) -> Result<AdmissionReservationOutcome, IngestLogError> {
+        let partition_key = (record.stream_id.clone(), record.partition_id);
+        let cached_committed = {
+            let guard = self.range_index_cache.lock().unwrap();
+            match guard.get(&partition_key) {
+                Some(CachedPartitionRangeIndex::Committed(state))
+                    if state.indexed_expired_admission_keys.is_empty() =>
+                {
+                    Some(state.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(mut cached_state) = cached_committed {
+            if matches!(
+                admission_conflict(&cached_state.active_admissions, record)?,
+                AdmissionReservationOutcome::Admitted
+            ) {
+                let transition = range_admission_index_transition(record, &cached_state)?;
+                let transition_key = range_admission_index_transition_key(
+                    &transition.stream_id,
+                    transition.partition_id,
+                    &transition.previous_state_digest,
+                )?;
+                let bytes = Bytes::from(serde_json::to_vec(&transition)?);
+                let bytes_len = bytes.len() as u64;
+                match self
+                    .log
+                    .store
+                    .put_opts(
+                        &Path::from(transition_key.as_str()),
+                        bytes.into(),
+                        PutMode::Create.into(),
+                    )
+                    .await
+                {
+                    Ok(result) => {
+                        transition.apply_to_state(&mut cached_state)?;
+                        if let Some(etag_key) = write_through_key(
+                            transition_key.as_str(),
+                            result.e_tag.as_deref(),
+                            bytes_len,
+                        ) {
+                            self.log
+                                .object_cache
+                                .lock()
+                                .unwrap()
+                                .insert_transition_by_etag(etag_key, Arc::new(transition));
+                        }
+                        self.range_index_cache.lock().unwrap().insert(
+                            partition_key,
+                            CachedPartitionRangeIndex::PendingCommit {
+                                state: cached_state,
+                                pending_batch_key: record.batch_key.clone(),
+                            },
+                        );
+                        return Ok(AdmissionReservationOutcome::Admitted);
+                    }
+                    Err(object_store::Error::AlreadyExists { .. }) => {
+                        self.range_index_cache
+                            .lock()
+                            .unwrap()
+                            .remove(&partition_key);
+                    }
+                    Err(error) => {
+                        self.range_index_cache
+                            .lock()
+                            .unwrap()
+                            .remove(&partition_key);
+                        return Err(error.into());
+                    }
+                }
+            } else {
+                self.range_index_cache
+                    .lock()
+                    .unwrap()
+                    .remove(&partition_key);
+            }
+        }
+
         for _ in 0..INGEST_ADMISSION_INDEX_MAX_ADVANCES {
-            let state = self.log.load_range_admission_index_state(record).await?;
+            let (mut state, expired_conflict, all_active_committed) = self
+                .log
+                .load_range_admission_index_state_with_expiry_check(record)
+                .await?;
+            if let Some(conflict) = expired_conflict {
+                self.range_index_cache
+                    .lock()
+                    .unwrap()
+                    .remove(&partition_key);
+                return Ok(conflict);
+            }
             match admission_conflict(&state.active_admissions, record)? {
                 AdmissionReservationOutcome::Admitted => {}
-                outcome => return Ok(outcome),
+                outcome => {
+                    self.range_index_cache
+                        .lock()
+                        .unwrap()
+                        .remove(&partition_key);
+                    return Ok(outcome);
+                }
             }
 
             let transition = range_admission_index_transition(record, &state)?;
@@ -936,6 +1090,7 @@ impl DurableIngestAdmission {
                 &transition.previous_state_digest,
             )?;
             let bytes = Bytes::from(serde_json::to_vec(&transition)?);
+            let bytes_len = bytes.len() as u64;
             match self
                 .log
                 .store
@@ -946,9 +1101,49 @@ impl DurableIngestAdmission {
                 )
                 .await
             {
-                Ok(_) => return Ok(AdmissionReservationOutcome::Admitted),
-                Err(object_store::Error::AlreadyExists { .. }) => continue,
-                Err(error) => return Err(error.into()),
+                Ok(result) => {
+                    if all_active_committed {
+                        transition.apply_to_state(&mut state)?;
+                    }
+                    if let Some(etag_key) = write_through_key(
+                        transition_key.as_str(),
+                        result.e_tag.as_deref(),
+                        bytes_len,
+                    ) {
+                        self.log
+                            .object_cache
+                            .lock()
+                            .unwrap()
+                            .insert_transition_by_etag(etag_key, Arc::new(transition));
+                    }
+                    let mut guard = self.range_index_cache.lock().unwrap();
+                    if all_active_committed {
+                        guard.insert(
+                            partition_key,
+                            CachedPartitionRangeIndex::PendingCommit {
+                                state,
+                                pending_batch_key: record.batch_key.clone(),
+                            },
+                        );
+                    } else {
+                        guard.remove(&partition_key);
+                    }
+                    return Ok(AdmissionReservationOutcome::Admitted);
+                }
+                Err(object_store::Error::AlreadyExists { .. }) => {
+                    self.range_index_cache
+                        .lock()
+                        .unwrap()
+                        .remove(&partition_key);
+                    continue;
+                }
+                Err(error) => {
+                    self.range_index_cache
+                        .lock()
+                        .unwrap()
+                        .remove(&partition_key);
+                    return Err(error.into());
+                }
             }
         }
 
@@ -965,6 +1160,7 @@ impl DurableIngestAdmission {
         record: &DurableIngestAdmissionRecordV1,
     ) -> Result<AdmissionReservationOutcome, IngestLogError> {
         let bytes = Bytes::from(serde_json::to_vec(record)?);
+        let bytes_len = bytes.len() as u64;
         match self
             .log
             .store
@@ -975,7 +1171,20 @@ impl DurableIngestAdmission {
             )
             .await
         {
-            Ok(_) => Ok(AdmissionReservationOutcome::Admitted),
+            Ok(result) => {
+                if let Some(etag_key) = write_through_key(
+                    record.admission_record_key.as_str(),
+                    result.e_tag.as_deref(),
+                    bytes_len,
+                ) {
+                    self.log
+                        .object_cache
+                        .lock()
+                        .unwrap()
+                        .insert_admission_by_etag(etag_key, Arc::new((bytes, record.clone())));
+                }
+                Ok(AdmissionReservationOutcome::Admitted)
+            }
             Err(object_store::Error::AlreadyExists { .. }) => {
                 let existing_bytes = self
                     .log
@@ -1034,6 +1243,10 @@ impl DurableIngestAdmission {
         expired_reason: &str,
         operator_id: &str,
     ) -> Result<DurableIngestAdmissionExpiryDecisionRecordV1, IngestLogError> {
+        self.range_index_cache
+            .lock()
+            .unwrap()
+            .remove(&(stream_id.to_string(), partition_id));
         let admission_record_key = ObjectKey::ingest_admission_record(
             stream_id,
             partition_id,
@@ -2013,7 +2226,10 @@ impl IngestLog {
         Ok(candidates)
     }
 
-    pub async fn append(&self, batch: &IngestBatch) -> Result<(), IngestLogError> {
+    async fn append_returning_etag(
+        &self,
+        batch: &IngestBatch,
+    ) -> Result<Option<String>, IngestLogError> {
         let path = Path::from(batch.object_key().as_str());
         let result = self
             .store
@@ -2021,12 +2237,16 @@ impl IngestLog {
             .await;
 
         match result {
-            Ok(_) => Ok(()),
+            Ok(put_result) => Ok(put_result.e_tag),
             Err(object_store::Error::AlreadyExists { .. }) => {
                 Err(IngestLogError::AlreadyExists(batch.object_key().clone()))
             }
             Err(err) => Err(err.into()),
         }
+    }
+
+    pub async fn append(&self, batch: &IngestBatch) -> Result<(), IngestLogError> {
+        self.append_returning_etag(batch).await.map(|_| ())
     }
 
     /// Validates an Arrow IPC ingest envelope and appends it as a create-only
@@ -2086,17 +2306,35 @@ impl IngestLog {
     async fn catalog_validated_batch(&self, payload: Bytes) -> Result<IngestBatch, IngestLogError> {
         let envelope = IngestEnvelope::decode(payload.clone())?;
         let header = envelope.header();
-        let catalog = match &self.relation_catalog {
-            Some(registry) => {
-                registry
-                    .read(&header.relation_id, &header.relation_version)
-                    .await?
-            }
-            None => {
-                RelationCatalogRegistry::new(Arc::clone(&self.store))
-                    .read(&header.relation_id, &header.relation_version)
-                    .await?
-            }
+        let catalog_key = (header.relation_id.clone(), header.relation_version.clone());
+        let cached_catalog = self
+            .object_cache
+            .lock()
+            .unwrap()
+            .relation_catalogs
+            .get(&catalog_key)
+            .cloned();
+        let catalog = if let Some(cached) = cached_catalog {
+            cached
+        } else {
+            let loaded = match &self.relation_catalog {
+                Some(registry) => {
+                    registry
+                        .read(&header.relation_id, &header.relation_version)
+                        .await?
+                }
+                None => {
+                    RelationCatalogRegistry::new(Arc::clone(&self.store))
+                        .read(&header.relation_id, &header.relation_version)
+                        .await?
+                }
+            };
+            let arc = Arc::new(loaded);
+            self.object_cache
+                .lock()
+                .unwrap()
+                .insert_relation_catalog(catalog_key, Arc::clone(&arc));
+            arc
         };
 
         if header.schema_fingerprint != catalog.schema_fingerprint.as_str() {
@@ -2143,8 +2381,25 @@ impl IngestLog {
     ) -> Result<AppendValidatedEnvelopeOutcome, IngestLogError> {
         let descriptor = batch.descriptor();
 
-        match self.append(&batch).await {
-            Ok(()) => Ok(AppendValidatedEnvelopeOutcome::Appended { descriptor }),
+        match self.append_returning_etag(&batch).await {
+            Ok(e_tag) => {
+                if let Some(etag_key) = write_through_key(
+                    descriptor.object_key.as_str(),
+                    e_tag.as_deref(),
+                    batch.payload.len() as u64,
+                ) {
+                    if let Ok(envelope) = IngestEnvelope::decode(batch.payload.clone()) {
+                        self.object_cache
+                            .lock()
+                            .unwrap()
+                            .insert_batch_header_by_etag(
+                                etag_key,
+                                Arc::new(envelope.header().clone()),
+                            );
+                    }
+                }
+                Ok(AppendValidatedEnvelopeOutcome::Appended { descriptor })
+            }
             Err(IngestLogError::AlreadyExists(object_key)) => {
                 let existing = self
                     .store
@@ -2243,8 +2498,18 @@ impl IngestLog {
         object: &object_store::ObjectMeta,
     ) -> Result<(CacheMetaKey, Arc<(Bytes, DurableIngestAdmissionRecordV1)>), IngestLogError> {
         let meta_key = cache_meta_key(object);
-        if let Some(cached) = self.object_cache.lock().unwrap().admissions.get(&meta_key) {
-            return Ok((meta_key, Arc::clone(cached)));
+        {
+            let cache = self.object_cache.lock().unwrap();
+            if let Some(cached) = cache.admissions.get(&meta_key) {
+                return Ok((meta_key, Arc::clone(cached)));
+            }
+            if let Some(etag_key) =
+                write_through_key(&meta_key.0, meta_key.1.as_deref(), meta_key.2)
+            {
+                if let Some(cached) = cache.admissions_by_etag.get(&etag_key) {
+                    return Ok((meta_key, Arc::clone(cached)));
+                }
+            }
         }
         let bytes = self.store.get(&object.location).await?.bytes().await?;
         let record: DurableIngestAdmissionRecordV1 = serde_json::from_slice(&bytes)?;
@@ -2333,7 +2598,7 @@ impl IngestLog {
                 })?;
                 expiries.push(self.load_expiry_object(&object).await?);
             } else {
-                return Err(IngestLogError::MalformedIngestAdmissionRecord {
+                return Err(IngestLogError::MalformedIngestAdmissionExpiryDecision {
                     key: object.location.to_string(),
                     reason: "unexpected object under v1/ingest-admission".to_string(),
                 });
@@ -2460,13 +2725,13 @@ impl IngestLog {
                 });
             }
             let meta_key = cache_meta_key(&object);
-            let cached = self
-                .object_cache
-                .lock()
-                .unwrap()
-                .transitions
-                .get(&meta_key)
-                .cloned();
+            let cached = {
+                let cache = self.object_cache.lock().unwrap();
+                cache.transitions.get(&meta_key).cloned().or_else(|| {
+                    write_through_key(&meta_key.0, meta_key.1.as_deref(), meta_key.2)
+                        .and_then(|etag_key| cache.transitions_by_etag.get(&etag_key).cloned())
+                })
+            };
             let transition = if let Some(cached) = cached {
                 cached
             } else {
@@ -2558,15 +2823,23 @@ impl IngestLog {
         Ok(())
     }
 
-    async fn load_range_admission_index_state(
+    async fn load_range_admission_index_state_with_expiry_check(
         &self,
         record: &DurableIngestAdmissionRecordV1,
-    ) -> Result<RangeAdmissionIndexState, IngestLogError> {
+    ) -> Result<
+        (
+            RangeAdmissionIndexState,
+            Option<AdmissionReservationOutcome>,
+            bool,
+        ),
+        IngestLogError,
+    > {
         record.validate_key()?;
-        self.load_range_admission_index_state_for_partition(
+        self.load_range_admission_index_state_for_partition_inner(
             &record.stream_id,
             record.partition_id,
             false,
+            Some(&record.admission_record_key),
         )
         .await
     }
@@ -2577,10 +2850,55 @@ impl IngestLog {
         partition_id: u32,
         require_materialized_admission: bool,
     ) -> Result<RangeAdmissionIndexState, IngestLogError> {
-        // Single consistent pass over v1/ingest-admission and v1/ingest for
-        // transitions, expired-orphan detection, indexed admissions, and active
-        // admissions. Cross-writer safety still relies on the index CAS.
-        let (admission_entries, expiry_decisions) = self.list_admission_namespace_entries().await?;
+        self.load_range_admission_index_state_for_partition_inner(
+            stream_id,
+            partition_id,
+            require_materialized_admission,
+            None,
+        )
+        .await
+        .map(|(state, _, _)| state)
+    }
+
+    async fn load_range_admission_index_state_for_partition_inner(
+        &self,
+        stream_id: &str,
+        partition_id: u32,
+        require_materialized_admission: bool,
+        check_expired_admission_key: Option<&ObjectKey>,
+    ) -> Result<
+        (
+            RangeAdmissionIndexState,
+            Option<AdmissionReservationOutcome>,
+            bool,
+        ),
+        IngestLogError,
+    > {
+        // Single consistent pass over v1/ingest-admission, v1/ingest-admission-index,
+        // and v1/ingest in parallel. Cross-writer safety still relies on the index CAS.
+        let ((admission_entries, expiry_decisions), (_, committed_by_key)) = futures::try_join!(
+            self.list_admission_namespace_entries(),
+            self.list_committed_with_meta()
+        )?;
+        let mut expired_conflict = None;
+        if let Some(target_key) = check_expired_admission_key {
+            if let Some((_, entry)) = admission_entries
+                .iter()
+                .find(|(_, entry)| entry.1.admission_record_key == *target_key)
+            {
+                let (existing_bytes, existing) = entry.as_ref();
+                if expiry_decisions
+                    .iter()
+                    .any(|decision| decision.expires_admission(existing_bytes, existing))
+                    && !self.object_exists(&existing.batch_key).await?
+                {
+                    expired_conflict = Some(AdmissionReservationOutcome::Conflict {
+                        object_key: existing.batch_key.clone(),
+                        reason: "admission_expired",
+                    });
+                }
+            }
+        }
         let materialized_by_key: HashMap<ObjectKey, Arc<(Bytes, DurableIngestAdmissionRecordV1)>> =
             admission_entries
                 .iter()
@@ -2594,7 +2912,6 @@ impl IngestLog {
                 Some(&materialized_by_key),
             )
             .await?;
-        let (_, committed_by_key) = self.list_committed_with_meta().await?;
 
         let mut indexed_expired_admission_keys = HashSet::new();
         let mut indexed_admissions = Vec::new();
@@ -2665,7 +2982,13 @@ impl IngestLog {
             transition.apply_to_state(&mut state)?;
         }
 
-        Ok(state)
+        let all_active_committed = state.indexed_expired_admission_keys.is_empty()
+            && state
+                .active_admissions
+                .iter()
+                .all(|admission| committed_by_key.contains_key(&admission.batch_key));
+
+        Ok((state, expired_conflict, all_active_committed))
     }
 
     async fn reconstruct_range_admission_index_active_records(
@@ -2753,13 +3076,24 @@ impl IngestLog {
         descriptor: &IngestBatchDescriptor,
     ) -> Result<(), IngestLogError> {
         let pair = (admission_meta.clone(), committed_meta.clone());
-        if self
-            .object_cache
-            .lock()
-            .unwrap()
-            .committed_validations
-            .contains(&pair)
-        {
+        let cached_header = {
+            let cache = self.object_cache.lock().unwrap();
+            if cache.committed_validations.contains(&pair) {
+                return Ok(());
+            }
+            write_through_key(
+                &committed_meta.0,
+                committed_meta.1.as_deref(),
+                committed_meta.2,
+            )
+            .and_then(|etag_key| cache.batch_headers_by_etag.get(&etag_key).cloned())
+        };
+        if let Some(header) = cached_header {
+            validate_admission_header_matches_replayed_batch(admission, descriptor, &header)?;
+            self.object_cache
+                .lock()
+                .unwrap()
+                .insert_committed_validation(pair);
             return Ok(());
         }
         self.validate_committed_admission(admission, descriptor)
@@ -2800,7 +3134,7 @@ impl IngestLog {
     }
 
     async fn object_exists(&self, object_key: &ObjectKey) -> Result<bool, IngestLogError> {
-        match self.store.get(&Path::from(object_key.as_str())).await {
+        match self.store.head(&Path::from(object_key.as_str())).await {
             Ok(_) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
             Err(error) => Err(error.into()),
@@ -3473,7 +3807,14 @@ fn validate_admission_matches_replayed_batch(
     descriptor: &IngestBatchDescriptor,
     envelope: &IngestEnvelope,
 ) -> Result<(), IngestLogError> {
-    let header = envelope.header();
+    validate_admission_header_matches_replayed_batch(admission, descriptor, envelope.header())
+}
+
+fn validate_admission_header_matches_replayed_batch(
+    admission: &DurableIngestAdmissionRecordV1,
+    descriptor: &IngestBatchDescriptor,
+    header: &IngestEnvelopeHeader,
+) -> Result<(), IngestLogError> {
     validate_admission_field(
         admission,
         descriptor,

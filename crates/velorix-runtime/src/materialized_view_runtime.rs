@@ -12066,16 +12066,15 @@ pub fn native_dag_checkpoint_publication_output_with_limits(
     native_dag_runtime::NativeDagRuntime::checkpoint_published_output(checkpoint, limits)
 }
 
+pub type NativeDagOutputBatches = (
+    RelationSchema,
+    Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
+);
+
 pub fn native_dag_checkpoint_output_batches_with_limits(
     checkpoint: &RuntimeCheckpoint,
     limits: RuntimeResourceLimits,
-) -> Result<
-    (
-        RelationSchema,
-        Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
-    ),
-    StandingProgramRuntimeError,
-> {
+) -> Result<NativeDagOutputBatches, StandingProgramRuntimeError> {
     let (schema, changes) =
         native_dag_runtime::NativeDagRuntime::checkpoint_published_output_batches(
             checkpoint, limits,
@@ -12087,6 +12086,29 @@ pub fn native_dag_checkpoint_output_batches_with_limits(
             .map(|change| (change.rows, change.weights))
             .collect(),
     ))
+}
+
+/// Extracts output batches directly from a live `NativeDagRuntime` without
+/// rebuilding `ArrowDag` or decompressing checkpoint IPC state.
+pub fn native_dag_live_output_batches(
+    runtime: &dyn StandingProgramRuntime,
+) -> Option<Result<NativeDagOutputBatches, StandingProgramRuntimeError>> {
+    let native = runtime
+        .as_any()?
+        .downcast_ref::<native_dag_runtime::NativeDagRuntime>()?;
+    Some(
+        native
+            .live_output_change_batches()
+            .map(|(schema, changes)| {
+                (
+                    schema,
+                    changes
+                        .into_iter()
+                        .map(|change| (change.rows, change.weights))
+                        .collect(),
+                )
+            }),
+    )
 }
 
 pub fn native_dag_output_slice_to_delta(

@@ -78,6 +78,7 @@ async fn persist_standing_runtime_checkpoint_inner(
         expected_relation_source_cuts,
         validated_relation_publications,
         staged_event_time_state,
+        mut precomputed_native_dag_output,
     } = context;
     let previous_record = match previous_record {
         Some(record) => Some(record),
@@ -322,15 +323,9 @@ async fn persist_standing_runtime_checkpoint_inner(
     .map_err(ApiError::internal)??;
     let checkpoint_path = ObjectPath::from(checkpoint_key.as_str());
     // Keep descriptor hydration and validation out of the ingest/recovery caller's future.
-    let existing_legacy_record = Box::pin(read_validated_legacy_checkpoint_record(
-        state,
-        view_id,
-        checkpoint,
-        &checkpoint_key,
-        &output_delta_publications,
-        &state_payload_key,
-    ))
-    .await?;
+    // Skip unconditional pre-write S3 GET on brand-new epochs; PutMode::Create
+    // handles duplicate/legacy replays lazily in the AlreadyExists branch.
+    let existing_legacy_record: Option<StandingRuntimeCheckpointRecord> = None;
     let mut write_summary = StandingRuntimeCheckpointWriteSummary {
         output_delta_writes: output_delta_publications.len(),
         state_payload_writes: 1,
@@ -339,150 +334,182 @@ async fn persist_standing_runtime_checkpoint_inner(
         compaction_scheduled: 0,
         output_refs: Vec::new(),
     };
-    for publication in &output_delta_publications {
-        persist_standing_runtime_output_delta(
+    let delta_fut = async {
+        for publication in &output_delta_publications {
+            persist_standing_runtime_output_delta(
+                state,
+                &publication.delta_key,
+                &publication.delta_record,
+            )
+            .await?;
+        }
+        Ok::<(), ApiError>(())
+    };
+    let state_payload_fut = async {
+        let writes = persist_standing_runtime_state_payload(
             state,
-            &publication.delta_key,
-            &publication.delta_record,
+            &state_payload_key,
+            &state_payload_record,
         )
         .await?;
-    }
-    if let Some(timer) = timer.as_mut() {
-        timer.mark("checkpoint_output_delta");
-    }
-    write_summary.state_payload_writes =
-        persist_standing_runtime_state_payload(state, &state_payload_key, &state_payload_record)
-            .await?;
-    drop(state_payload_record);
-    if let Some(timer) = timer.as_mut() {
-        timer.mark("checkpoint_state_payload");
-    }
-    // Replaying a legacy immutable descriptor must retain its original publication refs.
-    // All bag outputs stream through the single unified page-by-page publisher so
-    // small and multi-million-row outputs share one path with bounded memory.
-    let mut streamed_manifest_key: Option<ObjectKey> = None;
-    let publication = if existing_legacy_record.is_some() {
-        None
-    } else {
-        let generic = materialized_output_pages::generic_checkpoint_family(checkpoint);
-        let can_stream_bag = (state.meta_store.is_some() || !generic)
-            && materialized_output_pages::supports_checkpoint(checkpoint);
-        let mut has_bag_output = false;
-        if can_stream_bag {
-            let is_native_dag = checkpoint.state_payload.as_ref().is_some_and(|payload| {
-                payload
-                    .payload
-                    .field::<String>("runtime_kind")
-                    .ok()
-                    .flatten()
-                    .is_some_and(|kind| kind == "native_dag_v1")
-            });
-            let snapshot_checkpoint = checkpoint.clone();
-            let limits = state.runtime_resource_limits();
-            let streamed = if is_native_dag {
-                let (schema, batches) = tokio::task::spawn_blocking(move || {
-                    velorix_runtime::materialized_view_runtime::native_dag_checkpoint_output_batches_with_limits(
-                        &snapshot_checkpoint,
-                        limits,
-                    )
-                    .map_err(|error| ApiError::internal(error.to_string()))
-                })
-                .await
-                .map_err(ApiError::internal)??;
-                has_bag_output = true;
-                Box::pin(
-                    materialized_output_pages::publish_bag_output_pages_from_batches(
-                        state,
-                        checkpoint,
-                        view_id,
-                        &checkpoint_key,
-                        schema,
-                        batches,
-                    ),
-                )
-                .await
-            } else {
-                let maybe_bag = tokio::task::spawn_blocking(move || {
-                    velorix_runtime::materialized_view_runtime::bag_checkpoint_published_output_with_limits(
-                        &snapshot_checkpoint,
-                        limits,
-                    )
-                    .map_err(|error| ApiError::internal(error.to_string()))
-                })
-                .await
-                .map_err(ApiError::internal)??;
-                if let Some(bag) = maybe_bag {
+        drop(state_payload_record);
+        Ok::<usize, ApiError>(writes)
+    };
+    let pages_fut = async {
+        // Replaying a legacy immutable descriptor must retain its original publication refs.
+        // All bag outputs stream through the single unified page-by-page publisher so
+        // small and multi-million-row outputs share one path with bounded memory.
+        let mut streamed_manifest_key: Option<ObjectKey> = None;
+        let publication = if existing_legacy_record.is_some() {
+            None
+        } else {
+            let generic = materialized_output_pages::generic_checkpoint_family(checkpoint);
+            let can_stream_bag = (state.meta_store.is_some() || !generic)
+                && materialized_output_pages::supports_checkpoint(checkpoint);
+            let mut has_bag_output = false;
+            if can_stream_bag {
+                let is_native_dag = checkpoint.state_payload.as_ref().is_some_and(|payload| {
+                    payload
+                        .payload
+                        .field::<String>("runtime_kind")
+                        .ok()
+                        .flatten()
+                        .is_some_and(|kind| kind == "native_dag_v1")
+                });
+                let streamed = if is_native_dag {
+                    let (schema, batches) = if let Some(precomputed) =
+                        precomputed_native_dag_output.take()
+                    {
+                        precomputed
+                    } else {
+                        let snapshot_checkpoint = checkpoint.clone();
+                        let limits = state.runtime_resource_limits();
+                        tokio::task::spawn_blocking(move || {
+                            velorix_runtime::materialized_view_runtime::native_dag_checkpoint_output_batches_with_limits(
+                                &snapshot_checkpoint,
+                                limits,
+                            )
+                            .map_err(|error| ApiError::internal(error.to_string()))
+                        })
+                        .await
+                        .map_err(ApiError::internal)??
+                    };
                     has_bag_output = true;
-                    Box::pin(materialized_output_pages::publish_bag_output_pages(
-                        state,
-                        checkpoint,
-                        view_id,
-                        &checkpoint_key,
-                        bag,
-                    ))
+                    Box::pin(
+                        materialized_output_pages::publish_bag_output_pages_from_batches(
+                            state,
+                            checkpoint,
+                            view_id,
+                            &checkpoint_key,
+                            schema,
+                            batches,
+                        ),
+                    )
                     .await
                 } else {
-                    Ok(None)
-                }
-            };
-            match streamed {
-                Ok(Some((manifest_key, _))) => {
-                    streamed_manifest_key = Some(manifest_key);
-                }
-                Ok(None) => {}
-                Err(error) if generic && error.status == StatusCode::BAD_REQUEST => {}
-                Err(error) => return Err(error),
-            }
-        }
-        if streamed_manifest_key.is_some() {
-            None
-        } else if can_stream_bag
-            && !has_bag_output
-            && materialized_output_pages::supports_checkpoint(checkpoint)
-        {
-            materialized_output_pages::checkpoint_publication(checkpoint, view_id, &checkpoint_key)?
-        } else if materialized_output_pages::supports_checkpoint(checkpoint)
-            || demand_materialization.is_some()
-            || published_relation.is_some()
-        {
-            // Legacy JSON fallback strictly for checkpoints without a streamable bag output.
-            let snapshot_checkpoint = checkpoint.clone();
-            let snapshot_view = view_id.to_string();
-            let snapshot_key = checkpoint_key.clone();
-            let limits = state.runtime_resource_limits();
-            tokio::task::spawn_blocking(move || {
-                let Some(published_output) =
-                    standing_runtime_checkpoint_published_output_with_limits(
-                        &snapshot_checkpoint,
-                        limits,
-                    )
-                else {
-                    return Ok(None);
+                    let snapshot_checkpoint = checkpoint.clone();
+                    let limits = state.runtime_resource_limits();
+                    let maybe_bag = tokio::task::spawn_blocking(move || {
+                        velorix_runtime::materialized_view_runtime::bag_checkpoint_published_output_with_limits(
+                            &snapshot_checkpoint,
+                            limits,
+                        )
+                        .map_err(|error| ApiError::internal(error.to_string()))
+                    })
+                    .await
+                    .map_err(ApiError::internal)??;
+                    if let Some(bag) = maybe_bag {
+                        has_bag_output = true;
+                        Box::pin(materialized_output_pages::publish_bag_output_pages(
+                            state,
+                            checkpoint,
+                            view_id,
+                            &checkpoint_key,
+                            bag,
+                        ))
+                        .await
+                    } else {
+                        Ok(None)
+                    }
                 };
-                standing_runtime_output_publication(
-                    &snapshot_checkpoint,
-                    &snapshot_view,
-                    &snapshot_key,
-                    published_output,
-                )
-                .map(Some)
-            })
-            .await
-            .map_err(ApiError::internal)??
-        } else {
-            materialized_output_pages::checkpoint_publication(checkpoint, view_id, &checkpoint_key)?
+                match streamed {
+                    Ok(Some((manifest_key, _))) => {
+                        streamed_manifest_key = Some(manifest_key);
+                    }
+                    Ok(None) => {}
+                    Err(error) if generic && error.status == StatusCode::BAD_REQUEST => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if streamed_manifest_key.is_some() {
+                None
+            } else if can_stream_bag
+                && !has_bag_output
+                && materialized_output_pages::supports_checkpoint(checkpoint)
+            {
+                materialized_output_pages::checkpoint_publication(
+                    checkpoint,
+                    view_id,
+                    &checkpoint_key,
+                )?
+            } else if materialized_output_pages::supports_checkpoint(checkpoint)
+                || demand_materialization.is_some()
+                || published_relation.is_some()
+            {
+                // Legacy JSON fallback strictly for checkpoints without a streamable bag output.
+                let snapshot_checkpoint = checkpoint.clone();
+                let snapshot_view = view_id.to_string();
+                let snapshot_key = checkpoint_key.clone();
+                let limits = state.runtime_resource_limits();
+                tokio::task::spawn_blocking(move || {
+                    let Some(published_output) =
+                        standing_runtime_checkpoint_published_output_with_limits(
+                            &snapshot_checkpoint,
+                            limits,
+                        )
+                    else {
+                        return Ok(None);
+                    };
+                    standing_runtime_output_publication(
+                        &snapshot_checkpoint,
+                        &snapshot_view,
+                        &snapshot_key,
+                        published_output,
+                    )
+                    .map(Some)
+                })
+                .await
+                .map_err(ApiError::internal)??
+            } else {
+                materialized_output_pages::checkpoint_publication(
+                    checkpoint,
+                    view_id,
+                    &checkpoint_key,
+                )?
+            }
+        };
+        if let Some(publication) = &publication {
+            for (key, page) in &publication.page_records {
+                persist_standing_runtime_output_page(state, key, page).await?;
+            }
+            persist_standing_runtime_output_manifest(
+                state,
+                &publication.manifest_key,
+                &publication.manifest_record,
+            )
+            .await?;
         }
+        Ok::<_, ApiError>((streamed_manifest_key, publication))
     };
-    if let Some(publication) = &publication {
-        for (key, page) in &publication.page_records {
-            persist_standing_runtime_output_page(state, key, page).await?;
-        }
-        persist_standing_runtime_output_manifest(
-            state,
-            &publication.manifest_key,
-            &publication.manifest_record,
-        )
-        .await?;
+    let (delta_res, state_payload_res, pages_res) =
+        tokio::join!(delta_fut, state_payload_fut, pages_fut);
+    delta_res?;
+    let state_payload_writes = state_payload_res?;
+    let (streamed_manifest_key, publication) = pages_res?;
+    write_summary.state_payload_writes = state_payload_writes;
+    if let Some(timer) = timer.as_mut() {
+        timer.mark("checkpoint_output_delta");
+        timer.mark("checkpoint_state_payload");
     }
     let checkpoint_for_record = standing_runtime_checkpoint_with_durable_publication_refs(
         checkpoint,
@@ -569,7 +596,33 @@ async fn persist_standing_runtime_checkpoint_inner(
             )
             .await;
         match result {
-            Ok(_) => {}
+            Ok(_) => {
+                if let Some(cache) = state.materialized_read_cache.as_ref() {
+                    if let Ok(key) = checkpoint_read_cache_key(state, &checkpoint_path) {
+                        let encoded_size = bytes.len() as u64;
+                        let manifest_hash = stable_bytes_hash(&bytes);
+                        let mut cached_record = record.clone();
+                        cached_record.manifest_hash = manifest_hash.clone();
+                        let tenant_id = cached_record.checkpoint.identity.tenant_id.clone();
+                        let program_id = cached_record.checkpoint.identity.program_id.clone();
+                        let view_id = cached_record.view_id.clone();
+                        cache
+                            .insert_validated(key.clone(), bytes::Bytes::from(bytes.clone()))
+                            .await;
+                        cache.cache_decoded_checkpoint_record(
+                            &key,
+                            &tenant_id,
+                            &program_id,
+                            &view_id,
+                            &key.codec,
+                            Arc::new(cached_record),
+                            encoded_size,
+                            manifest_hash,
+                        );
+                    }
+                }
+                standing_runtime_checkpoint_pointer_from_record(&record)
+            }
             Err(object_store::Error::AlreadyExists { .. }) => {
                 let existing = state
                     .store
@@ -579,7 +632,20 @@ async fn persist_standing_runtime_checkpoint_inner(
                     .bytes()
                     .await
                     .map_err(ApiError::internal)?;
-                if existing.as_ref() != bytes.as_slice() {
+                if existing.as_ref() == bytes.as_slice() {
+                    standing_runtime_checkpoint_pointer_from_record(&record)
+                } else if let Some(legacy) = Box::pin(read_validated_legacy_checkpoint_record(
+                    state,
+                    view_id,
+                    checkpoint,
+                    &checkpoint_key,
+                    &output_delta_publications,
+                    &state_payload_key,
+                ))
+                .await?
+                {
+                    standing_runtime_checkpoint_pointer_from_record(&legacy)
+                } else {
                     return Err(ApiError::conflict(format!(
                         "standing runtime checkpoint conflict at {}",
                         checkpoint_key.as_str()
@@ -588,13 +654,9 @@ async fn persist_standing_runtime_checkpoint_inner(
             }
             Err(error) => return Err(ApiError::internal(error)),
         }
-        standing_runtime_checkpoint_pointer_from_record(&record)
     };
     if let Some(timer) = timer.as_mut() {
         timer.mark("checkpoint_record");
-    }
-    if state.meta_store.is_some() {
-        validate_checkpoint_pointer_object_exists_for_meta_rehydration(state, &candidate).await?;
     }
     if let Some(failure) = owner_renewal_failure {
         if let Some(error) = failure
@@ -656,6 +718,19 @@ async fn persist_standing_runtime_checkpoint_inner(
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(super) fn trim_process_allocator() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let prev = LAST_TRIM_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < 5_000
+        || LAST_TRIM_MS
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
     extern "C" {
         fn malloc_trim(pad: usize) -> i32;
     }
@@ -1694,7 +1769,14 @@ pub(super) async fn persist_standing_runtime_state_payload(
         )
         .await;
     match result {
-        Ok(_) => Ok(1),
+        Ok(_) => {
+            if let Some(cache) = state.materialized_read_cache.as_ref() {
+                if let Ok(key) = checkpoint_read_cache_key(state, &path) {
+                    cache.insert_validated(key, bytes::Bytes::from(bytes)).await;
+                }
+            }
+            Ok(1)
+        }
         Err(object_store::Error::AlreadyExists { .. }) => {
             let existing = state
                 .store
@@ -1959,7 +2041,14 @@ pub(super) async fn persist_standing_runtime_output_page_bytes(
         )
         .await;
     match result {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            if let Some(cache) = state.materialized_read_cache.as_ref() {
+                if let Ok(key) = checkpoint_read_cache_key(state, &path) {
+                    cache.insert_validated(key, bytes::Bytes::from(bytes)).await;
+                }
+            }
+            Ok(())
+        }
         Err(object_store::Error::AlreadyExists { .. }) => {
             let existing = state
                 .store
@@ -1970,6 +2059,11 @@ pub(super) async fn persist_standing_runtime_output_page_bytes(
                 .await
                 .map_err(ApiError::internal)?;
             if existing.as_ref() == bytes.as_slice() {
+                if let Some(cache) = state.materialized_read_cache.as_ref() {
+                    if let Ok(key) = checkpoint_read_cache_key(state, &path) {
+                        cache.insert_validated(key, bytes::Bytes::from(bytes)).await;
+                    }
+                }
                 Ok(())
             } else {
                 Err(ApiError::conflict(format!(
@@ -2021,7 +2115,32 @@ pub(super) async fn persist_standing_runtime_output_manifest(
         )
         .await;
     match result {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            if let Some(cache) = state.materialized_read_cache.as_ref() {
+                let raw_bytes = bytes::Bytes::from(bytes);
+                if let Ok((_, parts)) =
+                    ObjectKey::parse_standing_runtime_output_manifest(output_manifest_key.as_str())
+                {
+                    let key = materialized_read_cache::MaterializedReadCacheKey {
+                        store_id: state.materialized_read_cache_store_id().into(),
+                        namespace: state.materialized_read_cache_namespace().into(),
+                        tenant_id: parts.tenant_id,
+                        program_id: parts.program_id,
+                        output_id: parts.view_id,
+                        object_path: output_manifest_key.as_str().into(),
+                        content_hash: parts.output_content_hash.clone(),
+                        codec: "standing-runtime-output-manifest-json".into(),
+                        root_hash: parts.output_content_hash,
+                        checkpoint_epoch: parts.logical_epoch,
+                    };
+                    cache.insert_validated(key, raw_bytes.clone()).await;
+                }
+                if let Ok(key) = checkpoint_read_cache_key(state, &path) {
+                    cache.insert_validated(key, raw_bytes).await;
+                }
+            }
+            Ok(())
+        }
         Err(object_store::Error::AlreadyExists { .. }) => {
             let existing = state
                 .store
@@ -2635,7 +2754,14 @@ pub(super) async fn persist_standing_runtime_output_delta(
         )
         .await;
     match result {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            if let Some(cache) = state.materialized_read_cache.as_ref() {
+                if let Ok(key) = checkpoint_read_cache_key(state, &path) {
+                    cache.insert_validated(key, bytes::Bytes::from(bytes)).await;
+                }
+            }
+            Ok(())
+        }
         Err(object_store::Error::AlreadyExists { .. }) => {
             let existing = state
                 .store
@@ -2646,6 +2772,11 @@ pub(super) async fn persist_standing_runtime_output_delta(
                 .await
                 .map_err(ApiError::internal)?;
             if existing.as_ref() == bytes.as_slice() {
+                if let Some(cache) = state.materialized_read_cache.as_ref() {
+                    if let Ok(key) = checkpoint_read_cache_key(state, &path) {
+                        cache.insert_validated(key, bytes::Bytes::from(bytes)).await;
+                    }
+                }
                 Ok(())
             } else {
                 Err(ApiError::conflict(format!(
@@ -4142,6 +4273,44 @@ pub(super) enum CachedCheckpointRecordRead {
     },
 }
 
+pub(super) async fn read_cached_checkpoint_record_with_manifest_hash(
+    state: &ApiState,
+    path: &ObjectPath,
+    max_bytes: u64,
+    expected_schema_hash: Option<&str>,
+    expected_manifest_hash: &str,
+) -> Result<CachedCheckpointRecordRead, ApiError> {
+    let Some(cache) = &state.materialized_read_cache else {
+        return Ok(CachedCheckpointRecordRead::Miss);
+    };
+    if !path.as_ref().ends_with(".checkpoint.arrow") {
+        return Ok(CachedCheckpointRecordRead::Miss);
+    }
+    let key = checkpoint_read_cache_key(state, path)?;
+    let (_, parts) = ObjectKey::parse_standing_runtime_checkpoint(path.to_string())
+        .map_err(ApiError::bad_request)?;
+    let Some((record, size, manifest_hash)) = cache.decoded_checkpoint_record_with_manifest_hash(
+        &key,
+        &parts.tenant_id,
+        &parts.program_id,
+        &parts.view_id,
+        expected_schema_hash,
+        &key.codec,
+    ) else {
+        return Ok(CachedCheckpointRecordRead::Miss);
+    };
+    if manifest_hash != expected_manifest_hash {
+        return Ok(CachedCheckpointRecordRead::Miss);
+    }
+    if size > max_bytes {
+        return Ok(CachedCheckpointRecordRead::OverBudget { size });
+    }
+    if let Some(account) = &state.materialized_read_cache_hit_accountant {
+        account(path.as_ref(), size)?;
+    }
+    Ok(CachedCheckpointRecordRead::Hit { record, size })
+}
+
 pub(super) async fn read_cached_checkpoint_record(
     state: &ApiState,
     path: &ObjectPath,
@@ -4215,7 +4384,14 @@ pub(super) async fn read_cached_checkpoint_record(
         ));
     }
     let record = std::sync::Arc::new(record);
-    cache_decoded_checkpoint_record(state, &key, &parts, &record, size);
+    cache_decoded_checkpoint_record(
+        state,
+        &key,
+        &parts,
+        &record,
+        size,
+        stable_bytes_hash(&bytes),
+    );
     Ok(CachedCheckpointRecordRead::Hit { record, size })
 }
 
@@ -4274,7 +4450,14 @@ pub(super) async fn read_uncached_checkpoint_record(
     let record = std::sync::Arc::new(record);
     let (_, parts) = ObjectKey::parse_standing_runtime_checkpoint(path.to_string())
         .map_err(ApiError::bad_request)?;
-    cache_decoded_checkpoint_record(state, &key, &parts, &record, bytes.len() as u64);
+    cache_decoded_checkpoint_record(
+        state,
+        &key,
+        &parts,
+        &record,
+        bytes.len() as u64,
+        stable_bytes_hash(&bytes),
+    );
     if let Some(cache) = &state.materialized_read_cache {
         cache
             .insert(key, bytes.clone(), |candidate| {
@@ -4295,6 +4478,7 @@ fn cache_decoded_checkpoint_record(
     parts: &StandingRuntimeCheckpointKeyParts,
     record: &std::sync::Arc<StandingRuntimeCheckpointRecord>,
     encoded_size: u64,
+    manifest_hash: String,
 ) {
     if let Some(cache) = &state.materialized_read_cache {
         cache.cache_decoded_checkpoint_record(
@@ -4305,6 +4489,7 @@ fn cache_decoded_checkpoint_record(
             &key.codec,
             std::sync::Arc::clone(record),
             encoded_size,
+            manifest_hash,
         );
     }
 }
@@ -4712,28 +4897,55 @@ pub(super) fn checkpoint_read_cache_key(
     state: &ApiState,
     path: &ObjectPath,
 ) -> Result<materialized_read_cache::MaterializedReadCacheKey, ApiError> {
-    // shortcut: output manifests/deltas/pages need codec-specific commitments, not checkpoint hashes; revisit with their own validated cache keys.
     // shortcut: LIST discovery and its initial GET lack a fresh pointer commitment; keep them live until authoritative metadata replaces discovery.
     let raw = path.as_ref();
     let raw_name = raw.rsplit('/').next().unwrap_or(raw);
     let fragment = raw_name.split_once(".fragment-");
     let fragment_hash =
         fragment.and_then(|(_, suffix)| suffix.rsplit_once('-').map(|(_, hash)| hash.to_string()));
-    let (output_id, content_hash, checkpoint_epoch) =
-        if let Ok((_, p)) = ObjectKey::parse_standing_runtime_checkpoint(raw.to_string()) {
-            (p.view_id, p.content_hash, p.logical_epoch)
-        } else {
-            let root = fragment.map_or(raw, |(base, _)| {
-                &raw[..raw.len() - raw_name.len() + base.len()]
-            });
-            let (_, p) = ObjectKey::parse_standing_runtime_state_payload(root.to_string())
-                .map_err(ApiError::bad_request)?;
-            (
-                p.view_id,
-                fragment_hash.unwrap_or(p.state_content_hash),
-                p.logical_epoch,
-            )
-        };
+    let (output_id, content_hash, checkpoint_epoch, codec) = if let Ok((_, p)) =
+        ObjectKey::parse_standing_runtime_checkpoint(raw.to_string())
+    {
+        (
+            p.view_id,
+            p.content_hash,
+            p.logical_epoch,
+            "velorix-arrow-ipc-zstd3-v1",
+        )
+    } else if let Ok((_, p)) = ObjectKey::parse_standing_runtime_output_delta(raw.to_string()) {
+        (
+            p.view_id,
+            p.delta_content_hash,
+            p.logical_epoch,
+            "velorix-output-delta-arrow-v1",
+        )
+    } else if let Ok((_, p)) = ObjectKey::parse_standing_runtime_output_manifest(raw.to_string()) {
+        (
+            p.view_id,
+            p.output_content_hash,
+            p.logical_epoch,
+            "velorix-output-manifest-json-v1",
+        )
+    } else if let Ok((_, p)) = ObjectKey::parse_standing_runtime_output_page(raw.to_string()) {
+        (
+            p.view_id,
+            p.page_content_hash,
+            p.logical_epoch,
+            "velorix-output-page-arrow-v1",
+        )
+    } else {
+        let root = fragment.map_or(raw, |(base, _)| {
+            &raw[..raw.len() - raw_name.len() + base.len()]
+        });
+        let (_, p) = ObjectKey::parse_standing_runtime_state_payload(root.to_string())
+            .map_err(ApiError::bad_request)?;
+        (
+            p.view_id,
+            fragment_hash.unwrap_or(p.state_content_hash),
+            p.logical_epoch,
+            "checkpoint-arrow-zstd-v2",
+        )
+    };
     Ok(materialized_read_cache::MaterializedReadCacheKey {
         store_id: state.materialized_read_cache_store_id().to_string(),
         namespace: state.materialized_read_cache_namespace().to_string(),
@@ -4742,18 +4954,13 @@ pub(super) fn checkpoint_read_cache_key(
         output_id,
         object_path: raw.to_string(),
         content_hash,
-        codec: if raw.ends_with(".checkpoint.arrow") {
-            "velorix-arrow-ipc-zstd3-v1"
-        } else {
-            "checkpoint-arrow-zstd-v2"
-        }
-        .into(),
+        codec: codec.into(),
         checkpoint_epoch,
         root_hash: String::new(),
     })
 }
 
-fn checkpoint_cache_bytes_match(
+pub(super) fn checkpoint_cache_bytes_match(
     state: &ApiState,
     path: &str,
     content_hash: &str,
@@ -4788,6 +4995,16 @@ fn checkpoint_cache_bytes_match(
         return standing_runtime_checkpoint_record_from_slice(bytes)
             .ok()
             .is_some_and(|record| record.checkpoint.state_root.content_hash == content_hash);
+    }
+    if path.ends_with(".output-delta.arrow") {
+        return output_delta_record::decode(bytes, state.max_standing_runtime_state_payload_bytes)
+            .ok()
+            .is_some_and(|record| record.delta_content_hash == content_hash);
+    }
+    if path.ends_with(".output-manifest.json") {
+        return serde_json::from_slice::<StandingRuntimeOutputManifestRecord>(bytes)
+            .ok()
+            .is_some_and(|record| record.output_content_hash == content_hash);
     }
     stable_bytes_hash(bytes) == content_hash
 }

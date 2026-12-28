@@ -220,8 +220,15 @@ pub(super) struct ActiveViewReadSnapshot {
 
 impl ActiveViewReadSnapshot {
     pub(super) async fn load(state: &ApiState) -> Result<Self, ApiError> {
-        let started = std::time::Instant::now();
         let snapshot = read_active_view_registry_snapshot(state).await?;
+        Self::from_registry_snapshot(state, snapshot).await
+    }
+
+    pub(super) async fn from_registry_snapshot(
+        state: &ApiState,
+        snapshot: ActiveViewRegistrySnapshotV1,
+    ) -> Result<Self, ApiError> {
+        let started = std::time::Instant::now();
         let revision = snapshot.snapshot_revision;
         let records = snapshot
             .records
@@ -464,14 +471,73 @@ pub(super) async fn read_active_view_registry_snapshot(
     let meta_store = state.meta_store.as_ref().ok_or_else(|| {
         ApiError::internal("active-view Meta registry is required; S3 fallback is disabled")
     })?;
+    let scope = active_view_registry_scope(state);
     let snapshot = meta_store
         .read_active_view_registry_snapshot(ActiveViewRegistryReadRequestV1 {
-            scope: active_view_registry_scope(state),
+            scope: scope.clone(),
         })
         .await
         .map_err(meta_error_to_api)?;
-    validate_active_view_registry_snapshot(&snapshot)?;
+    if let Some(cache) = state.materialized_read_cache.as_ref() {
+        if !snapshot.imported {
+            return Err(ApiError::conflict(
+                "active-view Meta registry has not been imported; explicit migration is required",
+            ));
+        }
+        let mut ids = BTreeSet::new();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        for versioned in &snapshot.records {
+            if versioned.generation == 0 || !ids.insert(versioned.record.view_id.as_str()) {
+                return Err(ApiError::internal(
+                    "active-view Meta registry snapshot contains an invalid or duplicate record",
+                ));
+            }
+            versioned.record.view_id.hash(&mut hasher);
+            versioned.generation.hash(&mut hasher);
+            versioned.record.spec_hash.hash(&mut hasher);
+            versioned
+                .record
+                .api
+                .as_ref()
+                .and_then(|api| api.url_path.as_deref())
+                .hash(&mut hasher);
+            versioned
+                .record
+                .runtime
+                .as_ref()
+                .and_then(|r| r.logical_plan.as_ref())
+                .and_then(|p| p.plan_hash.as_deref())
+                .hash(&mut hasher);
+        }
+        let cache_key = (
+            scope.authority_store_id,
+            scope.namespace,
+            snapshot.snapshot_revision,
+            snapshot.records.len(),
+            hasher.finish(),
+        );
+        if !cache.is_validated_registry_snapshot(&cache_key) {
+            validate_active_view_registry_snapshot(&snapshot)?;
+            cache.insert_validated_registry_snapshot(cache_key);
+        }
+    } else {
+        validate_active_view_registry_snapshot(&snapshot)?;
+    }
     Ok(snapshot)
+}
+
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 pub(super) fn validate_active_view_registry_snapshot(
@@ -482,8 +548,9 @@ pub(super) fn validate_active_view_registry_snapshot(
             "active-view Meta registry has not been imported; explicit migration is required",
         ));
     }
-    let encoded = serde_json::to_vec(snapshot).map_err(ApiError::internal)?;
-    if encoded.len() > MAX_ACTIVE_VIEW_REGISTRY_SNAPSHOT_BYTES {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, snapshot).map_err(ApiError::internal)?;
+    if counter.0 > MAX_ACTIVE_VIEW_REGISTRY_SNAPSHOT_BYTES {
         return Err(ApiError::internal(format!(
             "active-view Meta registry snapshot exceeds {} bytes",
             MAX_ACTIVE_VIEW_REGISTRY_SNAPSHOT_BYTES
@@ -505,8 +572,14 @@ pub(super) async fn load_active_view_record_with_cache_status(
     registry: &MaterializedViewRegistry,
     record: velorix_control::storage_admin::ActiveMaterializedViewRecord,
 ) -> Result<(ActiveMaterializedView, bool), ApiError> {
-    let (bytes, cache_hit) = if let Some(cache) = &state.materialized_read_cache {
+    if let Some(cache) = &state.materialized_read_cache {
         let key = active_view_spec_cache_key(state, registry, &record.view_id, &record.spec_hash)?;
+        if let Some(spec) = cache.decoded_view_spec(&key) {
+            let active = registry
+                .active_view_from_validated_spec(record, (*spec).clone())
+                .map_err(materialized_view_registry_error_to_api)?;
+            return Ok((active, true));
+        }
         let view_id = record.view_id.clone();
         let spec_hash = record.spec_hash.clone();
         let fetched = std::sync::atomic::AtomicBool::new(false);
@@ -517,7 +590,7 @@ pub(super) async fn load_active_view_record_with_cache_status(
         };
         let (bytes, cache_hit) = cache
             .read_through(
-                key,
+                key.clone(),
                 || async {
                     fetched.store(true, std::sync::atomic::Ordering::Relaxed);
                     registry.read_spec_bytes(&view_id, &spec_hash).await
@@ -527,18 +600,24 @@ pub(super) async fn load_active_view_record_with_cache_status(
             .await
             .map_err(materialized_view_registry_error_to_api)
             .map(|bytes| (bytes, !fetched.load(std::sync::atomic::Ordering::Relaxed)))?;
-        (bytes, cache_hit)
+        let spec = registry
+            .parse_and_validate_spec_bytes(&record.view_id, &record.spec_hash, &bytes)
+            .map_err(materialized_view_registry_error_to_api)?;
+        cache.insert_decoded_view_spec(key, Arc::new(spec.clone()));
+        let active = registry
+            .active_view_from_validated_spec(record, spec)
+            .map_err(materialized_view_registry_error_to_api)?;
+        Ok((active, cache_hit))
     } else {
         let bytes = registry
             .read_spec_bytes(&record.view_id, &record.spec_hash)
             .await
             .map_err(materialized_view_registry_error_to_api)?;
-        (bytes, false)
-    };
-    let active = registry
-        .active_view_from_spec_bytes(record, &bytes)
-        .map_err(materialized_view_registry_error_to_api)?;
-    Ok((active, cache_hit))
+        let active = registry
+            .active_view_from_spec_bytes(record, &bytes)
+            .map_err(materialized_view_registry_error_to_api)?;
+        Ok((active, false))
+    }
 }
 
 #[cfg(test)]
@@ -678,7 +757,7 @@ pub(super) fn demand_cache_stage(
     }
 }
 
-fn active_view_spec_cache_key(
+pub(super) fn active_view_spec_cache_key(
     state: &ApiState,
     registry: &MaterializedViewRegistry,
     view_id: &str,
@@ -1528,7 +1607,7 @@ pub(super) fn published_delta_to_record_batch(
     published_rows_to_record_batch(binding, &rows)
 }
 
-fn published_rows_to_record_batch(
+pub(super) fn published_rows_to_record_batch(
     binding: &PublishedRelationBindingV1,
     rows: &[velorix_core::delta::DeltaRecord],
 ) -> Result<RecordBatch, ApiError> {

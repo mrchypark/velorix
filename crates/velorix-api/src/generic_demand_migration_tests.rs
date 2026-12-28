@@ -85,8 +85,8 @@ async fn checkpoint_body_and_fragment_reads_share_cache_and_preserve_disabled_pa
     }
     assert_eq!(
         counts.get_paths(),
-        vec![arrow_key.as_str().to_string()],
-        "warm Arrow state read must reuse verified bytes"
+        Vec::<String>::new(),
+        "write-through foyer warming must serve persisted Arrow state with zero S3 GETs"
     );
 
     let fragment_body = b"fragment bytes".to_vec();

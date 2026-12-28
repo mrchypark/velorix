@@ -7,9 +7,12 @@ use std::{
 
 use arrow::{
     array::{
-        BinaryBuilder, BooleanBuilder, Float64Builder, Int64Builder, ListBuilder, StringBuilder,
+        BinaryBuilder, BooleanArray, BooleanBuilder, Float64Array, Float64Builder, Int32Array,
+        Int64Array, Int64Builder, LargeStringArray, ListBuilder, StringArray, StringBuilder,
+        StringViewArray, UInt64Array,
     },
-    datatypes::Schema,
+    compute::{and_kleene, filter_record_batch, kernels::cmp},
+    datatypes::{DataType, Schema},
     record_batch::RecordBatch,
 };
 use datafusion::{
@@ -289,6 +292,10 @@ pub async fn query_record_batches_table_with_bindings_and_policy_and_permit(
     if bind_values.is_empty() && is_plain_select_all(sql, table_name) {
         return enforce_passthrough_policy(batches, policy);
     }
+    let batch_schema = schema_for_record_batches(&batches)?;
+    if let Some(plan) = try_plan_simple_table_query(table_name, &batch_schema, sql, bind_values) {
+        return execute_simple_table_query(&plan, batches, policy);
+    }
     let context = record_batches_context(table_name, batches, policy)?;
     let limits = QueryRuntimeLimits::from_policy(policy);
     let dataframe = limits
@@ -440,6 +447,9 @@ pub async fn validate_record_batch_table_query_with_bindings_and_policy(
     policy.validate().map_err(QueryError::from)?;
     validate_sql_text_policy(sql, policy).map_err(QueryError::from)?;
     if bind_values.is_empty() && is_plain_select_all(sql, table_name) {
+        return Ok(());
+    }
+    if try_plan_simple_table_query(table_name, &table_schema, sql, bind_values).is_some() {
         return Ok(());
     }
 
@@ -967,6 +977,431 @@ fn map_datafusion_error(error: DataFusionError) -> QueryError {
     QueryError::engine(error)
 }
 
+#[derive(Clone, Debug)]
+enum SimpleCmpOp {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+}
+
+impl SimpleCmpOp {
+    fn flip(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::NotEq => Self::NotEq,
+            Self::Lt => Self::Gt,
+            Self::LtEq => Self::GtEq,
+            Self::Gt => Self::Lt,
+            Self::GtEq => Self::LtEq,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum SimpleLiteral {
+    Utf8(String),
+    Int32(i32),
+    Int64(i64),
+    UInt64(u64),
+    Float64(f64),
+    Boolean(bool),
+}
+
+#[derive(Clone, Debug)]
+struct SimplePredicate {
+    col_idx: usize,
+    op: SimpleCmpOp,
+    literal: SimpleLiteral,
+}
+
+#[derive(Clone, Debug)]
+struct SimpleTableQueryPlan {
+    projection: Vec<usize>,
+    predicates: Vec<SimplePredicate>,
+}
+
+fn ident_matches_name(ident: &ast::Ident, expected: &str) -> bool {
+    if ident.quote_style.is_some() {
+        ident.value == expected
+    } else {
+        ident.value.eq_ignore_ascii_case(expected)
+    }
+}
+
+fn resolve_schema_col_index(schema: &Schema, ident: &ast::Ident) -> Option<usize> {
+    let mut matched = None;
+    for (idx, field) in schema.fields().iter().enumerate() {
+        let is_match = if ident.quote_style.is_some() {
+            field.name() == &ident.value
+        } else {
+            field.name().eq_ignore_ascii_case(&ident.value)
+        };
+        if is_match {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(idx);
+        }
+    }
+    matched
+}
+
+fn resolve_column_expr(
+    expr: &ast::Expr,
+    table_name: &str,
+    alias: Option<&ast::Ident>,
+    schema: &Schema,
+) -> Option<usize> {
+    match expr {
+        ast::Expr::Identifier(ident) => resolve_schema_col_index(schema, ident),
+        ast::Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+            let tbl = &parts[0];
+            let tbl_matches = ident_matches_name(tbl, table_name)
+                || alias.is_some_and(|a| {
+                    if tbl.quote_style.is_some() || a.quote_style.is_some() {
+                        tbl.value == a.value
+                    } else {
+                        tbl.value.eq_ignore_ascii_case(&a.value)
+                    }
+                });
+            if !tbl_matches {
+                return None;
+            }
+            resolve_schema_col_index(schema, &parts[1])
+        }
+        _ => None,
+    }
+}
+
+fn parse_simple_literal(expr: &ast::Expr, data_type: &DataType) -> Option<SimpleLiteral> {
+    let (negate, value) = match expr {
+        ast::Expr::Value(v) => (false, &v.value),
+        ast::Expr::UnaryOp {
+            op: ast::UnaryOperator::Minus,
+            expr,
+        } => match expr.as_ref() {
+            ast::Expr::Value(v) => (true, &v.value),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match (data_type, value) {
+        (
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            ast::Value::SingleQuotedString(s),
+        ) if !negate => Some(SimpleLiteral::Utf8(s.clone())),
+        (DataType::Boolean, ast::Value::Boolean(b)) if !negate => Some(SimpleLiteral::Boolean(*b)),
+        (DataType::Int64, ast::Value::Number(raw, false)) => {
+            let s = if negate {
+                format!("-{raw}")
+            } else {
+                raw.clone()
+            };
+            s.parse::<i64>().ok().map(SimpleLiteral::Int64)
+        }
+        (DataType::Int32, ast::Value::Number(raw, false)) => {
+            let s = if negate {
+                format!("-{raw}")
+            } else {
+                raw.clone()
+            };
+            s.parse::<i32>().ok().map(SimpleLiteral::Int32)
+        }
+        (DataType::UInt64, ast::Value::Number(raw, false)) if !negate => {
+            raw.parse::<u64>().ok().map(SimpleLiteral::UInt64)
+        }
+        (DataType::Float64, ast::Value::Number(raw, false)) => {
+            let s = if negate {
+                format!("-{raw}")
+            } else {
+                raw.clone()
+            };
+            let parsed = s.parse::<f64>().ok()?;
+            parsed.is_finite().then_some(SimpleLiteral::Float64(parsed))
+        }
+        _ => None,
+    }
+}
+
+fn collect_simple_predicates(
+    expr: &ast::Expr,
+    table_name: &str,
+    alias: Option<&ast::Ident>,
+    schema: &Schema,
+    out: &mut Vec<SimplePredicate>,
+) -> Option<()> {
+    match expr {
+        ast::Expr::Nested(inner) => {
+            collect_simple_predicates(inner, table_name, alias, schema, out)
+        }
+        ast::Expr::BinaryOp {
+            left,
+            op: ast::BinaryOperator::And,
+            right,
+        } => {
+            collect_simple_predicates(left, table_name, alias, schema, out)?;
+            collect_simple_predicates(right, table_name, alias, schema, out)
+        }
+        ast::Expr::BinaryOp { left, op, right } => {
+            let cmp_op = match op {
+                ast::BinaryOperator::Eq => SimpleCmpOp::Eq,
+                ast::BinaryOperator::NotEq => SimpleCmpOp::NotEq,
+                ast::BinaryOperator::Lt => SimpleCmpOp::Lt,
+                ast::BinaryOperator::LtEq => SimpleCmpOp::LtEq,
+                ast::BinaryOperator::Gt => SimpleCmpOp::Gt,
+                ast::BinaryOperator::GtEq => SimpleCmpOp::GtEq,
+                _ => return None,
+            };
+            if let Some(col_idx) = resolve_column_expr(left, table_name, alias, schema) {
+                let literal = parse_simple_literal(right, schema.field(col_idx).data_type())?;
+                out.push(SimplePredicate {
+                    col_idx,
+                    op: cmp_op,
+                    literal,
+                });
+                Some(())
+            } else if let Some(col_idx) = resolve_column_expr(right, table_name, alias, schema) {
+                let literal = parse_simple_literal(left, schema.field(col_idx).data_type())?;
+                out.push(SimplePredicate {
+                    col_idx,
+                    op: cmp_op.flip(),
+                    literal,
+                });
+                Some(())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn try_plan_simple_table_query(
+    table_name: &str,
+    schema: &Schema,
+    sql: &str,
+    bind_values: &[QueryBindValue],
+) -> Option<SimpleTableQueryPlan> {
+    if !bind_values.is_empty() {
+        return None;
+    }
+    let dialect = GenericDialect {};
+    let mut statements = Parser::parse_sql(&dialect, sql).ok()?;
+    if statements.len() != 1 {
+        return None;
+    }
+    let Statement::Query(query) = statements.pop()? else {
+        return None;
+    };
+    if query.with.is_some()
+        || query.order_by.is_some()
+        || query.limit_clause.is_some()
+        || query.fetch.is_some()
+        || !query.locks.is_empty()
+        || query.for_clause.is_some()
+        || query.settings.is_some()
+        || query.format_clause.is_some()
+    {
+        return None;
+    }
+    let SetExpr::Select(select) = *query.body else {
+        return None;
+    };
+    let group_empty = matches!(
+        &select.group_by,
+        ast::GroupByExpr::Expressions(exprs, mods) if exprs.is_empty() && mods.is_empty()
+    );
+    if select.distinct.is_some()
+        || select.top.is_some()
+        || select.into.is_some()
+        || !select.lateral_views.is_empty()
+        || !group_empty
+        || select.having.is_some()
+        || select.qualify.is_some()
+        || !select.cluster_by.is_empty()
+        || !select.distribute_by.is_empty()
+        || !select.sort_by.is_empty()
+        || !select.named_window.is_empty()
+        || select.prewhere.is_some()
+        || select.value_table_mode.is_some()
+    {
+        return None;
+    }
+    if select.from.len() != 1 {
+        return None;
+    }
+    let table_with_joins = &select.from[0];
+    if !table_with_joins.joins.is_empty() {
+        return None;
+    }
+    let TableFactor::Table {
+        name,
+        alias,
+        args: None,
+        with_hints,
+        version: None,
+        with_ordinality: false,
+        partitions,
+        json_path: None,
+        sample: None,
+        index_hints,
+    } = &table_with_joins.relation
+    else {
+        return None;
+    };
+    if !with_hints.is_empty() || !partitions.is_empty() || !index_hints.is_empty() {
+        return None;
+    }
+    if name.0.len() != 1 {
+        return None;
+    }
+    let table_ident = name.0[0].as_ident()?;
+    if !ident_matches_name(table_ident, table_name) {
+        return None;
+    }
+    let alias_ident = if let Some(alias) = alias {
+        if !alias.columns.is_empty() {
+            return None;
+        }
+        Some(&alias.name)
+    } else {
+        None
+    };
+
+    if select.projection.is_empty() {
+        return None;
+    }
+    let mut projection = Vec::with_capacity(select.projection.len());
+    for item in &select.projection {
+        match item {
+            ast::SelectItem::Wildcard(opts) => {
+                if opts.opt_ilike.is_some()
+                    || opts.opt_exclude.is_some()
+                    || opts.opt_except.is_some()
+                    || opts.opt_replace.is_some()
+                    || opts.opt_rename.is_some()
+                {
+                    return None;
+                }
+                projection.extend(0..schema.fields().len());
+            }
+            ast::SelectItem::UnnamedExpr(expr) => {
+                projection.push(resolve_column_expr(expr, table_name, alias_ident, schema)?);
+            }
+            _ => return None,
+        }
+    }
+
+    let mut predicates = Vec::new();
+    if let Some(selection) = &select.selection {
+        collect_simple_predicates(selection, table_name, alias_ident, schema, &mut predicates)?;
+    }
+
+    Some(SimpleTableQueryPlan {
+        projection,
+        predicates,
+    })
+}
+
+fn eval_simple_cmp(
+    col: &dyn arrow::array::Array,
+    op: &SimpleCmpOp,
+    lit: &SimpleLiteral,
+) -> Result<BooleanArray, arrow::error::ArrowError> {
+    macro_rules! cmp_with_datum {
+        ($rhs:expr) => {{
+            let rhs = $rhs;
+            match op {
+                SimpleCmpOp::Eq => cmp::eq(&col, &rhs),
+                SimpleCmpOp::NotEq => cmp::neq(&col, &rhs),
+                SimpleCmpOp::Lt => cmp::lt(&col, &rhs),
+                SimpleCmpOp::LtEq => cmp::lt_eq(&col, &rhs),
+                SimpleCmpOp::Gt => cmp::gt(&col, &rhs),
+                SimpleCmpOp::GtEq => cmp::gt_eq(&col, &rhs),
+            }
+        }};
+    }
+    match (col.data_type(), lit) {
+        (DataType::Utf8, SimpleLiteral::Utf8(s)) => {
+            cmp_with_datum!(StringArray::new_scalar(s.as_str()))
+        }
+        (DataType::LargeUtf8, SimpleLiteral::Utf8(s)) => {
+            cmp_with_datum!(LargeStringArray::new_scalar(s.as_str()))
+        }
+        (DataType::Utf8View, SimpleLiteral::Utf8(s)) => {
+            cmp_with_datum!(StringViewArray::new_scalar(s.as_str()))
+        }
+        (DataType::Int32, SimpleLiteral::Int32(v)) => cmp_with_datum!(Int32Array::new_scalar(*v)),
+        (DataType::Int64, SimpleLiteral::Int64(v)) => cmp_with_datum!(Int64Array::new_scalar(*v)),
+        (DataType::UInt64, SimpleLiteral::UInt64(v)) => {
+            cmp_with_datum!(UInt64Array::new_scalar(*v))
+        }
+        (DataType::Float64, SimpleLiteral::Float64(v)) => {
+            cmp_with_datum!(Float64Array::new_scalar(*v))
+        }
+        (DataType::Boolean, SimpleLiteral::Boolean(b)) => {
+            cmp_with_datum!(BooleanArray::new_scalar(*b))
+        }
+        _ => Err(arrow::error::ArrowError::ComputeError(
+            "mismatched simple predicate column type".into(),
+        )),
+    }
+}
+
+fn execute_simple_table_query(
+    plan: &SimpleTableQueryPlan,
+    batches: Vec<RecordBatch>,
+    policy: QueryPolicy,
+) -> Result<Vec<RecordBatch>, QueryError> {
+    let schema = schema_for_record_batches(&batches)?;
+    let projected_schema = Arc::new(
+        schema
+            .project(&plan.projection)
+            .map_err(|e| QueryError::engine(DataFusionError::ArrowError(Box::new(e), None)))?,
+    );
+    let mut output = Vec::with_capacity(batches.len());
+    for batch in batches {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let filtered = if plan.predicates.is_empty() {
+            batch
+        } else {
+            let mut mask_opt: Option<BooleanArray> = None;
+            for pred in &plan.predicates {
+                let step =
+                    eval_simple_cmp(batch.column(pred.col_idx).as_ref(), &pred.op, &pred.literal)
+                        .map_err(|e| {
+                        QueryError::engine(DataFusionError::ArrowError(Box::new(e), None))
+                    })?;
+                mask_opt = Some(match mask_opt {
+                    None => step,
+                    Some(prev) => and_kleene(&prev, &step).map_err(|e| {
+                        QueryError::engine(DataFusionError::ArrowError(Box::new(e), None))
+                    })?,
+                });
+            }
+            let mask = mask_opt.expect("predicates non-empty");
+            filter_record_batch(&batch, &mask)
+                .map_err(|e| QueryError::engine(DataFusionError::ArrowError(Box::new(e), None)))?
+        };
+        if filtered.num_rows() == 0 {
+            continue;
+        }
+        let projected = filtered
+            .project(&plan.projection)
+            .map_err(|e| QueryError::engine(DataFusionError::ArrowError(Box::new(e), None)))?;
+        output.push(projected);
+    }
+    if output.is_empty() {
+        output.push(RecordBatch::new_empty(projected_schema));
+    }
+    enforce_passthrough_policy(output, policy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -977,5 +1412,93 @@ mod tests {
             query_bind_value_to_scalar_value(&QueryBindValue::UInt64(u64::MAX)),
             ScalarValue::UInt64(Some(u64::MAX))
         );
+    }
+
+    #[tokio::test]
+    async fn simple_table_query_fast_path_matches_datafusion_and_falls_back() {
+        use arrow::datatypes::Field;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("region", DataType::Utf8View, true),
+            Field::new("score", DataType::Float64, true),
+            Field::new("active", DataType::Boolean, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringViewArray::from(vec![
+                    Some("us"),
+                    Some("eu"),
+                    None,
+                    Some("us"),
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(10.5),
+                    Some(-2.0),
+                    Some(5.0),
+                    None,
+                ])),
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(false),
+                    Some(true),
+                    Some(true),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let sql = "SELECT id, score FROM my_view v WHERE v.region = 'us' AND active = true AND score > -1.0";
+        let plan = try_plan_simple_table_query("my_view", &schema, sql, &[])
+            .expect("simple conjunction should use fast path");
+        let fast =
+            execute_simple_table_query(&plan, vec![batch.clone()], QueryPolicy::default()).unwrap();
+        let df_ctx =
+            record_batches_context("my_view", vec![batch.clone()], QueryPolicy::default()).unwrap();
+        let df = df_ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(fast.len(), 1);
+        assert_eq!(df.len(), 1);
+        assert_eq!(fast[0], df[0]);
+
+        // Empty result keeps projected schema.
+        let empty_sql = "SELECT region FROM my_view WHERE id > 999";
+        let empty_plan = try_plan_simple_table_query("my_view", &schema, empty_sql, &[]).unwrap();
+        let empty_fast =
+            execute_simple_table_query(&empty_plan, vec![batch.clone()], QueryPolicy::default())
+                .unwrap();
+        assert_eq!(empty_fast[0].num_rows(), 0);
+        assert_eq!(empty_fast[0].schema().fields().len(), 1);
+        assert_eq!(empty_fast[0].schema().field(0).name(), "region");
+
+        // Unsupported shapes fall back cleanly to DataFusion (None).
+        assert!(try_plan_simple_table_query(
+            "my_view",
+            &schema,
+            "SELECT id FROM my_view WHERE id = 1 OR id = 2",
+            &[],
+        )
+        .is_none());
+        assert!(try_plan_simple_table_query(
+            "my_view",
+            &schema,
+            "SELECT id AS x FROM my_view",
+            &[],
+        )
+        .is_none());
+        assert!(try_plan_simple_table_query(
+            "my_view",
+            &schema,
+            "SELECT id FROM my_view ORDER BY id",
+            &[],
+        )
+        .is_none());
+        assert!(try_plan_simple_table_query(
+            "my_view",
+            &schema,
+            "SELECT id FROM my_view WHERE region = 123",
+            &[],
+        )
+        .is_none());
     }
 }

@@ -693,6 +693,10 @@ pub enum DemandFrontierMode {
 pub trait StandingProgramRuntime {
     fn program_identity(&self) -> &StandingProgramIdentity;
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     fn input_schemas(&self) -> Vec<RelationSchema>;
 
     fn output_schemas(&self) -> Vec<RelationSchema>;

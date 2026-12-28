@@ -565,6 +565,19 @@ impl MaterializedViewRegistry {
 
     /// Decodes and validates spec bytes against both the immutable object
     /// identity and the active record that selected them.
+    pub fn parse_and_validate_spec_bytes(
+        &self,
+        view_id: &str,
+        spec_hash: &str,
+        bytes: &[u8],
+    ) -> Result<StandingViewSpec, MaterializedViewRegistryError> {
+        let spec: StandingViewSpec = serde_json::from_slice(bytes)?;
+        validate_materialized_standing_view_spec(&spec)?;
+        let spec_key = self.object_key(view_id, spec_hash)?;
+        self.validate_record_identity(&spec_key, &spec)?;
+        Ok(spec)
+    }
+
     pub fn active_view_from_spec_bytes(
         &self,
         record: ActiveMaterializedViewRecord,
@@ -574,7 +587,7 @@ impl MaterializedViewRegistry {
         self.active_view_from_spec(record, spec)
     }
 
-    fn active_view_from_spec(
+    pub fn active_view_from_spec(
         &self,
         record: ActiveMaterializedViewRecord,
         spec: StandingViewSpec,
@@ -584,6 +597,35 @@ impl MaterializedViewRegistry {
         validate_materialized_standing_view_spec(&spec)?;
         let spec_key = self.object_key(&record.view_id, &record.spec_hash)?;
         self.validate_record_identity(&spec_key, &spec)?;
+        let execution_mode = self.normalized_execution_mode(&record)?;
+        let lifecycle = self.normalized_lifecycle(&record, &execution_mode);
+
+        Ok(ActiveMaterializedView {
+            spec_hash: record.spec_hash,
+            spec,
+            execution_mode,
+            api: record.api,
+            artifact: record.artifact,
+            runtime: record.runtime,
+            lifecycle,
+        })
+    }
+
+    /// Builds an [`ActiveMaterializedView`] from an already-validated
+    /// [`StandingViewSpec`] (e.g., from the in-process decoded spec cache),
+    /// validating only the fresh active record's identity and view match.
+    pub fn active_view_from_validated_spec(
+        &self,
+        record: ActiveMaterializedViewRecord,
+        spec: StandingViewSpec,
+    ) -> Result<ActiveMaterializedView, MaterializedViewRegistryError> {
+        let active_key = self.active_object_key(&record.view_id)?;
+        self.validate_active_record_identity(&record.view_id, &record, &active_key)?;
+        if spec.view_id != record.view_id {
+            return Err(MaterializedViewRegistryError::RecordIdentityMismatch {
+                object_key: self.object_key(&record.view_id, &record.spec_hash)?,
+            });
+        }
         let execution_mode = self.normalized_execution_mode(&record)?;
         let lifecycle = self.normalized_lifecycle(&record, &execution_mode);
 

@@ -52,6 +52,10 @@ pub(super) struct StandingRuntimeCheckpointPersistContext {
     pub(super) expected_relation_source_cuts: Option<Vec<RelationIngestSourceIdentityCutV1>>,
     pub(super) validated_relation_publications: Vec<recovery::ValidatedRelationPublication>,
     pub(super) staged_event_time_state: Vec<EventTimeStateRef>,
+    pub(super) precomputed_native_dag_output: Option<(
+        RelationSchema,
+        Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
+    )>,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +86,7 @@ impl StandingRuntimeCheckpointPersistContext {
             expected_relation_source_cuts: None,
             validated_relation_publications: Vec::new(),
             staged_event_time_state: Vec::new(),
+            precomputed_native_dag_output: None,
         }
     }
 
@@ -116,6 +121,17 @@ impl StandingRuntimeCheckpointPersistContext {
 
     pub(super) fn with_event_time_state(mut self, references: Vec<EventTimeStateRef>) -> Self {
         self.staged_event_time_state = references;
+        self
+    }
+
+    pub(super) fn with_precomputed_native_dag_output(
+        mut self,
+        output: Option<(
+            RelationSchema,
+            Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
+        )>,
+    ) -> Self {
+        self.precomputed_native_dag_output = output;
         self
     }
 
@@ -394,28 +410,137 @@ pub(super) async fn ingest_epoch(
                 .await,
         );
     }
-    let view_snapshot = ActiveViewReadSnapshot::load(&state).await?;
-    let (locked_view_ids, _correction_guards) =
-        preflight_correction_ingest(&state, &prepared_batches, &view_snapshot).await?;
-    let epoch_manifest = persist_ingest_epoch_manifest(&state, &prepared_batches).await?;
+    let registry_snapshot = view_dependencies::read_active_view_registry_snapshot(&state).await?;
+    let needs_dependency_drain = registry_snapshot.records.iter().any(|versioned| {
+        versioned.record.runtime.as_ref().is_some_and(|runtime| {
+            runtime
+                .input_bindings
+                .iter()
+                .any(|input| matches!(input, StandingInputBindingV1::PublishedView { .. }))
+        })
+    });
+    let has_unknown_runtime = registry_snapshot.records.iter().any(|versioned| {
+        versioned.record.runtime.is_none() || versioned.record.lifecycle.is_none()
+    });
+    let mut all_matching_demand = !has_unknown_runtime;
+    if all_matching_demand {
+        let mut checks = Vec::new();
+        for versioned in &registry_snapshot.records {
+            let record = &versioned.record;
+            let Some(lifecycle) = record.lifecycle.as_ref() else {
+                continue;
+            };
+            let can_accept = view_query_availability(lifecycle);
+            let backfill_lag = lifecycle.admission_status
+                == MaterializedViewAdmissionStatus::Admitted
+                && lifecycle.deployment_status == MaterializedViewDeploymentStatus::Deploying
+                && lifecycle
+                    .message
+                    .as_deref()
+                    .is_some_and(|message| message.contains("backfill_required"));
+            if !can_accept && !backfill_lag {
+                continue;
+            }
+            let Some(runtime) = record.runtime.as_ref() else {
+                continue;
+            };
+            let matches_batch = runtime.input_bindings.iter().any(|binding| {
+                matches!(
+                    binding,
+                    StandingInputBindingV1::Source { relation, .. }
+                        if prepared_batches.iter().any(|prepared| {
+                            prepared.request.relation_id == relation.relation_id
+                                && prepared.request.relation_version == relation.relation_version
+                        })
+                )
+            });
+            if !matches_batch {
+                continue;
+            }
+            let is_source_free = runtime.input_bindings.is_empty()
+                && runtime.logical_plan.as_ref().is_some_and(|p| {
+                    matches!(p.execution, VelorixLogicalViewExecutionV1::Constant { .. })
+                });
+            if is_source_free {
+                continue;
+            }
+            let identity = runtime.standing_program_identity.clone();
+            let view_id = record.view_id.clone();
+            let state_ref = &state;
+            checks.push(async move {
+                let header =
+                    checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+                        state_ref, &identity, &view_id,
+                    )
+                    .await?;
+                Ok::<bool, ApiError>(header.is_none_or(|r| r.demand_materialization.is_some()))
+            });
+        }
+        if !checks.is_empty() {
+            let results = futures::future::try_join_all(checks).await?;
+            all_matching_demand = results.into_iter().all(|is_demand| is_demand);
+        }
+    }
+
+    let need_hydrated_snapshot =
+        !all_matching_demand || (state.allows_local_materialization() && needs_dependency_drain);
+    let view_snapshot = if need_hydrated_snapshot {
+        Some(
+            ActiveViewReadSnapshot::from_registry_snapshot(&state, registry_snapshot.clone())
+                .await?,
+        )
+    } else {
+        None
+    };
+    let mut demand_managed_cache: HashMap<String, bool> = HashMap::new();
+    let (locked_view_ids, _correction_guards, has_eager_view) =
+        if let Some(view_snapshot) = view_snapshot.as_ref() {
+            let (locked_view_ids, correction_guards) =
+                preflight_correction_ingest(&state, &prepared_batches, view_snapshot).await?;
+            let mut has_eager_view = !locked_view_ids.is_empty();
+            if !has_eager_view {
+                for active in view_snapshot.views() {
+                    if standing_runtime_can_accept_incremental_ingest(active)
+                        && prepared_batches
+                            .iter()
+                            .any(|prepared| view_uses_prepared_ingest_batch(active, prepared))
+                        && !is_demand_managed_view_cached(&state, active, &mut demand_managed_cache)
+                            .await?
+                    {
+                        has_eager_view = true;
+                        break;
+                    }
+                }
+            }
+            (locked_view_ids, correction_guards, has_eager_view)
+        } else {
+            (BTreeSet::new(), Vec::new(), false)
+        };
+    let epoch_manifest = if has_eager_view {
+        persist_ingest_epoch_manifest(&state, &prepared_batches).await?
+    } else {
+        build_ingest_epoch_manifest(&prepared_batches)?
+    };
     timer.mark("epoch_manifest");
 
     let mut publication_outcomes = Vec::with_capacity(prepared_batches.len());
     for prepared in &prepared_batches {
         let mut known_retry = false;
-        for active in view_snapshot.views() {
-            if !locked_view_ids.contains(&active.spec.view_id) {
-                continue;
-            }
-            if let Some(identity) = active_standing_runtime_identity(active) {
-                known_retry |= read_ingest_epoch_view_convergence(
-                    &state,
-                    &epoch_manifest,
-                    identity,
-                    &active.spec.view_id,
-                )
-                .await?
-                .is_some();
+        if let Some(view_snapshot) = view_snapshot.as_ref() {
+            for active in view_snapshot.views() {
+                if !locked_view_ids.contains(&active.spec.view_id) {
+                    continue;
+                }
+                if let Some(identity) = active_standing_runtime_identity(active) {
+                    known_retry |= read_ingest_epoch_view_convergence(
+                        &state,
+                        &epoch_manifest,
+                        identity,
+                        &active.spec.view_id,
+                    )
+                    .await?
+                    .is_some();
+                }
             }
         }
         let publisher = state
@@ -451,61 +576,109 @@ pub(super) async fn ingest_epoch(
             )
             .await
             .map_err(relation_ingest_publisher_error_to_api)?;
+        if let Some(cache) = state.materialized_read_cache.as_ref() {
+            if let Some(cache_key) = demand_source::demand_source_cache_key(
+                &state,
+                &prepared.request.relation_id,
+                &prepared.request.relation_version,
+                &prepared.request.stream_id,
+                prepared.request.partition_id,
+                publication.object_key.as_str(),
+                &publication.object_digest,
+            ) {
+                if stable_bytes_hash(prepared.envelope.as_ref()) == publication.object_digest {
+                    cache
+                        .insert_validated(cache_key, prepared.envelope.clone())
+                        .await;
+                }
+            }
+        }
         publication_outcomes.push(publication.outcome);
     }
     timer.mark("authoritative_publish");
-    ensure_no_ingest_epoch_view_runtime_failures_with_snapshot(
-        &state,
-        &epoch_manifest,
-        &prepared_batches,
-        &view_snapshot,
-    )
-    .await?;
+    if has_eager_view {
+        let view_snapshot = view_snapshot
+            .as_ref()
+            .expect("eager view requires hydrated snapshot");
+        ensure_no_ingest_epoch_view_runtime_failures_with_snapshot(
+            &state,
+            &epoch_manifest,
+            &prepared_batches,
+            view_snapshot,
+            &mut demand_managed_cache,
+        )
+        .await?;
+    }
     let mut ensured_ingest_relations = BTreeSet::new();
     let mut runtime_pins = Vec::new();
-    for prepared in &prepared_batches {
-        let key = (
-            prepared.request.relation_id.as_str(),
-            prepared.request.relation_version.as_str(),
-        );
-        if ensured_ingest_relations.insert(key) {
-            runtime_pins.extend(
-                ensure_standing_runtimes_for_ingest_with_snapshot(
-                    &state,
-                    &prepared.request,
-                    &view_snapshot,
-                )
-                .await?,
+    if has_eager_view {
+        let view_snapshot = view_snapshot
+            .as_ref()
+            .expect("eager view requires hydrated snapshot");
+        for prepared in &prepared_batches {
+            let key = (
+                prepared.request.relation_id.as_str(),
+                prepared.request.relation_version.as_str(),
             );
+            if ensured_ingest_relations.insert(key) {
+                runtime_pins.extend(
+                    ensure_standing_runtimes_for_ingest_with_snapshot(
+                        &state,
+                        &prepared.request,
+                        view_snapshot,
+                        &mut demand_managed_cache,
+                    )
+                    .await?,
+                );
+            }
         }
     }
     timer.mark("ensure_runtime");
-    let materialization = materialize_prepared_ingest_epoch_for_ack_mode(
-        &state,
-        &epoch_manifest,
-        prepared_batches.clone(),
-        ack_mode,
-        &mut timer,
-        &locked_view_ids,
-        &view_snapshot,
-    )
-    .await?;
+    let materialization = if has_eager_view {
+        let view_snapshot = view_snapshot
+            .as_ref()
+            .expect("eager view requires hydrated snapshot");
+        materialize_prepared_ingest_epoch_for_ack_mode(
+            &state,
+            &epoch_manifest,
+            prepared_batches.clone(),
+            ack_mode,
+            &mut timer,
+            &locked_view_ids,
+            view_snapshot,
+        )
+        .await?
+    } else {
+        materialization_response(
+            if state.allows_local_materialization() {
+                "completed"
+            } else {
+                "deferred"
+            },
+            PreparedStandingRuntimeApplySummary::default(),
+        )
+    };
     if state.allows_local_materialization() {
-        drain_published_view_dependencies_from_snapshot(&state, &view_snapshot).await?;
-    }
-    for active in view_snapshot.views() {
-        if !state.allows_local_materialization() {
-            continue;
+        if let Some(view_snapshot) = view_snapshot.as_ref() {
+            drain_published_view_dependencies_from_snapshot(&state, view_snapshot).await?;
         }
-        // Ingest reconciles active graphs only. Historical baselines,
-        // including durable partial published-input checkpoints, are
-        // activated by explicit backfill after coverage is complete.
-        // Paused views must likewise remain paused.
-        if !view_query_availability(&active.lifecycle) {
-            continue;
-        }
-        if let Some(identity) = active_standing_runtime_identity(active) {
-            activate_authoritative_view_bootstrap(&state, identity, &active.spec.view_id).await?;
+        for versioned in &registry_snapshot.records {
+            let record = &versioned.record;
+            if !record
+                .lifecycle
+                .as_ref()
+                .is_some_and(view_query_availability)
+            {
+                continue;
+            }
+            if let Some(runtime) = record.runtime.as_ref() {
+                activate_authoritative_view_bootstrap(
+                    &state,
+                    &runtime.standing_program_identity,
+                    &record.view_id,
+                )
+                .await?;
+            }
         }
     }
     timer.mark("materialize_view_dependencies");
@@ -1020,6 +1193,44 @@ pub(super) fn same_ingest_epoch_source(left: &IngestEpochRange, right: &IngestEp
         && left.schema_fingerprint == right.schema_fingerprint
         && left.stream_id == right.stream_id
         && left.partition_id == right.partition_id
+}
+
+fn build_ingest_epoch_manifest(
+    prepared_batches: &[PreparedIngestBatch],
+) -> Result<PersistedIngestEpochManifest, ApiError> {
+    let mut batch_records = prepared_batches
+        .iter()
+        .map(ingest_epoch_manifest_batch_record)
+        .collect::<Result<Vec<_>, _>>()?;
+    batch_records.sort_by(|left, right| {
+        (
+            left.relation_id.as_str(),
+            left.relation_version.as_str(),
+            left.schema_fingerprint.as_str(),
+            left.stream_id.as_str(),
+            left.partition_id,
+            left.start_offset_inclusive,
+            left.end_offset_exclusive,
+            left.payload_digest.as_str(),
+        )
+            .cmp(&(
+                right.relation_id.as_str(),
+                right.relation_version.as_str(),
+                right.schema_fingerprint.as_str(),
+                right.stream_id.as_str(),
+                right.partition_id,
+                right.start_offset_inclusive,
+                right.end_offset_exclusive,
+                right.payload_digest.as_str(),
+            ))
+    });
+    let epoch_manifest_id = ingest_epoch_manifest_id(&batch_records)?;
+    let key =
+        ObjectKey::ingest_epoch_manifest(&epoch_manifest_id).map_err(ApiError::bad_request)?;
+    Ok(PersistedIngestEpochManifest {
+        epoch_manifest_id,
+        epoch_manifest_key: key.as_str().to_string(),
+    })
 }
 
 pub(super) async fn persist_ingest_epoch_manifest(
@@ -1622,6 +1833,7 @@ async fn preflight_correction_ingest(
                 state,
                 &prepared.request,
                 view_snapshot,
+                &mut HashMap::new(),
             )
             .await?,
         );
@@ -1692,22 +1904,48 @@ pub(super) async fn ensure_standing_runtimes_for_ingest(
     request: &IngestRowsRequest,
 ) -> Result<Vec<SharedStandingRuntime>, ApiError> {
     let snapshot = ActiveViewReadSnapshot::load(state).await?;
-    ensure_standing_runtimes_for_ingest_with_snapshot(state, request, &snapshot).await
+    ensure_standing_runtimes_for_ingest_with_snapshot(
+        state,
+        request,
+        &snapshot,
+        &mut HashMap::new(),
+    )
+    .await
+}
+
+async fn is_demand_managed_view_cached(
+    state: &ApiState,
+    active: &ActiveMaterializedView,
+    cache: &mut HashMap<String, bool>,
+) -> Result<bool, ApiError> {
+    if let Some(&cached) = cache.get(&active.spec.view_id) {
+        return Ok(cached);
+    }
+    let result = is_demand_managed_view(state, active).await?;
+    cache.insert(active.spec.view_id.clone(), result);
+    Ok(result)
 }
 
 async fn ensure_standing_runtimes_for_ingest_with_snapshot(
     state: &ApiState,
     request: &IngestRowsRequest,
     snapshot: &ActiveViewReadSnapshot,
+    demand_managed_cache: &mut HashMap<String, bool>,
 ) -> Result<Vec<SharedStandingRuntime>, ApiError> {
     // Acquisition can invalidate a resident from an older or unknown fence.
     // Resolve it before retaining any runtime Arc, including cache hits.
-    preacquire_standing_runtime_owners_for_ingest_with_snapshot(state, request, snapshot).await?;
+    preacquire_standing_runtime_owners_for_ingest_with_snapshot(
+        state,
+        request,
+        snapshot,
+        demand_managed_cache,
+    )
+    .await?;
     let active_views = snapshot.views();
     let mut runtime_pins = Vec::new();
     for active in active_views {
         if !standing_runtime_can_accept_incremental_ingest(active)
-            || is_demand_managed_view(state, active).await?
+            || is_demand_managed_view_cached(state, active, demand_managed_cache).await?
         {
             continue;
         }
@@ -1757,10 +1995,11 @@ async fn preacquire_standing_runtime_owners_for_ingest_with_snapshot(
     state: &ApiState,
     request: &IngestRowsRequest,
     snapshot: &ActiveViewReadSnapshot,
+    demand_managed_cache: &mut HashMap<String, bool>,
 ) -> Result<(), ApiError> {
     for active in snapshot.views() {
         if !standing_runtime_can_accept_incremental_ingest(active)
-            || is_demand_managed_view(state, active).await?
+            || is_demand_managed_view_cached(state, active, demand_managed_cache).await?
         {
             continue;
         }
@@ -1783,10 +2022,11 @@ async fn ensure_no_ingest_epoch_view_runtime_failures_with_snapshot(
     epoch_manifest: &PersistedIngestEpochManifest,
     prepared_batches: &[PreparedIngestBatch],
     snapshot: &ActiveViewReadSnapshot,
+    demand_managed_cache: &mut HashMap<String, bool>,
 ) -> Result<(), ApiError> {
     for active in snapshot.views() {
         if !standing_runtime_can_accept_incremental_ingest(active)
-            || is_demand_managed_view(state, active).await?
+            || is_demand_managed_view_cached(state, active, demand_managed_cache).await?
         {
             continue;
         }
@@ -2245,11 +2485,36 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_demand_mo
     demand_mode: Option<velorix_core::standing_program::DemandFrontierMode>,
 ) -> Result<StandingRuntimeApplyResult, ApiError> {
     state.require_local_materialization()?;
-    let before = runtime
-        .lock()
-        .map_err(|_| ApiError::internal("standing runtime lock poisoned"))?
-        .checkpoint()
-        .map_err(ApiError::bad_request)?;
+    let (evict_identity, evict_view_id) = {
+        let guard = runtime
+            .lock()
+            .map_err(|_| ApiError::internal("standing runtime lock poisoned"))?;
+        let identity = guard.program_identity().clone();
+        let view_id = identity.view_ids.first().cloned();
+        (identity, view_id)
+    };
+    let is_registered = evict_view_id
+        .as_deref()
+        .and_then(|view_id| {
+            state
+                .standing_runtime(&evict_identity, view_id)
+                .ok()
+                .flatten()
+        })
+        .is_some();
+    // Only take a pre-apply rollback snapshot for unregistered direct-Arc
+    // callers; registered runtimes are evicted and cleanly restored on error.
+    let before = if is_registered {
+        None
+    } else {
+        Some(
+            runtime
+                .lock()
+                .map_err(|_| ApiError::internal("standing runtime lock poisoned"))?
+                .checkpoint()
+                .map_err(ApiError::bad_request)?,
+        )
+    };
     let result = async {
         cold_window_state::prepare_event_time_state(state, &runtime, &input_batches).await?;
         let output_deltas = apply_standing_runtime_changes_many_pure(
@@ -2263,12 +2528,18 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_demand_mo
         let staged_event_time_state =
             cold_window_state::persist_event_time_state(state, &runtime).await?;
         let runtime_for_cp = Arc::clone(&runtime);
-        let checkpoint = tokio::task::spawn_blocking(move || {
-            runtime_for_cp
+        let (checkpoint, precomputed_native_dag_output) = tokio::task::spawn_blocking(move || {
+            let guard = runtime_for_cp
                 .lock()
-                .map_err(|_| ApiError::internal("standing runtime lock poisoned"))?
-                .checkpoint()
-                .map_err(ApiError::bad_request)
+                .map_err(|_| ApiError::internal("standing runtime lock poisoned"))?;
+            let checkpoint = guard.checkpoint().map_err(ApiError::bad_request)?;
+            let precomputed_native_dag_output =
+                velorix_runtime::materialized_view_runtime::native_dag_live_output_batches(
+                    guard.as_ref(),
+                )
+                .transpose()
+                .map_err(ApiError::bad_request)?;
+            Ok::<_, ApiError>((checkpoint, precomputed_native_dag_output))
         })
         .await
         .map_err(ApiError::internal)??;
@@ -2276,20 +2547,26 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_demand_mo
             checkpoint,
             output_deltas,
             staged_event_time_state,
+            precomputed_native_dag_output,
         };
         validate_standing_runtime_budget(&result.output_deltas, &result.checkpoint, budget_limits)?;
         Ok(result)
     }
     .await;
     if result.is_err() {
-        *runtime
-            .lock()
-            .map_err(|_| ApiError::internal("standing runtime lock poisoned"))? =
-            velorix_runtime::materialized_view_runtime::restore_standing_runtime_with_limits(
-                before,
-                state.runtime_resource_limits(),
-            )
-            .map_err(ApiError::internal)?;
+        if let Some(before) = before {
+            *runtime
+                .lock()
+                .map_err(|_| ApiError::internal("standing runtime lock poisoned"))? =
+                velorix_runtime::materialized_view_runtime::restore_standing_runtime_with_limits(
+                    before,
+                    state.runtime_resource_limits(),
+                )
+                .map_err(ApiError::internal)?;
+        } else if let Some(view_id) = evict_view_id.as_deref() {
+            let _ =
+                view_admission::remove_standing_runtime_if_present(state, &evict_identity, view_id);
+        }
     }
     result
 }
