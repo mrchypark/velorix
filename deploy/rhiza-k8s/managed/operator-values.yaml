@@ -1,4 +1,7 @@
-# Rhiza 0.49.2. Keep failure grace and durability in the runtime profile.
+# Rhiza Operator v0.1.1 (oci://ghcr.io/mrchypark/charts/rhiza-operator 0.1.1,
+# compatible with Rhiza Core 0.55.x). Keep failure grace and durability in the
+# runtime profile.
 pollInterval: "5s"
 image:
-  tag: "v0.49.2@sha256:ed4dd9d2039653f8ec0c5cac817501b0d571fa1dd6302f712069d589e4c7d941"
+  repository: ghcr.io/mrchypark/rhiza-operator
+  tag: "v0.1.1@sha256:ec447b26b58bbab131dff43312e7dfbc5a3e70fae8b39261698e21bf3ab2c2e1"

@@ -127,7 +127,7 @@ pub struct RhizaKvMetaStore {
     root_notifications: bool,
     /// In-process broadcast sender fed immediately by every committed write on
     /// this node so `subscribe_root_changes` remains live even when managed
-    /// `rhizadb 0.55.1` omits `nextSub` initialization (`handle_exhausted`).
+    /// `rhizadb 0.55.2` omits `nextSub` initialization (`handle_exhausted`).
     local_root_tx: tokio::sync::broadcast::Sender<crate::MetaRootChangeEvent>,
     /// Forces one simulated CAS conflict for the retry regression test.
     #[cfg(test)]
@@ -455,7 +455,6 @@ impl RhizaKvMetaStore {
                 .graph_execute(
                     format!("velorix-graph-del-{}", Uuid::now_v7()),
                     delete_cypher,
-                    json!({}),
                     None,
                 )
                 .await
@@ -522,12 +521,7 @@ impl RhizaKvMetaStore {
                 ];
                 for cypher in statements {
                     let request_id = format!("velorix-graph-dep-{}", Uuid::now_v7());
-                    if let Err(err) = self
-                        .sql
-                        .kv()
-                        .graph_execute(request_id, cypher, json!({}), None)
-                        .await
-                    {
+                    if let Err(err) = self.sql.kv().graph_execute(request_id, cypher, None).await {
                         // Best-effort sync so non-graph managed policies keep serving.
                         report_graph_sync_error(&consumer_key, &producer_key, &err);
                         break;
@@ -679,7 +673,7 @@ impl RhizaKvMetaStore {
                         })
                         .to_string()
                         .into_bytes();
-                        // Best-effort zero-consensus QUIC ephemeral wakeup (v0.55.1).
+                        // Best-effort zero-consensus QUIC ephemeral wakeup (v0.55.2).
                         let _ = self
                             .sql
                             .kv()
@@ -1766,7 +1760,7 @@ impl MetaStore for RhizaKvMetaStore {
     /// - Rhiza `watch_tables` on `velorix_meta_clock` & `velorix_meta_entries`
     ///   so local commits always wake subscribers even without ephemeral hints.
     /// - In-process broadcast + 50ms local SQLite tick fallback when managed
-    ///   `rhizadb 0.55.1` returns `handle_exhausted` for native subscriptions.
+    ///   `rhizadb 0.55.2` returns `handle_exhausted` for native subscriptions.
     async fn subscribe_root_changes(
         &self,
     ) -> Result<mpsc::Receiver<crate::MetaRootChangeEvent>, MetaStoreError> {

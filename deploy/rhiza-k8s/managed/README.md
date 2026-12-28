@@ -1,6 +1,6 @@
-# Embedded Velorix Meta — Rhiza 0.55.1
+# Embedded Velorix Meta — Rhiza 0.55.2
 
-`velorix-meta` targets **`rhizadb = "=0.55.1"`** (`rhiza-backend`) and leans
+`velorix-meta` targets **`rhizadb = "=0.55.2"`** (`rhiza-backend`) and leans
 directly on Rhiza's native engines:
 - **Indexed scoped SQL** (`velorix_meta_clock` + `velorix_meta_entries` with
   `scope_key` secondary index, per-row `rev` optimistic CAS, absent-key
@@ -19,9 +19,11 @@ directly on Rhiza's native engines:
   engine. SQL remains authoritative if graph sync fails under a non-graph
   managed policy.
 
-For Operator-managed Kubernetes deployments, pair with the matching upstream
-Helm chart (`-f operator-values.yaml`) in a dedicated namespace. Historical
-0.49.2 rehearsal notes are retained below for provenance.
+For Operator-managed Kubernetes deployments, pair with the decoupled upstream
+Rhiza Operator Helm chart (`oci://ghcr.io/mrchypark/charts/rhiza-operator`,
+version `0.1.1`, `appVersion: v0.1.1`, compatible with Rhiza Core `0.55.x` and
+default `--concurrency=8`) using `-f operator-values.yaml` in a dedicated
+namespace. Historical 0.49.2 rehearsal notes are retained below for provenance.
 
 ### Historical Deployment Notes (Rhiza 0.49.2)
 
