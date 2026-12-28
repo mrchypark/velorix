@@ -17,6 +17,8 @@ pub struct GenericDagFieldV1 {
     pub name: String,
     pub data_type: SqlDataType,
     pub nullable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_arrow_type: Option<crate::relation::ArrowPhysicalTypeV1>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -494,6 +496,7 @@ impl Planner<'_> {
                 name: canonical_identifier(&name),
                 data_type,
                 nullable,
+                physical_arrow_type: None,
             };
             scope_fields.push((name, field));
         }
@@ -2595,6 +2598,7 @@ mod tests {
             name: "a".into(),
             data_type: SqlDataType::Int64,
             nullable: false,
+            physical_arrow_type: None,
         }
     }
 

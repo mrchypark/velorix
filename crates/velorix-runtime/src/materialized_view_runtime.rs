@@ -12066,6 +12066,41 @@ pub fn native_dag_checkpoint_publication_output_with_limits(
     native_dag_runtime::NativeDagRuntime::checkpoint_published_output(checkpoint, limits)
 }
 
+pub fn native_dag_checkpoint_output_batches_with_limits(
+    checkpoint: &RuntimeCheckpoint,
+    limits: RuntimeResourceLimits,
+) -> Result<
+    (
+        RelationSchema,
+        Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
+    ),
+    StandingProgramRuntimeError,
+> {
+    let (schema, changes) =
+        native_dag_runtime::NativeDagRuntime::checkpoint_published_output_batches(
+            checkpoint, limits,
+        )?;
+    Ok((
+        schema,
+        changes
+            .into_iter()
+            .map(|change| (change.rows, change.weights))
+            .collect(),
+    ))
+}
+
+pub fn native_dag_output_slice_to_delta(
+    schema: &RelationSchema,
+    batch: &arrow::record_batch::RecordBatch,
+    weights: &arrow::array::Int64Array,
+    start_row: usize,
+    row_count: usize,
+) -> Result<Vec<velorix_core::delta::DeltaRecord>, StandingProgramRuntimeError> {
+    native_dag_runtime::NativeDagRuntime::output_slice_to_delta(
+        schema, batch, weights, start_row, row_count,
+    )
+}
+
 pub fn bag_checkpoint_published_output_with_limits(
     checkpoint: &RuntimeCheckpoint,
     limits: RuntimeResourceLimits,

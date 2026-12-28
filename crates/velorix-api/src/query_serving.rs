@@ -59,25 +59,14 @@ fn uses_demand_query(epoch: Option<u64>, token: Option<&str>) -> bool {
 }
 
 async fn validate_explicit_materialization(
-    state: &ApiState,
-    active: &ActiveMaterializedView,
+    _state: &ApiState,
+    _active: &ActiveMaterializedView,
     request: &QueryViewRequest,
     explicit: bool,
-    snapshot: Option<&ActiveViewReadSnapshot>,
+    _snapshot: Option<&ActiveViewReadSnapshot>,
 ) -> Result<(), ApiError> {
     if !explicit {
         return Ok(());
-    }
-    if !state.authoritative_relation_ingest_enabled()
-        && !view_admission::is_verified_source_free_plan(active)
-        && !view_dependencies::is_source_free_published_closure_with_snapshot(
-            state, active, snapshot,
-        )
-        .await?
-    {
-        return Err(ApiError::bad_request(
-            "explicit materialization requires authoritative relation ingest",
-        ));
     }
     if request.epoch.is_some() || request.page_token.is_some() {
         return Err(ApiError::bad_request(
@@ -198,6 +187,23 @@ async fn execute_view_query(
     if let Some(out_id) = output_id.as_deref() {
         resolve_view_query_output_id(&active, Some(out_id))?;
     }
+    let query_policy_started = std::time::Instant::now();
+    let query_policy =
+        query_policy_for_view_api(&state, &active.api.clone().unwrap_or_default()).await?;
+    view_dependencies::demand_stage("query_policy", query_policy_started.elapsed(), 0, 0, 0);
+    let permit_started = std::time::Instant::now();
+    let permit = acquire_query_permit(query_policy.policy, query_policy.limiter.as_ref())
+        .map_err(ApiError::bad_request)?;
+    view_dependencies::demand_stage("query_permit", permit_started.elapsed(), 0, 0, 0);
+    if query_policy
+        .policy
+        .max_object_requests
+        .is_some_and(|max| max < 2)
+    {
+        return Err(ApiError::bad_request(
+            "native SQL read exceeds descriptor/manifest request budget",
+        ));
+    }
     if (explicit_materialization
         || ingest_epoch::is_demand_managed_view_with_snapshot(
             &state,
@@ -217,6 +223,8 @@ async fn execute_view_query(
             registry_snapshot,
             warm_key,
             pre_read_gen,
+            query_policy,
+            permit,
         ))
         .await;
     }
@@ -248,7 +256,7 @@ async fn execute_view_query(
                             max_rows: request.max_rows,
                         },
                         certified_epoch: Some(record.checkpoint.logical_epoch),
-                        admitted: None,
+                        admitted: Some((query_policy, permit)),
                     },
                     apply_api_response_schema,
                 ))
@@ -263,16 +271,20 @@ async fn execute_view_query(
             }
         }
     }
-    let response = Box::pin(query_active_view_output_batches_impl(
+    let response = Box::pin(query_active_view_output_batches_certified(
         state.clone(),
         active,
         output_id,
         request.sql,
         request.parameters,
-        SnapshotPageRequest {
-            committed_epoch: request.epoch,
-            page_token: request.page_token,
-            max_rows: request.max_rows,
+        QueryReadAuthority {
+            page: SnapshotPageRequest {
+                committed_epoch: request.epoch,
+                page_token: request.page_token,
+                max_rows: request.max_rows,
+            },
+            certified_epoch: None,
+            admitted: Some((query_policy, permit)),
         },
         apply_api_response_schema,
     ))
@@ -418,6 +430,18 @@ pub(super) async fn query_view_api_get(
             }
         }
     }
+    let query_policy = query_policy_for_view_api(&state, &api).await?;
+    let permit = acquire_query_permit(query_policy.policy, query_policy.limiter.as_ref())
+        .map_err(ApiError::bad_request)?;
+    if query_policy
+        .policy
+        .max_object_requests
+        .is_some_and(|max| max < 2)
+    {
+        return Err(ApiError::bad_request(
+            "native SQL read exceeds descriptor/manifest request budget",
+        ));
+    }
     if ingest_epoch::is_demand_managed_view_with_snapshot(&state, &active, Some(&registry_snapshot))
         .await?
         && uses_demand_query(
@@ -441,16 +465,22 @@ pub(super) async fn query_view_api_get(
             registry_snapshot,
             None,
             None,
+            query_policy,
+            permit,
         )
         .await;
     }
-    query_active_view_output_batches_impl(
+    query_active_view_output_batches_certified(
         state,
         active,
         api.output_relation_id.clone(),
         None,
         parameters,
-        page_request,
+        QueryReadAuthority {
+            page: page_request,
+            certified_epoch: None,
+            admitted: Some((query_policy, permit)),
+        },
         true,
     )
     .await?
@@ -692,6 +722,8 @@ async fn query_physical_demand(
     registry_snapshot: ActiveViewReadSnapshot,
     warm_key: Option<materialized_read_cache::WarmResponseKey>,
     pre_read_gen: Option<u64>,
+    query_policy: ViewQueryPolicy,
+    permit: QueryExecutionPermit,
 ) -> Result<Response, ApiError> {
     if active.lifecycle.admission_status != MaterializedViewAdmissionStatus::Admitted {
         return Err(ApiError::service_unavailable("view is not admitted"));
@@ -704,14 +736,6 @@ async fn query_physical_demand(
         .find(|schema| schema.relation_id == output)
         .ok_or_else(|| ApiError::bad_request("query output schema missing"))?;
     let api = active.api.clone().unwrap_or_default();
-    let query_policy_started = std::time::Instant::now();
-    let query_policy =
-        query_policy_for_view_api(&state, &active.api.clone().unwrap_or_default()).await?;
-    view_dependencies::demand_stage("query_policy", query_policy_started.elapsed(), 0, 0, 0);
-    let permit_started = std::time::Instant::now();
-    let permit = acquire_query_permit(query_policy.policy, query_policy.limiter.as_ref())
-        .map_err(ApiError::bad_request)?;
-    view_dependencies::demand_stage("query_permit", permit_started.elapsed(), 0, 0, 0);
     let setup_started = std::time::Instant::now();
     let parameters = if request.sql.is_some() {
         request.parameters.clone()
@@ -882,41 +906,65 @@ async fn query_physical_demand(
     .await?;
     view_dependencies::demand_stage("prepare_page", prepare_started.elapsed(), 0, 0, 0);
     let row_range = source_pageable.then(|| prepared.row_range());
-    let output_read_started = std::time::Instant::now();
-    let (page, native_page) = demand_pagination::read_output_record(
-        &state,
-        &active,
-        &prepared.record,
-        &output,
-        page_predicate.as_ref(),
-        row_range,
-        query_policy.policy,
-    )
-    .await?;
-    view_dependencies::demand_stage("output_read", output_read_started.elapsed(), 0, 0, 0);
-    let has_more_native_pages = page.next_page_token.is_some();
-    let batches = if source_pageable {
-        if page.batches.is_empty() {
-            vec![RecordBatch::new_empty(
-                arrow_schema_from_incremental_relation_schema(schema)?,
-            )]
-        } else {
-            page.batches
-        }
-    } else {
-        let sql_execution_started = std::time::Instant::now();
-        let batches = query_record_batches_table_with_bindings_and_policy_and_permit(
+    let deadline = query_policy
+        .policy
+        .execution_timeout_ms
+        .map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms));
+    let exec_future = async {
+        let output_read_started = std::time::Instant::now();
+        let (page, native_page) = demand_pagination::read_output_record(
+            &state,
+            &active,
+            &prepared.record,
             &output,
-            page.batches,
-            &scoped_sql,
-            &binds,
-            query_policy.policy,
-            &permit,
+            page_predicate.as_ref(),
+            row_range,
+            remaining_query_execution_policy(query_policy.policy, deadline)?,
         )
-        .await
-        .map_err(ApiError::bad_request)?;
-        view_dependencies::demand_stage("sql_execution", sql_execution_started.elapsed(), 0, 0, 0);
-        batches
+        .await?;
+        view_dependencies::demand_stage("output_read", output_read_started.elapsed(), 0, 0, 0);
+        let has_more_native_pages = page.next_page_token.is_some();
+        let batches = if source_pageable {
+            if page.batches.is_empty() {
+                vec![RecordBatch::new_empty(
+                    arrow_schema_from_incremental_relation_schema(schema)?,
+                )]
+            } else {
+                page.batches
+            }
+        } else {
+            let sql_execution_started = std::time::Instant::now();
+            let batches = query_record_batches_table_with_bindings_and_policy_and_permit(
+                &output,
+                page.batches,
+                &scoped_sql,
+                &binds,
+                remaining_query_execution_policy(query_policy.policy, deadline)?,
+                &permit,
+            )
+            .await
+            .map_err(ApiError::bad_request)?;
+            view_dependencies::demand_stage(
+                "sql_execution",
+                sql_execution_started.elapsed(),
+                0,
+                0,
+                0,
+            );
+            batches
+        };
+        Ok::<_, ApiError>((
+            page.logical_epoch,
+            native_page,
+            has_more_native_pages,
+            batches,
+        ))
+    };
+    let (logical_epoch, native_page, has_more_native_pages, batches) = match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, exec_future)
+            .await
+            .map_err(|_| ApiError::bad_request("query execution timeout exceeded"))??,
+        None => exec_future.await?,
     };
     let result_schema = batches
         .first()
@@ -926,7 +974,7 @@ async fn query_physical_demand(
         response: QueryBatchResponse {
             schema: result_schema,
             batches,
-            logical_epoch: page.logical_epoch,
+            logical_epoch,
             next_page_token: None,
         },
         policy: query_policy.policy,
@@ -1088,31 +1136,6 @@ fn view_query_json_rows(
         Some(schema) => materialized_rows_to_api_rows(&rows, schema),
         None => Ok(rows),
     }
-}
-
-async fn query_active_view_output_batches_impl(
-    state: ApiState,
-    active: ActiveMaterializedView,
-    requested_output_id: Option<String>,
-    request_sql: Option<String>,
-    parameters: BTreeMap<String, Value>,
-    page_request: SnapshotPageRequest,
-    use_view_api_metadata: bool,
-) -> Result<ViewQueryBatches, ApiError> {
-    query_active_view_output_batches_certified(
-        state,
-        active,
-        requested_output_id,
-        request_sql,
-        parameters,
-        QueryReadAuthority {
-            page: page_request,
-            certified_epoch: None,
-            admitted: None,
-        },
-        use_view_api_metadata,
-    )
-    .await
 }
 
 struct QueryReadAuthority {

@@ -222,6 +222,7 @@ pub(super) async fn migrate_legacy_single_key_runtime(
         .map_err(|_| ApiError::internal("legacy runtime rebuild lock poisoned"))?
         .acknowledge_event_time_state(&apply_result.staged_event_time_state)
         .map_err(ApiError::bad_request)?;
+    checkpoint_publication::trim_process_allocator();
     let runtime = Arc::try_unwrap(shared_runtime)
         .map_err(|_| ApiError::internal("legacy runtime rebuild runtime still referenced"))?
         .into_inner()
@@ -566,44 +567,8 @@ async fn replay_committed_ingest_into_standing_runtime_limited_locked_inner(
     if let Some(scope) = scope {
         validate_backfill_scope(scope)?;
     }
-    let mut replay_lease = None;
-    let legacy_empty_replay = !state.authoritative_relation_ingest_enabled()
-        && replay_plan.replay_checkpoints.is_empty()
-        && range.is_none()
-        && scope.is_none();
-    let legacy_has_committed_inputs = if legacy_empty_replay {
-        let ingest_log =
-            IngestLog::new_catalog_checked(Arc::clone(&state.store), state.capabilities.as_ref())
-                .map_err(ApiError::internal)?;
-        // Listing committed descriptors is metadata-only; an empty log keeps
-        // pure checkpoint restore lease-free, while any possible input is
-        // fenced before the legacy replay path opens payloads.
-        !ingest_log
-            .list_committed()
-            .await
-            .map_err(ApiError::internal)?
-            .is_empty()
-    } else {
-        false
-    };
-    if legacy_empty_replay && !legacy_has_committed_inputs {
-        // Do not perform a second committed-log listing after this empty
-        // snapshot: a concurrent append belongs to a later replay operation.
-        return Ok(StandingRuntimeBackfillReplayOutcome::default());
-    }
-    if state.authoritative_relation_ingest_enabled()
-        || !replay_plan.replay_checkpoints.is_empty()
-        || range.is_some()
-        || scope.is_some()
-        || legacy_has_committed_inputs
-    {
-        // Replay may inspect and decode source artifacts. Fence that work
-        // before preparing any input so a competing owner causes no local
-        // artifact reads or partial replay.
-        replay_lease = Some(
-            owner_lease::BackfillOwnerLease::start(state, identity, &active.spec.view_id).await?,
-        );
-    }
+    let mut replay_lease =
+        Some(owner_lease::BackfillOwnerLease::start(state, identity, &active.spec.view_id).await?);
     // Claim acquisition can evict an older resident. Capture only the runtime
     // restored under the current claim, and refresh coverage after acquisition.
     let Some((runtime, _)) = restore_standing_runtime_resident_locked(state, active).await? else {
@@ -961,38 +926,6 @@ pub(super) async fn committed_backfill_progress(
         }
         None => StandingRuntimeReplayPlan::default(),
     };
-    if !state.authoritative_relation_ingest_enabled() {
-        let ingest_log =
-            IngestLog::new_catalog_checked(Arc::clone(&state.store), state.capabilities.as_ref())
-                .map_err(ApiError::internal)?;
-        let admissions = ingest_log
-            .list_committed_admission_metadata()
-            .await
-            .map_err(ApiError::internal)?;
-        let mut total = 0usize;
-        let mut remaining = 0usize;
-        for admission in admissions {
-            if !active.spec.input_relations.iter().any(|input| {
-                admission.relation_id == input.relation_id
-                    && admission.relation_version == input.relation_version
-                    && admission.schema_fingerprint == input.schema_fingerprint
-            }) {
-                continue;
-            }
-            total += 1;
-            if !replay_plan_covers_replayed_batch(
-                &replay_plan,
-                &admission.relation_id,
-                &admission.relation_version,
-                &admission.stream_id,
-                admission.partition_id,
-                admission.end_offset_exclusive,
-            ) {
-                remaining += 1;
-            }
-        }
-        return Ok(backfill_progress_response(total, remaining));
-    }
     let batches = read_replay_ingest_batches(state, active, &replay_plan, None).await?;
     let mut total = 0usize;
     let mut remaining = 0usize;
@@ -1054,11 +987,9 @@ pub(super) async fn read_relation_catalog(
         {
             Ok(catalog) => return Ok(catalog),
             Err(MetaStoreError::RelationCatalogNotFound { .. }) => {
-                if state.authoritative_relation_ingest_enabled() {
-                    return Err(ApiError::bad_request(format!(
-                        "relation catalog `{relation_id}` version `{relation_version}` is not present in authoritative metadata"
-                    )));
-                }
+                return Err(ApiError::bad_request(format!(
+                    "relation catalog `{relation_id}` version `{relation_version}` is not present in authoritative metadata"
+                )));
             }
             Err(error) => return Err(meta_error_to_api(error)),
         }
@@ -1089,15 +1020,6 @@ pub(super) async fn read_replay_ingest_batches_with_coverage(
     range: Option<&BackfillRangeRequest>,
     skip_covered: bool,
 ) -> Result<Vec<IngestBatch>, ApiError> {
-    if !state.authoritative_relation_ingest_enabled() {
-        let ingest_log =
-            IngestLog::new_catalog_checked(Arc::clone(&state.store), state.capabilities.as_ref())
-                .map_err(ApiError::internal)?;
-        return ingest_log
-            .replay_admitted_validated_envelopes_from(&replay_plan.replay_checkpoints)
-            .await
-            .map_err(ApiError::internal);
-    }
     let Some(meta_store) = state.meta_store.as_ref() else {
         return Err(ApiError::service_unavailable(
             "authoritative relation ingest recovery requires metadata service",

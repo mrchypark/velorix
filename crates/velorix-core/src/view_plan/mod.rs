@@ -556,6 +556,7 @@ pub fn build_datafusion_scalar_logical_plan(
                     name: col.name.clone(),
                     data_type: col.data_type.clone(),
                     nullable: col.nullable,
+                    physical_arrow_type: None,
                 })
                 .collect(),
             kind: generic_dag::GenericDagNodeKindV1::Scan {

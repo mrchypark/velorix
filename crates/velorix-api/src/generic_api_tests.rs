@@ -36,7 +36,9 @@ async fn global_aggregates_publish_empty_and_append_results() {
             false,
         )
         .await,
-        Arc::new(velorix_control::meta_admin::InMemoryMetaStore::default()),
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            velorix_control::meta_admin::InMemoryMetaStore::default(),
+        )),
     )
     .await;
     let router = app(state);
@@ -258,24 +260,37 @@ async fn typed_join_chain_preserves_nonunique_values_and_null_key_semantics() {
     use velorix_core::relation::*;
 
     async fn post(router: &Router, path: &str, body: Value, status: StatusCode) -> Value {
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(path)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::ACCEPT, "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let actual_status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        let mut last = (StatusCode::ACCEPTED, Value::Null);
+        let max_attempts = if status == StatusCode::OK && path.ends_with("/query") {
+            16
+        } else {
+            1
+        };
+        for _ in 0..max_attempts {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::ACCEPT, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let s = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            last = (s, v);
+            if s != StatusCode::ACCEPTED || max_attempts == 1 {
+                break;
+            }
+        }
+        let (actual_status, value) = last;
         assert_eq!(actual_status, status, "{path}: {value}");
         value
     }
@@ -286,7 +301,9 @@ async fn typed_join_chain_preserves_nonunique_values_and_null_key_semantics() {
             false,
         )
         .await,
-        Arc::new(velorix_control::meta_admin::InMemoryMetaStore::default()),
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            velorix_control::meta_admin::InMemoryMetaStore::default(),
+        )),
     )
     .await;
     let router = app(state);
@@ -557,24 +574,37 @@ async fn typed_map_chain_preserves_live_bags_and_aggregate_updates() {
     use velorix_core::relation::*;
 
     async fn post(router: &Router, path: &str, body: Value, status: StatusCode) -> Value {
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(path)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::ACCEPT, "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let actual_status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        let mut last = (StatusCode::ACCEPTED, Value::Null);
+        let max_attempts = if status == StatusCode::OK && path.ends_with("/query") {
+            16
+        } else {
+            1
+        };
+        for _ in 0..max_attempts {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(path)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::ACCEPT, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let s = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            last = (s, v);
+            if s != StatusCode::ACCEPTED || max_attempts == 1 {
+                break;
+            }
+        }
+        let (actual_status, value) = last;
         assert_eq!(actual_status, status, "{path}: {value}");
         value
     }
@@ -598,7 +628,9 @@ async fn typed_map_chain_preserves_live_bags_and_aggregate_updates() {
     let store = Arc::new(object_store::memory::InMemory::new());
     let state = tests::with_initialized_active_view_meta_store(
         tests::test_api_state_with_store(store, "bag-chain-a", false).await,
-        Arc::new(velorix_control::meta_admin::InMemoryMetaStore::default()),
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            velorix_control::meta_admin::InMemoryMetaStore::default(),
+        )),
     )
     .await;
     let router = app(state.clone());
@@ -2825,83 +2857,6 @@ async fn public_window_sum_keeps_empty_filtered_null_and_zero_groups_after_fresh
         .get_paths()
         .iter()
         .any(|path| path == &saved.checkpoint_key));
-}
-
-#[tokio::test]
-async fn public_native_dag_legacy_declaration_rejects_before_bootstrap() {
-    use tower::ServiceExt;
-    async fn post(router: &Router, path: &str, body: Value) -> (StatusCode, Value) {
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(path)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::ACCEPT, "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let val = serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()}));
-        (status, val)
-    }
-    let meta = Arc::new(velorix_control::meta_admin::InMemoryMetaStore::default());
-    let state = tests::with_initialized_active_view_meta_store(
-        tests::test_api_state_with_store(
-            Arc::new(object_store::memory::InMemory::new()),
-            "native-dag-legacy-reject",
-            false,
-        )
-        .await,
-        meta.clone(),
-    )
-    .await;
-    assert!(!state.authoritative_relation_ingest_enabled());
-    let router = app(state.clone());
-    let catalog = default_scores_relation_catalog().unwrap();
-    let registration = post(
-        &router,
-        "/v1/relations",
-        public_relation_registration(&catalog),
-    )
-    .await;
-    assert_eq!(registration.0, StatusCode::CREATED, "{registration:?}");
-    let before = tests::list_test_active_views(&state).await.unwrap().len();
-    let response = post(&router, "/v1/views", json!({
-        "view_id":"legacy_dag", "input_relation_id":"scores",
-        "input_relation_version":catalog.relation_schema.relation_version,
-        "sql":"SELECT COUNT(*) AS n FROM (SELECT score FROM scores UNION ALL SELECT score FROM scores)",
-        "response_formats":["json"]
-    })).await;
-    assert_eq!(response.0, StatusCode::BAD_REQUEST, "{response:?}");
-    assert!(
-        response
-            .1
-            .to_string()
-            .contains("native DAG declaration requires metadata-only demand materialization"),
-        "{response:?}"
-    );
-    assert_eq!(
-        tests::list_test_active_views(&state).await.unwrap().len(),
-        before
-    );
-    assert!(meta
-        .read_view_bootstrap("default", "legacy_dag", "legacy_dag")
-        .await
-        .unwrap()
-        .is_none());
-    assert!(meta
-        .read_standing_runtime_checkpoint("default", "legacy_dag", "legacy_dag")
-        .await
-        .unwrap()
-        .is_none());
 }
 
 #[tokio::test]

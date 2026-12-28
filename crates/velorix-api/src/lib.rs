@@ -31,7 +31,7 @@ use axum::{
     Json, Router,
 };
 use axum_server::tls_rustls::RustlsConfig;
-use futures::{StreamExt, TryStreamExt};
+use futures::TryStreamExt;
 use object_store::{
     aws::{AmazonS3Builder, S3ConditionalPut},
     path::Path as ObjectPath,
@@ -50,25 +50,24 @@ use velorix_control::{
         AcquireStandingRuntimeOwnerRequest, ActiveViewRecordVersionV1,
         ActiveViewRegistryReadRequestV1, ActiveViewRegistryScopeV1, ActiveViewRegistrySnapshotV1,
         BeginViewBootstrapOutcome, BeginViewBootstrapRequest, BeginViewDependencyEdgeV1,
-        CaptureIngestSourceCutRequest, CaptureRelationIngestSourceCutRequest,
-        CaptureRelationIngestSourceCutsRequest, CommitIngestRangeOutcome,
+        CaptureRelationIngestSourceCutRequest, CaptureRelationIngestSourceCutsRequest,
         CompareExchangeActiveViewRecordOutcomeV1, CompareExchangeActiveViewRecordRequestV1,
         CreateActiveViewRecordOutcomeV1, CreateActiveViewRecordRequestV1,
         DemandRelationCatalogLookup, DemandStandingRuntimeCheckpointLookup,
         FixViewBootstrapActivationCutOutcome, FixViewBootstrapActivationCutRequest,
         GrpcClientTlsConfig, GrpcMetaStore, ImportActiveViewRegistryOutcomeV1,
-        ImportActiveViewRegistryRequestV1, IngestRangeReservation, IngestSourceRelationIdentityV1,
-        MetaStore, MetaStoreError, PromoteViewBootstrapOutcome, PromoteViewBootstrapRequest,
+        ImportActiveViewRegistryRequestV1, IngestSourceRelationIdentityV1, MetaStore,
+        MetaStoreError, PromoteViewBootstrapOutcome, PromoteViewBootstrapRequest,
         PromoteViewBootstrapWithActiveViewRecordRequestV1, PublishIngestReservationOutcome,
         PublishStandingRuntimeCheckpointOutcome, PublishStandingRuntimeCheckpointRequest,
         ReacquireStandingRuntimeOwnerRequest, ReadDemandMetadataBatchRequest,
         RelationIngestCapability, RelationIngestPublicationRefV1,
         RelationIngestSourceIdentityCutV1, RelationPartitionAuthorityKey,
-        ReserveIngestRangeOutcome, StandingRuntimeCheckpointPointer,
-        StandingRuntimeFencingCapability, StandingRuntimeOwnerClaim, StandingRuntimeOwnerToken,
-        StoreRelationCatalogOutcome, ViewBootstrapControlV1, ViewBootstrapLifecycleV1,
-        INGEST_SOURCE_IDENTITY_GENERATION_V1, RELATION_INGEST_SOURCE_CUT_SCHEMA_VERSION_V1,
-        ROOT_CAS_AUTHORITY_CLOCK_KIND, STANDING_RUNTIME_BACKEND_TIME_SOURCE_RAFT_REPLICATED,
+        StandingRuntimeCheckpointPointer, StandingRuntimeFencingCapability,
+        StandingRuntimeOwnerClaim, StandingRuntimeOwnerToken, StoreRelationCatalogOutcome,
+        ViewBootstrapControlV1, ViewBootstrapLifecycleV1, INGEST_SOURCE_IDENTITY_GENERATION_V1,
+        RELATION_INGEST_SOURCE_CUT_SCHEMA_VERSION_V1, ROOT_CAS_AUTHORITY_CLOCK_KIND,
+        STANDING_RUNTIME_BACKEND_TIME_SOURCE_RAFT_REPLICATED,
         STANDING_RUNTIME_FENCING_CAPABILITY_SCHEMA_VERSION,
         STANDING_RUNTIME_LEASE_AUTHORITY_KIND_RAFT_REPLICATED_TIME,
         STANDING_RUNTIME_LEASE_EXPIRY_SEMANTICS_BACKEND_WALL_CLOCK_TTL,
@@ -85,17 +84,17 @@ use velorix_control::{
         RelationIngestPublisher, RelationIngestPublisherConfig, RelationIngestPublisherError,
     },
     storage_admin::{
-        ActiveMaterializedView, ActiveMaterializedViewRecord, AppendValidatedEnvelopeOutcome,
-        AuthoritativeNamespace, AuthoritativeObjectStoreCapabilitiesV1,
-        CreateRelationCatalogOutcome, IngestBatch, IngestBatchDescriptor, IngestEnvelope,
-        IngestEnvelopeEncodeRequest, IngestEnvelopeHeader, IngestLog, InvalidExecutionModeReason,
-        MaterializedViewAdmissionStatus, MaterializedViewApiMetadata,
-        MaterializedViewDeploymentStatus, MaterializedViewExecutionMode,
-        MaterializedViewLifecycleStatus, MaterializedViewRegistry, MaterializedViewRegistryError,
-        MaterializedViewRequestFieldSpec, MaterializedViewResponseColumnSpec,
-        MaterializedViewResponseSchema, MaterializedViewRuntimeBinding, ObjectKey,
-        ObjectStoreCapabilityProfile, RegisterMaterializedViewOutcome, RelationCatalogRegistry,
-        ReplayCheckpoint, StandingRuntimeCheckpointKeyParts,
+        ActiveMaterializedView, ActiveMaterializedViewRecord, AuthoritativeNamespace,
+        AuthoritativeObjectStoreCapabilitiesV1, CreateRelationCatalogOutcome, IngestBatch,
+        IngestBatchDescriptor, IngestEnvelope, IngestEnvelopeEncodeRequest, IngestEnvelopeHeader,
+        IngestLog, InvalidExecutionModeReason, MaterializedViewAdmissionStatus,
+        MaterializedViewApiMetadata, MaterializedViewDeploymentStatus,
+        MaterializedViewExecutionMode, MaterializedViewLifecycleStatus, MaterializedViewRegistry,
+        MaterializedViewRegistryError, MaterializedViewRequestFieldSpec,
+        MaterializedViewResponseColumnSpec, MaterializedViewResponseSchema,
+        MaterializedViewRuntimeBinding, ObjectKey, ObjectStoreCapabilityProfile,
+        RegisterMaterializedViewOutcome, RelationCatalogRegistry, ReplayCheckpoint,
+        StandingRuntimeCheckpointKeyParts,
     },
 };
 
@@ -262,7 +261,6 @@ pub struct ApiState {
     compute_slots: Arc<tokio::sync::Semaphore>,
     max_compute_jobs: usize,
     worker_selection_cursor: Arc<std::sync::atomic::AtomicUsize>,
-    relation_ingest_mode: RelationIngestMode,
     relation_ingest_config: Option<RelationIngestApiConfig>,
     relation_ingest_publishers: Arc<Mutex<HashMap<String, RelationIngestPublisher>>>,
     relation_ingest_startup_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
@@ -299,21 +297,6 @@ pub struct ApiState {
     demand_scheduler: Arc<demand_materialization::DemandScheduler>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RelationIngestMode {
-    Legacy,
-    Authoritative,
-}
-
-impl RelationIngestMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Legacy => "legacy",
-            Self::Authoritative => "authoritative",
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 struct RelationIngestApiConfig {
     owner_id: String,
@@ -325,8 +308,6 @@ struct RelationIngestApiConfig {
 }
 
 type SharedStandingRuntime = Arc<Mutex<Box<dyn StandingProgramRuntime + Send>>>;
-
-const MAX_CONCURRENT_EPOCH_APPENDS: usize = 16;
 
 const API_PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -1171,7 +1152,6 @@ impl ApiState {
             compute_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             max_compute_jobs: 4,
             worker_selection_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            relation_ingest_mode: RelationIngestMode::Legacy,
             relation_ingest_config: None,
             relation_ingest_publishers: Arc::new(Mutex::new(HashMap::new())),
             relation_ingest_startup_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -1271,7 +1251,6 @@ impl ApiState {
                 "authoritative relation ingest authority ttl must be greater than zero",
             ));
         }
-        self.relation_ingest_mode = RelationIngestMode::Authoritative;
         self.relation_ingest_config = Some(RelationIngestApiConfig {
             owner_id,
             namespace: namespace.into(),
@@ -1283,20 +1262,11 @@ impl ApiState {
         Ok(self)
     }
 
-    fn authoritative_relation_ingest_enabled(&self) -> bool {
-        self.relation_ingest_mode == RelationIngestMode::Authoritative
-    }
-
     pub(crate) async fn relation_ingest_publisher(
         &self,
         catalog: &VelorixRelationCatalogV1,
         request: &IngestRowsRequest,
     ) -> Result<RelationIngestPublisher, ApiError> {
-        if !self.authoritative_relation_ingest_enabled() {
-            return Err(ApiError::internal(
-                "authoritative relation ingest publisher requested while gate is off",
-            ));
-        }
         let Some(config) = self.relation_ingest_config.as_ref() else {
             return Err(ApiError::service_unavailable(
                 "authoritative relation ingest configuration is unavailable",
@@ -2033,9 +2003,7 @@ impl ApiState {
             // Registry records are durable and independently queryable. Merely
             // opening the service must not start materialization of every view.
             // An explicitly selected legacy migration remains an opt-in action.
-            if self.authoritative_relation_ingest_enabled()
-                && (!allow_legacy_rebuild || !self.legacy_rebuild_targeted(&active.spec.view_id))
-            {
+            if !allow_legacy_rebuild || !self.legacy_rebuild_targeted(&active.spec.view_id) {
                 if active_standing_runtime_identity(&active).is_some() {
                     restored += 1;
                 }
@@ -2049,11 +2017,10 @@ impl ApiState {
             };
             // Older authoritative admissions could label an unmaterialized
             // source-first view Running. Restore must not become its backfill.
-            if self.authoritative_relation_ingest_enabled()
-                && active
-                    .runtime
-                    .as_ref()
-                    .is_some_and(|binding| !view_has_published_view_inputs(binding))
+            if active
+                .runtime
+                .as_ref()
+                .is_some_and(|binding| !view_has_published_view_inputs(binding))
                 && read_latest_standing_runtime_checkpoint(self, identity, &active.spec.view_id)
                     .await?
                     .is_none()
@@ -2116,14 +2083,7 @@ impl ApiState {
             self.prune_standing_runtime_residents()?;
         }
 
-        if !self.authoritative_relation_ingest_enabled() {
-            view_dependencies::drain_published_view_dependencies_skipping(
-                self,
-                &foreign_owned_views,
-            )
-            .await?;
-        }
-        // Legacy replay and explicit migration may have loaded operator state.
+        // Explicit migration may have loaded operator state.
         self.prune_standing_runtime_residents()?;
 
         Ok(restored)
@@ -3216,8 +3176,8 @@ async fn readyz(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> 
         "local_materialization": state.allows_local_materialization(),
         "split_legacy_compute": "unsupported; use all role",
         "relation_ingest": {
-            "mode": state.relation_ingest_mode.as_str(),
-            "authoritative": state.authoritative_relation_ingest_enabled(),
+            "mode": "authoritative",
+            "authoritative": true,
             "owner_id_configured": state.relation_ingest_config.is_some(),
         },
         "standing_runtime_fencing_required": state.standing_runtime_fencing_required,
@@ -6963,20 +6923,6 @@ fn backfill_view_response(
     }
 }
 
-fn lifecycle_for_create_view_execution(
-    execution_mode: &MaterializedViewExecutionMode,
-    requires_backfill: bool,
-) -> MaterializedViewLifecycleStatus {
-    match execution_mode {
-        MaterializedViewExecutionMode::StandingRuntime if requires_backfill => {
-            MaterializedViewLifecycleStatus::standing_runtime_deploying(Some(
-                "backfill_required: committed input data exists; run the view backfill API before querying materialized output".to_string(),
-            ))
-        }
-        MaterializedViewExecutionMode::StandingRuntime => MaterializedViewLifecycleStatus::standing_runtime(),
-    }
-}
-
 fn view_query_availability(lifecycle: &MaterializedViewLifecycleStatus) -> bool {
     lifecycle.admission_status == MaterializedViewAdmissionStatus::Admitted
         && lifecycle.deployment_status == MaterializedViewDeploymentStatus::Running
@@ -8970,32 +8916,6 @@ where
     Ok(Arc::new(builder.finish()))
 }
 
-fn ingest_outcome_parts(
-    outcome: AppendValidatedEnvelopeOutcome,
-) -> Result<(StatusCode, &'static str, IngestBatchDescriptor), ApiError> {
-    match outcome {
-        AppendValidatedEnvelopeOutcome::Appended { descriptor } => {
-            Ok((StatusCode::CREATED, "appended", descriptor))
-        }
-        AppendValidatedEnvelopeOutcome::Duplicate { descriptor } => {
-            Ok((StatusCode::OK, "duplicate", descriptor))
-        }
-        AppendValidatedEnvelopeOutcome::Conflict {
-            descriptor,
-            object_key,
-            reason,
-        } => Err(ApiError::conflict(format!(
-            "ingest conflict for stream={} partition={} offsets={}-{} object_key={} reason={}",
-            descriptor.stream_id,
-            descriptor.partition_id,
-            descriptor.start_offset_inclusive,
-            descriptor.end_offset_exclusive,
-            object_key.as_str(),
-            reason
-        ))),
-    }
-}
-
 fn ingest_descriptor_response(
     descriptor: &IngestBatchDescriptor,
     relation_id: &str,
@@ -10174,11 +10094,13 @@ fn validate_relation_ingest_mode_config(
     meta_endpoint: Option<&str>,
 ) -> anyhow::Result<()> {
     if !authoritative {
-        return Ok(());
+        return Err(anyhow!(
+            "legacy eager relation ingest mode has been removed; VELORIX_API_AUTHORITATIVE_RELATION_INGEST=false is no longer supported"
+        ));
     }
     if owner_id.is_none_or(|value| value.trim().is_empty()) {
         return Err(anyhow!(
-            "authoritative ingest is enabled by default: VELORIX_RELATION_INGEST_OWNER_ID is required; set VELORIX_API_AUTHORITATIVE_RELATION_INGEST=0 only for explicit legacy mode"
+            "authoritative ingest is enabled by default: VELORIX_RELATION_INGEST_OWNER_ID is required"
         ));
     }
     if meta_endpoint.is_none_or(|value| value.trim().is_empty()) {

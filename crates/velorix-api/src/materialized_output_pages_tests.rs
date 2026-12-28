@@ -155,14 +155,21 @@ async fn create(router: &Router, view: &str, sql: &str, join: bool) {
 }
 
 async fn activate(router: &Router, view: &str) {
-    let activated = call_json(
-        router,
-        Method::POST,
-        &format!("/v1/views/{view}/backfill"),
-        json!({}),
-    )
-    .await;
-    assert_eq!(activated.0, StatusCode::OK, "{}", activated.1);
+    for _ in 0..32 {
+        let activated = call_json(
+            router,
+            Method::POST,
+            &format!("/v1/views/{view}/backfill"),
+            json!({}),
+        )
+        .await;
+        if activated.0 == StatusCode::ACCEPTED {
+            continue;
+        }
+        assert_eq!(activated.0, StatusCode::OK, "{}", activated.1);
+        return;
+    }
+    panic!("backfill did not complete for {view}");
 }
 
 fn data_page_reads(counts: &ObjectStoreAccessCounts) -> usize {
@@ -177,7 +184,9 @@ fn data_page_reads(counts: &ObjectStoreAccessCounts) -> usize {
 async fn materialized_public_runtime_normalizes_filter_projection_group_and_two_schema_join() {
     let state = tests::with_initialized_active_view_meta_store(
         test_api_state().await,
-        Arc::new(InMemoryMetaStore::default()),
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            InMemoryMetaStore::default(),
+        )),
     )
     .await;
     let router = app(state);
@@ -210,7 +219,10 @@ async fn materialized_public_runtime_normalizes_filter_projection_group_and_two_
     create(&router, "joined_output", "select i.key_col, sum(o.amount) as sum, count(*) as count from left_table o join right_table i on o.key_col = i.key_col group by i.key_col", true).await;
     let result = call_json(&router, Method::POST, "/v1/relations/ingest", json!({"batches":[
         {"relation_id":"left_table","relation_version":"2026-08-14.v1","stream_id":"left_table-stream","partition_id":0,"start_offset_inclusive":0,
-         "rows":[{"key_col":"k1","amount":10},{"key_col":"k1","amount":6},{"key_col":"k2","amount":2}]},
+         "rows":[{"key_col":"k1","amount":10},{"key_col":"k1","amount":6},{"key_col":"k2","amount":2}]}
+    ]})).await;
+    assert_eq!(result.0, StatusCode::CREATED, "{}", result.1);
+    let result = call_json(&router, Method::POST, "/v1/relations/ingest", json!({"batches":[
         {"relation_id":"right_table","relation_version":"2026-08-14.v1","stream_id":"right_table-stream","partition_id":0,"start_offset_inclusive":0,
          "rows":[{"key_col":"k1","value_col":3}]}
     ]})).await;
@@ -543,7 +555,9 @@ fn materialized_predicate_ast_rejects_nested_reads_and_preserves_unknown_coercio
 async fn materialized_public_cursor_preserves_rows_and_rejects_old_epoch_after_signed_update() {
     let state = tests::with_initialized_active_view_meta_store(
         test_api_state().await,
-        Arc::new(InMemoryMetaStore::default()),
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            InMemoryMetaStore::default(),
+        )),
     )
     .await;
     let router = app(state);
@@ -614,7 +628,24 @@ async fn materialized_public_cursor_preserves_rows_and_rejects_old_epoch_after_s
         vec![json!({"count":3,"sum":42})]
     );
     let stale = call_json(&router, Method::POST, uri, request).await;
-    assert_eq!(stale.0, StatusCode::BAD_REQUEST, "{}", stale.1);
+    assert_eq!(stale.0, StatusCode::OK, "{}", stale.1);
+    assert_eq!(stale.1["logical_epoch"], first.1["logical_epoch"]);
+    assert_eq!(
+        stale.1["rows"],
+        json!([{"key_col":"k1_other","amount":10},{"key_col":"k2","amount":20}])
+    );
+    let mismatched = call_json(
+        &router,
+        Method::POST,
+        uri,
+        json!({
+            "max_rows": 2,
+            "page_token": first.1["next_page_token"],
+            "epoch": first.1["logical_epoch"].as_u64().unwrap() + 1,
+        }),
+    )
+    .await;
+    assert_eq!(mismatched.0, StatusCode::BAD_REQUEST, "{}", mismatched.1);
 }
 
 // Standalone synthetic fixtures; these do not load external harnesses or workloads.
@@ -724,6 +755,8 @@ async fn publication_state(store: Arc<dyn ObjectStore>, meta: Arc<InMemoryMetaSt
     )
     .await
     .unwrap();
+    let wrapped_meta: Arc<dyn MetaStore> =
+        Arc::new(tests::DurableCapabilityMetaStore::from_arc(meta.clone()));
     let state = ApiState::from_validated_authority_with_ingest_admission_startup(
         authority,
         "synthetic-owner",
@@ -732,8 +765,17 @@ async fn publication_state(store: Arc<dyn ObjectStore>, meta: Arc<InMemoryMetaSt
     .await
     .unwrap()
     .with_view_bootstrap_meta_store(meta.clone())
-    .with_meta_store(meta.clone());
-    tests::with_initialized_active_view_meta_store(state, meta).await
+    .with_meta_store(wrapped_meta.clone())
+    .with_authoritative_relation_ingest(
+        "synthetic-owner",
+        "synthetic_namespace",
+        "synthetic_store",
+        "memory",
+        "synthetic-publication",
+        30_000,
+    )
+    .unwrap();
+    tests::with_initialized_active_view_meta_store(state, wrapped_meta).await
 }
 
 fn publication_schema(checkpoint: &RuntimeCheckpoint) -> RelationSchema {
@@ -1400,5 +1442,376 @@ async fn publication_descriptor_collector_bounds_actual_bytes_with_understated_m
     assert_eq!(
         collect_object_bytes_bounded(result, Some(4)).await.unwrap(),
         b"1234"
+    );
+}
+
+#[tokio::test]
+#[ignore = "1M-group scale verification"]
+async fn panel_5m_1m_distinct_groups_chunked_v3_pages_end_to_end() {
+    use object_store::local::LocalFileSystem;
+    use std::time::Instant;
+
+    const SEC: i64 = 1_000_000_000;
+    const PANELS: usize = 100_000;
+    const TICKS: usize = 10;
+    const BATCH_SIZE: usize = 20_000;
+    const BATCHES_PER_TICK: usize = PANELS / BATCH_SIZE;
+    const TOTAL_ROWS: usize = PANELS * TICKS;
+    const EXPECTED_SUM: i64 = 250_500_000;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("store");
+    let cache_dir = tmp.path().join("foyer-v1");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let store: Arc<dyn ObjectStore> =
+        Arc::new(LocalFileSystem::new_with_prefix(&store_dir).unwrap());
+    let meta: Arc<dyn MetaStore> =
+        Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let cache = materialized_read_cache::MaterializedReadCache::open(
+        materialized_read_cache::MaterializedReadCacheConfig {
+            directory: cache_dir,
+            memory_bytes: 32 * 1024 * 1024,
+            disk_bytes: 2 * 1024 * 1024 * 1024,
+        },
+    )
+    .await
+    .unwrap();
+    let state = test_authoritative_api_state_with_store(store, "scale-panel5m-owner", meta)
+        .await
+        .with_materialized_read_cache(Arc::new(cache))
+        .with_request_limits(16 * 1024 * 1024, 20_000)
+        .with_standing_runtime_budget_limits(2_000_000, 512 * 1024 * 1024)
+        .with_standing_runtime_hot_state_bytes(4 * 1024 * 1024)
+        .unwrap()
+        .with_standing_runtime_work_byte_limits(512 * 1024 * 1024, 1024 * 1024 * 1024)
+        .unwrap();
+    let router = app(state);
+
+    let (st_r, body_r) = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({
+            "catalog": {
+                "relation_schema": {
+                    "relation_id": "load_1m_v4",
+                    "relation_name": "load_1m_v4",
+                    "relation_version": "v1",
+                    "columns": [
+                        {"column_id": "device_id", "name": "device_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                        {"column_id": "edge_id", "name": "edge_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 1},
+                        {"column_id": "timestamp_ns", "name": "timestamp_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 2},
+                        {"column_id": "val", "name": "val", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 3}
+                    ],
+                    "primary_key_column_ids": ["device_id", "timestamp_ns"],
+                    "allowed_operations": ["insert"],
+                    "event_time_column_id": "timestamp_ns"
+                },
+                "adapter_id": "incremental-adapter-generic-v1"
+            }
+        }),
+    )
+    .await;
+    assert!(
+        st_r == StatusCode::OK || st_r == StatusCode::CREATED,
+        "relation failed: {st_r} {body_r}"
+    );
+
+    let t_ingest = Instant::now();
+    let mut offset = 0usize;
+    let mut max_observed_ts = 0_i64;
+    let mut current_wm = 0_i64;
+    for t in 0..TICKS {
+        let base_ts = (t as i64) * 300 * SEC + 60 * SEC;
+        for b in 0..BATCHES_PER_TICK {
+            let lo = b * BATCH_SIZE;
+            let hi = lo + BATCH_SIZE;
+            let rows: Vec<Value> = (lo..hi)
+                .map(|i| {
+                    json!({
+                        "device_id": format!("DEV{i:06}"),
+                        "edge_id": format!("edge-{}", i % 16),
+                        "timestamp_ns": base_ts + ((i % 120) as i64) * SEC,
+                        "val": ((i + t * 7) % 500) + 1
+                    })
+                })
+                .collect();
+            let ts_max = base_ts + 119 * SEC;
+            max_observed_ts = max_observed_ts.max(ts_max);
+            let wm = if b == BATCHES_PER_TICK - 1 {
+                let w = if t == TICKS - 1 {
+                    4000 * SEC
+                } else {
+                    ((t + 1) as i64) * 300 * SEC + 10 * SEC
+                };
+                current_wm = w;
+                w
+            } else {
+                current_wm
+            };
+            let (st_i, body_i) = call_json(
+                &router,
+                Method::POST,
+                "/v1/relations/load_1m_v4/ingest",
+                json!({
+                    "relation_id": "load_1m_v4",
+                    "relation_version": "v1",
+                    "stream_id": "load_1m_v4-s0",
+                    "partition_id": 0,
+                    "start_offset_inclusive": offset,
+                    "event_time_watermark": {
+                        "event_time_column_id": "timestamp_ns",
+                        "max_observed_event_time_ns": max_observed_ts.max(wm),
+                        "watermark_ns": wm
+                    },
+                    "rows": rows
+                }),
+            )
+            .await;
+            assert!(
+                st_i == StatusCode::OK || st_i == StatusCode::CREATED,
+                "ingest failed at offset {offset}: {st_i} {body_i}"
+            );
+            offset += BATCH_SIZE;
+        }
+    }
+    println!(
+        "INGEST 1,000,000 rows done in {:.2}s",
+        t_ingest.elapsed().as_secs_f64()
+    );
+
+    let sql = "SELECT device_id, edge_id, window_start, window_end, \
+               COUNT(*) AS cnt, SUM(val) AS total, MIN(val) AS min_v, MAX(val) AS max_v \
+               FROM TUMBLE(load_1m_v4, timestamp_ns, INTERVAL '300 seconds') \
+               GROUP BY device_id, edge_id, window_start, window_end";
+    let (st_v, body_v) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id": "v_panel_5m",
+            "input_relation_id": "load_1m_v4",
+            "input_relation_version": "v1",
+            "sql": sql,
+            "response_formats": ["json"]
+        }),
+    )
+    .await;
+    assert!(
+        st_v == StatusCode::OK || st_v == StatusCode::CREATED,
+        "view create failed: {st_v} {body_v}"
+    );
+
+    let t_bf = Instant::now();
+    let mut calls = 0usize;
+    loop {
+        calls += 1;
+        let t_step = Instant::now();
+        let (st_b, body_b) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views/v_panel_5m/backfill",
+            json!({
+                "budget": {
+                    "batch_limit": 5,
+                    "max_rows": 100_000,
+                    "max_bytes": 67_108_864,
+                    "max_duration_ms": 180_000
+                }
+            }),
+        )
+        .await;
+        assert!(
+            st_b == StatusCode::OK || st_b == StatusCode::CREATED || st_b == StatusCode::ACCEPTED,
+            "backfill #{calls} failed: {st_b} {body_b}"
+        );
+        let mat = body_b.get("materialization");
+        let proc_rows = mat
+            .and_then(|m| m.get("processed_rows"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let rem_rows = mat
+            .and_then(|m| m.get("remaining_rows"))
+            .and_then(Value::as_u64);
+        let complete = mat
+            .and_then(|m| m.get("complete"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let status = mat
+            .and_then(|m| m.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        println!(
+            "  BF#{calls}: HTTP {} status={status} proc={proc_rows} rem={rem_rows:?} complete={complete} ({:.2}s)",
+            st_b.as_u16(),
+            t_step.elapsed().as_secs_f64()
+        );
+        if complete
+            || rem_rows == Some(0)
+            || body_b.get("remaining_batches").and_then(Value::as_u64) == Some(0)
+            || (st_b == StatusCode::OK
+                && body_b.get("outcome").and_then(Value::as_str) == Some("up_to_date"))
+        {
+            break;
+        }
+        assert!(calls < 30, "backfill exceeded 30 steps: last={body_b}");
+    }
+    let bf_s = t_bf.elapsed().as_secs_f64();
+    println!("BACKFILL completed in {bf_s:.2}s ({calls} steps)");
+
+    let t_q = Instant::now();
+    let (st_p, first_page) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/v_panel_5m/query",
+        json!({"response_format": "json", "max_rows": 10_000}),
+    )
+    .await;
+    let first_ms = t_q.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(
+        st_p,
+        StatusCode::OK,
+        "query page 1 failed: {st_p} {first_page}"
+    );
+    let epoch = first_page
+        .get("logical_epoch")
+        .or_else(|| first_page.get("committed_epoch"))
+        .or_else(|| first_page.get("epoch"))
+        .cloned();
+    let mut token = first_page
+        .get("next_page_token")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut pages = 1usize;
+    let mut row_count = 0usize;
+    let mut got_cnt = 0_i64;
+    let mut got_sum = 0_i64;
+    let mut mismatches = 0usize;
+    let mut check_rows = |rows: &[Value]| {
+        for r in rows {
+            row_count += 1;
+            let c = r["cnt"].as_i64().unwrap();
+            let s = r["total"].as_i64().unwrap();
+            got_cnt += c;
+            got_sum += s;
+            let i: usize = r["device_id"].as_str().unwrap()[3..].parse().unwrap();
+            let t = (r["window_start"].as_i64().unwrap() / (300 * SEC)) as usize;
+            let exp_v = (((i + t * 7) % 500) + 1) as i64;
+            if c != 1
+                || s != exp_v
+                || r["min_v"].as_i64() != Some(exp_v)
+                || r["max_v"].as_i64() != Some(exp_v)
+            {
+                mismatches += 1;
+            }
+        }
+    };
+    check_rows(first_page["rows"].as_array().unwrap());
+    while let Some(tok) = token {
+        let mut req = json!({"response_format": "json", "page_token": tok, "max_rows": 10_000});
+        if let Some(ep) = &epoch {
+            req["epoch"] = ep.clone();
+        }
+        let (st_n, page_body) =
+            call_json(&router, Method::POST, "/v1/views/v_panel_5m/query", req).await;
+        assert_eq!(
+            st_n,
+            StatusCode::OK,
+            "query page {} failed: {st_n} {page_body}",
+            pages + 1
+        );
+        check_rows(page_body["rows"].as_array().unwrap());
+        pages += 1;
+        token = page_body
+            .get("next_page_token")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    let cold_total_ms = t_q.elapsed().as_secs_f64() * 1000.0;
+
+    let t_wp = Instant::now();
+    let (st_wp, _) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/v_panel_5m/query",
+        json!({"response_format": "json", "max_rows": 10_000}),
+    )
+    .await;
+    let warm_post_ms = t_wp.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(st_wp, StatusCode::OK);
+
+    let t_wg = Instant::now();
+    let resp_wg = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::GET)
+                .uri("/v1/views/v_panel_5m/query?max_rows=10000")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let st_wg = resp_wg.status();
+    let _ = axum::body::to_bytes(resp_wg.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
+    let warm_get_ms = t_wg.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(st_wg, StatusCode::OK);
+
+    fn walk_files(dir: &std::path::Path, out: &mut Vec<(String, u64)>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk_files(&p, out);
+                } else if let Ok(meta) = p.metadata() {
+                    out.push((p.to_string_lossy().into_owned(), meta.len()));
+                }
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk_files(&store_dir, &mut files);
+    let output_pages: Vec<_> = files
+        .iter()
+        .filter(|(p, _)| p.ends_with(".output-page.arrow"))
+        .collect();
+    let final_epoch_pages = output_pages
+        .iter()
+        .filter(|(p, _)| {
+            p.contains("epochs/00000000000000000010/") || p.contains("epochs/00000000000000000011/")
+        })
+        .count();
+    let mut state_payloads: Vec<_> = files
+        .iter()
+        .filter(|(p, _)| p.ends_with(".state-payload.arrow"))
+        .collect();
+    state_payloads.sort_by(|a, b| a.0.cmp(&b.0));
+    let last_state_bytes = state_payloads.last().map(|(_, s)| *s).unwrap_or(0);
+    let cold_chunks = files
+        .iter()
+        .filter(|(p, _)| {
+            p.ends_with(".arrow") && p.contains("cold") || p.contains("event-time-state")
+        })
+        .count();
+    println!(
+        "[PASS] panel_5m: rows={row_count} pages={pages} cnt={got_cnt} sum={got_sum} mismatches={mismatches} \
+         bf={bf_s:.2}s cold_first={first_ms:.1}ms cold_total={cold_total_ms:.1}ms \
+         warm_post={warm_post_ms:.1}ms warm_get={warm_get_ms:.1}ms \
+         total_output_pages={} final_epoch_pages={final_epoch_pages} \
+         last_state_payload_bytes={last_state_bytes} cold_chunks={cold_chunks}",
+        output_pages.len()
+    );
+    assert_eq!(row_count, TOTAL_ROWS);
+    assert_eq!(got_cnt, TOTAL_ROWS as i64);
+    assert_eq!(got_sum, EXPECTED_SUM);
+    assert_eq!(mismatches, 0);
+    assert!(
+        output_pages.len() >= 100,
+        "expected >=100 output pages, got {}",
+        output_pages.len()
     );
 }

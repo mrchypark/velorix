@@ -57,21 +57,14 @@ async fn demand_scope_becomes_conservative_native_page_pruning_predicate() {
 }
 
 #[tokio::test]
-async fn explicit_materialization_rejects_legacy_and_pinned_queries() {
-    let (mut state, active) = materialized_output_pages::tests::public_native_fixture().await;
+async fn explicit_materialization_rejects_pinned_queries() {
+    let (state, active) = materialized_output_pages::tests::public_native_fixture().await;
     let mut request: QueryViewRequest = serde_json::from_value(json!({})).unwrap();
-    state.relation_ingest_mode = RelationIngestMode::Legacy;
     assert!(
         validate_explicit_materialization(&state, &active, &request, false, None)
             .await
             .is_ok()
     );
-    let error = validate_explicit_materialization(&state, &active, &request, true, None)
-        .await
-        .unwrap_err();
-    assert_eq!(error.status, StatusCode::BAD_REQUEST);
-    assert!(error.message.contains("authoritative"));
-    state.relation_ingest_mode = RelationIngestMode::Authoritative;
     assert!(
         validate_explicit_materialization(&state, &active, &request, true, None)
             .await
@@ -126,13 +119,17 @@ async fn query_response_exhausted_limiter_rejects_before_native_reads_and_holds_
         counts.clone(),
     ));
     let query = |state: ApiState, active: ActiveMaterializedView| {
-        query_active_view_output_batches_impl(
+        query_active_view_output_batches_certified(
             state,
             active,
             None,
             Some("SELECT * FROM purchases_by_user WHERE id='m'".into()),
             BTreeMap::new(),
-            SnapshotPageRequest::default(),
+            QueryReadAuthority {
+                page: SnapshotPageRequest::default(),
+                certified_epoch: None,
+                admitted: None,
+            },
             true,
         )
     };

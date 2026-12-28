@@ -144,10 +144,10 @@ impl NativeDagRuntime {
         Ok(proof)
     }
     /// Reads attested output only. Restart still checks source/output consistency.
-    pub(super) fn checkpoint_published_output(
+    pub(super) fn checkpoint_published_output_batches(
         checkpoint: &RuntimeCheckpoint,
         limits: RuntimeResourceLimits,
-    ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
+    ) -> Result<(RelationSchema, Vec<ChangeBatch>), StandingProgramRuntimeError> {
         limits.validate()?;
         checkpoint.validate_identity(&checkpoint.identity)?;
         let payload = &checkpoint
@@ -205,7 +205,33 @@ impl NativeDagRuntime {
         let engine = ArrowDag::from_attested_logical_plan(&logical, &catalogs, &output, limits)?;
         let changes = engine.checkpoint_output(&saved_engine, checkpoint)?;
         Self::validate_output_for(&output, &changes, true)?;
+        Ok((output, changes))
+    }
+
+    pub(super) fn checkpoint_published_output(
+        checkpoint: &RuntimeCheckpoint,
+        limits: RuntimeResourceLimits,
+    ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
+        let (output, changes) = Self::checkpoint_published_output_batches(checkpoint, limits)?;
         Self::delta_for(&output, limits, &changes)
+    }
+
+    pub(super) fn output_slice_to_delta(
+        output: &RelationSchema,
+        batch: &RecordBatch,
+        weights: &Int64Array,
+        start_row: usize,
+        row_count: usize,
+    ) -> Result<Vec<DeltaRecord>, StandingProgramRuntimeError> {
+        let end_row = start_row.checked_add(row_count).ok_or_else(invalid)?;
+        if end_row > batch.num_rows() || batch.num_rows() != weights.len() {
+            return Err(invalid());
+        }
+        let mut records = Vec::with_capacity(row_count);
+        for row in start_row..end_row {
+            records.push(output_record(output, batch, row, weights.value(row))?);
+        }
+        Ok(records)
     }
 
     pub(super) fn new_with_limits(
@@ -583,8 +609,11 @@ impl NativeDagRuntime {
                 return Err(invalid());
             }
             for (field, expected) in change.rows.schema().fields().iter().zip(&output.columns) {
+                let type_ok = field.data_type() == &arrow_type(&expected.data_type)?
+                    || (expected.data_type == SqlDataType::Utf8
+                        && matches!(field.data_type(), DataType::LargeUtf8 | DataType::Utf8View));
                 if field.name() != &expected.name
-                    || field.data_type() != &arrow_type(&expected.data_type)?
+                    || !type_ok
                     || field.is_nullable() != expected.nullable
                 {
                     return Err(invalid());
@@ -965,17 +994,21 @@ impl StandingProgramRuntime for NativeDagRuntime {
         let mut next = self.state.clone();
         self.engine
             .stage_cold_chunks(&binding, &mut next, references)?;
-        let checkpoint = Self::encode_checkpoint(
-            &self.identity,
-            &self.catalogs,
-            (&self.inputs, &self.output),
-            &self.logical,
-            &self.engine,
-            &next,
-            self.limits,
-        )?;
+        let maybe_checkpoint = if self.limits.max_checkpoint_bytes <= 1_048_576 {
+            Some(Self::encode_checkpoint(
+                &self.identity,
+                &self.catalogs,
+                (&self.inputs, &self.output),
+                &self.logical,
+                &self.engine,
+                &next,
+                self.limits,
+            )?)
+        } else {
+            None
+        };
         self.state = next;
-        *self.committed.get_mut().unwrap() = Some(checkpoint);
+        *self.committed.get_mut().unwrap() = maybe_checkpoint;
         Ok(())
     }
     fn acknowledge_event_time_state(
@@ -983,7 +1016,11 @@ impl StandingProgramRuntime for NativeDagRuntime {
         references: &[EventTimeStateRef],
     ) -> Result<(), StandingProgramRuntimeError> {
         self.engine
-            .acknowledge_cold_chunks(&mut self.state, references)
+            .acknowledge_cold_chunks(&mut self.state, references)?;
+        if self.limits.max_checkpoint_bytes > 1_048_576 {
+            *self.committed.get_mut().unwrap() = None;
+        }
+        Ok(())
     }
     fn restore(checkpoint: RuntimeCheckpoint) -> Result<Self, StandingProgramRuntimeError> {
         Self::restore_with_limits(checkpoint, RuntimeResourceLimits::default())
@@ -1126,6 +1163,22 @@ fn array_value(array: &dyn Array, row: usize) -> Result<Value, StandingProgramRu
             array
                 .as_any()
                 .downcast_ref::<StringArray>()
+                .ok_or_else(invalid)?
+                .value(row)
+                .to_owned(),
+        ),
+        DataType::LargeUtf8 => Value::String(
+            array
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .ok_or_else(invalid)?
+                .value(row)
+                .to_owned(),
+        ),
+        DataType::Utf8View => Value::String(
+            array
+                .as_any()
+                .downcast_ref::<StringViewArray>()
                 .ok_or_else(invalid)?
                 .value(row)
                 .to_owned(),

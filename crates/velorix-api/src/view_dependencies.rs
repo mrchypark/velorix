@@ -802,9 +802,7 @@ pub(super) async fn resolve_standing_inputs_for_view_request(
             // A declared producer exposes its schema before it has checkpoint coverage.
             .filter(|active| {
                 standing_runtime_can_accept_incremental_ingest(active)
-                    || ((state.authoritative_relation_ingest_enabled()
-                        || source_free_published_closure_in_views(active, &active_views))
-                        && view_has_backfill_required_lag(active))
+                    || view_has_backfill_required_lag(active)
             })
             .filter_map(|active| {
                 let runtime = active.runtime.as_ref()?;
@@ -1631,20 +1629,6 @@ fn published_rows_to_record_batch(
         .map_err(|error| ApiError::internal(error.to_string()))
 }
 
-/// Legacy admission bootstraps all published inputs together; source producers
-/// may publish genesis only while admission holds their physical-root locks.
-pub(super) async fn bootstrap_legacy_view_if_empty(
-    state: &ApiState,
-    active: &ActiveMaterializedView,
-) -> Result<(), ApiError> {
-    if state.authoritative_relation_ingest_enabled() {
-        return Err(ApiError::bad_request(
-            "legacy bootstrap requires legacy ingest mode",
-        ));
-    }
-    bootstrap_legacy_view_checkpoint(state, active, false).await
-}
-
 pub(super) async fn upgrade_existing_published_bootstrap(
     state: &ApiState,
     active: &ActiveMaterializedView,
@@ -1659,7 +1643,7 @@ pub(super) async fn upgrade_existing_published_bootstrap(
     bootstrap_legacy_view_checkpoint(state, active, true).await
 }
 
-fn bootstrap_legacy_view_checkpoint<'a>(
+pub(super) fn bootstrap_legacy_view_checkpoint<'a>(
     state: &'a ApiState,
     active: &'a ActiveMaterializedView,
     require_existing: bool,
@@ -2650,12 +2634,14 @@ pub(super) struct DependencyDrainSummary {
 /// Durable producer commits are the only propagation source; in-memory deltas
 /// are never forwarded. Commits already consumed by a consumer (per its
 /// checkpoint cursor) are skipped.
+#[cfg(test)]
 pub(super) async fn drain_published_view_dependencies(
     state: &ApiState,
 ) -> Result<DependencyDrainSummary, ApiError> {
     drain_published_view_dependencies_skipping(state, &BTreeSet::new()).await
 }
 
+#[cfg(test)]
 pub(super) fn drain_published_view_dependencies_skipping<'a>(
     state: &'a ApiState,
     skipped_views: &'a BTreeSet<String>,
@@ -2666,6 +2652,7 @@ pub(super) fn drain_published_view_dependencies_skipping<'a>(
     ))
 }
 
+#[cfg(test)]
 async fn drain_published_view_dependencies_skipping_inner(
     state: &ApiState,
     skipped_views: &BTreeSet<String>,
@@ -2773,28 +2760,8 @@ async fn drain_published_view_dependencies_from_snapshot_skipping(
         if published_inputs.is_empty() {
             continue;
         }
-        let mut latest =
+        let latest =
             read_latest_standing_runtime_checkpoint(state, identity, &active.spec.view_id).await?;
-        if latest.is_none() && !state.authoritative_relation_ingest_enabled() {
-            // Legacy mode eagerly bootstraps a declared consumer when its
-            // producer first publishes output. Admission may have happened
-            // before that first producer checkpoint existed, so there was
-            // no baseline to capture at declaration time.
-            match bootstrap_legacy_view_if_empty(state, active).await {
-                Ok(()) => {}
-                Err(error)
-                    if error.status == StatusCode::CONFLICT
-                        && error
-                            .message
-                            .starts_with("standing runtime owner conflict for ") =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-            latest = read_latest_standing_runtime_checkpoint(state, identity, &active.spec.view_id)
-                .await?;
-        }
         let Some(latest) = latest else {
             // The consumer has no checkpoint yet; its admission-time
             // baseline bootstrap is responsible for initializing state.

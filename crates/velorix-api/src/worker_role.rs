@@ -533,9 +533,6 @@ pub(super) async fn validate_split_ingest(
     if state.service_role == ServiceRole::All {
         return Ok(());
     }
-    if !state.authoritative_relation_ingest_enabled() {
-        return Err(ApiError::bad_request("split roles require authoritative demand ingest; legacy eager ingest requires all role"));
-    }
     for active in snapshot.views() {
         if !ingest_epoch::is_demand_managed_view(state, active).await? {
             return Err(ApiError::bad_request("split ingest does not support existing eager views; use all role or migrate their checkpoints before ingest"));

@@ -56,7 +56,7 @@ async fn seeded_auth_state(
     let meta = Arc::new(InMemoryMetaStore::default());
     let mut state = tests::with_initialized_active_view_meta_store(
         test_api_state_with_store(store, owner_id, false).await,
-        meta.clone(),
+        Arc::new(tests::DurableCapabilityMetaStore::new((*meta).clone())),
     )
     .await;
     if let Some(token) = api_token {
@@ -217,6 +217,18 @@ async fn admin_routes_enforce_distinct_admin_token_and_exercise_import_and_owner
         "{}",
         String::from_utf8_lossy(&body)
     );
+
+    let active = tests::read_test_active_view(&state, "v_admin_scores")
+        .await
+        .unwrap();
+    tests::update_test_active_view_lifecycle(
+        &state,
+        &active.spec.view_id,
+        &active.spec_hash,
+        MaterializedViewLifecycleStatus::standing_runtime(),
+    )
+    .await
+    .unwrap();
 
     // Reject missing, wrong, and API bearer tokens on admin routes.
     for auth in [
@@ -405,7 +417,9 @@ async fn post_v1_query_contract_covers_arrow_join_params_policy_errors_and_202()
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let state = tests::with_initialized_active_view_meta_store(
         test_api_state_with_store(store, "query-contract-owner", false).await,
-        Arc::new(InMemoryMetaStore::default()),
+        Arc::new(tests::DurableCapabilityMetaStore::new(
+            InMemoryMetaStore::default(),
+        )),
     )
     .await;
     state

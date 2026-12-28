@@ -127,36 +127,6 @@ fn stage_real_roots(
                 .ok_or("source weight must be Int64")?
                 .clone();
             let rows = batch.project(&visible).map_err(|error| error.to_string())?;
-            // Validate the catalog layout first; DAG nodes store logical strings as Utf8.
-            let rows = if rows
-                .columns()
-                .iter()
-                .any(|a| a.data_type() == &DataType::Utf8View)
-            {
-                let fields = rows
-                    .schema()
-                    .fields()
-                    .iter()
-                    .map(|f| {
-                        if f.data_type() == &DataType::Utf8View {
-                            f.as_ref().clone().with_data_type(DataType::Utf8)
-                        } else {
-                            f.as_ref().clone()
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let arrays = rows
-                    .columns()
-                    .iter()
-                    .zip(&fields)
-                    .map(|(a, f)| arrow::compute::cast(a, f.data_type()))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| e.to_string())?;
-                RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new(fields)), arrays)
-                    .map_err(|e| e.to_string())?
-            } else {
-                rows
-            };
             staged
                 .inputs
                 .entry(source.clone())
@@ -798,9 +768,17 @@ impl ArrowSchedule {
                 .fields
                 .iter()
                 .map(|field| {
-                    super::output::arrow_data_type(&field.data_type)
-                        .map(|data_type| Field::new(&field.name, data_type, field.nullable))
-                        .map_err(|error| error.to_string())
+                    let data_type = match field.physical_arrow_type.as_ref() {
+                        Some(velorix_core::relation::ArrowPhysicalTypeV1::LargeUtf8) => {
+                            DataType::LargeUtf8
+                        }
+                        Some(velorix_core::relation::ArrowPhysicalTypeV1::Utf8View) => {
+                            DataType::Utf8View
+                        }
+                        _ => super::output::arrow_data_type(&field.data_type)
+                            .map_err(|error| error.to_string())?,
+                    };
+                    Ok::<_, String>(Field::new(&field.name, data_type, field.nullable))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let schema = Arc::new(Schema::new(fields));
@@ -1737,6 +1715,88 @@ impl ArrowSchedule {
         false
     }
 
+    fn group_window_key_position(&self, input: &str, group_ordinals: &[usize]) -> Option<usize> {
+        let mut current = input;
+        let mut cur_ords: Vec<Option<usize>> = group_ordinals.iter().copied().map(Some).collect();
+        for _ in 0..=self.nodes.len() {
+            let node = self.nodes.get(current)?;
+            match &node.op {
+                NodeOp::EventTimeWindowAssign {
+                    input: assign_in, ..
+                } => {
+                    let in_cols = self.nodes.get(assign_in)?.schema.fields().len();
+                    if let Some(pos) = cur_ords.iter().position(|o| *o == Some(in_cols + 1)) {
+                        return Some(pos);
+                    }
+                    return cur_ords.iter().position(|o| *o == Some(in_cols));
+                }
+                NodeOp::Project { input, columns } => {
+                    for slot in &mut cur_ords {
+                        if let Some(o) = *slot {
+                            *slot = columns.get(o).copied();
+                        }
+                    }
+                    current = input;
+                }
+                NodeOp::TypedFilter { input, .. }
+                | NodeOp::DataFusionFilter { input, .. }
+                | NodeOp::WatermarkGate { input, .. } => current = input,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn output_window_column(&self) -> Option<usize> {
+        let num_out = self.nodes.get(&self.output)?.schema.fields().len();
+        let mut current = self.output.as_str();
+        let mut cur_ords: Vec<Option<usize>> = (0..num_out).map(Some).collect();
+        for _ in 0..=self.nodes.len() {
+            let node = self.nodes.get(current)?;
+            match &node.op {
+                NodeOp::EventTimeWindowAssign {
+                    input: assign_in, ..
+                } => {
+                    let in_cols = self.nodes.get(assign_in)?.schema.fields().len();
+                    if let Some(pos) = cur_ords.iter().position(|o| *o == Some(in_cols + 1)) {
+                        return Some(pos);
+                    }
+                    return cur_ords.iter().position(|o| *o == Some(in_cols));
+                }
+                NodeOp::Project { input, columns } => {
+                    for slot in &mut cur_ords {
+                        if let Some(o) = *slot {
+                            *slot = columns.get(o).copied();
+                        }
+                    }
+                    current = input;
+                }
+                NodeOp::GroupAggregate {
+                    input,
+                    group_ordinals,
+                    outputs,
+                    ..
+                } => {
+                    use velorix_core::view_plan::generic_dag::GenericDagAggregateOutputV1 as Out;
+                    for slot in &mut cur_ords {
+                        if let Some(o) = *slot {
+                            *slot = match outputs.get(o) {
+                                Some(Out::Group { index }) => group_ordinals.get(*index).copied(),
+                                _ => None,
+                            };
+                        }
+                    }
+                    current = input;
+                }
+                NodeOp::TypedFilter { input, .. }
+                | NodeOp::DataFusionFilter { input, .. }
+                | NodeOp::WatermarkGate { input, .. } => current = input,
+                _ => return None,
+            }
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn stage_counts_with_values_tracking(
         &self,
@@ -2003,19 +2063,27 @@ impl ArrowSchedule {
                     bindings,
                     ..
                 } => {
+                    let window_key_pos = self.group_window_key_position(input, group_ordinals);
                     for batch in &staged[input] {
                         if group_ordinals.is_empty() {
-                            touched_cold_keys.insert(group_bucket_cold_key(
+                            touched_cold_keys.insert(group_bucket_key_cold_key(
                                 id,
-                                state_bucket_for_key_with_count(&[], bucket_count),
+                                GroupBucketKey::Hash(state_bucket_for_key_with_count(
+                                    &[],
+                                    bucket_count,
+                                )),
                             ));
                         } else if let Ok(keys_batch) = batch.rows.project(group_ordinals) {
                             for row in 0..keys_batch.num_rows() {
                                 if let Ok(g_key) = group_row_key(&keys_batch, row) {
-                                    touched_cold_keys.insert(group_bucket_cold_key(
-                                        id,
-                                        state_bucket_for_key_with_count(&g_key, bucket_count),
-                                    ));
+                                    let bkey = group_bucket_key_from_batch(
+                                        &keys_batch,
+                                        row,
+                                        &g_key,
+                                        window_key_pos,
+                                        bucket_count,
+                                    );
+                                    touched_cold_keys.insert(group_bucket_key_cold_key(id, bkey));
                                 }
                             }
                         }
@@ -2030,6 +2098,7 @@ impl ArrowSchedule {
                             outputs,
                             bindings,
                             allow_algebraic: self.has_upstream_window_assign(input),
+                            window_key_pos,
                         },
                         &staged[input],
                         group_states,
@@ -3619,8 +3688,8 @@ struct GroupBag {
     algebraic: Option<AlgebraicGroupAcc>,
 }
 type GroupState = BTreeMap<Vec<u8>, GroupBag>;
-type BucketedGroupState = BTreeMap<u16, Arc<GroupState>>;
-type BucketedRowBag = BTreeMap<u16, Arc<RowBag>>;
+type BucketedGroupState = BTreeMap<GroupBucketKey, Arc<GroupState>>;
+type BucketedRowBag = BTreeMap<GroupBucketKey, Arc<RowBag>>;
 
 const OUTPUT_BATCH_CHUNK_ROWS: usize = 4_096;
 
@@ -3827,10 +3896,17 @@ struct StoredJoinState {
 const BAG_WEIGHT_COLUMN: &str = "__velorix_weight_v1";
 const STATE_FORMAT_VERSION_V2: u32 = 2;
 pub(super) const STATE_BUCKET_COUNT: u16 = 1024;
+const WINDOW_GROUP_SUB_BUCKETS: u16 = 16;
 const LEGACY_STATE_BUCKET_COUNT: u16 = 64;
 const MAX_SPILL_BUCKETS_PER_EXPORT: usize = 256;
 const MAX_COLD_EXPORT_BATCH_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COLD_EXPORT_OBJECTS: usize = 256;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+enum GroupBucketKey {
+    Hash(u16),
+    Window { window_ns: i64, bucket: u16 },
+}
 
 fn default_legacy_state_bucket_count() -> u16 {
     LEGACY_STATE_BUCKET_COUNT
@@ -3918,9 +3994,23 @@ struct StoredWatermarkGateStateV2 {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ColdChunkKindV1 {
-    WatermarkGateReleased { node_id: String, window_end_ns: i64 },
-    GroupBucket { node_id: String, bucket: u16 },
-    JoinBucket { node_id: String, bucket: u16 },
+    WatermarkGateReleased {
+        node_id: String,
+        window_end_ns: i64,
+    },
+    GroupBucket {
+        node_id: String,
+        bucket: u16,
+    },
+    GroupWindowBucket {
+        node_id: String,
+        window_ns: i64,
+        bucket: u16,
+    },
+    JoinBucket {
+        node_id: String,
+        bucket: u16,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -3952,6 +4042,84 @@ fn group_bucket_cold_key(node_id: &str, bucket: u16) -> String {
     format!("grp:{node_id}:b{bucket:02}")
 }
 
+fn group_window_bucket_cold_key(node_id: &str, window_ns: i64, bucket: u16) -> String {
+    format!("grpw:{node_id}:{window_ns}:b{bucket:02}")
+}
+
+fn group_bucket_key_cold_key(node_id: &str, key: GroupBucketKey) -> String {
+    match key {
+        GroupBucketKey::Hash(bucket) => group_bucket_cold_key(node_id, bucket),
+        GroupBucketKey::Window { window_ns, bucket } => {
+            group_window_bucket_cold_key(node_id, window_ns, bucket)
+        }
+    }
+}
+
+fn group_bucket_key_from_batch(
+    keys_batch: &RecordBatch,
+    row: usize,
+    g_key: &[u8],
+    window_key_pos: Option<usize>,
+    bucket_count: u16,
+) -> GroupBucketKey {
+    if let Some(pos) = window_key_pos {
+        if let Some(col) = keys_batch.columns().get(pos) {
+            if let Ok(RuntimeScalarValue::TimestampNanosecond(w))
+            | Ok(RuntimeScalarValue::Int64(w)) = arrow_scalar(col.as_ref(), row)
+            {
+                return GroupBucketKey::Window {
+                    window_ns: w,
+                    bucket: state_bucket_for_key_with_count(g_key, WINDOW_GROUP_SUB_BUCKETS),
+                };
+            }
+        }
+    }
+    GroupBucketKey::Hash(state_bucket_for_key_with_count(g_key, bucket_count))
+}
+
+fn group_bucket_key_from_encoded(
+    g_key: &[u8],
+    bag: &GroupBag,
+    window_key_pos: Option<usize>,
+    bucket_count: u16,
+) -> GroupBucketKey {
+    if let Some(pos) = window_key_pos {
+        let cell = bag
+            .algebraic
+            .as_ref()
+            .and_then(|acc| acc.key_cells.get(pos).cloned())
+            .or_else(|| {
+                decode_stored_cells(g_key)
+                    .ok()
+                    .and_then(|c| c.into_iter().nth(pos))
+            });
+        if let Some(StoredCell::Signed(w)) = cell {
+            return GroupBucketKey::Window {
+                window_ns: w,
+                bucket: state_bucket_for_key_with_count(g_key, WINDOW_GROUP_SUB_BUCKETS),
+            };
+        }
+    }
+    GroupBucketKey::Hash(state_bucket_for_key_with_count(g_key, bucket_count))
+}
+
+fn output_bucket_key_from_cells(
+    key: &[u8],
+    cells: &[StoredCell],
+    window_col: Option<usize>,
+    bucket_count: u16,
+) -> GroupBucketKey {
+    if let Some(col) = window_col {
+        if let Some(StoredCell::Signed(w)) = cells.get(col) {
+            return GroupBucketKey::Window {
+                window_ns: *w,
+                bucket: state_bucket_for_key_with_count(key, WINDOW_GROUP_SUB_BUCKETS),
+            };
+        }
+    }
+    GroupBucketKey::Hash(state_bucket_for_key_with_count(key, bucket_count))
+}
+
 fn join_bucket_cold_key(node_id: &str, bucket: u16) -> String {
     format!("join:{node_id}:b{bucket:02}")
 }
@@ -3964,6 +4132,19 @@ fn parse_cold_chunk_key(key: &str, bucket_count: u16) -> Option<ColdChunkKindV1>
             node_id: node_id.to_owned(),
             window_end_ns,
         });
+    }
+    if let Some(rest) = key.strip_prefix("grpw:") {
+        let (node_and_win, bucket_str) = rest.rsplit_once(":b")?;
+        let bucket = bucket_str.parse::<u16>().ok()?;
+        if bucket < WINDOW_GROUP_SUB_BUCKETS {
+            let (node_id, win_str) = node_and_win.rsplit_once(':')?;
+            let window_ns = win_str.parse::<i64>().ok()?;
+            return Some(ColdChunkKindV1::GroupWindowBucket {
+                node_id: node_id.to_owned(),
+                window_ns,
+                bucket,
+            });
+        }
     }
     if let Some(rest) = key.strip_prefix("grp:") {
         let (node_id, bucket_str) = rest.rsplit_once(":b")?;
@@ -3988,6 +4169,8 @@ fn parse_cold_chunk_key(key: &str, bucket_count: u16) -> Option<ColdChunkKindV1>
     None
 }
 
+const OUTPUT_IPC_CHUNK_ROWS: usize = 8_192;
+
 fn encode_rows_ipc(rows: &[&StoredRow], schema: &SchemaRef) -> Result<ColumnarBagV2, String> {
     if rows.is_empty() {
         return Ok(ColumnarBagV2::default());
@@ -3995,40 +4178,46 @@ fn encode_rows_ipc(rows: &[&StoredRow], schema: &SchemaRef) -> Result<ColumnarBa
     let row_count = rows.len();
     let num_cols = schema.fields().len();
     let mut fields = Vec::with_capacity(num_cols + 1);
-    let mut columns = Vec::with_capacity(num_cols + 1);
-    let mut uncompressed_bytes = 0u64;
-    for (col_idx, field) in schema.fields().iter().enumerate() {
-        let mut scalars = Vec::with_capacity(row_count);
-        for row in rows {
-            if row.cells.len() != num_cols || row.count <= 0 {
-                return Err("invalid checkpoint row".into());
-            }
-            scalars.push(load_cell(&row.cells[col_idx], field)?);
-        }
-        let array = scalar_array(&scalars, field)?;
-        uncompressed_bytes = uncompressed_bytes
-            .checked_add(array.get_array_memory_size() as u64)
-            .ok_or("checkpoint IPC byte size overflow")?;
+    for field in schema.fields() {
         fields.push(field.as_ref().clone());
-        columns.push(array);
     }
-    let weights = Int64Array::from_iter_values(rows.iter().map(|r| r.count));
-    uncompressed_bytes = uncompressed_bytes
-        .checked_add(weights.get_array_memory_size() as u64)
-        .ok_or("checkpoint IPC byte size overflow")?;
     fields.push(Field::new(BAG_WEIGHT_COLUMN, DataType::Int64, false));
-    columns.push(Arc::new(weights));
     let ipc_schema = Arc::new(Schema::new(fields));
-    let batch = RecordBatch::try_new(ipc_schema.clone(), columns).map_err(|e| e.to_string())?;
     let options = IpcWriteOptions::default()
         .try_with_compression(Some(CompressionType::ZSTD))
         .and_then(|o| o.try_with_compression_level(Some(3)))
         .map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
+    let mut uncompressed_bytes = 0u64;
     {
         let mut writer = StreamWriter::try_new_with_options(&mut bytes, &ipc_schema, options)
             .map_err(|e| e.to_string())?;
-        writer.write(&batch).map_err(|e| e.to_string())?;
+        for chunk in rows.chunks(OUTPUT_IPC_CHUNK_ROWS) {
+            let chunk_len = chunk.len();
+            let mut columns = Vec::with_capacity(num_cols + 1);
+            for (col_idx, field) in schema.fields().iter().enumerate() {
+                let mut scalars = Vec::with_capacity(chunk_len);
+                for row in chunk {
+                    if row.cells.len() != num_cols || row.count <= 0 {
+                        return Err("invalid checkpoint row".into());
+                    }
+                    scalars.push(load_cell(&row.cells[col_idx], field)?);
+                }
+                let array = scalar_array(&scalars, field)?;
+                uncompressed_bytes = uncompressed_bytes
+                    .checked_add(array.get_array_memory_size() as u64)
+                    .ok_or("checkpoint IPC byte size overflow")?;
+                columns.push(array);
+            }
+            let weights = Int64Array::from_iter_values(chunk.iter().map(|r| r.count));
+            uncompressed_bytes = uncompressed_bytes
+                .checked_add(weights.get_array_memory_size() as u64)
+                .ok_or("checkpoint IPC byte size overflow")?;
+            columns.push(Arc::new(weights));
+            let batch =
+                RecordBatch::try_new(ipc_schema.clone(), columns).map_err(|e| e.to_string())?;
+            writer.write(&batch).map_err(|e| e.to_string())?;
+        }
         writer.finish().map_err(|e| e.to_string())?;
     }
     Ok(ColumnarBagV2 {
@@ -4043,13 +4232,13 @@ fn encode_row_bag_ipc(bag: &RowBag, schema: &SchemaRef) -> Result<ColumnarBagV2,
     encode_rows_ipc(&rows, schema)
 }
 
-fn decode_rows_ipc(
-    encoded: &ColumnarBagV2,
+fn open_rows_ipc_reader<'a>(
+    encoded: &'a ColumnarBagV2,
     schema: &SchemaRef,
     max_bytes: usize,
-) -> Result<Vec<(Vec<u8>, StoredRow)>, String> {
+) -> Result<Option<StreamReader<std::io::Cursor<&'a [u8]>>>, String> {
     if encoded.rows == 0 && encoded.ipc.0.is_empty() && encoded.uncompressed_bytes == 0 {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     if encoded.ipc.0.is_empty() || encoded.rows == 0 {
         return Err("invalid empty columnar IPC bag".into());
@@ -4057,7 +4246,7 @@ fn decode_rows_ipc(
     if encoded.uncompressed_bytes > max_bytes as u64 {
         return Err("runtime_checkpoint_bytes: columnar IPC exceeds limit".into());
     }
-    let mut reader = StreamReader::try_new(std::io::Cursor::new(&encoded.ipc.0), None)
+    let reader = StreamReader::try_new(std::io::Cursor::new(encoded.ipc.0.as_slice()), None)
         .map_err(|e| format!("invalid columnar IPC stream: {e}"))?;
     let ipc_schema = reader.schema();
     let num_cols = schema.fields().len();
@@ -4079,49 +4268,142 @@ fn decode_rows_ipc(
     {
         return Err("columnar IPC weight field mismatch".into());
     }
-    let batch = reader
+    Ok(Some(reader))
+}
+
+fn decode_rows_ipc(
+    encoded: &ColumnarBagV2,
+    schema: &SchemaRef,
+    max_bytes: usize,
+) -> Result<Vec<(Vec<u8>, StoredRow)>, String> {
+    let Some(mut reader) = open_rows_ipc_reader(encoded, schema, max_bytes)? else {
+        return Ok(Vec::new());
+    };
+    let num_cols = schema.fields().len();
+    let mut out = Vec::with_capacity(usize::try_from(encoded.rows).unwrap_or(0));
+    let mut total_rows = 0u64;
+    let mut total_bytes = 0usize;
+    let mut seen_batch = false;
+    while let Some(batch) = reader
         .next()
         .transpose()
         .map_err(|e| format!("invalid columnar IPC batch: {e}"))?
-        .ok_or("missing columnar IPC batch")?;
-    if reader.next().is_some() {
-        return Err("extra columnar IPC batch".into());
-    }
-    if batch.num_rows() as u64 != encoded.rows {
-        return Err("columnar IPC row count mismatch".into());
-    }
-    let actual_bytes = batch
-        .columns()
-        .iter()
-        .try_fold(0usize, |acc, col| {
-            acc.checked_add(col.get_array_memory_size())
-        })
-        .ok_or("columnar IPC memory size overflow")?;
-    if actual_bytes > max_bytes {
-        return Err("runtime_checkpoint_bytes: decoded columnar IPC exceeds limit".into());
-    }
-    let weights = batch
-        .column(num_cols)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .ok_or("columnar IPC weight array type mismatch")?;
-    let data_columns: Vec<arrow::array::ArrayRef> = batch.columns()[..num_cols].to_vec();
-    let data_batch =
-        RecordBatch::try_new(schema.clone(), data_columns).map_err(|e| e.to_string())?;
-    let mut out = Vec::with_capacity(batch.num_rows());
-    for row_idx in 0..batch.num_rows() {
-        let count = weights.value(row_idx);
-        if count <= 0 {
+    {
+        seen_batch = true;
+        let batch_bytes = batch
+            .columns()
+            .iter()
+            .try_fold(0usize, |acc, col| {
+                acc.checked_add(col.get_array_memory_size())
+            })
+            .ok_or("columnar IPC memory size overflow")?;
+        total_bytes = total_bytes
+            .checked_add(batch_bytes)
+            .ok_or("columnar IPC memory size overflow")?;
+        if total_bytes > max_bytes {
+            return Err("runtime_checkpoint_bytes: decoded columnar IPC exceeds limit".into());
+        }
+        total_rows = total_rows
+            .checked_add(batch.num_rows() as u64)
+            .ok_or("columnar IPC row count overflow")?;
+        let weights = batch
+            .column(num_cols)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or("columnar IPC weight array type mismatch")?;
+        if weights.null_count() != 0 {
             return Err("invalid checkpoint row".into());
         }
-        let mut cells = Vec::with_capacity(num_cols);
-        for col in data_batch.columns() {
-            cells.push(store_cell(arrow_scalar(col.as_ref(), row_idx)?));
+        let data_columns: Vec<arrow::array::ArrayRef> = batch.columns()[..num_cols].to_vec();
+        let data_batch =
+            RecordBatch::try_new(schema.clone(), data_columns).map_err(|e| e.to_string())?;
+        for row_idx in 0..batch.num_rows() {
+            let count = weights.value(row_idx);
+            if count <= 0 {
+                return Err("invalid checkpoint row".into());
+            }
+            let mut cells = Vec::with_capacity(num_cols);
+            for col in data_batch.columns() {
+                cells.push(store_cell(arrow_scalar(col.as_ref(), row_idx)?));
+            }
+            let key = row_key(&data_batch, row_idx)?;
+            out.push((key, StoredRow { cells, count }));
         }
-        let key = row_key(&data_batch, row_idx)?;
-        out.push((key, StoredRow { cells, count }));
+    }
+    if !seen_batch {
+        return Err("missing columnar IPC batch".into());
+    }
+    if total_rows != encoded.rows {
+        return Err("columnar IPC row count mismatch".into());
     }
     Ok(out)
+}
+
+fn decode_change_batches_ipc(
+    encoded: &ColumnarBagV2,
+    schema: &SchemaRef,
+    max_bytes: usize,
+) -> Result<Vec<ChangeBatch>, String> {
+    let Some(mut reader) = open_rows_ipc_reader(encoded, schema, max_bytes)? else {
+        return Ok(Vec::new());
+    };
+    let num_cols = schema.fields().len();
+    let mut batches = Vec::new();
+    let mut seen_keys =
+        std::collections::HashSet::with_capacity(usize::try_from(encoded.rows).unwrap_or(0));
+    let mut total_rows = 0u64;
+    let mut total_bytes = 0usize;
+    let mut seen_batch = false;
+    while let Some(batch) = reader
+        .next()
+        .transpose()
+        .map_err(|e| format!("invalid columnar IPC batch: {e}"))?
+    {
+        seen_batch = true;
+        let batch_bytes = batch
+            .columns()
+            .iter()
+            .try_fold(0usize, |acc, col| {
+                acc.checked_add(col.get_array_memory_size())
+            })
+            .ok_or("columnar IPC memory size overflow")?;
+        total_bytes = total_bytes
+            .checked_add(batch_bytes)
+            .ok_or("columnar IPC memory size overflow")?;
+        if total_bytes > max_bytes {
+            return Err("runtime_checkpoint_bytes: decoded columnar IPC exceeds limit".into());
+        }
+        total_rows = total_rows
+            .checked_add(batch.num_rows() as u64)
+            .ok_or("columnar IPC row count overflow")?;
+        let weights = batch
+            .column(num_cols)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or("columnar IPC weight array type mismatch")?
+            .clone();
+        if weights.null_count() != 0 || weights.values().iter().any(|&w| w <= 0) {
+            return Err("invalid checkpoint row".into());
+        }
+        let data_columns: Vec<arrow::array::ArrayRef> = batch.columns()[..num_cols].to_vec();
+        let data_batch =
+            RecordBatch::try_new(schema.clone(), data_columns).map_err(|e| e.to_string())?;
+        for row_idx in 0..data_batch.num_rows() {
+            let key = row_key(&data_batch, row_idx)?;
+            let digest = velorix_core::view_contract::stable_bytes_sha256(&key);
+            if !seen_keys.insert(digest) {
+                return Err("duplicate checkpoint output".into());
+            }
+        }
+        batches.push(ChangeBatch::new(data_batch, weights)?);
+    }
+    if !seen_batch {
+        return Err("missing columnar IPC batch".into());
+    }
+    if total_rows != encoded.rows {
+        return Err("columnar IPC row count mismatch".into());
+    }
+    Ok(batches)
 }
 
 fn decode_row_bag_ipc(
@@ -4734,9 +5016,10 @@ fn apply_bucketed_bag(
     output: &mut BucketedRowBag,
     batches: &[ChangeBatch],
     bucket_count: u16,
+    output_window_col: Option<usize>,
     limits: super::RuntimeResourceLimits,
 ) -> Result<(), String> {
-    type BucketDeltas = BTreeMap<u16, BTreeMap<Vec<u8>, (i128, Vec<StoredCell>)>>;
+    type BucketDeltas = BTreeMap<GroupBucketKey, BTreeMap<Vec<u8>, (i128, Vec<StoredCell>)>>;
     let mut by_bucket: BucketDeltas = BTreeMap::new();
     let mut rows = 0usize;
     let mut bytes = 0usize;
@@ -4755,7 +5038,24 @@ fn apply_bucketed_bag(
         }
         for row in 0..batch.rows.num_rows() {
             let key = row_key(&batch.rows, row)?;
-            let bucket = state_bucket_for_key_with_count(&key, bucket_count);
+            let bucket = if let Some(col) = output_window_col {
+                if let Some(array) = batch.rows.columns().get(col) {
+                    if let Ok(RuntimeScalarValue::TimestampNanosecond(w))
+                    | Ok(RuntimeScalarValue::Int64(w)) = arrow_scalar(array.as_ref(), row)
+                    {
+                        GroupBucketKey::Window {
+                            window_ns: w,
+                            bucket: state_bucket_for_key_with_count(&key, WINDOW_GROUP_SUB_BUCKETS),
+                        }
+                    } else {
+                        GroupBucketKey::Hash(state_bucket_for_key_with_count(&key, bucket_count))
+                    }
+                } else {
+                    GroupBucketKey::Hash(state_bucket_for_key_with_count(&key, bucket_count))
+                }
+            } else {
+                GroupBucketKey::Hash(state_bucket_for_key_with_count(&key, bucket_count))
+            };
             let delta = i128::from(batch.weights.value(row));
             let pending = by_bucket.entry(bucket).or_default();
             if let Some(entry) = pending.get_mut(&key) {
@@ -4811,7 +5111,7 @@ impl EngineState {
         let mut total = 0usize;
         for (id, buckets) in &self.groups {
             for (&bucket, gs) in buckets {
-                let bkey = group_bucket_cold_key(id, bucket);
+                let bkey = group_bucket_key_cold_key(id, bucket);
                 if !self.cold_state_refs.contains_key(&bkey) {
                     for (g_key, bag) in gs.iter() {
                         total = total
@@ -5012,8 +5312,14 @@ impl ArrowDag {
             )
             .map_err(engine_error)?;
         let mut output = BucketedRowBag::new();
-        apply_bucketed_bag(&mut output, &delta, STATE_BUCKET_COUNT, self.limits)
-            .map_err(engine_error)?;
+        apply_bucketed_bag(
+            &mut output,
+            &delta,
+            STATE_BUCKET_COUNT,
+            self.schedule.output_window_column(),
+            self.limits,
+        )
+        .map_err(engine_error)?;
         let state = EngineState {
             epoch: 0,
             bucket_count: STATE_BUCKET_COUNT,
@@ -5211,8 +5517,14 @@ impl ArrowDag {
             next.bucket_last_epoch.remove(&key);
             next.hydrated_cold_keys.remove(&key);
         }
-        apply_bucketed_bag(&mut next.output, &delta, next.bucket_count, self.limits)
-            .map_err(engine_error)?;
+        apply_bucketed_bag(
+            &mut next.output,
+            &delta,
+            next.bucket_count,
+            self.schedule.output_window_column(),
+            self.limits,
+        )
+        .map_err(engine_error)?;
         next.counts = counts;
         next.epoch = epoch;
         next.applied.insert(key.as_str().to_owned(), epoch);
@@ -5314,7 +5626,6 @@ impl ArrowDag {
             return Err(engine_error("unsupported native DAG state format version"));
         }
         let schema = &self.schedule.nodes[&self.schedule.output].schema;
-        let mut output = BTreeMap::new();
         if payload.has_non_null_field("output_ipc") {
             let encoded: ColumnarBagV2 = payload
                 .field_bounded(
@@ -5323,24 +5634,19 @@ impl ArrowDag {
                 )
                 .map_err(|_| field("output_ipc"))?
                 .ok_or_else(|| field("output_ipc"))?;
-            for (key, row) in decode_rows_ipc(&encoded, schema, self.limits.max_snapshot_bytes)
-                .map_err(engine_error)?
-            {
-                if output.insert(key, row).is_some() {
-                    return Err(engine_error("duplicate checkpoint output"));
-                }
-            }
-        } else {
-            let rows: Vec<StoredRow> = payload
-                .field_bounded("output", self.limits.max_snapshot_bytes)
-                .map_err(|_| field("output"))?
-                .ok_or_else(|| field("output"))?;
-            for row in rows {
-                let batch = row_batch(&row, schema).map_err(engine_error)?;
-                let key = row_key(&batch, 0).map_err(engine_error)?;
-                if output.insert(key, row).is_some() {
-                    return Err(engine_error("duplicate checkpoint output"));
-                }
+            return decode_change_batches_ipc(&encoded, schema, self.limits.max_snapshot_bytes)
+                .map_err(engine_error);
+        }
+        let mut output = BTreeMap::new();
+        let rows: Vec<StoredRow> = payload
+            .field_bounded("output", self.limits.max_snapshot_bytes)
+            .map_err(|_| field("output"))?
+            .ok_or_else(|| field("output"))?;
+        for row in rows {
+            let batch = row_batch(&row, schema).map_err(engine_error)?;
+            let key = row_key(&batch, 0).map_err(engine_error)?;
+            if output.insert(key, row).is_some() {
+                return Err(engine_error("duplicate checkpoint output"));
             }
         }
         let row_refs: Vec<&StoredRow> = output.values().collect();
@@ -5394,7 +5700,7 @@ impl ArrowDag {
                     .filter(|(&bucket, _)| {
                         !state
                             .cold_state_refs
-                            .contains_key(&group_bucket_cold_key(id, bucket))
+                            .contains_key(&group_bucket_key_cold_key(id, bucket))
                     })
                     .flat_map(|(_, gs)| gs.iter()),
                 input_schema,
@@ -5623,6 +5929,7 @@ impl ArrowDag {
         } else {
             LEGACY_STATE_BUCKET_COUNT
         };
+        let output_window_col = self.schedule.output_window_column();
         let mut output = BucketedRowBag::new();
         if is_v2 {
             let encoded = body
@@ -5631,7 +5938,8 @@ impl ArrowDag {
                 .ok_or_else(|| engine_error("missing v2 output_ipc"))?;
             let decoded = decode_rows_ipc(encoded, schema, max_bytes).map_err(engine_error)?;
             for (key, row) in decoded {
-                let bucket = state_bucket_for_key_with_count(&key, bucket_count);
+                let bucket =
+                    output_bucket_key_from_cells(&key, &row.cells, output_window_col, bucket_count);
                 let bag = Arc::make_mut(output.entry(bucket).or_default());
                 if bag.insert(key, row).is_some() {
                     return Err(engine_error("duplicate checkpoint output"));
@@ -5641,7 +5949,8 @@ impl ArrowDag {
             for row in body.output {
                 let batch = row_batch(&row, schema).map_err(engine_error)?;
                 let key = row_key(&batch, 0).map_err(engine_error)?;
-                let bucket = state_bucket_for_key_with_count(&key, bucket_count);
+                let bucket =
+                    output_bucket_key_from_cells(&key, &row.cells, output_window_col, bucket_count);
                 let bag = Arc::make_mut(output.entry(bucket).or_default());
                 if bag.insert(key, row).is_some() {
                     return Err(engine_error("duplicate checkpoint output"));
@@ -5735,10 +6044,30 @@ impl ArrowDag {
             }
         }
         let mut groups: BTreeMap<String, BucketedGroupState> = BTreeMap::new();
-        let insert_flat_groups = |flat: GroupState| -> BucketedGroupState {
+        let insert_flat_groups = |id: &str, flat: GroupState| -> BucketedGroupState {
+            let has_legacy_cold_ref = body.cold_state_refs.keys().any(|k| {
+                matches!(
+                    parse_cold_chunk_key(k, bucket_count),
+                    Some(ColdChunkKindV1::GroupBucket { node_id, .. }) if node_id == id
+                )
+            });
+            let window_key_pos = if has_legacy_cold_ref {
+                None
+            } else {
+                self.schedule.nodes.get(id).and_then(|node| match &node.op {
+                    NodeOp::GroupAggregate {
+                        input,
+                        group_ordinals,
+                        ..
+                    } => self
+                        .schedule
+                        .group_window_key_position(input, group_ordinals),
+                    _ => None,
+                })
+            };
             let mut buckets: BucketedGroupState = BTreeMap::new();
             for (g_key, bag) in flat {
-                let b = state_bucket_for_key_with_count(&g_key, bucket_count);
+                let b = group_bucket_key_from_encoded(&g_key, &bag, window_key_pos, bucket_count);
                 Arc::make_mut(buckets.entry(b).or_default()).insert(g_key, bag);
             }
             buckets
@@ -5757,11 +6086,11 @@ impl ArrowDag {
                 };
                 let decoded = decode_group_state_v2(&encoded, input_schema, max_bytes)
                     .map_err(engine_error)?;
-                groups.insert(id, insert_flat_groups(decoded));
+                groups.insert(id.clone(), insert_flat_groups(&id, decoded));
             }
         } else {
             for (id, flat) in body.groups {
-                groups.insert(id, insert_flat_groups(flat));
+                groups.insert(id.clone(), insert_flat_groups(&id, flat));
             }
         }
         let mut joins = BTreeMap::new();
@@ -6020,7 +6349,28 @@ impl ArrowDag {
                     }
                     if groups
                         .get(&node_id)
-                        .and_then(|buckets| buckets.get(&bucket))
+                        .and_then(|buckets| buckets.get(&GroupBucketKey::Hash(bucket)))
+                        .is_some_and(|gs| !gs.is_empty())
+                    {
+                        return Err(engine_error("overlapping hot and cold group bucket"));
+                    }
+                }
+                Some(ColdChunkKindV1::GroupWindowBucket {
+                    node_id,
+                    window_ns,
+                    bucket,
+                }) => {
+                    if !matches!(
+                        self.schedule.nodes.get(&node_id).map(|n| &n.op),
+                        Some(NodeOp::GroupAggregate { .. })
+                    ) {
+                        return Err(engine_error("cold group ref node mismatch"));
+                    }
+                    if groups
+                        .get(&node_id)
+                        .and_then(|buckets| {
+                            buckets.get(&GroupBucketKey::Window { window_ns, bucket })
+                        })
                         .is_some_and(|gs| !gs.is_empty())
                     {
                         return Err(engine_error("overlapping hot and cold group bucket"));
@@ -6110,6 +6460,9 @@ impl ArrowDag {
                 outputs,
                 bindings,
                 allow_algebraic: self.schedule.has_upstream_window_assign(input),
+                window_key_pos: self
+                    .schedule
+                    .group_window_key_position(input, group_ordinals),
             };
             for gs in buckets.values() {
                 for bag in gs.values() {
@@ -6231,7 +6584,7 @@ impl ArrowDag {
                 let gs = state
                     .groups
                     .get(node_id)
-                    .and_then(|buckets| buckets.get(bucket))
+                    .and_then(|buckets| buckets.get(&GroupBucketKey::Hash(*bucket)))
                     .ok_or_else(|| engine_error("missing group state"))?;
                 let encoded = encode_group_state_v2(gs.iter(), &self.schedule.nodes[input].schema)
                     .map_err(engine_error)?;
@@ -6240,6 +6593,40 @@ impl ArrowDag {
                 }
                 (
                     group_bucket_cold_key(node_id, *bucket),
+                    None,
+                    Some(encoded),
+                    None,
+                )
+            }
+            ColdChunkKindV1::GroupWindowBucket {
+                node_id,
+                window_ns,
+                bucket,
+            } => {
+                let node = self
+                    .schedule
+                    .nodes
+                    .get(node_id)
+                    .ok_or_else(|| engine_error("unknown group node"))?;
+                let NodeOp::GroupAggregate { input, .. } = &node.op else {
+                    return Err(engine_error("cold group chunk node kind mismatch"));
+                };
+                let key = GroupBucketKey::Window {
+                    window_ns: *window_ns,
+                    bucket: *bucket,
+                };
+                let gs = state
+                    .groups
+                    .get(node_id)
+                    .and_then(|buckets| buckets.get(&key))
+                    .ok_or_else(|| engine_error("missing group state"))?;
+                let encoded = encode_group_state_v2(gs.iter(), &self.schedule.nodes[input].schema)
+                    .map_err(engine_error)?;
+                if !group_state_has_non_empty_payload(&encoded) {
+                    return Err(engine_error("empty group bucket export"));
+                }
+                (
+                    group_bucket_key_cold_key(node_id, key),
                     None,
                     Some(encoded),
                     None,
@@ -6388,7 +6775,7 @@ impl ArrowDag {
                     if gs.is_empty() {
                         continue;
                     }
-                    let key = group_bucket_cold_key(id, bucket);
+                    let key = group_bucket_key_cold_key(id, bucket);
                     if state.cold_state_refs.contains_key(&key) {
                         continue;
                     }
@@ -6398,16 +6785,21 @@ impl ArrowDag {
                             g_key.len().saturating_add(estimate_group_bag_bytes(bag))
                         })
                         .sum();
-                    bucket_bytes.insert(
-                        key,
-                        (
-                            sz,
-                            ColdChunkKindV1::GroupBucket {
-                                node_id: id.clone(),
-                                bucket,
-                            },
-                        ),
-                    );
+                    let kind = match bucket {
+                        GroupBucketKey::Hash(b) => ColdChunkKindV1::GroupBucket {
+                            node_id: id.clone(),
+                            bucket: b,
+                        },
+                        GroupBucketKey::Window {
+                            window_ns,
+                            bucket: b,
+                        } => ColdChunkKindV1::GroupWindowBucket {
+                            node_id: id.clone(),
+                            window_ns,
+                            bucket: b,
+                        },
+                    };
+                    bucket_bytes.insert(key, (sz, kind));
                 }
             }
             for (id, js) in &state.joins {
@@ -6555,7 +6947,16 @@ impl ArrowDag {
                     }
                     ColdChunkKindV1::GroupBucket { node_id, bucket } => {
                         if let Some(buckets) = state.groups.get_mut(&node_id) {
-                            buckets.remove(&bucket);
+                            buckets.remove(&GroupBucketKey::Hash(bucket));
+                        }
+                    }
+                    ColdChunkKindV1::GroupWindowBucket {
+                        node_id,
+                        window_ns,
+                        bucket,
+                    } => {
+                        if let Some(buckets) = state.groups.get_mut(&node_id) {
+                            buckets.remove(&GroupBucketKey::Window { window_ns, bucket });
                         }
                     }
                     ColdChunkKindV1::JoinBucket { node_id, bucket } => {
@@ -6745,15 +7146,23 @@ impl ArrowDag {
         .map_err(engine_error)?;
         // Pre-compute touched group buckets ONCE per node (O(input_rows) instead
         // of O(cold_buckets * input_rows)).
-        let mut group_touched: BTreeMap<String, Option<BTreeSet<u16>>> = BTreeMap::new();
+        let mut group_touched: BTreeMap<String, Option<BTreeSet<GroupBucketKey>>> = BTreeMap::new();
+        let mut legacy_group_nodes: BTreeSet<String> = BTreeSet::new();
+        for key in state.cold_state_refs.keys() {
+            if let Some(ColdChunkKindV1::GroupBucket { node_id, .. }) =
+                parse_cold_chunk_key(key, state.bucket_count)
+            {
+                legacy_group_nodes.insert(node_id);
+            }
+        }
         for key in state.cold_state_refs.keys() {
             if state.hydrated_cold_keys.contains(key) {
                 continue;
             }
-            let Some(ColdChunkKindV1::GroupBucket { node_id, .. }) =
-                parse_cold_chunk_key(key, state.bucket_count)
-            else {
-                continue;
+            let node_id = match parse_cold_chunk_key(key, state.bucket_count) {
+                Some(ColdChunkKindV1::GroupBucket { node_id, .. })
+                | Some(ColdChunkKindV1::GroupWindowBucket { node_id, .. }) => node_id,
+                _ => continue,
             };
             if group_touched.contains_key(&node_id) {
                 continue;
@@ -6767,13 +7176,16 @@ impl ArrowDag {
                 group_touched.insert(node_id, None);
                 continue;
             };
+            let has_legacy = legacy_group_nodes.contains(&node_id);
+            let window_key_pos = self
+                .schedule
+                .group_window_key_position(input, group_ordinals);
             let touched = if group_ordinals.is_empty() {
                 if staged.inputs.is_empty() {
                     Some(BTreeSet::new())
                 } else {
-                    Some(BTreeSet::from([state_bucket_for_key_with_count(
-                        &[],
-                        state.bucket_count,
+                    Some(BTreeSet::from([GroupBucketKey::Hash(
+                        state_bucket_for_key_with_count(&[], state.bucket_count),
                     )]))
                 }
             } else if let Some((source_id, mapped)) =
@@ -6785,9 +7197,8 @@ impl ArrowDag {
                         if let Ok(proj) = batch.rows.project(&mapped) {
                             for r in 0..proj.num_rows() {
                                 if let Ok(g_key) = group_row_key(&proj, r) {
-                                    set.insert(state_bucket_for_key_with_count(
-                                        &g_key,
-                                        state.bucket_count,
+                                    set.insert(GroupBucketKey::Hash(
+                                        state_bucket_for_key_with_count(&g_key, state.bucket_count),
                                     ));
                                 }
                             }
@@ -6878,10 +7289,35 @@ impl ArrowDag {
                                 }
                                 if ok {
                                     let g_key = encode_stored_cells(&cells);
-                                    set.insert(state_bucket_for_key_with_count(
-                                        &g_key,
-                                        state.bucket_count,
-                                    ));
+                                    if let Some(pos) = window_key_pos {
+                                        let window_ns = if win_is_end[pos] == Some(true) {
+                                            w_end
+                                        } else {
+                                            w_start
+                                        };
+                                        set.insert(GroupBucketKey::Window {
+                                            window_ns,
+                                            bucket: state_bucket_for_key_with_count(
+                                                &g_key,
+                                                WINDOW_GROUP_SUB_BUCKETS,
+                                            ),
+                                        });
+                                        if has_legacy {
+                                            set.insert(GroupBucketKey::Hash(
+                                                state_bucket_for_key_with_count(
+                                                    &g_key,
+                                                    state.bucket_count,
+                                                ),
+                                            ));
+                                        }
+                                    } else {
+                                        set.insert(GroupBucketKey::Hash(
+                                            state_bucket_for_key_with_count(
+                                                &g_key,
+                                                state.bucket_count,
+                                            ),
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -6980,10 +7416,18 @@ impl ArrowDag {
                 }
                 ColdChunkKindV1::GroupBucket { node_id, bucket } => {
                     match group_touched.get(&node_id) {
-                        Some(Some(set)) => set.contains(&bucket),
+                        Some(Some(set)) => set.contains(&GroupBucketKey::Hash(bucket)),
                         _ => !staged.inputs.is_empty(),
                     }
                 }
+                ColdChunkKindV1::GroupWindowBucket {
+                    node_id,
+                    window_ns,
+                    bucket,
+                } => match group_touched.get(&node_id) {
+                    Some(Some(set)) => set.contains(&GroupBucketKey::Window { window_ns, bucket }),
+                    _ => !staged.inputs.is_empty(),
+                },
                 ColdChunkKindV1::JoinBucket { node_id, bucket } => {
                     let Some(NodeOp::Join {
                         left,
@@ -7125,7 +7569,54 @@ impl ArrowDag {
                         .groups
                         .entry(node_id)
                         .or_default()
-                        .entry(bucket)
+                        .entry(GroupBucketKey::Hash(bucket))
+                        .or_default(),
+                );
+                for (g_key, bag) in decoded {
+                    gs.insert(g_key, bag);
+                }
+            }
+            ColdChunkKindV1::GroupWindowBucket {
+                node_id,
+                window_ns,
+                bucket,
+            } => {
+                let node = self
+                    .schedule
+                    .nodes
+                    .get(&node_id)
+                    .ok_or_else(|| engine_error("event_time_state_identity"))?;
+                let NodeOp::GroupAggregate {
+                    input,
+                    group_ordinals,
+                    ..
+                } = &node.op
+                else {
+                    return Err(engine_error("event_time_state_identity"));
+                };
+                let window_key_pos = self
+                    .schedule
+                    .group_window_key_position(input, group_ordinals);
+                let expected_key = GroupBucketKey::Window { window_ns, bucket };
+                let encoded = chunk
+                    .group_bucket
+                    .as_ref()
+                    .ok_or_else(|| engine_error("missing cold group bucket"))?;
+                let decoded =
+                    decode_group_state_v2(encoded, &self.schedule.nodes[input].schema, max_bytes)
+                        .map_err(engine_error)?;
+                if decoded.iter().any(|(g_key, bag)| {
+                    group_bucket_key_from_encoded(g_key, bag, window_key_pos, state.bucket_count)
+                        != expected_key
+                }) {
+                    return Err(engine_error("cold group bucket key mismatch"));
+                }
+                let gs = Arc::make_mut(
+                    state
+                        .groups
+                        .entry(node_id)
+                        .or_default()
+                        .entry(expected_key)
                         .or_default(),
                 );
                 for (g_key, bag) in decoded {
@@ -9086,6 +9577,7 @@ mod generic_aggregate_red_tests {
             outputs,
             bindings,
             allow_algebraic: false,
+            window_key_pos: None,
         };
         let scratch = super::super::exact_percentile::SCRATCH_BYTES;
         let capacity_bytes = 8 * std::mem::size_of::<(u64, i128)>();
@@ -9192,6 +9684,7 @@ mod generic_aggregate_red_tests {
             outputs: &wide_outputs,
             bindings,
             allow_algebraic: false,
+            window_key_pos: None,
         };
         let capacity_bytes = 8 * std::mem::size_of::<(u64, i128)>();
         let output_bytes = 8 + (1 + repeated) * 8;
@@ -10074,6 +10567,7 @@ struct GroupPlan<'a> {
     outputs: &'a [velorix_core::view_plan::generic_dag::GenericDagAggregateOutputV1],
     bindings: &'a [(String, usize)],
     allow_algebraic: bool,
+    window_key_pos: Option<usize>,
 }
 
 struct GroupBudget<'a> {
@@ -10206,6 +10700,7 @@ fn integer_group_row(
         outputs,
         bindings,
         allow_algebraic: _,
+        window_key_pos: _,
     } = *plan;
     let total_rows = &mut *budget.total_rows;
     let remaining_bytes = &mut *budget.remaining_bytes;
@@ -11252,7 +11747,7 @@ fn stage_group_aggregate_algebraic(
     let programs = compile_group_agg_programs(plan.aggregates)?;
     type TouchedAlgEntry = (Option<Vec<StoredCell>>, AlgebraicGroupAcc, bool);
     let mut touched: std::collections::HashMap<
-        u16,
+        GroupBucketKey,
         std::collections::HashMap<Vec<u8>, TouchedAlgEntry>,
     > = std::collections::HashMap::new();
 
@@ -11284,7 +11779,16 @@ fn stage_group_aggregate_algebraic(
                 None => Vec::new(),
                 Some(keys_batch) => group_row_key(keys_batch, row)?,
             };
-            let bucket = state_bucket_for_key_with_count(&g_key, bucket_count);
+            let bucket = match &projected_keys {
+                None => GroupBucketKey::Hash(state_bucket_for_key_with_count(&g_key, bucket_count)),
+                Some(keys_batch) => group_bucket_key_from_batch(
+                    keys_batch,
+                    row,
+                    &g_key,
+                    plan.window_key_pos,
+                    bucket_count,
+                ),
+            };
             let bmap = touched.entry(bucket).or_default();
             let entry = if let Some(e) = bmap.get_mut(&g_key) {
                 e
@@ -11333,7 +11837,7 @@ fn stage_group_aggregate_algebraic(
 
     if group_ordinals.is_empty() {
         let g_key = Vec::new();
-        let bucket = state_bucket_for_key_with_count(&g_key, bucket_count);
+        let bucket = GroupBucketKey::Hash(state_bucket_for_key_with_count(&g_key, bucket_count));
         let bmap = touched.entry(bucket).or_default();
         if let std::collections::hash_map::Entry::Vacant(e) = bmap.entry(g_key) {
             let existing = buckets.get(&bucket).and_then(|gs| gs.get(e.key()));
@@ -11452,7 +11956,10 @@ fn stage_group_aggregate(
     let buckets = states.entry(id.to_owned()).or_default();
     let mut changes = std::collections::HashMap::<
         Vec<u8>,
-        std::collections::HashMap<Vec<u8>, (i128, Vec<StoredCell>)>,
+        (
+            GroupBucketKey,
+            std::collections::HashMap<Vec<u8>, (i128, Vec<StoredCell>)>,
+        ),
     >::new();
     for batch in batches {
         let (rows, bytes) = batch_work(batch, None, None)?;
@@ -11479,9 +11986,21 @@ fn stage_group_aggregate(
                 None => Vec::new(),
                 Some(keys_batch) => group_row_key(keys_batch, row)?,
             };
+            let bkey = match &projected_keys {
+                None => GroupBucketKey::Hash(state_bucket_for_key_with_count(&g_key, bucket_count)),
+                Some(keys_batch) => group_bucket_key_from_batch(
+                    keys_batch,
+                    row,
+                    &g_key,
+                    plan.window_key_pos,
+                    bucket_count,
+                ),
+            };
             let r_key = row_key(&batch.rows, row)?;
             let delta_w = i128::from(batch.weights.value(row));
-            let pending = changes.entry(g_key).or_default();
+            let (_, pending) = changes
+                .entry(g_key)
+                .or_insert_with(|| (bkey, Default::default()));
             if let Some(item) = pending.get_mut(&r_key) {
                 item.0 = item.0.checked_add(delta_w).ok_or("group delta overflow")?;
             } else {
@@ -11494,11 +12013,14 @@ fn stage_group_aggregate(
         }
     }
     if group_ordinals.is_empty() {
-        changes.entry(Vec::new()).or_default();
+        let g_key = Vec::new();
+        let bkey = GroupBucketKey::Hash(state_bucket_for_key_with_count(&g_key, bucket_count));
+        changes
+            .entry(g_key)
+            .or_insert_with(|| (bkey, Default::default()));
     }
     let mut result = Vec::new();
-    for (key, pending) in changes {
-        let bucket = state_bucket_for_key_with_count(&key, bucket_count);
+    for (key, (bucket, pending)) in changes {
         let old = buckets.get(&bucket).and_then(|gs| gs.get(&key));
         let old_row = if let Some(bag) = old {
             let (row, extrema) = integer_group_row(&bag.rows, plan, budget)?;
@@ -11577,25 +12099,44 @@ fn transform_batch(
     let mut remaining = *budget.remaining_bytes;
     let result = match &node.op {
         NodeOp::Scan(_) | NodeOp::UnionAll { .. } => {
-            if matches!(&node.op, NodeOp::Scan(_))
-                && (batch.rows.schema().fields().len() != node.schema.fields().len()
-                    || batch
-                        .rows
-                        .schema()
-                        .fields()
-                        .iter()
-                        .zip(node.schema.fields())
-                        .any(|(a, b)| {
-                            a.data_type() != b.data_type() || a.is_nullable() != b.is_nullable()
-                        }))
-            {
-                return Err("source batch schema mismatch".into());
-            }
+            let columns = if matches!(&node.op, NodeOp::Scan(_)) {
+                if batch.rows.schema().fields().len() != node.schema.fields().len() {
+                    return Err("source batch schema mismatch".into());
+                }
+                let mut cols = Vec::with_capacity(node.schema.fields().len());
+                for ((actual_field, expected_field), col) in batch
+                    .rows
+                    .schema()
+                    .fields()
+                    .iter()
+                    .zip(node.schema.fields())
+                    .zip(batch.rows.columns())
+                {
+                    if actual_field.is_nullable() != expected_field.is_nullable() {
+                        return Err("source batch schema mismatch".into());
+                    }
+                    if actual_field.data_type() == expected_field.data_type() {
+                        cols.push(Arc::clone(col));
+                    } else if matches!(
+                        (actual_field.data_type(), expected_field.data_type()),
+                        (DataType::Utf8View, DataType::Utf8)
+                    ) {
+                        cols.push(
+                            arrow::compute::cast(col, &DataType::Utf8)
+                                .map_err(|e| e.to_string())?,
+                        );
+                    } else {
+                        return Err("source batch schema mismatch".into());
+                    }
+                }
+                cols
+            } else {
+                batch.rows.columns().to_vec()
+            };
             let (rows, bytes) = batch_work(batch, None, None)?;
             reserve_work(rows, bytes, &mut rows_used, &mut remaining, limits)?;
             ChangeBatch::new(
-                RecordBatch::try_new(node.schema.clone(), batch.rows.columns().to_vec())
-                    .map_err(|e| e.to_string())?,
+                RecordBatch::try_new(node.schema.clone(), columns).map_err(|e| e.to_string())?,
                 batch.weights.clone(),
             )
         }
@@ -11817,6 +12358,7 @@ impl<'a> SnapshotReplay<'a> {
                             outputs,
                             bindings,
                             allow_algebraic: engine.schedule.has_upstream_window_assign(input),
+                            window_key_pos: None,
                         };
                         let bag = if is_algebraic_group_plan(&plan) {
                             let acc = empty_algebraic_acc(Vec::new(), aggregates.len());
@@ -12056,6 +12598,7 @@ impl<'a> SnapshotReplay<'a> {
                                     .engine
                                     .schedule
                                     .has_upstream_window_assign(input),
+                                window_key_pos: None,
                             };
                             if is_algebraic_group_plan(&plan) {
                                 let programs = compile_group_agg_programs(aggregates)?;
@@ -12397,6 +12940,7 @@ impl<'a> SnapshotReplay<'a> {
                             outputs,
                             bindings,
                             allow_algebraic: self.engine.schedule.has_upstream_window_assign(input),
+                            window_key_pos: None,
                         };
                         let (row, extrema_update) = if let Some(acc) = &group.algebraic {
                             let cells = algebraic_group_output_cells(acc, &plan)?;
@@ -14798,5 +15342,48 @@ mod watermark_gate_tests {
         assert_eq!(out3.weights.value(0), -1);
         assert!(state.released_by_end.is_empty());
         assert!(state.held_by_end.is_empty());
+    }
+
+    #[test]
+    fn chunked_rows_ipc_roundtrips_and_rejects_duplicate_keys() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let total = OUTPUT_IPC_CHUNK_ROWS + 808;
+        let stored: Vec<StoredRow> = (0..total as i64)
+            .map(|i| StoredRow {
+                cells: vec![
+                    store_cell(RuntimeScalarValue::Int64(i)),
+                    store_cell(RuntimeScalarValue::Int64(i * 3)),
+                ],
+                count: 1,
+            })
+            .collect();
+        let refs: Vec<&StoredRow> = stored.iter().collect();
+        let encoded = encode_rows_ipc(&refs, &schema).expect("encode chunked IPC");
+        assert_eq!(encoded.rows, total as u64);
+
+        let reader = StreamReader::try_new(std::io::Cursor::new(&encoded.ipc.0), None).unwrap();
+        let batch_count = reader.count();
+        assert!(
+            batch_count >= 2,
+            "expected multiple IPC batches, got {batch_count}"
+        );
+
+        let rows = decode_rows_ipc(&encoded, &schema, 64 * 1024 * 1024).unwrap();
+        assert_eq!(rows.len(), total);
+
+        let batches = decode_change_batches_ipc(&encoded, &schema, 64 * 1024 * 1024).unwrap();
+        assert!(batches.len() >= 2);
+        let decoded_total: usize = batches.iter().map(|b| b.rows.num_rows()).sum();
+        assert_eq!(decoded_total, total);
+
+        let mut dup_refs = refs;
+        dup_refs.push(&stored[0]);
+        let dup_encoded = encode_rows_ipc(&dup_refs, &schema).unwrap();
+        let err = decode_change_batches_ipc(&dup_encoded, &schema, 64 * 1024 * 1024)
+            .expect_err("duplicate key must fail closed");
+        assert!(err.contains("duplicate checkpoint output"), "{err}");
     }
 }

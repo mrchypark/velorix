@@ -81,9 +81,7 @@ pub(super) async fn openapi_json(State(state): State<ApiState>) -> Result<Json<V
                     "required": true,
                     "content": {
                         "application/json": {
-                            "schema": openapi_ingest_relations_request_schema(
-                                state.authoritative_relation_ingest_enabled()
-                            ),
+                            "schema": openapi_ingest_relations_request_schema(true),
                             "examples": {
                                 "plain_insert": { "value": { "batches": [ { "relation_id":"orders", "relation_version":"v1", "stream_id":"orders-stream", "partition_id":0, "start_offset_inclusive":0, "row_format":"business_rows", "rows":[{"order_id":"o-1","amount":12}] } ] } },
                                 "update": { "value": { "batches": [ { "relation_id":"orders", "relation_version":"v1", "stream_id":"orders-stream", "partition_id":0, "start_offset_inclusive":1, "row_format":"operation_envelopes", "rows":[{"operation":"update","before":{"order_id":"o-1","amount":12},"after":{"order_id":"o-1","amount":15}}] } ] } }
@@ -335,7 +333,7 @@ pub(super) async fn openapi_json(State(state): State<ApiState>) -> Result<Json<V
         "info": {
             "title": "Velorix View APIs",
             "version": "0.1.0",
-            "x-velorix-relation-ingest-mode": state.relation_ingest_mode.as_str()
+            "x-velorix-relation-ingest-mode": "authoritative"
         },
         "paths": Value::Object(paths)
     })))

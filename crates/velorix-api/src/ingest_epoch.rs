@@ -11,12 +11,6 @@ pub(super) struct PreparedIngestBatch {
     pub(super) envelope: bytes::Bytes,
 }
 
-pub(super) struct PreparedIngestAppendOutcome {
-    index: usize,
-    response: IngestResponse,
-    appended: bool,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct PreparedStandingRuntimeApplySummary {
     pub(super) active_views: usize,
@@ -319,7 +313,7 @@ pub(super) async fn ingest_epoch(
             "ingest epoch must contain at least one batch",
         ));
     }
-    if state.authoritative_relation_ingest_enabled() && request.batches.len() != 1 {
+    if request.batches.len() != 1 {
         return Err(ApiError::bad_request(
             "authoritative relation ingest accepts exactly one relation batch per request; atomic multi-batch publication is unsupported",
         ));
@@ -406,180 +400,60 @@ pub(super) async fn ingest_epoch(
     let epoch_manifest = persist_ingest_epoch_manifest(&state, &prepared_batches).await?;
     timer.mark("epoch_manifest");
 
-    // Authoritative relation ingest is deliberately a separate admission
-    // protocol: metadata reserves the relation range, the publisher stages
-    // and publishes the immutable object reference, and only then does the
-    // native runtime apply the prepared envelope. The legacy path below keeps
-    // its existing object-store admission semantics while the gate is off.
-    if state.authoritative_relation_ingest_enabled() {
-        let mut publication_outcomes = Vec::with_capacity(prepared_batches.len());
-        for prepared in &prepared_batches {
-            let mut known_retry = false;
-            for active in view_snapshot.views() {
-                if !locked_view_ids.contains(&active.spec.view_id) {
-                    continue;
-                }
-                if let Some(identity) = active_standing_runtime_identity(active) {
-                    known_retry |= read_ingest_epoch_view_convergence(
-                        &state,
-                        &epoch_manifest,
-                        identity,
-                        &active.spec.view_id,
-                    )
-                    .await?
-                    .is_some();
-                }
-            }
-            let publisher = state
-                .relation_ingest_publisher(&prepared.catalog, &prepared.request)
-                .await?;
-            let authority = publisher
-                .start()
-                .await
-                .map_err(relation_ingest_publisher_error_to_api)?;
-            if known_retry && authoritative_ingest_is_published(&state, prepared).await? {
-                let current = state
-                    .meta_store
-                    .as_ref()
-                    .ok_or_else(|| {
-                        ApiError::service_unavailable("authoritative ingest requires metadata")
-                    })?
-                    .read_relation_partition_authority(&authority.key)
-                    .await
-                    .map_err(meta_error_to_api)?;
-                if current.as_ref() != Some(&authority) {
-                    return Err(ApiError::conflict(
-                        "authoritative ingest retry owner lost its fence",
-                    ));
-                }
-                publication_outcomes.push(PublishIngestReservationOutcome::Duplicate);
-                continue;
-            }
-            let publication = publisher
-                .publish(
-                    prepared.request.start_offset_inclusive,
-                    prepared.end_offset_exclusive,
-                    prepared.envelope.clone(),
-                )
-                .await
-                .map_err(relation_ingest_publisher_error_to_api)?;
-            publication_outcomes.push(publication.outcome);
-        }
-        timer.mark("authoritative_publish");
-        ensure_no_ingest_epoch_view_runtime_failures_with_snapshot(
-            &state,
-            &epoch_manifest,
-            &prepared_batches,
-            &view_snapshot,
-        )
-        .await?;
-        let mut ensured_ingest_relations = BTreeSet::new();
-        let mut runtime_pins = Vec::new();
-        for prepared in &prepared_batches {
-            let key = (
-                prepared.request.relation_id.as_str(),
-                prepared.request.relation_version.as_str(),
-            );
-            if ensured_ingest_relations.insert(key) {
-                runtime_pins.extend(
-                    ensure_standing_runtimes_for_ingest_with_snapshot(
-                        &state,
-                        &prepared.request,
-                        &view_snapshot,
-                    )
-                    .await?,
-                );
-            }
-        }
-        timer.mark("ensure_runtime");
-        let materialization = materialize_prepared_ingest_epoch_for_ack_mode(
-            &state,
-            &epoch_manifest,
-            prepared_batches.clone(),
-            ack_mode,
-            &mut timer,
-            &locked_view_ids,
-            &view_snapshot,
-        )
-        .await?;
-        if state.allows_local_materialization() {
-            drain_published_view_dependencies_from_snapshot(&state, &view_snapshot).await?;
-        }
+    let mut publication_outcomes = Vec::with_capacity(prepared_batches.len());
+    for prepared in &prepared_batches {
+        let mut known_retry = false;
         for active in view_snapshot.views() {
-            if !state.allows_local_materialization() {
-                continue;
-            }
-            // Ingest reconciles active graphs only. Historical baselines,
-            // including durable partial published-input checkpoints, are
-            // activated by explicit backfill after coverage is complete.
-            // Paused views must likewise remain paused.
-            if !view_query_availability(&active.lifecycle) {
+            if !locked_view_ids.contains(&active.spec.view_id) {
                 continue;
             }
             if let Some(identity) = active_standing_runtime_identity(active) {
-                activate_authoritative_view_bootstrap(&state, identity, &active.spec.view_id)
-                    .await?;
+                known_retry |= read_ingest_epoch_view_convergence(
+                    &state,
+                    &epoch_manifest,
+                    identity,
+                    &active.spec.view_id,
+                )
+                .await?
+                .is_some();
             }
         }
-        timer.mark("materialize_view_dependencies");
-        let responses = prepared_batches
-            .iter()
-            .zip(publication_outcomes.iter())
-            .map(|(prepared, publication_outcome)| {
-                Ok(IngestResponse {
-                    outcome: match publication_outcome {
-                        PublishIngestReservationOutcome::Committed => "appended",
-                        PublishIngestReservationOutcome::Duplicate => "duplicate",
-                        PublishIngestReservationOutcome::Conflict
-                        | PublishIngestReservationOutcome::InvalidAuthority => "conflict",
-                    }
-                    .to_string(),
-                    descriptor: ingest_descriptor_response_from_prepared(prepared)?,
-                    epoch_manifest_id: epoch_manifest.epoch_manifest_id.clone(),
-                    ingest_epoch: epoch_manifest.epoch_manifest_id.clone(),
-                    materialized_through: materialization.materialized_through,
-                    ack_mode,
-                    materialization: materialization.clone(),
-                    timings: IngestTimingResponse {
-                        total_ms: 0,
-                        total_us: 0,
-                        avg_batch_us: None,
-                        avg_row_us: None,
-                        rows_per_second: None,
-                        batch_count,
-                        row_count: total_rows,
-                    },
-                })
-            })
-            .collect::<Result<Vec<_>, ApiError>>()?;
-        let all_duplicate = publication_outcomes
-            .iter()
-            .all(|outcome| *outcome == PublishIngestReservationOutcome::Duplicate);
-        let outcome = if all_duplicate {
-            "duplicate"
-        } else {
-            "appended"
-        };
-        return Ok((
-            if all_duplicate {
-                StatusCode::OK
-            } else {
-                StatusCode::CREATED
-            },
-            Json(IngestEpochResponse {
-                outcome: outcome.to_string(),
-                epoch_manifest_id: epoch_manifest.epoch_manifest_id.clone(),
-                epoch_manifest_key: epoch_manifest.epoch_manifest_key,
-                ingest_epoch: epoch_manifest.epoch_manifest_id,
-                materialized_through: materialization.materialized_through,
-                ack_mode,
-                materialization,
-                timings: timer.finish(),
-                batches: responses,
-            }),
-        ));
+        let publisher = state
+            .relation_ingest_publisher(&prepared.catalog, &prepared.request)
+            .await?;
+        let authority = publisher
+            .start()
+            .await
+            .map_err(relation_ingest_publisher_error_to_api)?;
+        if known_retry && authoritative_ingest_is_published(&state, prepared).await? {
+            let current = state
+                .meta_store
+                .as_ref()
+                .ok_or_else(|| {
+                    ApiError::service_unavailable("authoritative ingest requires metadata")
+                })?
+                .read_relation_partition_authority(&authority.key)
+                .await
+                .map_err(meta_error_to_api)?;
+            if current.as_ref() != Some(&authority) {
+                return Err(ApiError::conflict(
+                    "authoritative ingest retry owner lost its fence",
+                ));
+            }
+            publication_outcomes.push(PublishIngestReservationOutcome::Duplicate);
+            continue;
+        }
+        let publication = publisher
+            .publish(
+                prepared.request.start_offset_inclusive,
+                prepared.end_offset_exclusive,
+                prepared.envelope.clone(),
+            )
+            .await
+            .map_err(relation_ingest_publisher_error_to_api)?;
+        publication_outcomes.push(publication.outcome);
     }
-
+    timer.mark("authoritative_publish");
     ensure_no_ingest_epoch_view_runtime_failures_with_snapshot(
         &state,
         &epoch_manifest,
@@ -606,29 +480,6 @@ pub(super) async fn ingest_epoch(
         }
     }
     timer.mark("ensure_runtime");
-    if state.meta_store.is_some() {
-        for prepared in &prepared_batches {
-            reserve_ingest_range(
-                &state,
-                &prepared.request,
-                &prepared.catalog,
-                prepared.end_offset_exclusive,
-                &prepared.envelope,
-            )
-            .await?;
-        }
-    }
-    timer.mark("reserve_range");
-    let (appended, responses) = append_prepared_ingest_epoch_batches(
-        &state,
-        &prepared_batches,
-        ack_mode,
-        &epoch_manifest.epoch_manifest_id,
-    )
-    .await?;
-    timer.mark("append_parallel");
-    timer.mark("append");
-
     let materialization = materialize_prepared_ingest_epoch_for_ack_mode(
         &state,
         &epoch_manifest,
@@ -639,64 +490,69 @@ pub(super) async fn ingest_epoch(
         &view_snapshot,
     )
     .await?;
-
-    // Meta-backed active views need the same dependency drain and fenced
-    // bootstrap promotion as the authoritative-ingest branch. The legacy
-    // append path still materializes the committed epoch, but previously
-    // returned before reconciling its authoritative bootstrap control.
-    if state.meta_store.is_some() {
+    if state.allows_local_materialization() {
         drain_published_view_dependencies_from_snapshot(&state, &view_snapshot).await?;
-        for active in view_snapshot.views() {
-            if !view_query_availability(&active.lifecycle) {
-                continue;
-            }
-            if !prepared_batches
-                .iter()
-                .any(|prepared| view_uses_prepared_ingest_batch(active, prepared))
-            {
-                continue;
-            }
-            let Some(identity) = active_standing_runtime_identity(active) else {
-                continue;
-            };
-            let meta_store = state.meta_store.as_ref().ok_or_else(|| {
-                ApiError::internal("Meta store disappeared during bootstrap reconciliation")
-            })?;
-            let control = meta_store
-                .read_view_bootstrap(
-                    &identity.tenant_id,
-                    &identity.program_id,
-                    &active.spec.view_id,
-                )
-                .await
-                .map_err(meta_error_to_api)?;
-            if control.as_ref().is_some_and(|control| {
-                control.lifecycle == ViewBootstrapLifecycleV1::Active
-                    && control.active_checkpoint.is_some()
-            }) {
-                // The committed active checkpoint is already the readiness
-                // proof. Do not rescan legacy ingest manifests or repeat the
-                // owner-fenced promotion on every subsequent ingest.
-                continue;
-            }
-            if committed_backfill_progress(&state, active)
-                .await?
-                .remaining_batches
-                != 0
-            {
-                continue;
-            }
+    }
+    for active in view_snapshot.views() {
+        if !state.allows_local_materialization() {
+            continue;
+        }
+        // Ingest reconciles active graphs only. Historical baselines,
+        // including durable partial published-input checkpoints, are
+        // activated by explicit backfill after coverage is complete.
+        // Paused views must likewise remain paused.
+        if !view_query_availability(&active.lifecycle) {
+            continue;
+        }
+        if let Some(identity) = active_standing_runtime_identity(active) {
             activate_authoritative_view_bootstrap(&state, identity, &active.spec.view_id).await?;
         }
     }
-
-    let (status, outcome) = if appended > 0 {
-        (StatusCode::CREATED, "appended")
+    timer.mark("materialize_view_dependencies");
+    let responses = prepared_batches
+        .iter()
+        .zip(publication_outcomes.iter())
+        .map(|(prepared, publication_outcome)| {
+            Ok(IngestResponse {
+                outcome: match publication_outcome {
+                    PublishIngestReservationOutcome::Committed => "appended",
+                    PublishIngestReservationOutcome::Duplicate => "duplicate",
+                    PublishIngestReservationOutcome::Conflict
+                    | PublishIngestReservationOutcome::InvalidAuthority => "conflict",
+                }
+                .to_string(),
+                descriptor: ingest_descriptor_response_from_prepared(prepared)?,
+                epoch_manifest_id: epoch_manifest.epoch_manifest_id.clone(),
+                ingest_epoch: epoch_manifest.epoch_manifest_id.clone(),
+                materialized_through: materialization.materialized_through,
+                ack_mode,
+                materialization: materialization.clone(),
+                timings: IngestTimingResponse {
+                    total_ms: 0,
+                    total_us: 0,
+                    avg_batch_us: None,
+                    avg_row_us: None,
+                    rows_per_second: None,
+                    batch_count,
+                    row_count: total_rows,
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    let all_duplicate = publication_outcomes
+        .iter()
+        .all(|outcome| *outcome == PublishIngestReservationOutcome::Duplicate);
+    let outcome = if all_duplicate {
+        "duplicate"
     } else {
-        (StatusCode::OK, "duplicate")
+        "appended"
     };
     Ok((
-        status,
+        if all_duplicate {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        },
         Json(IngestEpochResponse {
             outcome: outcome.to_string(),
             epoch_manifest_id: epoch_manifest.epoch_manifest_id.clone(),
@@ -708,158 +564,6 @@ pub(super) async fn ingest_epoch(
             timings: timer.finish(),
             batches: responses,
         }),
-    ))
-}
-
-/// Append prepared ingest batches atomically.
-///
-/// All batches are appended in two phases:
-/// Phase 1: Object PUT for all batches (concurrent)
-/// Phase 2: Range commit for all batches (atomic, only if phase 1
-///          fully succeeds)
-///
-/// Phase 2 commits all ranges atomically via `commit_ingest_ranges`.
-/// If any range commit fails, no ranges become visible and the epoch
-/// remains invisible to readers. The content-addressed object PUTs
-/// are idempotent and will be cleaned up by GC if unused.
-pub(super) async fn append_prepared_ingest_epoch_batches(
-    state: &ApiState,
-    prepared_batches: &[PreparedIngestBatch],
-    ack_mode: IngestAckMode,
-    ingest_epoch: &str,
-) -> Result<(usize, Vec<IngestResponse>), ApiError> {
-    let concurrency = prepared_batches
-        .len()
-        .clamp(1, MAX_CONCURRENT_EPOCH_APPENDS);
-
-    // Phase 1: Concurrent object PUTs for all batches
-    let append_results: Vec<_> =
-        futures::stream::iter(prepared_batches.iter().cloned().enumerate())
-            .map(|(index, prepared)| {
-                let state = state.clone();
-                async move {
-                    let outcome = append_ingest_envelope(&state, prepared.envelope.clone()).await?;
-                    let (_status, outcome_str, descriptor) = ingest_outcome_parts(outcome)?;
-                    Ok::<_, ApiError>((index, prepared, outcome_str.to_string(), descriptor))
-                }
-            })
-            .buffer_unordered(concurrency)
-            .try_collect::<Vec<_>>()
-            .await?;
-
-    // Phase 2: Atomic range commits (only if all PUTs succeeded)
-    // All ranges are committed atomically — if any fails, none become visible.
-    let owned_epoch = ingest_epoch.to_string();
-    let mut reservations = Vec::with_capacity(append_results.len());
-    for (index, prepared, outcome_str, descriptor) in &append_results {
-        let reservation = ingest_range_reservation(
-            &prepared.request,
-            &prepared.catalog,
-            prepared.end_offset_exclusive,
-            &prepared.envelope,
-        )?;
-        reservations.push((
-            *index,
-            prepared,
-            reservation,
-            outcome_str.clone(),
-            descriptor.clone(),
-        ));
-    }
-    let range_reservations: Vec<_> = reservations
-        .iter()
-        .map(|(_, _, r, _, _)| r.clone())
-        .collect();
-    let commit_outcomes = if let Some(meta_store) = state.meta_store.as_ref() {
-        match meta_store
-            .commit_ingest_ranges(range_reservations.clone())
-            .await
-        {
-            Ok(outcomes) => outcomes,
-            Err(MetaStoreError::UnsupportedCapability(_)) if range_reservations.len() == 1 => {
-                // A single range can use the single-range atomic operation.
-                // Multiple ranges require the backend's all-or-nothing API.
-                vec![meta_store
-                    .commit_ingest_range(range_reservations[0].clone())
-                    .await
-                    .map_err(meta_error_to_api)?]
-            }
-            Err(e) => return Err(meta_error_to_api(e)),
-        }
-    } else {
-        reservations
-            .iter()
-            .map(|_| CommitIngestRangeOutcome::Committed)
-            .collect()
-    };
-    if commit_outcomes.len() != reservations.len() {
-        return Err(ApiError::internal(
-            "commit_ingest_ranges returned mismatched outcome count",
-        ));
-    }
-    let mut commit_results = Vec::with_capacity(reservations.len());
-    for (i, (index, prepared, _reservation, outcome_str, descriptor)) in
-        reservations.into_iter().enumerate()
-    {
-        match &commit_outcomes[i] {
-            CommitIngestRangeOutcome::Committed | CommitIngestRangeOutcome::Duplicate => {
-                commit_results.push(PreparedIngestAppendOutcome {
-                    index,
-                    appended: outcome_str == "appended",
-                    response: IngestResponse {
-                        outcome: outcome_str,
-                        descriptor: ingest_descriptor_response(
-                            &descriptor,
-                            &prepared.request.relation_id,
-                        ),
-                        epoch_manifest_id: owned_epoch.clone(),
-                        ingest_epoch: owned_epoch.clone(),
-                        materialized_through: None,
-                        ack_mode,
-                        materialization: IngestMaterializationResponse {
-                            status: "epoch_scoped".to_string(),
-                            active_views: 0,
-                            applied_batches: 0,
-                            materialized_through: None,
-                            checkpoint_writes: 0,
-                            applied_batches_per_checkpoint_write: None,
-                            output_delta_writes: 0,
-                            state_payload_writes: 0,
-                            checkpoint_record_writes: 0,
-                            checkpoint_pointer_writes: 0,
-                            checkpoint_publication_writes: 0,
-                        },
-                        timings: IngestTimingResponse {
-                            total_ms: 0,
-                            total_us: 0,
-                            avg_batch_us: None,
-                            avg_row_us: None,
-                            rows_per_second: None,
-                            batch_count: 1,
-                            row_count: prepared.request.rows.len(),
-                        },
-                    },
-                });
-            }
-            CommitIngestRangeOutcome::Conflict => {
-                return Err(ApiError::conflict(format!(
-                    "atomic epoch range commit conflict at index {index}"
-                )));
-            }
-        }
-    }
-
-    commit_results.sort_by_key(|outcome| outcome.index);
-    let appended = commit_results
-        .iter()
-        .filter(|outcome| outcome.appended)
-        .count();
-    Ok((
-        appended,
-        commit_results
-            .into_iter()
-            .map(|outcome| outcome.response)
-            .collect(),
     ))
 }
 
@@ -999,17 +703,6 @@ pub(super) async fn repair_ingest_epoch_runtime_failure(
         failure_reason: failure.failure_reason,
         repair_reason: repair_reason.to_string(),
     }))
-}
-
-#[cfg(test)]
-pub(super) async fn prepare_ingest_batch(
-    state: &ApiState,
-    request: IngestRowsRequest,
-    timer: Option<&mut IngestTimer>,
-) -> Result<PreparedIngestBatch, ApiError> {
-    let catalog =
-        read_relation_catalog(state, &request.relation_id, &request.relation_version).await?;
-    prepare_ingest_batch_with_catalog(state, request, catalog, timer)
 }
 
 pub(super) fn prepare_ingest_batch_with_catalog(
@@ -1757,74 +1450,52 @@ pub(super) async fn standing_runtime_create_requires_backfill(
     if spec.input_relations.is_empty() {
         return Ok(false);
     }
-    if state.authoritative_relation_ingest_enabled() {
-        let config = state.relation_ingest_config.as_ref().ok_or_else(|| {
-            ApiError::service_unavailable("authoritative relation ingest configuration unavailable")
-        })?;
-        let meta = state.meta_store.as_ref().ok_or_else(|| {
-            ApiError::service_unavailable("authoritative relation ingest metadata unavailable")
-        })?;
-        let relations = spec
-            .input_relations
-            .iter()
-            .map(|input| IngestSourceRelationIdentityV1 {
-                relation_id: input.relation_id.clone(),
-                relation_version: input.relation_version.clone(),
-                relation_generation: INGEST_SOURCE_IDENTITY_GENERATION_V1,
-                schema_fingerprint: input.schema_fingerprint.clone(),
-            })
-            .collect::<Vec<_>>();
-        let cuts = meta
-            .capture_relation_ingest_source_cuts(CaptureRelationIngestSourceCutsRequest {
-                namespace: config.namespace.clone(),
-                relations: relations.clone(),
-            })
-            .await
-            .map_err(meta_error_to_api)?;
-        let mut seen = BTreeSet::new();
-        if cuts.len() != relations.len()
-            || cuts.iter().any(|cut| {
-                !relations.contains(&cut.relation)
-                    || !seen.insert((
-                        cut.relation.relation_id.clone(),
-                        cut.relation.relation_version.clone(),
-                    ))
-                    || cut.cut.schema_version != RELATION_INGEST_SOURCE_CUT_SCHEMA_VERSION_V1
-                    || cut.cut.namespace != config.namespace
-                    || cut.cut.relation_id != cut.relation.relation_id
-            })
-        {
-            return Err(ApiError::service_unavailable(
-                "authoritative backfill source cut identity mismatch",
-            ));
-        }
-        return Ok(cuts.iter().any(|cut| {
-            cut.cut.partitions.iter().any(|partition| {
-                partition.committed_offset_exclusive > partition.base_offset_inclusive
-            })
-        }));
-    }
-    let ingest_log =
-        IngestLog::new_catalog_checked(Arc::clone(&state.store), state.capabilities.as_ref())
-            .map_err(ApiError::internal)?;
-    let batches = ingest_log
-        .replay_admitted_validated_envelopes_from(&[])
+    let config = state.relation_ingest_config.as_ref().ok_or_else(|| {
+        ApiError::service_unavailable("authoritative relation ingest configuration unavailable")
+    })?;
+    let meta = state.meta_store.as_ref().ok_or_else(|| {
+        ApiError::service_unavailable("authoritative relation ingest metadata unavailable")
+    })?;
+    let relations = spec
+        .input_relations
+        .iter()
+        .map(|input| IngestSourceRelationIdentityV1 {
+            relation_id: input.relation_id.clone(),
+            relation_version: input.relation_version.clone(),
+            relation_generation: INGEST_SOURCE_IDENTITY_GENERATION_V1,
+            schema_fingerprint: input.schema_fingerprint.clone(),
+        })
+        .collect::<Vec<_>>();
+    let cuts = meta
+        .capture_relation_ingest_source_cuts(CaptureRelationIngestSourceCutsRequest {
+            namespace: config.namespace.clone(),
+            relations: relations.clone(),
+        })
         .await
-        .map_err(ApiError::internal)?;
-    for batch in batches {
-        let envelope =
-            IngestEnvelope::decode(batch.payload().clone()).map_err(ApiError::bad_request)?;
-        let header = envelope.header();
-        if spec.input_relations.iter().any(|input| {
-            header.relation_id == input.relation_id
-                && header.relation_version == input.relation_version
-                && header.schema_fingerprint == input.schema_fingerprint
-        }) {
-            return Ok(true);
-        }
+        .map_err(meta_error_to_api)?;
+    let mut seen = BTreeSet::new();
+    if cuts.len() != relations.len()
+        || cuts.iter().any(|cut| {
+            !relations.contains(&cut.relation)
+                || !seen.insert((
+                    cut.relation.relation_id.clone(),
+                    cut.relation.relation_version.clone(),
+                ))
+                || cut.cut.schema_version != RELATION_INGEST_SOURCE_CUT_SCHEMA_VERSION_V1
+                || cut.cut.namespace != config.namespace
+                || cut.cut.relation_id != cut.relation.relation_id
+        })
+    {
+        return Err(ApiError::service_unavailable(
+            "authoritative backfill source cut identity mismatch",
+        ));
     }
-
-    Ok(false)
+    Ok(cuts.iter().any(|cut| {
+        cut.cut
+            .partitions
+            .iter()
+            .any(|partition| partition.committed_offset_exclusive > partition.base_offset_inclusive)
+    }))
 }
 
 async fn authoritative_ingest_is_published(
@@ -1898,16 +1569,10 @@ pub(super) async fn is_demand_managed_view(
 pub(super) async fn is_demand_managed_view_with_snapshot(
     state: &ApiState,
     active: &ActiveMaterializedView,
-    snapshot: Option<&view_dependencies::ActiveViewReadSnapshot>,
+    _snapshot: Option<&view_dependencies::ActiveViewReadSnapshot>,
 ) -> Result<bool, ApiError> {
     if view_admission::is_verified_source_free_plan(active) {
         return Ok(true);
-    }
-    if !state.authoritative_relation_ingest_enabled() {
-        return view_dependencies::is_source_free_published_closure_with_snapshot(
-            state, active, snapshot,
-        )
-        .await;
     }
     let Some(identity) = active_standing_runtime_identity(active) else {
         return Ok(false);
@@ -2173,26 +1838,6 @@ pub(super) async fn apply_standing_runtime_ingest_epoch(
         timer,
         locked_view_ids,
         view_snapshot,
-    )
-    .await
-}
-
-#[cfg(test)]
-pub(super) async fn apply_standing_runtime_prepared_ingests(
-    state: &ApiState,
-    epoch_manifest: Option<&PersistedIngestEpochManifest>,
-    prepared_batches: &[PreparedIngestBatch],
-    timer: Option<&mut IngestTimer>,
-    locked_view_ids: &BTreeSet<String>,
-) -> Result<PreparedStandingRuntimeApplySummary, ApiError> {
-    let snapshot = ActiveViewReadSnapshot::load(state).await?;
-    apply_standing_runtime_prepared_ingests_with_snapshot(
-        state,
-        epoch_manifest,
-        prepared_batches,
-        timer,
-        locked_view_ids,
-        &snapshot,
     )
     .await
 }
@@ -2607,7 +2252,7 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_demand_mo
         .map_err(ApiError::bad_request)?;
     let result = async {
         cold_window_state::prepare_event_time_state(state, &runtime, &input_batches).await?;
-        let mut result = apply_standing_runtime_changes_and_checkpoint_many_pure(
+        let output_deltas = apply_standing_runtime_changes_many_pure(
             Arc::clone(&runtime),
             lower_bound_epoch,
             idempotency_key,
@@ -2615,15 +2260,23 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_demand_mo
             demand_mode,
         )
         .await?;
-        result.staged_event_time_state =
+        let staged_event_time_state =
             cold_window_state::persist_event_time_state(state, &runtime).await?;
-        if !result.staged_event_time_state.is_empty() {
-            result.checkpoint = runtime
+        let runtime_for_cp = Arc::clone(&runtime);
+        let checkpoint = tokio::task::spawn_blocking(move || {
+            runtime_for_cp
                 .lock()
                 .map_err(|_| ApiError::internal("standing runtime lock poisoned"))?
                 .checkpoint()
-                .map_err(ApiError::bad_request)?;
-        }
+                .map_err(ApiError::bad_request)
+        })
+        .await
+        .map_err(ApiError::internal)??;
+        let result = StandingRuntimeApplyResult {
+            checkpoint,
+            output_deltas,
+            staged_event_time_state,
+        };
         validate_standing_runtime_budget(&result.output_deltas, &result.checkpoint, budget_limits)?;
         Ok(result)
     }
@@ -2641,13 +2294,13 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_demand_mo
     result
 }
 
-async fn apply_standing_runtime_changes_and_checkpoint_many_pure(
+async fn apply_standing_runtime_changes_many_pure(
     runtime: SharedStandingRuntime,
     lower_bound_epoch: u64,
     idempotency_key: EpochIdempotencyKey,
     input_batches: Vec<RelationInputBatch>,
     demand_mode: Option<velorix_core::standing_program::DemandFrontierMode>,
-) -> Result<StandingRuntimeApplyResult, ApiError> {
+) -> Result<Vec<ViewOutputDelta>, ApiError> {
     tokio::task::spawn_blocking(move || {
         let mut runtime = runtime
             .lock()
@@ -2664,12 +2317,7 @@ async fn apply_standing_runtime_changes_and_checkpoint_many_pure(
             None => runtime.apply_changes_delta_only(logical_epoch, idempotency_key, input_batches),
         }
         .map_err(ApiError::bad_request)?;
-        let checkpoint = runtime.checkpoint().map_err(ApiError::bad_request)?;
-        Ok(StandingRuntimeApplyResult {
-            checkpoint,
-            output_deltas: commit.output_deltas,
-            staged_event_time_state: Vec::new(),
-        })
+        Ok(commit.output_deltas)
     })
     .await
     .map_err(ApiError::internal)?
@@ -2702,83 +2350,4 @@ pub(super) fn validate_standing_runtime_budget(
         )));
     }
     Ok(())
-}
-
-pub(super) async fn reserve_ingest_range(
-    state: &ApiState,
-    request: &IngestRowsRequest,
-    catalog: &VelorixRelationCatalogV1,
-    end_offset_exclusive: u64,
-    envelope: &bytes::Bytes,
-) -> Result<(), ApiError> {
-    let meta_store = state
-        .meta_store
-        .as_ref()
-        .ok_or_else(|| ApiError::internal("metadata store is not configured"))?;
-    let reservation = ingest_range_reservation(request, catalog, end_offset_exclusive, envelope)?;
-    let outcome = meta_store
-        .reserve_ingest_range(reservation)
-        .await
-        .map_err(meta_error_to_api)?;
-
-    match outcome {
-        ReserveIngestRangeOutcome::Reserved | ReserveIngestRangeOutcome::Duplicate => Ok(()),
-        ReserveIngestRangeOutcome::Conflict => Err(ApiError::conflict(format!(
-            "ingest range conflict from metadata service for stream={} partition={} offsets={}-{}",
-            request.stream_id,
-            request.partition_id,
-            request.start_offset_inclusive,
-            end_offset_exclusive
-        ))),
-    }
-}
-
-fn ingest_range_reservation(
-    request: &IngestRowsRequest,
-    catalog: &VelorixRelationCatalogV1,
-    end_offset_exclusive: u64,
-    envelope: &bytes::Bytes,
-) -> Result<IngestRangeReservation, ApiError> {
-    let header = IngestEnvelope::decode(envelope.clone())
-        .map_err(ApiError::bad_request)?
-        .header()
-        .clone();
-    let batch_key = ObjectKey::ingest_batch(
-        &request.stream_id,
-        request.partition_id,
-        request.start_offset_inclusive,
-        end_offset_exclusive,
-    )
-    .map_err(ApiError::bad_request)?;
-    Ok(IngestRangeReservation {
-        stream_id: request.stream_id.clone(),
-        partition_id: request.partition_id,
-        start_offset_inclusive: request.start_offset_inclusive,
-        end_offset_exclusive,
-        batch_key: batch_key.as_str().to_string(),
-        payload_digest: header.payload_digest,
-        relation_id: request.relation_id.clone(),
-        relation_version: request.relation_version.clone(),
-        schema_fingerprint: catalog.schema_fingerprint.as_str().to_string(),
-        writer_epoch: 0,
-    })
-}
-
-pub(super) async fn append_ingest_envelope(
-    state: &ApiState,
-    envelope: bytes::Bytes,
-) -> Result<AppendValidatedEnvelopeOutcome, ApiError> {
-    if state.meta_store.is_some() {
-        state
-            .ingest_writer
-            .append_validated_envelope_after_external_admission(envelope)
-            .await
-            .map_err(ApiError::internal)
-    } else {
-        state
-            .ingest_writer
-            .append_catalog_validated_envelope(envelope)
-            .await
-            .map_err(ApiError::internal)
-    }
 }
