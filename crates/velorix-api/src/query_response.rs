@@ -311,7 +311,7 @@ impl QueryBatchResponse {
             parts.content_type,
             parts.logical_epoch,
             parts.next_page_token,
-            parts.body,
+            bytes::Bytes::from(parts.body),
         )
     }
 
@@ -396,14 +396,14 @@ pub(super) fn build_http_response(
     content_type: &'static str,
     logical_epoch: u64,
     next_page_token: Option<String>,
-    bytes: Vec<u8>,
+    bytes: impl Into<axum::body::Body>,
 ) -> Result<Response, ApiError> {
     let mut response = (
         [
             (header::CONTENT_TYPE, content_type),
             (header::VARY, "Accept"),
         ],
-        bytes,
+        bytes.into(),
     )
         .into_response();
     response

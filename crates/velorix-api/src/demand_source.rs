@@ -141,6 +141,14 @@ pub(super) fn demand_source_artifact_key(
     artifact: &DemandSourceArtifact,
 ) -> Result<String, ApiError> {
     validate_artifact(artifact)?;
+    demand_source_artifact_key_validated(artifact)
+}
+
+/// Computes the canonical artifact key for an artifact already validated by
+/// `demand_source_artifacts_from_cuts` in the same request.
+pub(super) fn demand_source_artifact_key_validated(
+    artifact: &DemandSourceArtifact,
+) -> Result<String, ApiError> {
     let bytes =
         serde_json::to_vec(&("velorix-demand-source-v1", artifact)).map_err(ApiError::internal)?;
     Ok(stable_bytes_hash(&bytes))
@@ -270,6 +278,31 @@ fn budget_error(required: u64, supplied: usize, phase: &str, lower_bound: bool) 
     }
 }
 
+pub(super) fn demand_source_cache_key(
+    state: &ApiState,
+    relation_id: &str,
+    relation_version: &str,
+    stream_id: &str,
+    partition_id: u32,
+    object_key: &str,
+    object_digest: &str,
+) -> Option<materialized_read_cache::MaterializedReadCacheKey> {
+    state.materialized_read_cache.as_ref()?;
+    let config = state.relation_ingest_config.as_ref()?;
+    Some(materialized_read_cache::MaterializedReadCacheKey {
+        store_id: state.materialized_read_cache_store_id().to_owned(),
+        namespace: config.namespace.clone(),
+        tenant_id: relation_id.to_owned(),
+        program_id: relation_version.to_owned(),
+        output_id: format!("{stream_id}:{partition_id}"),
+        object_path: object_key.to_owned(),
+        content_hash: object_digest.to_owned(),
+        codec: "velorix-ingest-envelope-v1".into(),
+        checkpoint_epoch: 0,
+        root_hash: String::new(),
+    })
+}
+
 pub(super) async fn load_demand_source_artifact(
     state: &ApiState,
     artifact: &DemandSourceArtifact,
@@ -285,21 +318,15 @@ pub(super) async fn load_demand_source_artifact(
     validate_artifact(artifact)?;
     let limit = max_bytes.min(MAX_ARTIFACT_BYTES);
     let path = ObjectPath::from(artifact.publication.object_key.clone());
-    let cache_key = state.materialized_read_cache.as_ref().and_then(|_| {
-        let config = state.relation_ingest_config.as_ref()?;
-        Some(materialized_read_cache::MaterializedReadCacheKey {
-            store_id: state.materialized_read_cache_store_id().to_owned(),
-            namespace: config.namespace.clone(),
-            tenant_id: artifact.relation.relation_id.clone(),
-            program_id: artifact.relation.relation_version.clone(),
-            output_id: format!("{}:{}", artifact.stream_id, artifact.partition_id),
-            object_path: path.to_string(),
-            content_hash: artifact.publication.object_digest.clone(),
-            codec: "velorix-ingest-envelope-v1".into(),
-            checkpoint_epoch: 0,
-            root_hash: demand_source_artifact_key(artifact).ok()?,
-        })
-    });
+    let cache_key = demand_source_cache_key(
+        state,
+        &artifact.relation.relation_id,
+        &artifact.relation.relation_version,
+        &artifact.stream_id,
+        artifact.partition_id,
+        path.as_ref(),
+        &artifact.publication.object_digest,
+    );
     let cache = state.materialized_read_cache.as_ref();
     let cached = match (cache, cache_key.as_ref()) {
         (Some(cache), Some(key)) => {
@@ -325,25 +352,25 @@ pub(super) async fn load_demand_source_artifact(
         }
         (bytes, size)
     } else {
-        let head = state.store.head(&path).await.map_err(ApiError::internal)?;
-        if head.size > limit as u64 {
-            return Err(budget_error(head.size, max_bytes, "serialized_read", true));
-        }
         let object = state.store.get(&path).await.map_err(ApiError::internal)?;
-        if object.meta.size != head.size {
-            return Err(ApiError::bad_request(
-                "source object size changed after HEAD",
+        let expected_size = object.meta.size;
+        if expected_size > limit as u64 {
+            return Err(budget_error(
+                expected_size,
+                max_bytes,
+                "serialized_read",
+                true,
             ));
         }
         let mut stream = object.into_stream();
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(expected_size as usize);
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(ApiError::internal)?;
             let next = bytes
                 .len()
                 .checked_add(chunk.len())
                 .ok_or_else(|| ApiError::bad_request("source read overflow"))?;
-            if next > limit || next as u64 > head.size {
+            if next > limit || next as u64 > expected_size {
                 return Err(budget_error(
                     next as u64,
                     max_bytes,
@@ -353,7 +380,7 @@ pub(super) async fn load_demand_source_artifact(
             }
             bytes.extend_from_slice(&chunk);
         }
-        if bytes.len() as u64 != head.size {
+        if bytes.len() as u64 != expected_size {
             return Err(ApiError::bad_request("source object length mismatch"));
         }
         let size = bytes.len();

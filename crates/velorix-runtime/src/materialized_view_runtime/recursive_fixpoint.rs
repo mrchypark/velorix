@@ -191,8 +191,27 @@ impl RecursiveFixpointRuntime {
             });
         }
         let mut work_units: u64 = 0;
+        // Pre-index eligible positive base rows by join key once per epoch.
+        let mut base_by_join_key: std::collections::HashMap<String, Vec<&RecursiveBaseRow>> =
+            std::collections::HashMap::new();
+        for base in base_multiset.values() {
+            if base.weight <= 0 {
+                continue;
+            }
+            if !recursive_base_predicates_match(base, &self.plan.recursive_base_predicate)? {
+                continue;
+            }
+            let base_join = base
+                .values
+                .get(&self.plan.recursive_join.base_column_id)
+                .ok_or_else(invalid_runtime_state)?;
+            base_by_join_key
+                .entry(canonical_json(base_join))
+                .or_default()
+                .push(base);
+        }
         // Semi-naive evaluation: track the frontier (newly added rows)
-        // and only join those against the base relation.
+        // and only probe matching base rows by join key.
         let mut frontier_keys: Vec<String> = derived.keys().cloned().collect();
         for iteration in 0..self.plan.resource_contract.max_iterations {
             let mut new_frontier = Vec::new();
@@ -202,10 +221,15 @@ impl RecursiveFixpointRuntime {
                 let Some(row) = derived.get(frontier_key) else {
                     continue;
                 };
-                for base in base_multiset.values() {
-                    if base.weight <= 0 {
-                        continue;
-                    }
+                let derived_object = row.as_object().ok_or_else(invalid_runtime_state)?;
+                let derived_join = derived_object
+                    .get(&self.plan.recursive_join.recursive_column_id)
+                    .ok_or_else(invalid_runtime_state)?;
+                let join_key = canonical_json(derived_join);
+                let Some(matches) = base_by_join_key.get(&join_key) else {
+                    continue;
+                };
+                for &base in matches {
                     // Evaluate first CTE's recursive term
                     work_units = work_units
                         .checked_add(1)
@@ -256,13 +280,13 @@ impl RecursiveFixpointRuntime {
             .published_output
             .net_rows()
             .map_err(|_| invalid_runtime_state())?;
-        let mut previous_keys = BTreeSet::new();
+        let mut previous_map = BTreeMap::new();
         for record in &previous {
-            previous_keys.insert(canonical_json(record.key.as_json()));
+            previous_map.insert(canonical_json(record.key.as_json()), record);
         }
         let mut records = Vec::new();
         for (key, row) in derived {
-            if previous_keys.contains(key) {
+            if previous_map.contains_key(key) {
                 continue;
             }
             records.push(DeltaRecord::new(
@@ -271,14 +295,10 @@ impl RecursiveFixpointRuntime {
                 1,
             ));
         }
-        for key in &previous_keys {
+        for (key, row) in &previous_map {
             if derived.contains_key(key) {
                 continue;
             }
-            let row = previous
-                .iter()
-                .find(|record| canonical_json(record.key.as_json()) == *key)
-                .ok_or_else(invalid_runtime_state)?;
             records.push(DeltaRecord::new(
                 DeltaKey::from_json(row.key.as_json().clone()),
                 DeltaValue::from_json(Value::Object(serde_json::Map::new())),

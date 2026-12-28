@@ -37,6 +37,22 @@ pub(super) fn decode(
     bytes: &[u8],
     max_state_bytes: usize,
 ) -> Result<StandingRuntimeCheckpointRecord, ApiError> {
+    let record = decode_trusted(bytes, max_state_bytes)?;
+    if encode(&record, max_state_bytes)?.as_slice() != bytes {
+        return Err(ApiError::bad_request(
+            "checkpoint Arrow record is not canonically encoded",
+        ));
+    }
+    Ok(record)
+}
+
+/// Decodes a checkpoint record whose raw bytes are already authenticated by an
+/// authoritative SHA-256 content hash (`pointer.manifest_hash`), skipping the
+/// redundant full ZSTD level-3 canonical re-encode on serving cache hits.
+pub(super) fn decode_trusted(
+    bytes: &[u8],
+    max_state_bytes: usize,
+) -> Result<StandingRuntimeCheckpointRecord, ApiError> {
     if bytes.len() > MAX_ENCODED_RECORD_BYTES {
         return Err(ApiError::payload_too_large(
             "standing runtime checkpoint record exceeds the 16 MiB envelope budget",
@@ -64,11 +80,6 @@ pub(super) fn decode(
     }
     if let Some(demand) = &record.demand_materialization {
         demand.validate_checkpoint(&record.checkpoint)?;
-    }
-    if encode(&record, max_state_bytes)?.as_slice() != bytes {
-        return Err(ApiError::bad_request(
-            "checkpoint Arrow record is not canonically encoded",
-        ));
     }
     record.manifest_hash = stable_bytes_hash(bytes);
     Ok(record)

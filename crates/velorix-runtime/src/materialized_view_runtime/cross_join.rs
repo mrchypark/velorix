@@ -679,12 +679,46 @@ impl StandingProgramRuntime for CrossJoinRuntime {
                 }
             }
         }
-        let next_batch = match self.build_published_batch() {
-            Ok(batch) => batch,
-            Err(err) => {
-                Self::rollback_side(&mut self.right_rows, right_rollback);
-                Self::rollback_side(&mut self.left_rows, left_rollback);
-                return Err(err);
+        let next_batch = if !right_has_retraction {
+            // Insert-only fast path: build only the delta pairs into Arrow and
+            // concatenate onto `self.published_batch` instead of rebuilding all L x R rows.
+            let schema = self.published_batch.schema();
+            if direct_records.is_empty() {
+                self.published_batch.clone()
+            } else {
+                let delta_res = materialized_delta_refs_to_record_batch(
+                    &self.output_schema,
+                    direct_records.iter(),
+                    Some(&[]),
+                )
+                .and_then(|delta_batch| {
+                    if self.published_batch.num_rows() == 0 {
+                        Ok(delta_batch)
+                    } else {
+                        arrow::compute::concat_batches(
+                            &schema,
+                            [&self.published_batch, &delta_batch],
+                        )
+                        .map_err(|_| invalid_runtime_state())
+                    }
+                });
+                match delta_res {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        Self::rollback_side(&mut self.right_rows, right_rollback);
+                        Self::rollback_side(&mut self.left_rows, left_rollback);
+                        return Err(err);
+                    }
+                }
+            }
+        } else {
+            match self.build_published_batch() {
+                Ok(batch) => batch,
+                Err(err) => {
+                    Self::rollback_side(&mut self.right_rows, right_rollback);
+                    Self::rollback_side(&mut self.left_rows, left_rollback);
+                    return Err(err);
+                }
             }
         };
         let output_delta = if right_has_retraction {

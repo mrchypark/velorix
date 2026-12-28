@@ -536,10 +536,18 @@ pub(super) async fn prepare_page(
         .and_then(|binding| binding.logical_plan.as_ref())
         .and_then(|plan| plan.plan_hash.as_ref())
         .ok_or_else(invalid)?;
-    let certified_scope = progress
-        .certificates
-        .iter()
-        .any(|certificate| certificate.scope_hash == cursor.scope_hash);
+    let full_scope_hash = demand_materialization::scope_hash(None)?;
+    let has_published_inputs = active
+        .runtime
+        .as_ref()
+        .is_some_and(view_admission::view_has_published_view_inputs);
+    let certified_scope = progress.certificates.iter().any(|certificate| {
+        certificate.scope_hash == cursor.scope_hash
+            || (!has_published_inputs
+                && !view_admission::is_verified_source_free_plan(active)
+                && progress.full_complete
+                && certificate.scope_hash == full_scope_hash)
+    });
     let complete_constant = if view_admission::is_verified_source_free_plan(active) {
         let meta = state.meta_store.as_ref().ok_or_else(invalid)?;
         let control = meta
@@ -561,7 +569,6 @@ pub(super) async fn prepare_page(
     } else {
         false
     };
-    let full_scope_hash = demand_materialization::scope_hash(None)?;
     let complete_published = if !certified_scope
         && !complete_constant
         && progress.full_complete

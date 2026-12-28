@@ -465,11 +465,18 @@ fn page_hash(record: &StandingRuntimeOutputPageRecord) -> Result<String, ApiErro
 const ROW_STATE_FIELD: &str = "__velorix_rows_arrow_state";
 
 fn compact_batch(record: &StandingRuntimeOutputPageRecord) -> Result<RecordBatch, ApiError> {
-    codec_spec(&record.output_encoding).ok_or_else(invalid)?;
-    use arrow::array::BinaryArray;
-    use arrow::datatypes::{DataType, Field, Schema};
     let payload: PageRows =
         serde_json::from_value(record.published_output.clone()).map_err(ApiError::bad_request)?;
+    compact_batch_with_payload(&record.output_encoding, &payload)
+}
+
+fn compact_batch_with_payload(
+    output_encoding: &str,
+    payload: &PageRows,
+) -> Result<RecordBatch, ApiError> {
+    codec_spec(output_encoding).ok_or_else(invalid)?;
+    use arrow::array::BinaryArray;
+    use arrow::datatypes::{DataType, Field, Schema};
     let schema = payload.schema.as_ref().ok_or_else(invalid)?;
     if schema.columns.iter().any(|c| c.name == ROW_STATE_FIELD) {
         return Err(invalid());
@@ -482,7 +489,7 @@ fn compact_batch(record: &StandingRuntimeOutputPageRecord) -> Result<RecordBatch
     }));
     // The bag codec extracts columns from the key first, the general
     // materialized codec from the value first.
-    let batch = if let Some(spec) = codec_spec(&record.output_encoding).filter(|spec| spec.bag) {
+    let batch = if let Some(spec) = codec_spec(output_encoding).filter(|spec| spec.bag) {
         velorix_runtime::materialized_view_runtime::materialized_bag_canonical_batch_with_limit(
             schema,
             &single,
@@ -494,8 +501,8 @@ fn compact_batch(record: &StandingRuntimeOutputPageRecord) -> Result<RecordBatch
         )
     }
     .map_err(ApiError::bad_request)?;
-    let max_state_bytes = codec_spec(&record.output_encoding)
-        .map_or(MAX_INDEX_BYTES, |spec| spec.max_page_state_bytes);
+    let max_state_bytes =
+        codec_spec(output_encoding).map_or(MAX_INDEX_BYTES, |spec| spec.max_page_state_bytes);
     let state = velorix_core::arrow_state::ArrowState::from_serializable_bounded(
         &payload.rows,
         max_state_bytes,
@@ -521,17 +528,24 @@ fn ipc_bytes(
     batch: &RecordBatch,
     _hashing: bool,
 ) -> Result<Vec<u8>, ApiError> {
-    use arrow::datatypes::Schema;
-    let spec = codec_spec(&record.output_encoding).ok_or_else(invalid)?;
     let mut header = record.clone();
     header.published_output["rows"] =
         serde_json::to_value(DeltaBatch::default()).map_err(ApiError::internal)?;
     // The manifest and object key bind these fields outside the raw payload digest.
     header.output_content_hash.clear();
     header.page_content_hash.clear();
+    ipc_bytes_from_header(&header, batch)
+}
+
+fn ipc_bytes_from_header(
+    header: &StandingRuntimeOutputPageRecord,
+    batch: &RecordBatch,
+) -> Result<Vec<u8>, ApiError> {
+    use arrow::datatypes::Schema;
+    let spec = codec_spec(&header.output_encoding).ok_or_else(invalid)?;
     let metadata = [(
         spec.ipc_header.to_string(),
-        serde_json::to_string(&header).map_err(ApiError::internal)?,
+        serde_json::to_string(header).map_err(ApiError::internal)?,
     )]
     .into_iter()
     .collect::<std::collections::HashMap<_, _>>();
@@ -1063,7 +1077,7 @@ fn query_page_cache_key(
         object_path: reference.page_key.clone(),
         content_hash: reference.page_content_hash.clone(),
         codec: reference.output_encoding.clone(),
-        root_hash: manifest.output_content_hash.clone(),
+        root_hash: String::new(),
         checkpoint_epoch: manifest.logical_epoch,
     }
 }
@@ -1461,7 +1475,21 @@ fn encode_bag_page_chunk(
 ) -> Result<EncodedBagPageChunk, ApiError> {
     let row_count = canonical_count_with_limit(&rows, meta.spec.page_rows)?;
     let stats = page_statistics(meta.schema, &rows)?;
-    let mut page = StandingRuntimeOutputPageRecord {
+    let page_rows = PageRows {
+        family: meta.family.map(str::to_owned),
+        schema_fingerprint: meta.schema.schema_fingerprint.clone(),
+        checkpoint_content_hash: meta.checkpoint_content_hash.into(),
+        rows,
+        schema: Some(meta.schema.clone()),
+    };
+    let header_payload = PageRows {
+        family: page_rows.family.clone(),
+        schema_fingerprint: page_rows.schema_fingerprint.clone(),
+        checkpoint_content_hash: page_rows.checkpoint_content_hash.clone(),
+        rows: DeltaBatch::default(),
+        schema: page_rows.schema.clone(),
+    };
+    let mut header = StandingRuntimeOutputPageRecord {
         schema_version: meta.spec.schema_version,
         record_kind: meta.spec.page_kind.into(),
         tenant_id: meta.tenant_id.into(),
@@ -1474,22 +1502,16 @@ fn encode_bag_page_chunk(
         row_count,
         output_encoding: meta.spec.codec.into(),
         source_kind: SOURCE.into(),
-        published_output: serde_json::to_value(PageRows {
-            family: meta.family.map(str::to_owned),
-            schema_fingerprint: meta.schema.schema_fingerprint.clone(),
-            checkpoint_content_hash: meta.checkpoint_content_hash.into(),
-            rows,
-            schema: Some(meta.schema.clone()),
-        })
-        .map_err(ApiError::internal)?,
+        published_output: serde_json::to_value(header_payload).map_err(ApiError::internal)?,
     };
-    let encoded = if encode_bytes {
-        let bytes = encode_page(&page)?;
-        page.page_content_hash = stable_bytes_hash(&bytes);
-        Some(bytes)
+    let batch = compact_batch_with_payload(&header.output_encoding, &page_rows)?;
+    let bytes = ipc_bytes_from_header(&header, &batch)?;
+    header.page_content_hash = stable_bytes_hash(&bytes);
+    let (page, encoded) = if encode_bytes {
+        (header, Some(bytes))
     } else {
-        page.page_content_hash = page_hash(&page)?;
-        None
+        header.published_output = serde_json::to_value(page_rows).map_err(ApiError::internal)?;
+        (header, None)
     };
     let key = ObjectKey::standing_runtime_output_page(
         &page.tenant_id,
@@ -1737,7 +1759,7 @@ impl<'a> StreamingBagPageWriter<'a> {
                 content_hash: page_ref.page_content_hash.clone(),
                 codec: page_ref.output_encoding.clone(),
                 checkpoint_epoch: self.checkpoint.logical_epoch,
-                root_hash: self.checkpoint.state_root.content_hash.clone(),
+                root_hash: String::new(),
             };
             cache.insert_validated(cache_key, bytes).await;
         }
@@ -2600,6 +2622,7 @@ pub(super) async fn query_filtered_record(
         predicate.map(|predicate| (predicate, policy)),
         policy,
         Some(pointer),
+        Some(record),
         row_range.map(|(offset, _)| offset),
         read_order.as_ref(),
     );
@@ -2647,7 +2670,7 @@ async fn query_bound_selected_policy_with_order(
 ) -> Result<Option<MaterializedViewPage>, ApiError> {
     query_bound_selected_policy_at_pointer(
         state, view_id, identity, output_id, family, schema, request, filter, policy, None, None,
-        read_order,
+        None, read_order,
     )
     .await
 }
@@ -2664,6 +2687,7 @@ async fn query_bound_selected_policy_at_pointer(
     filter: Option<(&PagePredicate, QueryPolicy)>,
     policy: QueryPolicy,
     captured_pointer: Option<StandingRuntimeCheckpointPointer>,
+    pinned_record: Option<&StandingRuntimeCheckpointRecord>,
     selected_row_offset: Option<usize>,
     read_order: Option<&ReadOrder>,
 ) -> Result<Option<MaterializedViewPage>, ApiError> {
@@ -2746,51 +2770,78 @@ async fn query_bound_selected_policy_at_pointer(
     // Charge it before the fetch so a restrictive policy is rejected before
     // any output page is read.
     let mut metadata_requests = discovery_requests;
-    let bytes = if let Some(bytes) = discovered_bytes {
-        bytes
-    } else {
+    let mut metadata_bytes = 0u64;
+    let owned_record: StandingRuntimeCheckpointRecord;
+    let record: &StandingRuntimeCheckpointRecord = if let Some(pinned_rec) = pinned_record {
+        // Still charge the logical checkpoint-descriptor request against query
+        // policy budgets even though the caller already holds the decoded record.
         charge_request(policy, &mut metadata_requests)?;
-        read_query_metadata(
-            state,
-            super::materialized_read_cache::MaterializedReadCacheKey {
-                store_id: state.materialized_read_cache_store_id().into(),
-                namespace: state.materialized_read_cache_namespace().into(),
-                tenant_id: identity.tenant_id.clone(),
-                program_id: identity.program_id.clone(),
-                output_id: output_id.into(),
-                object_path: pointer.checkpoint_key.clone(),
-                content_hash: pointer.manifest_hash.clone(),
-                codec: "velorix-arrow-ipc-zstd3-v1".into(),
-                root_hash: pointer.content_hash.clone(),
-                checkpoint_epoch: pointer.logical_epoch,
-            },
-            metadata_budget(0)
-                .map(|n| n.min(16 * 1024 * 1024))
-                .or(Some(16 * 1024 * 1024)),
-            |bytes| {
-                if stable_bytes_hash(bytes) != pointer.manifest_hash {
+        pinned_rec
+    } else {
+        let decoded_record = std::sync::Mutex::new(None);
+        let bytes = if let Some(bytes) = discovered_bytes {
+            bytes
+        } else {
+            charge_request(policy, &mut metadata_requests)?;
+            read_query_metadata(
+                state,
+                super::materialized_read_cache::MaterializedReadCacheKey {
+                    store_id: state.materialized_read_cache_store_id().into(),
+                    namespace: state.materialized_read_cache_namespace().into(),
+                    tenant_id: identity.tenant_id.clone(),
+                    program_id: identity.program_id.clone(),
+                    output_id: output_id.into(),
+                    object_path: pointer.checkpoint_key.clone(),
+                    content_hash: pointer.manifest_hash.clone(),
+                    codec: "velorix-arrow-ipc-zstd3-v1".into(),
+                    root_hash: pointer.content_hash.clone(),
+                    checkpoint_epoch: pointer.logical_epoch,
+                },
+                metadata_budget(0)
+                    .map(|n| n.min(16 * 1024 * 1024))
+                    .or(Some(16 * 1024 * 1024)),
+                |bytes| {
+                    if stable_bytes_hash(bytes) != pointer.manifest_hash {
+                        return Err(invalid());
+                    }
+                    let mut record = super::checkpoint_record::decode_trusted(
+                        bytes,
+                        super::checkpoint_record::MAX_ENCODED_RECORD_BYTES,
+                    )?;
+                    if record.checkpoint_key.is_empty() {
+                        record.checkpoint_key = pointer.checkpoint_key.clone();
+                    }
+                    validate_standing_runtime_checkpoint_record(
+                        identity, view_id, &pointer, &record,
+                    )?;
+                    *decoded_record.lock().map_err(|_| invalid())? = Some(record);
+                    Ok(())
+                },
+            )
+            .await?
+        };
+        metadata_bytes = bytes.len() as u64;
+        owned_record = match decoded_record.into_inner().map_err(|_| invalid())? {
+            Some(record) => record,
+            None => {
+                if bytes.len() > 16 * 1024 * 1024
+                    || stable_bytes_hash(&bytes) != pointer.manifest_hash
+                {
                     return Err(invalid());
                 }
-                let mut record = standing_runtime_checkpoint_record_from_slice(bytes)
-                    .map_err(ApiError::bad_request)?;
+                let mut record = super::checkpoint_record::decode_trusted(
+                    &bytes,
+                    super::checkpoint_record::MAX_ENCODED_RECORD_BYTES,
+                )?;
                 if record.checkpoint_key.is_empty() {
                     record.checkpoint_key = pointer.checkpoint_key.clone();
                 }
-                validate_standing_runtime_checkpoint_record(identity, view_id, &pointer, &record)
-            },
-        )
-        .await?
+                validate_standing_runtime_checkpoint_record(identity, view_id, &pointer, &record)?;
+                record
+            }
+        };
+        &owned_record
     };
-    if bytes.len() > 16 * 1024 * 1024 || stable_bytes_hash(&bytes) != pointer.manifest_hash {
-        return Err(invalid());
-    }
-    let mut record =
-        standing_runtime_checkpoint_record_from_slice(&bytes).map_err(ApiError::bad_request)?;
-    if record.checkpoint_key.is_empty() {
-        record.checkpoint_key = pointer.checkpoint_key.clone();
-    }
-    validate_standing_runtime_checkpoint_record(identity, view_id, &pointer, &record)?;
-    let mut metadata_bytes = bytes.len() as u64;
     let manifest = {
         let mut matching = record
             .checkpoint
@@ -2831,6 +2882,7 @@ async fn query_bound_selected_policy_at_pointer(
         let (key, parts) = ObjectKey::parse_standing_runtime_output_manifest(path)
             .map_err(ApiError::bad_request)?;
         charge_request(policy, &mut metadata_requests)?;
+        let decoded_manifest = std::sync::Mutex::new(None);
         let bytes = read_query_metadata(
             state,
             super::materialized_read_cache::MaterializedReadCacheKey {
@@ -2850,18 +2902,25 @@ async fn query_bound_selected_policy_at_pointer(
                 let manifest = serde_json::from_slice(bytes).map_err(ApiError::bad_request)?;
                 super::checkpoint_publication::validate_standing_runtime_output_manifest_record(
                     &key, &manifest,
-                )
+                )?;
+                *decoded_manifest.lock().map_err(|_| invalid())? = Some(manifest);
+                Ok(())
             },
         )
         .await?;
         metadata_bytes = metadata_bytes
             .checked_add(bytes.len() as u64)
             .ok_or_else(invalid)?;
-        let manifest = serde_json::from_slice(&bytes).map_err(ApiError::bad_request)?;
-        super::checkpoint_publication::validate_standing_runtime_output_manifest_record(
-            &key, &manifest,
-        )?;
-        manifest
+        match decoded_manifest.into_inner().map_err(|_| invalid())? {
+            Some(manifest) => manifest,
+            None => {
+                let manifest = serde_json::from_slice(&bytes).map_err(ApiError::bad_request)?;
+                super::checkpoint_publication::validate_standing_runtime_output_manifest_record(
+                    &key, &manifest,
+                )?;
+                manifest
+            }
+        }
     };
     if !is_materialized_codec(&manifest.output_encoding) {
         // A signed continuation must use the supplied immutable record, never

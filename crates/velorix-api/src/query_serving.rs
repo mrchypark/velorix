@@ -809,24 +809,53 @@ async fn query_physical_demand(
     };
     let scoped_sql = normalize_view_query_sql(&scoped_sql, &output);
     view_dependencies::demand_stage("query_setup", setup_started.elapsed(), 0, 0, 0);
+    let query_policy_hash = serde_json::to_vec(&query_policy.policy)
+        .ok()
+        .map(|bytes| stable_bytes_hash(&bytes));
     if !source_pageable {
-        let sql_validation_started = std::time::Instant::now();
-        validate_record_batch_table_query_with_bindings_and_policy(
-            &output,
-            arrow_schema_from_incremental_relation_schema(schema)?,
-            &scoped_sql,
-            &binds,
-            query_policy.policy,
-        )
-        .await
-        .map_err(ApiError::bad_request)?;
-        view_dependencies::demand_stage(
-            "sql_validation",
-            sql_validation_started.elapsed(),
-            0,
-            0,
-            0,
-        );
+        let validated_sql_key = state
+            .materialized_read_cache
+            .as_ref()
+            .zip(query_policy_hash.as_ref())
+            .map(|(_, policy_hash)| {
+                let binds_hash = stable_bytes_hash(format!("{binds:?}").as_bytes());
+                materialized_read_cache::ValidatedSqlCacheKey {
+                    output: output.clone(),
+                    schema_fingerprint: schema.schema_fingerprint.clone(),
+                    scoped_sql: scoped_sql.clone(),
+                    binds_hash,
+                    query_policy_hash: policy_hash.clone(),
+                }
+            });
+        let cached_valid = state
+            .materialized_read_cache
+            .as_ref()
+            .zip(validated_sql_key.as_ref())
+            .is_some_and(|(cache, key)| cache.contains_validated_sql(key));
+        if !cached_valid {
+            let sql_validation_started = std::time::Instant::now();
+            validate_record_batch_table_query_with_bindings_and_policy(
+                &output,
+                arrow_schema_from_incremental_relation_schema(schema)?,
+                &scoped_sql,
+                &binds,
+                query_policy.policy,
+            )
+            .await
+            .map_err(ApiError::bad_request)?;
+            if let (Some(cache), Some(key)) =
+                (state.materialized_read_cache.as_ref(), validated_sql_key)
+            {
+                cache.insert_validated_sql(key);
+            }
+            view_dependencies::demand_stage(
+                "sql_validation",
+                sql_validation_started.elapsed(),
+                0,
+                0,
+                0,
+            );
+        }
     }
     let continuation = request
         .page_token
@@ -906,6 +935,45 @@ async fn query_physical_demand(
     .await?;
     view_dependencies::demand_stage("prepare_page", prepare_started.elapsed(), 0, 0, 0);
     let row_range = source_pageable.then(|| prepared.row_range());
+    let epoch_warm_key = state.materialized_read_cache.as_ref().and_then(|_| {
+        if prepared.record.manifest_hash.is_empty() {
+            return None;
+        }
+        let policy_hash = query_policy_hash.clone()?;
+        let params_bytes = serde_json::to_vec(&request.parameters).ok()?;
+        Some(materialized_read_cache::EpochWarmResponseKey {
+            view_id: active.spec.view_id.clone(),
+            output_id: Some(output.clone()),
+            logical_epoch: prepared.record.checkpoint.logical_epoch,
+            checkpoint_manifest_hash: prepared.record.manifest_hash.clone(),
+            query_policy_hash: policy_hash,
+            sql: request.sql.clone().or_else(|| {
+                demand
+                    .scope
+                    .as_ref()
+                    .map(|scope| format!("__scope__:{}", scope.predicate))
+            }),
+            parameters_json: String::from_utf8_lossy(&params_bytes).into_owned(),
+            page_token: request.page_token.clone(),
+            max_rows: request.max_rows,
+            format: format.cache_tag(),
+            apply_api_response_schema: false,
+        })
+    });
+    if let (Some(cache), Some(key)) = (
+        state.materialized_read_cache.as_ref(),
+        epoch_warm_key.as_ref(),
+    ) {
+        if let Some(hit) = cache.get_epoch_warm_response(key) {
+            return query_response::build_http_response(
+                hit.content_type,
+                hit.logical_epoch
+                    .unwrap_or(prepared.record.checkpoint.logical_epoch),
+                hit.next_page_token,
+                hit.body,
+            );
+        }
+    }
     let deadline = query_policy
         .policy
         .execution_timeout_ms
@@ -998,7 +1066,14 @@ async fn query_physical_demand(
     };
     view_dependencies::demand_stage("finish_page", finish_started.elapsed(), 0, 0, 0);
     let response_encode_started = std::time::Instant::now();
-    let response = finish_http_with_warm_cache(&state, warm_key, pre_read_gen, response, format);
+    let response = finish_http_with_epoch_warm_cache(
+        &state,
+        warm_key,
+        epoch_warm_key,
+        pre_read_gen,
+        response,
+        format,
+    );
     view_dependencies::demand_stage(
         "response_encode",
         response_encode_started.elapsed(),
@@ -1098,11 +1173,38 @@ fn finish_http_with_warm_cache(
     batches: ViewQueryBatches,
     format: QueryResponseFormat,
 ) -> Result<Response, ApiError> {
+    finish_http_with_epoch_warm_cache(state, warm_key, None, pre_read_gen, batches, format)
+}
+
+fn finish_http_with_epoch_warm_cache(
+    state: &ApiState,
+    warm_key: Option<materialized_read_cache::WarmResponseKey>,
+    epoch_warm_key: Option<materialized_read_cache::EpochWarmResponseKey>,
+    pre_read_gen: Option<u64>,
+    batches: ViewQueryBatches,
+    format: QueryResponseFormat,
+) -> Result<Response, ApiError> {
     let parts = batches.into_http_parts(format)?;
-    if let (Some(cache), Some(key), Some(generation)) = (
+    let needs_warm_vec =
+        state.materialized_read_cache.is_some() && warm_key.is_some() && pre_read_gen.is_some();
+    let warm_vec = needs_warm_vec.then(|| parts.body.clone());
+    let shared_body = bytes::Bytes::from(parts.body);
+    if let (Some(cache), Some(key)) = (state.materialized_read_cache.as_ref(), epoch_warm_key) {
+        cache.put_epoch_warm_response(
+            key,
+            materialized_read_cache::CachedHttpResponse {
+                content_type: parts.content_type,
+                body: shared_body.clone(),
+                logical_epoch: Some(parts.logical_epoch),
+                next_page_token: parts.next_page_token.clone(),
+            },
+        );
+    }
+    if let (Some(cache), Some(key), Some(generation), Some(body)) = (
         state.materialized_read_cache.as_ref(),
         warm_key,
         pre_read_gen,
+        warm_vec,
     ) {
         cache.put_warm_response(
             &state.materialized_read_cache_store_id,
@@ -1112,14 +1214,14 @@ fn finish_http_with_warm_cache(
             parts.content_type,
             Some(parts.logical_epoch),
             parts.next_page_token.clone(),
-            parts.body.clone(),
+            body,
         );
     }
     query_response::build_http_response(
         parts.content_type,
         parts.logical_epoch,
         parts.next_page_token,
-        parts.body,
+        shared_body,
     )
 }
 

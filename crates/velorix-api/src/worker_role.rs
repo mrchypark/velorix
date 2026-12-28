@@ -216,34 +216,31 @@ pub(super) fn authenticated_request(
 
 pub(super) async fn candidates(state: &ApiState, deadline_unix_ms: u64) -> Vec<String> {
     use futures::StreamExt;
-    let client = reqwest::Client::new();
+    let client = &state.http_client;
     let endpoints = rotated_endpoints(state)
         .await
         .into_iter()
         .enumerate()
         .collect::<Vec<_>>();
     let mut observed = futures::stream::iter(endpoints)
-        .map(|(index, endpoint)| {
-            let client = &client;
-            async move {
-                let remaining = deadline_unix_ms.saturating_sub(owner_routing::unix_now_ms());
-                if remaining == 0 {
-                    return None;
-                }
-                let request = client
-                    .get(format!("{endpoint}/internal/v1/worker/status"))
-                    .timeout(std::time::Duration::from_millis(remaining.min(250)));
-                let response = authenticated_request(state, request)
-                    .ok()?
-                    .send()
-                    .await
-                    .ok()?;
-                if response.status() != StatusCode::OK {
-                    return None;
-                }
-                let status = response.json::<WorkerStatus>().await.ok()?;
-                valid_status(&status).then_some((index, endpoint, status))
+        .map(|(index, endpoint)| async move {
+            let remaining = deadline_unix_ms.saturating_sub(owner_routing::unix_now_ms());
+            if remaining == 0 {
+                return None;
             }
+            let request = client
+                .get(format!("{endpoint}/internal/v1/worker/status"))
+                .timeout(std::time::Duration::from_millis(remaining.min(250)));
+            let response = authenticated_request(state, request)
+                .ok()?
+                .send()
+                .await
+                .ok()?;
+            if response.status() != StatusCode::OK {
+                return None;
+            }
+            let status = response.json::<WorkerStatus>().await.ok()?;
+            valid_status(&status).then_some((index, endpoint, status))
         })
         .buffer_unordered(4)
         .filter_map(|result| async { result })
@@ -432,13 +429,8 @@ pub(super) async fn claim(
 
 async fn worker_endpoint_is_alive(state: &ApiState, endpoint: &str, timeout_ms: u64) -> bool {
     let bounded = timeout_ms.clamp(1, 250);
-    let Ok(client) = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_millis(bounded))
-        .build()
-    else {
-        return false;
-    };
-    let request = client
+    let request = state
+        .fast_connect_http_client
         .get(format!("{endpoint}/internal/v1/worker/status"))
         .timeout(std::time::Duration::from_millis(bounded));
     let Ok(request) = authenticated_request(state, request) else {
@@ -486,7 +478,8 @@ pub(super) async fn reclaim_dead_owner(
         if remaining == 0 {
             break;
         }
-        let request = reqwest::Client::new()
+        let request = state
+            .http_client
             .post(format!("{endpoint}/internal/v1/worker/claim"))
             .timeout(std::time::Duration::from_millis(
                 (remaining / (count - index) as u64).clamp(1, 1_000),
@@ -555,7 +548,8 @@ pub(super) async fn assign(
         if remaining == 0 {
             break;
         }
-        let request = reqwest::Client::new()
+        let request = state
+            .http_client
             .post(format!("{endpoint}/internal/v1/worker/claim"))
             .timeout(std::time::Duration::from_millis(
                 (remaining / (count - index) as u64).clamp(1, 1_000),
@@ -592,7 +586,8 @@ async fn forward<T: Serialize>(
     if remaining == 0 {
         return Err(pending("worker request deadline elapsed"));
     }
-    let request = reqwest::Client::new()
+    let request = state
+        .http_client
         .post(format!("{endpoint}{path}"))
         .timeout(std::time::Duration::from_millis(remaining))
         .json(payload);

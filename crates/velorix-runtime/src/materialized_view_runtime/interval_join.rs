@@ -32,6 +32,7 @@ pub struct IntervalJoinRuntime {
     left_lengths: BTreeMap<i64, usize>,
     right_lengths: BTreeMap<i64, usize>,
     published_output_map: BTreeMap<String, DeltaRecord>,
+    published_batch: RecordBatch,
     input_frontiers: Vec<RelationFrontier>,
     input_event_time_frontiers: Vec<InputEventTimeFrontier>,
     applied_epochs: BTreeMap<String, LogicalEpoch>,
@@ -96,6 +97,8 @@ impl IntervalJoinRuntime {
                 })
             }
         };
+        let published_batch =
+            materialized_delta_refs_to_record_batch(&output_schema, std::iter::empty(), Some(&[]))?;
         Ok(Self {
             identity,
             left_catalog,
@@ -113,6 +116,7 @@ impl IntervalJoinRuntime {
             left_lengths: BTreeMap::new(),
             right_lengths: BTreeMap::new(),
             published_output_map: BTreeMap::new(),
+            published_batch,
             input_frontiers: Vec::new(),
             input_event_time_frontiers: Vec::new(),
             applied_epochs: BTreeMap::new(),
@@ -129,11 +133,7 @@ impl IntervalJoinRuntime {
     }
 
     fn materialized_batch(&self) -> Result<RecordBatch, StandingProgramRuntimeError> {
-        materialized_delta_refs_to_record_batch(
-            &self.output_schema,
-            self.published_output_map.values(),
-            Some(&[]),
-        )
+        Ok(self.published_batch.clone())
     }
 
     fn materialized_page_batch(
@@ -686,13 +686,46 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
                 field: "interval_join_resource_contract",
             });
         }
-        // Validate output before commit
-        let output_batches = match self.materialized_batch() {
-            Ok(batch) => vec![ViewOutputBatch {
-                view_id: self.identity.view_ids[0].clone(),
-                schema_fingerprint: self.output_schema_fingerprint(),
-                batches: vec![batch],
-            }],
+        // Validate and update cached Arrow output batch incrementally when insert-only.
+        let all_positive = output_delta.records().iter().all(|r| r.weight > 0);
+        let next_batch_res = if all_positive {
+            let schema = self.published_batch.schema();
+            if output_delta.records().is_empty() {
+                Ok(self.published_batch.clone())
+            } else {
+                materialized_delta_refs_to_record_batch(
+                    &self.output_schema,
+                    output_delta.records().iter(),
+                    Some(&[]),
+                )
+                .and_then(|delta_batch| {
+                    if self.published_batch.num_rows() == 0 {
+                        Ok(delta_batch)
+                    } else {
+                        arrow::compute::concat_batches(
+                            &schema,
+                            [&self.published_batch, &delta_batch],
+                        )
+                        .map_err(|_| invalid_runtime_state())
+                    }
+                })
+            }
+        } else {
+            materialized_delta_refs_to_record_batch(
+                &self.output_schema,
+                self.published_output_map.values(),
+                Some(&[]),
+            )
+        };
+        let (next_batch, output_batches) = match next_batch_res {
+            Ok(batch) => (
+                batch.clone(),
+                vec![ViewOutputBatch {
+                    view_id: self.identity.view_ids[0].clone(),
+                    schema_fingerprint: self.output_schema_fingerprint(),
+                    batches: vec![batch],
+                }],
+            ),
             Err(err) => {
                 rollback_keyed_map(&mut self.published_output_map, output_rollback);
                 Self::rollback_side(
@@ -710,6 +743,7 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
                 return Err(err);
             }
         };
+        self.published_batch = next_batch;
         // Commit staged state
         self.input_frontiers = next_frontiers.clone();
         self.input_event_time_frontiers = next_event_time_frontiers.clone();
@@ -890,6 +924,12 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
         for r in payload.right_intervals.values() {
             Self::inc_len(&mut right_lengths, r.end_ns.saturating_sub(r.start_ns));
         }
+        let published_output_map = delta_batch_to_keyed_map(&payload.published_output)?;
+        let published_batch = materialized_delta_refs_to_record_batch(
+            &payload.output_schema,
+            published_output_map.values(),
+            Some(&[]),
+        )?;
         Ok(Self {
             identity: checkpoint.identity,
             left_catalog: payload.left_catalog,
@@ -906,7 +946,8 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
             right_by_start,
             left_lengths,
             right_lengths,
-            published_output_map: delta_batch_to_keyed_map(&payload.published_output)?,
+            published_output_map,
+            published_batch,
             input_frontiers: checkpoint.input_frontiers,
             input_event_time_frontiers: checkpoint.input_event_time_frontiers,
             applied_epochs,

@@ -1528,7 +1528,7 @@ pub(super) fn published_delta_to_record_batch(
     published_rows_to_record_batch(binding, &rows)
 }
 
-fn published_rows_to_record_batch(
+pub(super) fn published_rows_to_record_batch(
     binding: &PublishedRelationBindingV1,
     rows: &[velorix_core::delta::DeltaRecord],
 ) -> Result<RecordBatch, ApiError> {

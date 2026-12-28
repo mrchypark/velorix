@@ -127,26 +127,72 @@ impl ReadBudget {
 
     async fn read(&mut self, state: &ApiState, key: &str) -> Result<Vec<u8>, ApiError> {
         let path = ObjectPath::from(key);
-        let size = match publication::cached_checkpoint_size(state, &path).await {
-            Some(size) => size,
-            None => {
-                state
-                    .store
-                    .head(&path)
-                    .await
-                    .map_err(ApiError::internal)?
-                    .size
-            }
+        let remaining = self.supplied.saturating_sub(self.used) as u64;
+        let cache_key = if state.materialized_read_cache.is_some() {
+            publication::checkpoint_read_cache_key(state, &path).ok()
+        } else {
+            None
         };
+        if let (Some(cache), Some(c_key)) = (state.materialized_read_cache.as_ref(), &cache_key) {
+            let expected_hash = c_key.content_hash.clone();
+            let object_path = path.to_string();
+            let cached = cache
+                .get_bytes(c_key, |bytes| {
+                    if publication::checkpoint_cache_bytes_match(
+                        state,
+                        &object_path,
+                        &expected_hash,
+                        bytes,
+                    ) {
+                        Ok(())
+                    } else {
+                        Err(())
+                    }
+                })
+                .await;
+            if let Some(bytes) = cached {
+                let size = bytes.len() as u64;
+                let required = (self.used as u64)
+                    .checked_add(size)
+                    .ok_or_else(|| invalid("published read size overflow"))?;
+                if required > self.supplied as u64 || size > remaining {
+                    return Err(required_budget(required, self.supplied));
+                }
+                if let Some(account) = &state.materialized_read_cache_hit_accountant {
+                    account(&object_path, size)?;
+                }
+                self.used = self
+                    .used
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| invalid("published budget overflow"))?;
+                return Ok(bytes.to_vec());
+            }
+        }
+        let object = state.store.get(&path).await.map_err(ApiError::internal)?;
+        let size = object.meta.size;
         let required = (self.used as u64)
             .checked_add(size)
             .ok_or_else(|| invalid("published read size overflow"))?;
-        if required > self.supplied as u64 {
+        if required > self.supplied as u64 || size > remaining {
             return Err(required_budget(required, self.supplied));
         }
-        let bytes = publication::read_object_bytes_bounded(state, &path, Some(size)).await?;
+        let bytes = publication::collect_object_bytes_bounded(object, Some(size)).await?;
         if bytes.len() as u64 != size {
             return Err(invalid("published object size changed"));
+        }
+        if let (Some(cache), Some(c_key)) = (state.materialized_read_cache.as_ref(), cache_key) {
+            let expected_hash = c_key.content_hash.clone();
+            let object_path = path.to_string();
+            if publication::checkpoint_cache_bytes_match(
+                state,
+                &object_path,
+                &expected_hash,
+                &bytes,
+            ) {
+                cache
+                    .insert_validated(c_key, bytes::Bytes::from(bytes.clone()))
+                    .await;
+            }
         }
         self.used = self
             .used
@@ -751,29 +797,19 @@ pub(super) async fn load_demand_published_artifact(
             )
         }
     };
-    // Convert separately: the existing batch converter consolidates bags, which
-    // must not alter sparse artifact ordinals. Restore zero weights afterwards.
-    let mut batches = Vec::with_capacity(delta.records().len());
-    for row in delta.records() {
-        let mut single = row.clone();
-        if single.weight == 0 {
-            single.weight = 1;
-        }
-        let batch = published_delta_to_record_batch(
-            &artifact.binding,
-            &DeltaBatch::from_records([single]),
-        )?;
-        let mut arrays = batch.columns().to_vec();
-        arrays[artifact.binding.relation.columns.len()] =
-            Arc::new(Int64Array::from(vec![row.weight]));
-        batches.push(RecordBatch::try_new(batch.schema(), arrays).map_err(ApiError::bad_request)?);
-    }
-    if batches.is_empty() {
-        batches.push(published_delta_to_record_batch(
+    // Convert all rows into a single vectorized RecordBatch while preserving
+    // sparse artifact ordinals and original weights without bag consolidation.
+    let batches = if delta.records().is_empty() {
+        vec![published_delta_to_record_batch(
             &artifact.binding,
             &DeltaBatch::from_records([]),
-        )?);
-    }
+        )?]
+    } else {
+        vec![super::view_dependencies::published_rows_to_record_batch(
+            &artifact.binding,
+            delta.records(),
+        )?]
+    };
     let binding = &artifact.binding;
     Ok((
         RelationInputBatch {

@@ -755,6 +755,34 @@ fn validate_stateless_expr(expr: &Expr) -> Result<(), StatelessExprError> {
 /// Checkpoint codec identity for [`DataFusionStatelessRuntime`].
 pub const DATAFUSION_SCALAR_CHECKPOINT_CODEC_V1: &str = "velorix-datafusion-scalar-state-v1";
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct IpcBytes(Vec<u8>);
+
+impl serde::Serialize for IpcBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for IpcBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = IpcBytes;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("raw IPC bytes")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(IpcBytes(v.to_vec()))
+            }
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(IpcBytes(v))
+            }
+        }
+        deserializer.deserialize_byte_buf(Visitor)
+    }
+}
+
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct DataFusionScalarCheckpointPayload {
@@ -766,9 +794,9 @@ struct DataFusionScalarCheckpointPayload {
     filter_identity_hash: Option<String>,
     input_schema: velorix_core::view_contract::RelationSchema,
     output_schema: velorix_core::view_contract::RelationSchema,
-    input_arrow_schema_ipc: Vec<u8>,
-    output_arrow_schema_ipc: Vec<u8>,
-    output_batches_ipc: Vec<u8>,
+    input_arrow_schema_ipc: IpcBytes,
+    output_arrow_schema_ipc: IpcBytes,
+    output_batches_ipc: IpcBytes,
     applied_keys: Vec<(String, u64)>,
 }
 
@@ -1193,7 +1221,7 @@ impl DataFusionStatelessRuntime {
 
     fn encode_schema_ipc(
         schema: &SchemaRef,
-    ) -> Result<Vec<u8>, velorix_core::standing_program::StandingProgramRuntimeError> {
+    ) -> Result<IpcBytes, velorix_core::standing_program::StandingProgramRuntimeError> {
         let empty = RecordBatch::new_empty(Arc::clone(schema));
         Self::encode_batches_ipc(schema, &[empty])
     }
@@ -1201,11 +1229,22 @@ impl DataFusionStatelessRuntime {
     fn encode_batches_ipc(
         schema: &SchemaRef,
         batches: &[RecordBatch],
-    ) -> Result<Vec<u8>, velorix_core::standing_program::StandingProgramRuntimeError> {
+    ) -> Result<IpcBytes, velorix_core::standing_program::StandingProgramRuntimeError> {
         let mut buf = Vec::new();
         {
-            let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut buf, schema.as_ref())
+            let options = arrow::ipc::writer::IpcWriteOptions::default()
+                .try_with_compression(Some(arrow::ipc::CompressionType::ZSTD))
                 .map_err(|e| {
+                    velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
+                        reason: format!("arrow IPC ZSTD init failed: {e}"),
+                    }
+                })?;
+            let mut writer = arrow::ipc::writer::StreamWriter::try_new_with_options(
+                &mut buf,
+                schema.as_ref(),
+                options,
+            )
+            .map_err(|e| {
                 velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
                     reason: format!("arrow IPC encode init failed: {e}"),
                 }
@@ -1223,7 +1262,7 @@ impl DataFusionStatelessRuntime {
                 }
             })?;
         }
-        Ok(buf)
+        Ok(IpcBytes(buf))
     }
 
     fn decode_batches_ipc(
@@ -1515,11 +1554,11 @@ impl velorix_core::standing_program::StandingProgramRuntime for DataFusionStatel
         }
 
         // Atomic commit: only mutate runtime state after all batches succeed.
+        let delta = Self::delta_from_batches(&staged_batches)?;
         self.output_batches.extend(staged_batches);
         self.input_frontiers = next_frontiers;
         self.logical_epoch = logical_epoch;
         self.applied_keys.insert(key_str, logical_epoch);
-        let delta = self.materialized_delta()?;
 
         Ok(EpochCommit {
             logical_epoch: self.logical_epoch,
@@ -1674,10 +1713,11 @@ impl velorix_core::standing_program::StandingProgramRuntime for DataFusionStatel
                 field: "datafusion_scalar_backend_id",
             });
         }
-        let (input_arrow_schema, _) = Self::decode_batches_ipc(&decoded.input_arrow_schema_ipc)?;
+        let (input_arrow_schema, _) = Self::decode_batches_ipc(&decoded.input_arrow_schema_ipc.0)?;
         let (saved_out_schema, output_batches) =
-            Self::decode_batches_ipc(&decoded.output_batches_ipc)?;
-        let (expected_out_schema, _) = Self::decode_batches_ipc(&decoded.output_arrow_schema_ipc)?;
+            Self::decode_batches_ipc(&decoded.output_batches_ipc.0)?;
+        let (expected_out_schema, _) =
+            Self::decode_batches_ipc(&decoded.output_arrow_schema_ipc.0)?;
         if saved_out_schema != expected_out_schema {
             return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
                 field: "datafusion_scalar_output_schema",
@@ -5890,8 +5930,8 @@ impl DataFusionStatelessRuntime {
     /// Converts committed materialized Arrow `RecordBatch` output into a
     /// [`velorix_core::delta::DeltaBatch`] (weight `+1` per row) for REST JSON
     /// serving and checkpoint publication.
-    pub fn materialized_delta(
-        &self,
+    fn delta_from_batches(
+        batches: &[RecordBatch],
     ) -> Result<
         velorix_core::delta::DeltaBatch,
         velorix_core::standing_program::StandingProgramRuntimeError,
@@ -5899,7 +5939,7 @@ impl DataFusionStatelessRuntime {
         use velorix_core::delta::{DeltaBatch, DeltaKey, DeltaRecord, DeltaValue};
 
         let mut records = Vec::new();
-        for batch in &self.output_batches {
+        for batch in batches {
             let schema = batch.schema();
             for row in 0..batch.num_rows() {
                 let mut fields = serde_json::Map::new();
@@ -5915,6 +5955,15 @@ impl DataFusionStatelessRuntime {
             }
         }
         Ok(DeltaBatch::from_records(records))
+    }
+
+    pub fn materialized_delta(
+        &self,
+    ) -> Result<
+        velorix_core::delta::DeltaBatch,
+        velorix_core::standing_program::StandingProgramRuntimeError,
+    > {
+        Self::delta_from_batches(&self.output_batches)
     }
 }
 

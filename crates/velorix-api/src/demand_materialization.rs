@@ -722,8 +722,7 @@ async fn fresh_complete_demand_preflight(
     }
 
     use super::demand_source::{
-        demand_source_artifact_key, demand_source_artifacts_from_cuts,
-        demand_source_relation_identities,
+        demand_source_artifacts_from_cuts, demand_source_relation_identities,
     };
 
     let Some(identity) = active_standing_runtime_identity(active) else {
@@ -810,9 +809,12 @@ async fn fresh_complete_demand_preflight(
     let _coverage_stage = DemandQueryStageTimer::new("demand_coverage_scope_validation");
     let scope_sql = request.scope.as_ref().map(|scope| scope.predicate.as_str());
     let requested_scope = scope_hash(scope_sql)?;
+    let full_scope_hash = scope_hash(None)?;
     let cut_hash = stable_bytes_hash(&serde_json::to_vec(&cuts).map_err(ApiError::internal)?);
     if !progress.certificates.iter().any(|certificate| {
-        certificate.scope_hash == requested_scope && certificate.captured_cut_hash == cut_hash
+        certificate.captured_cut_hash == cut_hash
+            && (certificate.scope_hash == requested_scope
+                || (progress.full_complete && certificate.scope_hash == full_scope_hash))
     }) {
         return Ok(None);
     }
@@ -852,7 +854,7 @@ async fn fresh_complete_demand_preflight(
         scope_hash(None)?
     };
     for artifact in &artifacts {
-        let key = demand_source_artifact_key(artifact)?;
+        let key = demand_source::demand_source_artifact_key_validated(artifact)?;
         let rows = artifact
             .publication
             .end_offset_exclusive
@@ -880,7 +882,7 @@ async fn fresh_complete_demand_preflight(
             {
                 return Ok(None);
             }
-        } else if !narrow || !covered_by_frontier {
+        } else if !(narrow || progress.full_complete) || !covered_by_frontier {
             return Ok(None);
         }
     }
@@ -1201,8 +1203,8 @@ pub(super) async fn materialize_source_demand(
     compute_slot: ComputeSlot,
 ) -> Result<DemandOutcome, ApiError> {
     use super::demand_source::{
-        demand_source_artifact_key, demand_source_artifacts_from_cuts,
-        demand_source_relation_identities, load_demand_source_artifact,
+        demand_source_artifacts_from_cuts, demand_source_relation_identities,
+        load_demand_source_artifact,
     };
     state.require_local_materialization()?;
     request.budget.validate()?;
@@ -1363,7 +1365,7 @@ pub(super) async fn materialize_source_demand(
     };
     let mut keyed = Vec::with_capacity(artifacts.len());
     for artifact in &artifacts {
-        let key = demand_source_artifact_key(artifact)?;
+        let key = demand_source::demand_source_artifact_key_validated(artifact)?;
         let rows = artifact
             .publication
             .end_offset_exclusive
@@ -1583,31 +1585,7 @@ pub(super) async fn materialize_source_demand(
         processed_rows += count as u64;
         units += 1;
     }
-    if units > 0 {
-        operation_guard = commit_demand_unit_locked(
-            state,
-            active,
-            previous.take(),
-            progress.clone(),
-            selected_inputs,
-            DemandPublication {
-                source_cuts: Some(cuts.clone()),
-                compute_slot: compute_slot.clone(),
-                validated_source_publications: validated_source_publications.clone(),
-                ..DemandPublication::default()
-            },
-            Arc::clone(&lease),
-            operation_guard,
-        )
-        .await?;
-        previous = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
-            state,
-            identity,
-            &active.spec.view_id,
-        )
-        .await?;
-    }
-    let remaining_rows = keyed.iter().try_fold(0u64, |sum, (key, _)| {
+    let remaining_rows_before_commit = keyed.iter().try_fold(0u64, |sum, (key, _)| {
         let entry = &progress.artifacts[key];
         let inspected = entry
             .inspected
@@ -1616,44 +1594,19 @@ pub(super) async fn materialize_source_demand(
         sum.checked_add(entry.applied.rows_total() - inspected)
             .ok_or_else(|| ApiError::bad_request("demand remaining row count overflow"))
     })?;
-    let complete = remaining_rows == 0;
+    let can_coalesce = units > 0
+        && remaining_rows_before_commit == 0
+        && !causal_event_time
+        && progress.event_time_replay_id.is_none()
+        && keyed.iter().all(|(key, _)| {
+            let entry = &progress.artifacts[key];
+            entry.applied.is_complete() && entry.source_watermark.is_some()
+        });
     let mut checkpoint_epoch = None;
-    if complete {
-        progress.full_complete = keyed
-            .iter()
-            .all(|(key, _)| progress.artifacts[key].applied.is_complete());
-        if progress.full_complete || causal_event_time {
-            // Legacy sparse progress may have applied rows without retaining
-            // envelope watermark evidence. Reauthenticate before advancing a
-            // frontier; the source loader charges the complete immutable unit.
-            for (key, artifact) in &keyed {
-                lease.ensure_owned()?;
-                if progress.artifacts[key].source_watermark.is_none() {
-                    if !source_prep_traced {
-                        source_prep_diagnostic(&lease)?;
-                        source_prep_traced = true;
-                    }
-                    let (input, bytes, proof) = lease
-                        .while_owned(load_demand_source_artifact(
-                            state,
-                            artifact,
-                            request.budget.max_bytes.saturating_sub(read_bytes),
-                        ))
-                        .await?;
-                    validated_source_publications.push(proof);
-                    read_bytes = read_bytes
-                        .checked_add(bytes)
-                        .ok_or_else(|| ApiError::bad_request("demand read byte overflow"))?;
-                    progress
-                        .artifacts
-                        .get_mut(key)
-                        .expect("reconciled artifact")
-                        .source_watermark = Some(DemandSourceWatermark {
-                        watermark: input.event_time_watermark,
-                    });
-                }
-            }
-        }
+    let complete = remaining_rows_before_commit == 0;
+    let remaining_rows = remaining_rows_before_commit;
+    if can_coalesce {
+        progress.full_complete = true;
         progress
             .certificates
             .retain(|certificate| certificate.scope_hash != requested_scope);
@@ -1662,53 +1615,43 @@ pub(super) async fn materialize_source_demand(
             scope_hash: requested_scope,
             captured_cut_hash: cut_hash,
         });
-        if causal_event_time {
-            let mut readiness = Vec::new();
-            for cut in &cuts {
-                for partition in &cut.cut.partitions {
-                    if let Some(watermark) = source_cut_watermark(
-                        &progress,
-                        &keyed,
-                        &cut.relation.relation_id,
-                        &partition.stream_id,
-                        partition.partition_id,
-                    )? {
-                        readiness.push(velorix_core::standing_program::InputEventTimeFrontier {
-                            relation_id: cut.relation.relation_id.clone(),
-                            relation_version: cut.relation.relation_version.clone(),
-                            schema_fingerprint: cut.relation.schema_fingerprint.clone(),
-                            stream_id: partition.stream_id.clone(),
-                            partition_id: partition.partition_id,
-                            event_time_column_id: watermark.event_time_column_id,
-                            max_observed_event_time_ns: watermark.max_observed_event_time_ns,
-                            watermark_ns: watermark.watermark_ns,
-                        });
-                    }
-                }
+        // Advance partition frontiers directly on the final selected batch for
+        // each partition so row application, frontier advancement, and the
+        // DemandCertificate land in one atomic checkpoint commit.
+        for cut in &cuts {
+            let catalog = relation_catalogs
+                .iter()
+                .find(|catalog| {
+                    catalog.relation_schema.relation_id == cut.relation.relation_id
+                        && catalog.relation_schema.relation_version == cut.relation.relation_version
+                })
+                .ok_or_else(|| ApiError::bad_request("demand source catalog missing"))?;
+            let logical_schema =
+                catalog_input_relation_schema(catalog).map_err(ApiError::bad_request)?;
+            if catalog.schema_fingerprint.as_str() != cut.relation.schema_fingerprint.as_str()
+                || !active.spec.input_relations.contains(&logical_schema)
+            {
+                return Err(ApiError::bad_request(
+                    "demand source catalog identity mismatch",
+                ));
             }
-            progress.event_time_output_readiness = readiness;
-        }
-        let inputs = if progress.full_complete {
-            let mut inputs = Vec::new();
-            for cut in &cuts {
-                let catalog = relation_catalogs
-                    .iter()
-                    .find(|catalog| {
-                        catalog.relation_schema.relation_id == cut.relation.relation_id
-                            && catalog.relation_schema.relation_version
-                                == cut.relation.relation_version
-                    })
-                    .ok_or_else(|| ApiError::bad_request("demand source catalog missing"))?;
-                let logical_schema =
-                    catalog_input_relation_schema(catalog).map_err(ApiError::bad_request)?;
-                if catalog.schema_fingerprint.as_str() != cut.relation.schema_fingerprint.as_str()
-                    || !active.spec.input_relations.contains(&logical_schema)
-                {
-                    return Err(ApiError::bad_request(
-                        "demand source catalog identity mismatch",
-                    ));
-                }
-                for partition in &cut.cut.partitions {
+            for partition in &cut.cut.partitions {
+                let watermark = source_cut_watermark(
+                    &progress,
+                    &keyed,
+                    &cut.relation.relation_id,
+                    &partition.stream_id,
+                    partition.partition_id,
+                )?;
+                if let Some(last) = selected_inputs.iter_mut().rev().find(|input| {
+                    input.relation_id == cut.relation.relation_id
+                        && input.relation_version == cut.relation.relation_version
+                        && input.stream_id == partition.stream_id
+                        && input.partition_id == partition.partition_id
+                }) {
+                    last.end_offset_exclusive = partition.committed_offset_exclusive;
+                    last.event_time_watermark = watermark;
+                } else {
                     let frontier = previous
                         .as_ref()
                         .and_then(|record| {
@@ -1719,7 +1662,7 @@ pub(super) async fn materialize_source_demand(
                             })
                         })
                         .map_or(0, |frontier| frontier.committed_offset_exclusive);
-                    inputs.push(RelationInputBatch {
+                    selected_inputs.push(RelationInputBatch {
                         relation_id: cut.relation.relation_id.clone(),
                         relation_version: cut.relation.relation_version.clone(),
                         stream_id: partition.stream_id.clone(),
@@ -1727,28 +1670,19 @@ pub(super) async fn materialize_source_demand(
                         schema_fingerprint: cut.relation.schema_fingerprint.clone(),
                         start_offset_inclusive: frontier,
                         end_offset_exclusive: partition.committed_offset_exclusive,
-                        event_time_watermark: source_cut_watermark(
-                            &progress,
-                            &keyed,
-                            &cut.relation.relation_id,
-                            &partition.stream_id,
-                            partition.partition_id,
-                        )?,
+                        event_time_watermark: watermark,
                         encoding: RelationInputEncodingV1::SourceRelationV1,
                         batches: vec![empty_source_batch_from_internal_catalog(catalog)?],
                     });
                 }
             }
-            inputs
-        } else {
-            Vec::new()
-        };
+        }
         operation_guard = commit_demand_unit_locked(
             state,
             active,
             previous,
             progress,
-            inputs,
+            selected_inputs,
             DemandPublication {
                 source_cuts: Some(cuts),
                 compute_slot: compute_slot.clone(),
@@ -1766,6 +1700,185 @@ pub(super) async fn materialize_source_demand(
         )
         .await?
         .map(|record| record.checkpoint.logical_epoch);
+    } else {
+        if units > 0 {
+            operation_guard = commit_demand_unit_locked(
+                state,
+                active,
+                previous.take(),
+                progress.clone(),
+                selected_inputs,
+                DemandPublication {
+                    source_cuts: Some(cuts.clone()),
+                    compute_slot: compute_slot.clone(),
+                    validated_source_publications: validated_source_publications.clone(),
+                    ..DemandPublication::default()
+                },
+                Arc::clone(&lease),
+                operation_guard,
+            )
+            .await?;
+            previous = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+                state,
+                identity,
+                &active.spec.view_id,
+            )
+            .await?;
+        }
+        if complete {
+            progress.full_complete = keyed
+                .iter()
+                .all(|(key, _)| progress.artifacts[key].applied.is_complete());
+            if progress.full_complete || causal_event_time {
+                // Legacy sparse progress may have applied rows without retaining
+                // envelope watermark evidence. Reauthenticate before advancing a
+                // frontier; the source loader charges the complete immutable unit.
+                for (key, artifact) in &keyed {
+                    lease.ensure_owned()?;
+                    if progress.artifacts[key].source_watermark.is_none() {
+                        if !source_prep_traced {
+                            source_prep_diagnostic(&lease)?;
+                            source_prep_traced = true;
+                        }
+                        let (input, bytes, proof) = lease
+                            .while_owned(load_demand_source_artifact(
+                                state,
+                                artifact,
+                                request.budget.max_bytes.saturating_sub(read_bytes),
+                            ))
+                            .await?;
+                        validated_source_publications.push(proof);
+                        read_bytes = read_bytes
+                            .checked_add(bytes)
+                            .ok_or_else(|| ApiError::bad_request("demand read byte overflow"))?;
+                        progress
+                            .artifacts
+                            .get_mut(key)
+                            .expect("reconciled artifact")
+                            .source_watermark = Some(DemandSourceWatermark {
+                            watermark: input.event_time_watermark,
+                        });
+                    }
+                }
+            }
+            progress
+                .certificates
+                .retain(|certificate| certificate.scope_hash != requested_scope);
+            progress.certificates.push(DemandCertificate {
+                scope_sql: scope_sql.map(str::to_owned),
+                scope_hash: requested_scope,
+                captured_cut_hash: cut_hash,
+            });
+            if causal_event_time {
+                let mut readiness = Vec::new();
+                for cut in &cuts {
+                    for partition in &cut.cut.partitions {
+                        if let Some(watermark) = source_cut_watermark(
+                            &progress,
+                            &keyed,
+                            &cut.relation.relation_id,
+                            &partition.stream_id,
+                            partition.partition_id,
+                        )? {
+                            readiness.push(
+                                velorix_core::standing_program::InputEventTimeFrontier {
+                                    relation_id: cut.relation.relation_id.clone(),
+                                    relation_version: cut.relation.relation_version.clone(),
+                                    schema_fingerprint: cut.relation.schema_fingerprint.clone(),
+                                    stream_id: partition.stream_id.clone(),
+                                    partition_id: partition.partition_id,
+                                    event_time_column_id: watermark.event_time_column_id,
+                                    max_observed_event_time_ns: watermark
+                                        .max_observed_event_time_ns,
+                                    watermark_ns: watermark.watermark_ns,
+                                },
+                            );
+                        }
+                    }
+                }
+                progress.event_time_output_readiness = readiness;
+            }
+            let inputs = if progress.full_complete {
+                let mut inputs = Vec::new();
+                for cut in &cuts {
+                    let catalog = relation_catalogs
+                        .iter()
+                        .find(|catalog| {
+                            catalog.relation_schema.relation_id == cut.relation.relation_id
+                                && catalog.relation_schema.relation_version
+                                    == cut.relation.relation_version
+                        })
+                        .ok_or_else(|| ApiError::bad_request("demand source catalog missing"))?;
+                    let logical_schema =
+                        catalog_input_relation_schema(catalog).map_err(ApiError::bad_request)?;
+                    if catalog.schema_fingerprint.as_str()
+                        != cut.relation.schema_fingerprint.as_str()
+                        || !active.spec.input_relations.contains(&logical_schema)
+                    {
+                        return Err(ApiError::bad_request(
+                            "demand source catalog identity mismatch",
+                        ));
+                    }
+                    for partition in &cut.cut.partitions {
+                        let frontier = previous
+                            .as_ref()
+                            .and_then(|record| {
+                                record.checkpoint.input_frontiers.iter().find(|frontier| {
+                                    frontier.relation_id == cut.relation.relation_id
+                                        && frontier.stream_id == partition.stream_id
+                                        && frontier.partition_id == partition.partition_id
+                                })
+                            })
+                            .map_or(0, |frontier| frontier.committed_offset_exclusive);
+                        inputs.push(RelationInputBatch {
+                            relation_id: cut.relation.relation_id.clone(),
+                            relation_version: cut.relation.relation_version.clone(),
+                            stream_id: partition.stream_id.clone(),
+                            partition_id: partition.partition_id,
+                            schema_fingerprint: cut.relation.schema_fingerprint.clone(),
+                            start_offset_inclusive: frontier,
+                            end_offset_exclusive: partition.committed_offset_exclusive,
+                            event_time_watermark: source_cut_watermark(
+                                &progress,
+                                &keyed,
+                                &cut.relation.relation_id,
+                                &partition.stream_id,
+                                partition.partition_id,
+                            )?,
+                            encoding: RelationInputEncodingV1::SourceRelationV1,
+                            batches: vec![empty_source_batch_from_internal_catalog(catalog)?],
+                        });
+                    }
+                }
+                inputs
+            } else {
+                Vec::new()
+            };
+            operation_guard = commit_demand_unit_locked(
+                state,
+                active,
+                previous,
+                progress,
+                inputs,
+                DemandPublication {
+                    source_cuts: Some(cuts),
+                    compute_slot: compute_slot.clone(),
+                    validated_source_publications,
+                    ..DemandPublication::default()
+                },
+                Arc::clone(&lease),
+                operation_guard,
+            )
+            .await?;
+            checkpoint_epoch =
+                checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+                    state,
+                    identity,
+                    &active.spec.view_id,
+                )
+                .await?
+                .map(|record| record.checkpoint.logical_epoch);
+        }
     }
     drop(operation_guard);
     Ok(DemandOutcome {

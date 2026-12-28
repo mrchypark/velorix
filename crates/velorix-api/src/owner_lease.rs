@@ -10,8 +10,42 @@ pub(super) struct BackfillOwnerLease {
     pub(super) failure: Arc<Mutex<Option<String>>>,
     failure_signal: tokio::sync::watch::Sender<Option<String>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
-    worker: Option<std::thread::JoinHandle<()>>,
     stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn shared_lease_runtime_handle() -> Result<&'static tokio::runtime::Handle, ApiError> {
+    static HANDLE: std::sync::OnceLock<Result<tokio::runtime::Handle, String>> =
+        std::sync::OnceLock::new();
+    HANDLE
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("velorix-backfill-owner".into())
+                .spawn(move || {
+                    let executor = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(executor) => executor,
+                        Err(error) => {
+                            let _ = tx.send(Err(error.to_string()));
+                            return;
+                        }
+                    };
+                    let handle = executor.handle().clone();
+                    let _ = tx.send(Ok(handle));
+                    // Keep this single process-wide owner renewal runtime alive
+                    // for the lifetime of the process so demand steps never
+                    // spawn a new OS thread or Tokio runtime per request.
+                    executor.block_on(std::future::pending::<()>());
+                })
+                .map_err(|error| error.to_string())?;
+            rx.recv().map_err(|error| error.to_string())?
+        })
+        .as_ref()
+        .map_err(|error| {
+            ApiError::service_unavailable(format!("failed to start owner renewal runtime: {error}"))
+        })
 }
 
 impl BackfillOwnerLease {
@@ -70,7 +104,6 @@ impl BackfillOwnerLease {
             failure: Arc::new(Mutex::new(None)),
             failure_signal: tokio::sync::watch::channel(None).0,
             stop: None,
-            worker: None,
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let (Some(meta), Some(token)) = (state.meta_store.clone(), lease.owner.clone()) else {
@@ -87,114 +120,90 @@ impl BackfillOwnerLease {
         let failure_signal = lease.failure_signal.clone();
         let ttl = state.standing_runtime_owner_ttl_ms;
         let stopped_flag = Arc::clone(&lease.stopped);
-        lease.worker = Some(
-            std::thread::Builder::new()
-                .name("velorix-backfill-owner".into())
-                .spawn(move || {
-                    let executor = match tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        Ok(executor) => executor,
-                        Err(error) => {
-                            let _ = ready.send(Err(error.to_string()));
-                            return;
-                        }
+        shared_lease_runtime_handle()?.spawn(async move {
+            // Both connection creation and its background I/O driver
+            // belong to this runtime, not the caller's executor.
+            let connecting = std::time::Instant::now();
+            let connected =
+                tokio::time::timeout(interval, meta.isolated_owner_renewal_store()).await;
+            let meta = match connected {
+                Ok(Ok(replacement)) => replacement.unwrap_or(meta),
+                result => {
+                    let reason = match result {
+                        Err(_) => "owner renewal transport setup timed out".to_string(),
+                        Ok(Err(error)) => error.to_string(),
+                        Ok(Ok(_)) => unreachable!(),
                     };
-                    executor.block_on(async move {
-                        // Both connection creation and its background I/O driver
-                        // belong to this runtime, not the caller's executor.
-                        let connecting = std::time::Instant::now();
-                        let connected =
-                            tokio::time::timeout(interval, meta.isolated_owner_renewal_store())
-                                .await;
-                        let meta = match connected {
-                            Ok(Ok(replacement)) => replacement.unwrap_or(meta),
-                            result => {
-                                let reason = match result {
-                                    Err(_) => "owner renewal transport setup timed out".to_string(),
-                                    Ok(Err(error)) => error.to_string(),
-                                    Ok(Ok(_)) => unreachable!(),
-                                };
-                                let diagnostic = renewal_failure_diagnostic(
-                                    &reason,
-                                    connecting.elapsed(),
-                                    interval,
-                                    None,
-                                );
-                                eprintln!("owner_renewal_failure {diagnostic}");
-                                let _ = ready.send(Err(diagnostic));
-                                return;
-                            }
-                        };
-                        let mut ready = Some(ready);
-                        let mut last_confirmed_expiry = None;
-                        loop {
-                            let started = std::time::Instant::now();
-                            let result: Result<u64, String> = async {
-                                let claim = tokio::time::timeout(
-                                    interval,
-                                    meta.renew_standing_runtime_owner(token.clone(), ttl),
-                                )
-                                .await
-                                .map_err(|_| "owner renewal timed out".to_string())?
-                                .map_err(|error| format!("owner renewal RPC failed: {error}"))?;
-                                if standing_runtime_owner_token_from_claim(&claim) != token {
-                                    return Err("owner renewal changed fencing epoch".into());
-                                }
-                                let expiry = claim.expires_at_unix_ms;
-                                if stopped_flag.load(std::sync::atomic::Ordering::Acquire) {
-                                    return Ok(expiry);
-                                }
-                                refresh_resident_owner(
-                                    &worker_state,
-                                    &worker_identity,
-                                    &worker_view,
-                                    &token,
-                                    claim,
-                                )
-                                .map_err(|error| {
-                                    format!("owner renewal resident state: {error:?}")
-                                })?;
-                                Ok(expiry)
-                            }
-                            .await;
-                            match result {
-                                Ok(expiry) => {
-                                    last_confirmed_expiry = Some(expiry);
-                                    if let Some(ready) = ready.take() {
-                                        let _ = ready.send(Ok(()));
-                                    }
-                                }
-                                Err(error) => {
-                                    let diagnostic = renewal_failure_diagnostic(
-                                        &error,
-                                        started.elapsed(),
-                                        interval,
-                                        last_confirmed_expiry,
-                                    );
-                                    eprintln!("owner_renewal_failure {diagnostic}");
-                                    if let Ok(mut failure) = failure.lock() {
-                                        *failure = Some(diagnostic.clone());
-                                    }
-                                    failure_signal.send_replace(Some(diagnostic.clone()));
-                                    if let Some(ready) = ready.take() {
-                                        let _ = ready.send(Err(diagnostic));
-                                    }
-                                    break;
-                                }
-                            }
-                            // Keep polling the runtime while idle so the isolated
-                            // channel's connection and timer tasks remain live.
-                            tokio::select! {
-                                _ = &mut stopped => break,
-                                _ = tokio::time::sleep(interval) => {}
-                            }
+                    let diagnostic =
+                        renewal_failure_diagnostic(&reason, connecting.elapsed(), interval, None);
+                    eprintln!("owner_renewal_failure {diagnostic}");
+                    let _ = ready.send(Err(diagnostic));
+                    return;
+                }
+            };
+            let mut ready = Some(ready);
+            let mut last_confirmed_expiry = None;
+            loop {
+                let started = std::time::Instant::now();
+                let result: Result<u64, String> = async {
+                    let claim = tokio::time::timeout(
+                        interval,
+                        meta.renew_standing_runtime_owner(token.clone(), ttl),
+                    )
+                    .await
+                    .map_err(|_| "owner renewal timed out".to_string())?
+                    .map_err(|error| format!("owner renewal RPC failed: {error}"))?;
+                    if standing_runtime_owner_token_from_claim(&claim) != token {
+                        return Err("owner renewal changed fencing epoch".into());
+                    }
+                    let expiry = claim.expires_at_unix_ms;
+                    if stopped_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        return Ok(expiry);
+                    }
+                    refresh_resident_owner(
+                        &worker_state,
+                        &worker_identity,
+                        &worker_view,
+                        &token,
+                        claim,
+                    )
+                    .map_err(|error| format!("owner renewal resident state: {error:?}"))?;
+                    Ok(expiry)
+                }
+                .await;
+                match result {
+                    Ok(expiry) => {
+                        last_confirmed_expiry = Some(expiry);
+                        if let Some(ready) = ready.take() {
+                            let _ = ready.send(Ok(()));
                         }
-                    });
-                })
-                .map_err(ApiError::internal)?,
-        );
+                    }
+                    Err(error) => {
+                        let diagnostic = renewal_failure_diagnostic(
+                            &error,
+                            started.elapsed(),
+                            interval,
+                            last_confirmed_expiry,
+                        );
+                        eprintln!("owner_renewal_failure {diagnostic}");
+                        if let Ok(mut failure) = failure.lock() {
+                            *failure = Some(diagnostic.clone());
+                        }
+                        failure_signal.send_replace(Some(diagnostic.clone()));
+                        if let Some(ready) = ready.take() {
+                            let _ = ready.send(Err(diagnostic));
+                        }
+                        break;
+                    }
+                }
+                // Keep polling the runtime while idle so the isolated
+                // channel's connection and timer tasks remain live.
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+            }
+        });
         lease.stop = Some(stop);
         // Prove isolated transport and conditional renewal before applying input.
         initialized
@@ -299,10 +308,6 @@ impl Drop for BackfillOwnerLease {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        // Do not block the request executor waiting for a renewal RPC.
-        // The isolated worker owns its runtime until shutdown; an
-        // in-flight RPC is bounded by the renewal timeout and cannot reacquire.
-        self.worker.take();
     }
 }
 

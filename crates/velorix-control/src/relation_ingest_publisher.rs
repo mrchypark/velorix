@@ -522,10 +522,7 @@ impl RelationIngestPublisher {
             Ok(
                 outcome @ (PublishIngestReservationOutcome::Committed
                 | PublishIngestReservationOutcome::Duplicate),
-            ) => {
-                self.verify_publication(&request, &mut token).await?;
-                outcome
-            }
+            ) => outcome,
             Ok(PublishIngestReservationOutcome::Conflict) => {
                 return Err(RelationIngestPublisherError::PublicationConflict { request_id });
             }

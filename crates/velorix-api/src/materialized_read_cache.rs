@@ -158,10 +158,108 @@ pub(crate) struct WarmResponseMeta {
     pub(crate) next_page_token: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CachedBytes(bytes::Bytes);
+
+impl serde::Serialize for CachedBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.0.as_ref())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CachedBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CachedBytes;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("raw cached bytes")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(CachedBytes(bytes::Bytes::copy_from_slice(v)))
+            }
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(CachedBytes(bytes::Bytes::from(v)))
+            }
+        }
+        deserializer.deserialize_byte_buf(Visitor)
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct EpochWarmResponseKey {
+    pub(crate) view_id: String,
+    pub(crate) output_id: Option<String>,
+    pub(crate) logical_epoch: u64,
+    pub(crate) checkpoint_manifest_hash: String,
+    pub(crate) query_policy_hash: String,
+    pub(crate) sql: Option<String>,
+    pub(crate) parameters_json: String,
+    pub(crate) page_token: Option<String>,
+    pub(crate) max_rows: Option<usize>,
+    pub(crate) format: &'static str,
+    pub(crate) apply_api_response_schema: bool,
+}
+
+impl EpochWarmResponseKey {
+    fn weight(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.view_id.capacity())
+            .saturating_add(self.output_id.as_ref().map_or(0, String::capacity))
+            .saturating_add(self.checkpoint_manifest_hash.capacity())
+            .saturating_add(self.query_policy_hash.capacity())
+            .saturating_add(self.sql.as_ref().map_or(0, String::capacity))
+            .saturating_add(self.parameters_json.capacity())
+            .saturating_add(self.page_token.as_ref().map_or(0, String::capacity))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedHttpResponse {
+    pub(crate) content_type: &'static str,
+    pub(crate) body: bytes::Bytes,
+    pub(crate) logical_epoch: Option<u64>,
+    pub(crate) next_page_token: Option<String>,
+}
+
+impl CachedHttpResponse {
+    fn weight(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.body.len())
+            .saturating_add(self.next_page_token.as_ref().map_or(0, String::capacity))
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct ValidatedSqlCacheKey {
+    pub(crate) output: String,
+    pub(crate) schema_fingerprint: String,
+    pub(crate) scoped_sql: String,
+    pub(crate) binds_hash: String,
+    pub(crate) query_policy_hash: String,
+}
+
+impl ValidatedSqlCacheKey {
+    fn weight(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.output.capacity())
+            .saturating_add(self.schema_fingerprint.capacity())
+            .saturating_add(self.scoped_sql.capacity())
+            .saturating_add(self.binds_hash.capacity())
+            .saturating_add(self.query_policy_hash.capacity())
+    }
+}
+
 pub struct MaterializedReadCache {
-    cache: HybridCache<MaterializedReadCacheKey, Vec<u8>>,
+    cache: HybridCache<MaterializedReadCacheKey, CachedBytes>,
     decoded_artifacts: Option<Cache<DecodedArtifactKey, DecodedArtifact>>,
     decoded_output_page_capacity_bytes: usize,
+    // Memory-only, checkpoint-pinned HTTP response cache covering both plain
+    // and SQL-filtered/parameterized queries with zero disk L2 churn.
+    epoch_warm_responses: Cache<EpochWarmResponseKey, CachedHttpResponse>,
+    // Memory-only cache of SQL queries whose DataFusion logical plan & policy
+    // checks already succeeded for a given schema fingerprint + policy hash.
+    validated_sql: Cache<ValidatedSqlCacheKey, ()>,
     // Push-invalidated warm HTTP response index backed by the same HybridCache
     // so response bodies spill directly to foyer disk L2 under WriteOnInsertion.
     watch_generation: AtomicU64,
@@ -220,10 +318,10 @@ impl MaterializedReadCache {
             .with_policy(HybridCachePolicy::WriteOnInsertion)
             .memory(page_cache_memory)
             .with_shards(4)
-            .with_weighter(|key: &MaterializedReadCacheKey, bytes: &Vec<u8>| {
+            .with_weighter(|key: &MaterializedReadCacheKey, bytes: &CachedBytes| {
                 key.weight()
-                    .saturating_add(std::mem::size_of::<Vec<u8>>())
-                    .saturating_add(bytes.capacity())
+                    .saturating_add(std::mem::size_of::<CachedBytes>())
+                    .saturating_add(bytes.0.len())
             })
             .storage()
             .with_io_engine_config(PsyncIoEngineConfig::new())
@@ -237,10 +335,25 @@ impl MaterializedReadCache {
             .with_recover_mode(RecoverMode::Quiet)
             .build()
             .await?;
+        let epoch_warm_memory = (config.memory_bytes / 8).max(64 * 1024);
+        let epoch_warm_responses = Cache::builder(epoch_warm_memory)
+            .with_name("velorix-epoch-warm-http")
+            .with_shards(4)
+            .with_weighter(|key: &EpochWarmResponseKey, value: &CachedHttpResponse| {
+                key.weight().saturating_add(value.weight())
+            })
+            .build();
+        let validated_sql = Cache::builder(1024 * 1024)
+            .with_name("velorix-validated-sql")
+            .with_shards(4)
+            .with_weighter(|key: &ValidatedSqlCacheKey, _: &()| key.weight())
+            .build();
         Ok(Self {
             cache,
             decoded_artifacts,
             decoded_output_page_capacity_bytes: decoded_page_memory,
+            epoch_warm_responses,
+            validated_sql,
             watch_generation: AtomicU64::new(1),
             watch_active: AtomicBool::new(false),
             warm_meta: Mutex::new(HashMap::new()),
@@ -398,9 +511,20 @@ impl MaterializedReadCache {
         key: &MaterializedReadCacheKey,
         validate: impl Fn(&[u8]) -> Result<(), E>,
     ) -> Option<Vec<u8>> {
+        self.get_bytes(key, validate).await.map(|b| b.to_vec())
+    }
+
+    /// Zero-copy cache lookup returning a reference-counted [`bytes::Bytes`].
+    pub async fn get_bytes<E>(
+        &self,
+        key: &MaterializedReadCacheKey,
+        validate: impl Fn(&[u8]) -> Result<(), E>,
+    ) -> Option<bytes::Bytes> {
         let started = std::time::Instant::now();
         let result = match self.cache.get(key).await {
-            Ok(Some(entry)) if validate(entry.value()).is_ok() => Some(entry.value().clone()),
+            Ok(Some(entry)) if validate(entry.value().0.as_ref()).is_ok() => {
+                Some(entry.value().0.clone())
+            }
             Ok(None) => None,
             _ => {
                 self.remove(key);
@@ -425,13 +549,37 @@ impl MaterializedReadCache {
         validate: impl Fn(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
         validate(&bytes)?;
-        self.cache.insert(key, bytes);
+        self.cache
+            .insert(key, CachedBytes(bytes::Bytes::from(bytes)));
         Ok(())
     }
 
     /// Insert bytes that the caller has already durably validated or just written to S3.
-    pub(crate) async fn insert_validated(&self, key: MaterializedReadCacheKey, bytes: Vec<u8>) {
-        self.cache.insert(key, bytes);
+    pub(crate) async fn insert_validated(
+        &self,
+        key: MaterializedReadCacheKey,
+        bytes: impl Into<bytes::Bytes>,
+    ) {
+        self.cache.insert(key, CachedBytes(bytes.into()));
+    }
+
+    pub(crate) fn get_epoch_warm_response(
+        &self,
+        key: &EpochWarmResponseKey,
+    ) -> Option<CachedHttpResponse> {
+        self.epoch_warm_responses
+            .get(key)
+            .map(|entry| entry.value().clone())
+    }
+
+    pub(crate) fn put_epoch_warm_response(
+        &self,
+        key: EpochWarmResponseKey,
+        response: CachedHttpResponse,
+    ) {
+        if response.body.len() <= MAX_WARM_RESPONSE_BYTES {
+            self.epoch_warm_responses.insert(key, response);
+        }
     }
 
     pub(crate) fn set_watch_active(&self, active: bool) {
@@ -443,8 +591,13 @@ impl MaterializedReadCache {
 
     pub(crate) fn bump_watch_generation(&self) {
         self.watch_generation.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut meta) = self.warm_meta.lock() {
-            meta.clear();
+        let evicted = self
+            .warm_meta
+            .lock()
+            .map(|mut meta| meta.drain().map(|(_, v)| v.foyer_key).collect::<Vec<_>>())
+            .unwrap_or_default();
+        for foyer_key in evicted {
+            self.cache.remove(&foyer_key);
         }
     }
 
@@ -459,14 +612,14 @@ impl MaterializedReadCache {
     pub(crate) async fn get_warm_response(
         &self,
         key: &WarmResponseKey,
-    ) -> Option<(WarmResponseMeta, Vec<u8>)> {
+    ) -> Option<(WarmResponseMeta, bytes::Bytes)> {
         let current = self.current_watch_generation()?;
         let meta = self.warm_meta.lock().ok()?.get(key).cloned()?;
         if meta.watch_generation != current {
             return None;
         }
         let bytes = match self.cache.get(&meta.foyer_key).await {
-            Ok(Some(entry)) => entry.value().clone(),
+            Ok(Some(entry)) => entry.value().0.clone(),
             Ok(None) => return None,
             Err(_) => {
                 self.remove(&meta.foyer_key);
@@ -477,6 +630,14 @@ impl MaterializedReadCache {
             return None;
         }
         Some((meta, bytes))
+    }
+
+    pub(crate) fn contains_validated_sql(&self, key: &ValidatedSqlCacheKey) -> bool {
+        self.validated_sql.get(key).is_some()
+    }
+
+    pub(crate) fn insert_validated_sql(&self, key: ValidatedSqlCacheKey) {
+        self.validated_sql.insert(key, ());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -517,7 +678,8 @@ impl MaterializedReadCache {
             checkpoint_epoch: logical_epoch.unwrap_or(0),
             root_hash: generation.to_string(),
         };
-        self.cache.insert(foyer_key.clone(), body);
+        self.cache
+            .insert(foyer_key.clone(), CachedBytes(bytes::Bytes::from(body)));
         if self.current_watch_generation() != Some(generation) {
             self.remove(&foyer_key);
             return;
@@ -727,7 +889,10 @@ mod tests {
             .await
             .unwrap();
         // Bypass only the helper to simulate a bad disk payload with a valid Foyer checksum.
-        cache.cache.insert(key(), b"corrupt payload".to_vec());
+        cache.cache.insert(
+            key(),
+            CachedBytes(bytes::Bytes::from_static(b"corrupt payload")),
+        );
         cache.close().await.unwrap();
         drop(cache);
         let cache = MaterializedReadCache::open(config(dir.path()))
@@ -883,7 +1048,7 @@ mod tests {
         assert_eq!(meta.watch_generation, gen1);
         assert_eq!(meta.logical_epoch, Some(5));
         assert_eq!(meta.content_type, "application/json");
-        assert_eq!(body, b"{\"rows\":[{\"a\":1}]}");
+        assert_eq!(body.as_ref(), b"{\"rows\":[{\"a\":1}]}");
 
         // Bump generation (root change push): immediate miss and stale put ignored.
         cache.bump_watch_generation();

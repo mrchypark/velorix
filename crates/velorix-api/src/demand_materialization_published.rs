@@ -1031,14 +1031,6 @@ pub(super) async fn materialize_published_demand(
             break;
         }
     }
-    guard = flush_positive_baseline_group(
-        &batch_commit_context,
-        &mut previous,
-        &progress,
-        &mut pending_inputs,
-        guard,
-    )
-    .await?;
     let remaining_rows = keyed.iter().try_fold(0u64, |sum, (key, _)| {
         let remaining = if covered.contains(key) {
             0
@@ -1051,6 +1043,17 @@ pub(super) async fn materialize_published_demand(
             .ok_or_else(|| ApiError::bad_request("published remaining work overflow"))
     })?;
     let complete = remaining_rows == 0;
+    let can_coalesce = complete && !pending_inputs.is_empty();
+    if !can_coalesce {
+        guard = flush_positive_baseline_group(
+            &batch_commit_context,
+            &mut previous,
+            &progress,
+            &mut pending_inputs,
+            guard,
+        )
+        .await?;
+    }
     let mut checkpoint_epoch = None;
     if complete {
         for input in &mut bootstrap.inputs {
@@ -1067,7 +1070,11 @@ pub(super) async fn materialize_published_demand(
             scope_hash: requested_scope,
             captured_cut_hash: cut_hash,
         });
-        let mut relation_inputs = Vec::new();
+        let mut relation_inputs = if can_coalesce {
+            std::mem::take(&mut pending_inputs)
+        } else {
+            Vec::new()
+        };
         let mut direct_inputs = Vec::new();
         let mut proofs = Vec::new();
         for input in &inputs {
@@ -1096,23 +1103,54 @@ pub(super) async fn materialize_published_demand(
                     })
                 })
                 .map_or(0, |frontier| frontier.committed_offset_exclusive);
-            relation_inputs.push(RelationInputBatch {
-                relation_id: binding.relation.relation_id.clone(),
-                relation_version: binding.relation.relation_version.clone(),
-                schema_fingerprint: binding.relation.schema_fingerprint.clone(),
-                stream_id: binding.output_stream_id.clone(),
-                partition_id: 0,
-                start_offset_inclusive: start,
-                end_offset_exclusive: cursor.output_epoch,
-                event_time_watermark,
-                encoding: RelationInputEncodingV1::PublishedRelationDeltaV1 {
-                    delta_codec_identity: binding.delta_codec_identity.clone(),
-                    output_schema_hash: binding.output_schema_hash.clone(),
-                    weight_field_name: PUBLISHED_DELTA_WEIGHT_FIELD_V1.to_owned(),
-                    weight_field_index: binding.relation.columns.len(),
-                },
-                batches: Vec::new(),
-            });
+            if can_coalesce {
+                if let Some(existing) = relation_inputs.iter_mut().rev().find(|item| {
+                    item.relation_id == binding.relation.relation_id
+                        && item.relation_version == binding.relation.relation_version
+                        && item.stream_id == binding.output_stream_id
+                        && item.partition_id == 0
+                }) {
+                    existing.start_offset_inclusive = start;
+                    existing.end_offset_exclusive = cursor.output_epoch;
+                    existing.event_time_watermark = event_time_watermark;
+                } else {
+                    relation_inputs.push(RelationInputBatch {
+                        relation_id: binding.relation.relation_id.clone(),
+                        relation_version: binding.relation.relation_version.clone(),
+                        schema_fingerprint: binding.relation.schema_fingerprint.clone(),
+                        stream_id: binding.output_stream_id.clone(),
+                        partition_id: 0,
+                        start_offset_inclusive: start,
+                        end_offset_exclusive: cursor.output_epoch,
+                        event_time_watermark,
+                        encoding: RelationInputEncodingV1::PublishedRelationDeltaV1 {
+                            delta_codec_identity: binding.delta_codec_identity.clone(),
+                            output_schema_hash: binding.output_schema_hash.clone(),
+                            weight_field_name: PUBLISHED_DELTA_WEIGHT_FIELD_V1.to_owned(),
+                            weight_field_index: binding.relation.columns.len(),
+                        },
+                        batches: Vec::new(),
+                    });
+                }
+            } else {
+                relation_inputs.push(RelationInputBatch {
+                    relation_id: binding.relation.relation_id.clone(),
+                    relation_version: binding.relation.relation_version.clone(),
+                    schema_fingerprint: binding.relation.schema_fingerprint.clone(),
+                    stream_id: binding.output_stream_id.clone(),
+                    partition_id: 0,
+                    start_offset_inclusive: start,
+                    end_offset_exclusive: cursor.output_epoch,
+                    event_time_watermark,
+                    encoding: RelationInputEncodingV1::PublishedRelationDeltaV1 {
+                        delta_codec_identity: binding.delta_codec_identity.clone(),
+                        output_schema_hash: binding.output_schema_hash.clone(),
+                        weight_field_name: PUBLISHED_DELTA_WEIGHT_FIELD_V1.to_owned(),
+                        weight_field_index: binding.relation.columns.len(),
+                    },
+                    batches: Vec::new(),
+                });
+            }
             direct_inputs.push(StandingRuntimeDirectViewInputV1 {
                 published_relation: binding.clone(),
                 cursor,
