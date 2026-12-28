@@ -331,6 +331,11 @@ pub(super) async fn resolve_endpoints(endpoints: &[String]) -> Vec<String> {
     resolved
 }
 
+pub(super) async fn invalidate_worker_endpoint_cache(state: &ApiState) {
+    let mut cache = state.worker_endpoint_cache.lock().await;
+    *cache = None;
+}
+
 pub(super) async fn resolve_worker_endpoints(state: &ApiState) -> Vec<String> {
     if state.worker_endpoints.is_empty() {
         return Vec::new();
@@ -364,6 +369,8 @@ async fn rotated_endpoints(state: &ApiState) -> Vec<String> {
 pub(super) struct ClaimRequest {
     pub(super) view_id: String,
     pub(super) pinned_spec_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) expected_dead_owner: Option<StandingRuntimeOwnerClaim>,
 }
 
 pub(super) async fn claim(
@@ -381,19 +388,128 @@ pub(super) async fn claim(
     }
     let identity = active_standing_runtime_identity(&active)
         .ok_or_else(|| ApiError::bad_request("worker claim requires a standing runtime"))?;
+    let meta = state
+        .meta_store
+        .as_ref()
+        .ok_or_else(|| ApiError::service_unavailable("worker claim requires shared metadata"))?;
+    if let Some(dead_owner) = request.expected_dead_owner {
+        let acquired = owner_routing::takeover_dead_standing_owner(
+            &state,
+            meta.as_ref(),
+            identity,
+            &request.view_id,
+            &dead_owner,
+        )
+        .await?;
+        let owner = match acquired {
+            Some(claim) => claim,
+            None => meta
+                .read_standing_runtime_owner(
+                    &identity.tenant_id,
+                    &identity.program_id,
+                    &request.view_id,
+                )
+                .await
+                .map_err(meta_error_to_api)?
+                .filter(|owner| owner.owner_id == state.owner_id)
+                .ok_or_else(|| {
+                    ApiError::conflict("worker takeover claim changed before response")
+                })?,
+        };
+        return Ok(Json(owner));
+    }
     state
         .acquire_standing_runtime_owner(identity, &request.view_id)
         .await?;
-    let owner = state
-        .meta_store
-        .as_ref()
-        .ok_or_else(|| ApiError::service_unavailable("worker claim requires shared metadata"))?
+    let owner = meta
         .read_standing_runtime_owner(&identity.tenant_id, &identity.program_id, &request.view_id)
         .await
         .map_err(meta_error_to_api)?
         .filter(|owner| owner.owner_id == state.owner_id)
         .ok_or_else(|| ApiError::conflict("worker claim changed before response"))?;
     Ok(Json(owner))
+}
+
+async fn worker_endpoint_is_alive(state: &ApiState, endpoint: &str, timeout_ms: u64) -> bool {
+    let bounded = timeout_ms.clamp(1, 250);
+    let Ok(client) = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(bounded))
+        .build()
+    else {
+        return false;
+    };
+    let request = client
+        .get(format!("{endpoint}/internal/v1/worker/status"))
+        .timeout(std::time::Duration::from_millis(bounded));
+    let Ok(request) = authenticated_request(state, request) else {
+        return false;
+    };
+    let Ok(response) = request.send().await else {
+        return false;
+    };
+    if response.status() != StatusCode::OK {
+        return false;
+    }
+    response.json::<WorkerStatus>().await.is_ok()
+}
+
+/// Confirms the recorded owner endpoint is unreachable before asking a live
+/// candidate worker to execute an explicit expected-claim CAS takeover.
+pub(super) async fn reclaim_dead_owner(
+    state: &ApiState,
+    active: &ActiveMaterializedView,
+    spec_hash: &str,
+    dead_owner: &StandingRuntimeOwnerClaim,
+    deadline_unix_ms: u64,
+) -> Result<bool, ApiError> {
+    let remaining = deadline_unix_ms.saturating_sub(owner_routing::unix_now_ms());
+    if remaining == 0 {
+        return Ok(false);
+    }
+    let dead_endpoint = dead_owner.owner_endpoint.as_deref();
+    if let Some(endpoint) = dead_endpoint {
+        if worker_endpoint_is_alive(state, endpoint, remaining.min(250)).await {
+            return Ok(false);
+        }
+    }
+    let identity = active_standing_runtime_identity(active)
+        .ok_or_else(|| ApiError::bad_request("worker assignment requires a standing runtime"))?;
+    invalidate_worker_endpoint_cache(state).await;
+    let endpoints: Vec<String> = candidates(state, deadline_unix_ms)
+        .await
+        .into_iter()
+        .filter(|endpoint| dead_endpoint != Some(endpoint.as_str()))
+        .collect();
+    let count = endpoints.len();
+    for (index, endpoint) in endpoints.into_iter().enumerate() {
+        let remaining = deadline_unix_ms.saturating_sub(owner_routing::unix_now_ms());
+        if remaining == 0 {
+            break;
+        }
+        let request = reqwest::Client::new()
+            .post(format!("{endpoint}/internal/v1/worker/claim"))
+            .timeout(std::time::Duration::from_millis(
+                (remaining / (count - index) as u64).clamp(1, 1_000),
+            ))
+            .json(&ClaimRequest {
+                view_id: active.spec.view_id.clone(),
+                pinned_spec_hash: spec_hash.into(),
+                expected_dead_owner: Some(dead_owner.clone()),
+            });
+        let Ok(response) = authenticated_request(state, request)?.send().await else {
+            continue;
+        };
+        if response.status() == StatusCode::UNAUTHORIZED {
+            return Err(ApiError::unauthorized(
+                "worker rejected route authentication",
+            ));
+        }
+        let observed = remote_owner(state, identity, &active.spec.view_id).await?;
+        if observed.as_ref() != Some(dead_owner) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) async fn remote_owner(
@@ -419,6 +535,17 @@ pub(super) async fn assign(
     let identity = active_standing_runtime_identity(active)
         .ok_or_else(|| ApiError::bad_request("worker assignment requires a standing runtime"))?;
     if let Some(owner) = remote_owner(state, identity, &active.spec.view_id).await? {
+        let resolved = resolve_worker_endpoints(state).await;
+        if let Some(endpoint) = owner.owner_endpoint.as_deref() {
+            if !resolved.is_empty()
+                && !resolved.iter().any(|candidate| candidate == endpoint)
+                && reclaim_dead_owner(state, active, spec_hash, &owner, deadline_unix_ms).await?
+            {
+                if let Some(updated) = remote_owner(state, identity, &active.spec.view_id).await? {
+                    return Ok(updated);
+                }
+            }
+        }
         return Ok(owner);
     }
     let endpoints = candidates(state, deadline_unix_ms).await;
@@ -436,6 +563,7 @@ pub(super) async fn assign(
             .json(&ClaimRequest {
                 view_id: active.spec.view_id.clone(),
                 pinned_spec_hash: spec_hash.into(),
+                expected_dead_owner: None,
             });
         let Ok(response) = authenticated_request(state, request)?.send().await else {
             continue;

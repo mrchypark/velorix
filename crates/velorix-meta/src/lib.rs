@@ -3639,9 +3639,6 @@ impl ReacquireStandingRuntimeOwnerRequest {
             return Err(MetaStoreError::StandingRuntimeOwnerMismatch);
         }
         validate_owner_endpoint(&self.owner_endpoint)?;
-        if self.expected_current.owner_endpoint.as_deref() != Some(&self.owner_endpoint) {
-            return Err(MetaStoreError::StandingRuntimeOwnerMismatch);
-        }
         if self.ttl_ms == 0 {
             return Err(MetaStoreError::InvalidDuration { field: "ttl_ms" });
         }

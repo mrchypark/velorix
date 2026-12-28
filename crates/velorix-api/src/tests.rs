@@ -514,7 +514,7 @@ fn unsafe_dev_multi_api_mode_is_explicit_and_keeps_other_modes_guarded() {
     .is_err());
 }
 
-fn root_cas_logical_fencing_capability() -> StandingRuntimeFencingCapability {
+pub(super) fn root_cas_logical_fencing_capability() -> StandingRuntimeFencingCapability {
     StandingRuntimeFencingCapability {
         capability_schema_version: STANDING_RUNTIME_FENCING_CAPABILITY_SCHEMA_VERSION,
         backend_name: "rhiza-kv".into(),
@@ -8250,7 +8250,12 @@ async fn rest_sql_admission_corpus_fails_closed_without_metadata_or_runtime_bind
     assert_eq!(views.1["views"], json!([]));
 }
 
-async fn call_json(app: &Router, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
+pub(super) async fn call_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: Value,
+) -> (StatusCode, Value) {
     let response = app
         .clone()
         .oneshot(
@@ -12899,6 +12904,7 @@ pub(super) struct DurableCapabilityMetaStore {
     noinput_pointer_fault: Arc<AtomicUsize>,
     scope_reuse_owner_mutations: Arc<AtomicUsize>,
     full_scope_control_fault: Arc<AtomicUsize>,
+    logical_fencing: bool,
 }
 
 struct RenewalDelayHook {
@@ -12931,7 +12937,13 @@ impl DurableCapabilityMetaStore {
             noinput_pointer_fault: Arc::new(AtomicUsize::new(0)),
             scope_reuse_owner_mutations: Arc::new(AtomicUsize::new(0)),
             full_scope_control_fault: Arc::new(AtomicUsize::new(0)),
+            logical_fencing: false,
         }
+    }
+
+    pub(super) fn with_logical_fencing(mut self) -> Self {
+        self.logical_fencing = true;
+        self
     }
 
     fn with_guard_race(mut self, guard_race: Arc<GuardRaceHook>) -> Self {
@@ -12952,6 +12964,9 @@ impl MetaStore for DurableCapabilityMetaStore {
     ) -> Result<meta::MetaStoreCapabilities, meta::MetaStoreError> {
         let mut capabilities = self.inner.read_meta_store_capabilities().await?;
         capabilities.relation_ingest.durable_across_restart = true;
+        if self.logical_fencing {
+            capabilities.standing_runtime_fencing = root_cas_logical_fencing_capability();
+        }
         Ok(capabilities)
     }
 
@@ -18565,17 +18580,9 @@ pub(super) async fn test_api_state_with_uninitialized_active_registry(
     .await
     .unwrap();
     let meta_store = Arc::new(InMemoryMetaStore::default());
-    let wrapped_meta: Arc<dyn MetaStore> = Arc::new(DurableCapabilityMetaStore {
-        inner: Arc::clone(&meta_store),
-        active_view_snapshot_reads: Arc::new(AtomicUsize::new(0)),
-        guard_race: None,
-        renewal_delay: None,
-        reacquire_fault: Arc::new(AtomicUsize::new(0)),
-        owner_read_fault: Arc::new(AtomicUsize::new(0)),
-        noinput_pointer_fault: Arc::new(AtomicUsize::new(0)),
-        scope_reuse_owner_mutations: Arc::new(AtomicUsize::new(0)),
-        full_scope_control_fault: Arc::new(AtomicUsize::new(0)),
-    });
+    let wrapped_meta: Arc<dyn MetaStore> = Arc::new(DurableCapabilityMetaStore::from_arc(
+        Arc::clone(&meta_store),
+    ));
     let state = ApiState::from_validated_authority_with_ingest_admission_startup(
         validated, owner_id, false,
     )
@@ -18847,17 +18854,8 @@ async fn test_api_state_with_in_memory_meta(
     reconstruct_ingest_admission: bool,
 ) -> (ApiState, Arc<InMemoryMetaStore>) {
     let raw_meta = Arc::new(InMemoryMetaStore::default());
-    let meta_store: Arc<dyn MetaStore> = Arc::new(DurableCapabilityMetaStore {
-        inner: Arc::clone(&raw_meta),
-        active_view_snapshot_reads: Arc::new(AtomicUsize::new(0)),
-        guard_race: None,
-        renewal_delay: None,
-        reacquire_fault: Arc::new(AtomicUsize::new(0)),
-        owner_read_fault: Arc::new(AtomicUsize::new(0)),
-        noinput_pointer_fault: Arc::new(AtomicUsize::new(0)),
-        scope_reuse_owner_mutations: Arc::new(AtomicUsize::new(0)),
-        full_scope_control_fault: Arc::new(AtomicUsize::new(0)),
-    });
+    let meta_store: Arc<dyn MetaStore> =
+        Arc::new(DurableCapabilityMetaStore::from_arc(Arc::clone(&raw_meta)));
     let validated = validate_operator_authority(
         ObjectStoreAuthorityRef {
             store_id: "test".to_string(),
@@ -20629,7 +20627,9 @@ fn test_relation_catalog_for_e2e(
 /// Explicitly converts an engine fixture catalog at a public registration
 /// declaration site. Engine weight metadata and semantic roles are omitted;
 /// public ordinals are contiguous across business columns.
-fn public_catalog_fixture(catalog: &VelorixRelationCatalogV1) -> PublicRelationCatalogV1 {
+pub(super) fn public_catalog_fixture(
+    catalog: &VelorixRelationCatalogV1,
+) -> PublicRelationCatalogV1 {
     let weight_id = catalog.relation_schema.weight_column_id.as_str();
     PublicRelationCatalogV1 {
         relation_schema: PublicRelationSchemaV1 {
@@ -20659,7 +20659,7 @@ fn public_catalog_fixture(catalog: &VelorixRelationCatalogV1) -> PublicRelationC
     }
 }
 
-fn test_scores_catalog() -> VelorixRelationCatalogV1 {
+pub(super) fn test_scores_catalog() -> VelorixRelationCatalogV1 {
     let relation_schema = VelorixRelationSchemaV1 {
         relation_id: "scores".to_string(),
         relation_name: "scores".to_string(),

@@ -1,6 +1,8 @@
 use super::*;
+use axum::http::Method;
 use object_store::memory::InMemory;
 use tower::ServiceExt;
+use velorix_control::meta_admin::InMemoryMetaStore;
 
 const TOKEN: &str = "worker-role-test-authentication";
 
@@ -154,6 +156,7 @@ async fn full_worker_rejects_claim_before_metadata_or_preparation() {
         Json(ClaimRequest {
             view_id: "unregistered".into(),
             pinned_spec_hash: "unregistered".into(),
+            expected_dead_owner: None,
         }),
     )
     .await
@@ -297,4 +300,247 @@ async fn multiple_slow_worker_status_probes_share_one_deadline() {
         elapsed < std::time::Duration::from_millis(250),
         "{elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn split_api_takes_over_dead_worker_owner_and_fences_stale_token() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let raw_meta = Arc::new(InMemoryMetaStore::default());
+    let wrapped_meta: Arc<dyn MetaStore> = Arc::new(
+        crate::tests::DurableCapabilityMetaStore::from_arc(Arc::clone(&raw_meta))
+            .with_logical_fencing(),
+    );
+
+    let worker_a_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker_a_url = format!("http://{}", worker_a_listener.local_addr().unwrap());
+    let worker_b_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker_b_url = format!("http://{}", worker_b_listener.local_addr().unwrap());
+
+    let build_role =
+        |owner_id: &'static str, endpoint: String, role: ServiceRole, workers: Vec<String>| {
+            let store = Arc::clone(&store);
+            let wrapped_meta = Arc::clone(&wrapped_meta);
+            async move {
+                let validated = validate_operator_authority(
+                    ObjectStoreAuthorityRef {
+                        store_id: "test".into(),
+                        namespace: "unit".into(),
+                    },
+                    store,
+                    "memory",
+                    "split-takeover-test",
+                )
+                .await
+                .unwrap();
+                let base = ApiState::from_validated_authority_with_ingest_admission_startup(
+                    validated, owner_id, false,
+                )
+                .await
+                .unwrap()
+                .with_meta_store(wrapped_meta.clone())
+                .with_owner_endpoint(endpoint)
+                .unwrap()
+                .with_api_bearer_token(TOKEN)
+                .unwrap()
+                .with_authoritative_relation_ingest(
+                    owner_id,
+                    "unit",
+                    "test",
+                    "memory",
+                    "split-takeover-test",
+                    30_000,
+                )
+                .unwrap()
+                .with_service_role(role, workers, 2)
+                .unwrap();
+                crate::tests::with_initialized_active_view_meta_store(base, wrapped_meta).await
+            }
+        };
+
+    let worker_a_state = build_role(
+        "worker-a",
+        worker_a_url.clone(),
+        ServiceRole::Worker,
+        Vec::new(),
+    )
+    .await;
+    let worker_b_state = build_role(
+        "worker-b",
+        worker_b_url.clone(),
+        ServiceRole::Worker,
+        Vec::new(),
+    )
+    .await;
+    let api_state = build_role(
+        "api-node",
+        "http://127.0.0.1:9".into(),
+        ServiceRole::Api,
+        vec![worker_a_url.clone(), worker_b_url.clone()],
+    )
+    .await;
+
+    let (stop_a_tx, stop_a_rx) = tokio::sync::oneshot::channel::<()>();
+    let worker_a_router = app(worker_a_state);
+    let worker_a_task = tokio::spawn(async move {
+        axum::serve(worker_a_listener, worker_a_router)
+            .with_graceful_shutdown(async move {
+                let _ = stop_a_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    let worker_b_router = app(worker_b_state);
+    let worker_b_task = tokio::spawn(async move {
+        axum::serve(worker_b_listener, worker_b_router)
+            .await
+            .unwrap();
+    });
+    let api_router = app(api_state);
+    let authed_post = |uri: &str, body: Value| {
+        let router = api_router.clone();
+        let uri = uri.to_string();
+        async move {
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(&uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::ACCEPT, "application/json")
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, value)
+        }
+    };
+    let query_until_ok = |uri: &str| {
+        let uri = uri.to_string();
+        async move {
+            for _ in 0..32 {
+                let response = authed_post(&uri, json!({})).await;
+                if response.0 != StatusCode::ACCEPTED {
+                    return response;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            authed_post(&uri, json!({})).await
+        }
+    };
+
+    let catalog = crate::tests::test_scores_catalog();
+    let registered = authed_post(
+        "/v1/relations",
+        json!({"catalog": crate::tests::public_catalog_fixture(&catalog)}),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
+
+    let created = authed_post(
+        "/v1/views",
+        json!({
+            "view_id": "takeover_scores",
+            "sql": "select user_id, sum(score) as sum, count(*) as count from scores group by user_id",
+            "input_relation_id": "scores",
+            "input_relation_version": "2026-05-24.v1",
+            "response_formats": ["json"]
+        }),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
+
+    let ingest0 = authed_post(
+        "/v1/ingest",
+        json!({
+            "relation_id": "scores",
+            "relation_version": "2026-05-24.v1",
+            "stream_id": "takeover-stream",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "rows": [{"user_id": "alice", "score": 10}]
+        }),
+    )
+    .await;
+    assert_eq!(ingest0.0, StatusCode::CREATED, "{}", ingest0.1);
+
+    let q1 = query_until_ok("/v1/views/takeover_scores/query").await;
+    assert_eq!(q1.0, StatusCode::OK, "{q1:?}");
+    assert_eq!(
+        q1.1["rows"],
+        json!([{"user_id": "alice", "sum": 10, "count": 1}])
+    );
+
+    let old_claim = raw_meta
+        .read_standing_runtime_owner("default", "takeover_scores", "takeover_scores")
+        .await
+        .unwrap()
+        .expect("initial worker claim must exist");
+    let dead_worker_url = old_claim.owner_endpoint.clone().unwrap();
+    let old_token = StandingRuntimeOwnerToken {
+        tenant_id: old_claim.tenant_id.clone(),
+        program_id: old_claim.program_id.clone(),
+        view_id: old_claim.view_id.clone(),
+        owner_id: old_claim.owner_id.clone(),
+        owner_epoch: old_claim.owner_epoch,
+    };
+
+    // Shut down whichever worker currently owns the view so its port is dead
+    // while its 30,000-tick logical lease remains unexpired in Meta.
+    let expected_survivor_url = if dead_worker_url == worker_a_url {
+        let _ = stop_a_tx.send(());
+        worker_a_task.await.unwrap();
+        worker_b_url.clone()
+    } else {
+        worker_b_task.abort();
+        let _ = worker_b_task.await;
+        // Wait briefly for the listener socket to close.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        worker_a_url.clone()
+    };
+
+    let ingest1 = authed_post(
+        "/v1/ingest",
+        json!({
+            "relation_id": "scores",
+            "relation_version": "2026-05-24.v1",
+            "stream_id": "takeover-stream",
+            "partition_id": 0,
+            "start_offset_inclusive": 1,
+            "rows": [{"user_id": "alice", "score": 5}]
+        }),
+    )
+    .await;
+    assert_eq!(ingest1.0, StatusCode::CREATED, "{}", ingest1.1);
+
+    let q2 = query_until_ok("/v1/views/takeover_scores/query").await;
+    assert_eq!(q2.0, StatusCode::OK, "{q2:?}");
+    assert_eq!(
+        q2.1["rows"],
+        json!([{"user_id": "alice", "sum": 15, "count": 2}])
+    );
+
+    let new_claim = raw_meta
+        .read_standing_runtime_owner("default", "takeover_scores", "takeover_scores")
+        .await
+        .unwrap()
+        .expect("replacement worker claim must exist");
+    assert_eq!(new_claim.owner_epoch, old_claim.owner_epoch + 1);
+    assert_eq!(
+        new_claim.owner_endpoint.as_deref(),
+        Some(expected_survivor_url.as_str())
+    );
+    assert_ne!(new_claim.owner_id, old_claim.owner_id);
+    assert!(matches!(
+        raw_meta
+            .renew_standing_runtime_owner(old_token, 30_000)
+            .await,
+        Err(MetaStoreError::StandingRuntimeOwnerMismatch)
+    ));
 }

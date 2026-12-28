@@ -384,6 +384,50 @@ async fn explicit_standing_owner_reacquire_advances_epoch_and_cas_fences_stale_c
         stale_expected,
         AcquireStandingRuntimeOwnerOutcome::Conflict(current) if current == winner
     ));
+
+    // Cross-endpoint explicit CAS takeover models a stateless Deployment pod
+    // replacement taking over a dead pod IP's claim while fencing the old owner.
+    let cross_endpoint = store
+        .reacquire_standing_runtime_owner(ReacquireStandingRuntimeOwnerRequest {
+            expected_current: winner.clone(),
+            owner_id: "process-e-replacement".into(),
+            owner_endpoint: "http://10.42.0.209:8080".into(),
+            ttl_ms: 30_000,
+        })
+        .await
+        .unwrap();
+    let replacement = match cross_endpoint {
+        AcquireStandingRuntimeOwnerOutcome::Acquired(claim) => claim,
+        other => panic!("expected cross-endpoint takeover to succeed: {other:?}"),
+    };
+    assert_eq!(replacement.owner_epoch, winner.owner_epoch + 1);
+    assert_eq!(replacement.owner_id, "process-e-replacement");
+    assert_eq!(
+        replacement.owner_endpoint.as_deref(),
+        Some("http://10.42.0.209:8080")
+    );
+    let stale_winner_token = standing_runtime_owner_token(winner);
+    assert!(matches!(
+        store
+            .renew_standing_runtime_owner(stale_winner_token.clone(), 30_000)
+            .await,
+        Err(velorix_meta::MetaStoreError::StandingRuntimeOwnerMismatch)
+    ));
+    let stale_winner_publish = store
+        .publish_standing_runtime_checkpoint(PublishStandingRuntimeCheckpointRequest {
+            expected_previous: None,
+            candidate: standing_runtime_checkpoint_pointer(1, "b"),
+            owner: stale_winner_token,
+            expected_relation_source_cuts: None,
+        })
+        .await;
+    assert!(
+        matches!(
+            stale_winner_publish,
+            Err(velorix_meta::MetaStoreError::StandingRuntimeOwnerMismatch)
+        ),
+        "stale winner publish result: {stale_winner_publish:?}"
+    );
 }
 
 #[tokio::test]

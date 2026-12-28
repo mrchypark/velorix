@@ -186,6 +186,121 @@ pub(super) async fn cold_reacquire_standing_owner(
     }
 }
 
+/// Explicitly takes over a confirmed-dead worker's standing-runtime claim from
+/// a replacement worker at a new endpoint using expected-claim CAS fencing.
+pub(super) async fn takeover_dead_standing_owner(
+    state: &ApiState,
+    meta_store: &dyn MetaStore,
+    identity: &StandingProgramIdentity,
+    view_id: &str,
+    dead_owner: &StandingRuntimeOwnerClaim,
+) -> Result<Option<StandingRuntimeOwnerClaim>, ApiError> {
+    if dead_owner.owner_id == state.owner_id
+        || dead_owner.owner_endpoint.as_deref() == Some(state.owner_endpoint.as_str())
+    {
+        if dead_owner.owner_id == state.owner_id
+            && dead_owner.owner_endpoint.as_deref() == Some(state.owner_endpoint.as_str())
+        {
+            return Ok(None);
+        }
+        return cold_reacquire_standing_owner(state, meta_store, identity, view_id, dead_owner)
+            .await;
+    }
+
+    let lock = state.standing_runtime_reacquire_lock(identity, view_id)?;
+    let _guard = lock.lock().await;
+
+    let Some(current) = meta_store
+        .read_standing_runtime_owner(&identity.tenant_id, &identity.program_id, view_id)
+        .await
+        .map_err(meta_error_to_api)?
+    else {
+        return Ok(None);
+    };
+    if current != *dead_owner {
+        return Ok(None);
+    }
+
+    let capabilities = meta_store
+        .read_meta_store_capabilities()
+        .await
+        .map_err(meta_error_to_api)?;
+    if !supports_cold_standing_owner_reacquire(&capabilities.standing_runtime_fencing) {
+        log_owner_pending(
+            "standing_owner_dead_takeover_unsupported_authority",
+            Some(dead_owner.owner_epoch),
+        );
+        return Err(worker_role::pending(
+            "dead worker takeover is unsupported by this metadata authority",
+        ));
+    }
+
+    let expected_next_epoch = dead_owner
+        .owner_epoch
+        .checked_add(1)
+        .ok_or_else(|| ApiError::conflict("standing runtime owner epoch overflow"))?;
+    match meta_store
+        .reacquire_standing_runtime_owner(ReacquireStandingRuntimeOwnerRequest {
+            expected_current: dead_owner.clone(),
+            owner_id: state.owner_id.clone(),
+            owner_endpoint: state.owner_endpoint.clone(),
+            ttl_ms: state.standing_runtime_owner_ttl_ms,
+        })
+        .await
+    {
+        Ok(AcquireStandingRuntimeOwnerOutcome::Acquired(replacement))
+            if replacement.tenant_id == identity.tenant_id
+                && replacement.program_id == identity.program_id
+                && replacement.view_id == view_id
+                && replacement.owner_id == state.owner_id
+                && replacement.owner_endpoint.as_deref() == Some(state.owner_endpoint.as_str())
+                && replacement.owner_epoch == expected_next_epoch =>
+        {
+            state.set_standing_runtime_owner(identity, view_id, replacement.clone())?;
+            Ok(Some(replacement))
+        }
+        Ok(AcquireStandingRuntimeOwnerOutcome::Conflict(current))
+            if current.tenant_id == identity.tenant_id
+                && current.program_id == identity.program_id
+                && current.view_id == view_id
+                && current.owner_id == state.owner_id
+                && current.owner_endpoint.as_deref() == Some(state.owner_endpoint.as_str())
+                && current.owner_epoch == expected_next_epoch =>
+        {
+            state.set_standing_runtime_owner(identity, view_id, current.clone())?;
+            Ok(Some(current))
+        }
+        Ok(AcquireStandingRuntimeOwnerOutcome::Conflict(current))
+            if current.tenant_id == identity.tenant_id
+                && current.program_id == identity.program_id
+                && current.view_id == view_id =>
+        {
+            Ok(None)
+        }
+        Ok(AcquireStandingRuntimeOwnerOutcome::Conflict(_)) => Err(ApiError::service_unavailable(
+            "dead worker takeover returned a claim for a different scope",
+        )),
+        Ok(_) => Err(ApiError::service_unavailable(
+            "dead worker takeover returned an invalid owner claim",
+        )),
+        Err(error) => {
+            let current = meta_store
+                .read_standing_runtime_owner(&identity.tenant_id, &identity.program_id, view_id)
+                .await
+                .map_err(meta_error_to_api)?;
+            if let Some(current) = current.filter(|current| {
+                current.owner_id == state.owner_id
+                    && current.owner_endpoint.as_deref() == Some(state.owner_endpoint.as_str())
+                    && current.owner_epoch == expected_next_epoch
+            }) {
+                state.set_standing_runtime_owner(identity, view_id, current.clone())?;
+                return Ok(Some(current));
+            }
+            Err(meta_error_to_api(error))
+        }
+    }
+}
+
 fn owner_error_class(message: &str) -> &'static str {
     let message = message.to_ascii_lowercase();
     if message.contains("owner_unavailable_pending") {
@@ -724,6 +839,20 @@ pub(super) async fn materialize_demand_step(
                                 owner_error_class(&error.message)
                             )));
                         }
+                        if !state.allows_local_materialization()
+                            && error.status == StatusCode::SERVICE_UNAVAILABLE
+                            && worker_role::reclaim_dead_owner(
+                                state,
+                                active,
+                                &pinned_spec_hash,
+                                &current,
+                                wall_deadline,
+                            )
+                            .await?
+                        {
+                            hops = hops.saturating_add(1);
+                            continue;
+                        }
                         match owner_rpc_retry(
                             &owner_expiry_semantics(state).await?,
                             current.expires_at_unix_ms,
@@ -766,7 +895,13 @@ async fn forward_demand_step(
         .push("views")
         .push(view_id)
         .push("demand-step");
-    let mut call = reqwest::Client::new()
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(timeout_ms.clamp(1, 500)))
+        .build()
+        .map_err(|error| {
+            ApiError::service_unavailable(format!("failed to build owner RPC client: {error}"))
+        })?;
+    let mut call = client
         .post(url)
         .timeout(std::time::Duration::from_millis(timeout_ms.max(1)))
         .json(request);
@@ -1234,6 +1369,20 @@ async fn route_explicit_operation(
                         "owner rejected the current owner epoch ({})",
                         owner_error_class(&error.message)
                     )));
+                }
+                if !state.allows_local_materialization()
+                    && error.status == StatusCode::SERVICE_UNAVAILABLE
+                    && worker_role::reclaim_dead_owner(
+                        state,
+                        active,
+                        &pinned_spec_hash,
+                        &current,
+                        deadline_unix_ms,
+                    )
+                    .await?
+                {
+                    hops = hops.saturating_add(1);
+                    continue;
                 }
                 match owner_rpc_retry(
                     &owner_expiry_semantics(state).await?,
