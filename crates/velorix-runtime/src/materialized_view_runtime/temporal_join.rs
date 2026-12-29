@@ -33,7 +33,8 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::ipc::reader::StreamReader;
-use arrow::ipc::writer::StreamWriter;
+use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+use arrow::ipc::CompressionType;
 
 use super::*;
 use crate::materialized_view_runtime::semi_anti_join::catalog_for_relation_id;
@@ -1930,8 +1931,12 @@ fn encode_entries_iter_to_ipc_bytes<'a>(
     let schema = arrow_schema_from_specs(cols, true);
     let mut buf = Vec::new();
     {
-        let mut writer =
-            StreamWriter::try_new(&mut buf, &schema).map_err(|_| invalid_checkpoint())?;
+        let options = IpcWriteOptions::default()
+            .try_with_compression(Some(CompressionType::ZSTD))
+            .and_then(|o| o.try_with_compression_level(Some(3)))
+            .map_err(|_| invalid_checkpoint())?;
+        let mut writer = StreamWriter::try_new_with_options(&mut buf, &schema, options)
+            .map_err(|_| invalid_checkpoint())?;
         let mut builders: Vec<ColBuilder> =
             cols.iter().map(|c| ColBuilder::new(c.kind, 1024)).collect();
         let mut weights = Int64Builder::with_capacity(1024);
@@ -2255,10 +2260,13 @@ fn legacy_rows_to_index(
 fn deserialize_checkpoint_payload(
     json: &velorix_core::arrow_state::ArrowState,
 ) -> Result<DecodedPayload, StandingProgramRuntimeError> {
-    if let Ok(payload) =
-        velorix_core::arrow_state::from_state::<TemporalJoinCheckpointPayloadV3>(json)
-    {
-        return Ok(DecodedPayload::V3(payload));
+    if matches!(
+        json.field::<u32>("schema_version"),
+        Ok(Some(CHECKPOINT_PAYLOAD_SCHEMA_VERSION_V3))
+    ) {
+        return velorix_core::arrow_state::from_state::<TemporalJoinCheckpointPayloadV3>(json)
+            .map(DecodedPayload::V3)
+            .map_err(|_| invalid_checkpoint());
     }
     if let Ok(payload) =
         velorix_core::arrow_state::from_state::<TemporalJoinCheckpointPayloadV2>(json)

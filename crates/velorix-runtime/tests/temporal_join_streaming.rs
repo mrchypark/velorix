@@ -816,6 +816,10 @@ fn temporal_join_incremental_50k_scale_benchmark() {
         restored.retained_left_row_count(),
         rt.retained_left_row_count()
     );
+    assert!(
+        cp_bytes < 10 * 1024 * 1024,
+        "expected ZSTD-compressed V3 ArrowState payload < 10 MiB, got {cp_bytes} bytes"
+    );
     eprintln!(
         "temporal_join 50k columnar delta-only: elapsed={:.2}ms rows/s={:.0} retained_left={} cp_bytes={} cp_ms={:.2} restore_ms={:.2}",
         elapsed.as_secs_f64() * 1000.0,
@@ -831,4 +835,110 @@ fn temporal_join_incremental_50k_scale_benchmark() {
         "expected bounded hot left state <= 10_500, got {}",
         rt.retained_left_row_count()
     );
+}
+
+#[test]
+fn temporal_join_v3_malformed_payload_fails_fast_without_json_fallback() {
+    struct RawBytes(Vec<u8>);
+    impl serde::Serialize for RawBytes {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_bytes(&self.0)
+        }
+    }
+
+    #[derive(serde::Serialize)]
+    struct MalformedV3 {
+        schema_version: u32,
+        runtime_kind: &'static str,
+        published_ipc: RawBytes,
+        unknown_field: &'static str,
+    }
+
+    let sql = "SELECT l.device_id, l.ts, l.seq, r.pos, r.reg_ns \
+        FROM telemetry l ASOF JOIN tag_hist r \
+        MATCH_CONDITION (r.reg_ns <= l.ts) \
+        ON l.device_id = r.device_id \
+        WHERE r.device_id IS NOT NULL";
+    let right = catalog(
+        "tag_hist",
+        vec![
+            col(
+                "device_id",
+                VelorixLogicalTypeV1::Utf8,
+                ArrowPhysicalTypeV1::Utf8,
+                false,
+                0,
+                RelationSemanticRoleV1::Value,
+            ),
+            col(
+                "reg_ns",
+                VelorixLogicalTypeV1::Int64,
+                ArrowPhysicalTypeV1::Int64,
+                false,
+                1,
+                RelationSemanticRoleV1::EventTime,
+            ),
+            col(
+                "pos",
+                VelorixLogicalTypeV1::Utf8,
+                ArrowPhysicalTypeV1::Utf8,
+                false,
+                2,
+                RelationSemanticRoleV1::Value,
+            ),
+            col(
+                "delta",
+                VelorixLogicalTypeV1::Int64,
+                ArrowPhysicalTypeV1::Int64,
+                false,
+                3,
+                RelationSemanticRoleV1::Weight,
+            ),
+        ],
+        "reg_ns",
+    );
+    let (rt, _, _) = build_runtime(
+        "v_malformed_v3",
+        sql,
+        base_left(),
+        right,
+        base_out_cols(),
+        None,
+    );
+    let mut cp = rt.checkpoint().unwrap();
+    let malformed = MalformedV3 {
+        schema_version: 3,
+        runtime_kind: "temporal_join_v1",
+        published_ipc: RawBytes(vec![0xAB; 4 * 1024 * 1024]),
+        unknown_field: "trigger_deny_unknown_fields",
+    };
+    let payload = velorix_core::arrow_state::to_state(&malformed).unwrap();
+    cp.state_root.content_hash = stable_bytes_hash(payload.as_bytes());
+    cp.state_payload = Some(
+        velorix_core::standing_program::RuntimeCheckpointStatePayload {
+            codec_identity: cp.checkpoint_codec_identity.clone(),
+            payload,
+        },
+    );
+
+    let t0 = Instant::now();
+    let err = match TemporalJoinRuntime::restore(cp) {
+        Ok(_) => panic!("malformed V3 payload must fail"),
+        Err(err) => err,
+    };
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        matches!(
+            err,
+            velorix_core::standing_program::StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "generic_checkpoint_payload",
+            }
+        ),
+        "expected InvalidProgramIdentity(generic_checkpoint_payload), got {err:?}"
+    );
+    assert!(
+        elapsed_ms < 500.0,
+        "expected fast fail without serde_json::Value byte expansion, took {elapsed_ms:.2}ms"
+    );
+    eprintln!("malformed V3 fast-fail took {elapsed_ms:.2}ms: {err:?}");
 }
