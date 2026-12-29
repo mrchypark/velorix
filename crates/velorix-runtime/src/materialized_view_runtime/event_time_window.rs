@@ -497,6 +497,12 @@ impl TumblingEventTimeAggregateRuntime {
     }
 
     fn input_is_committed(&self, input: &RelationInputBatch) -> bool {
+        if input.encoding.is_published_delta()
+            && input.start_offset_inclusive == input.end_offset_exclusive
+            && input.batches.iter().any(|b| b.num_rows() > 0)
+        {
+            return false;
+        }
         if let Some(pending) = &self.deferred_demand {
             return input.start_offset_inclusive <= input.end_offset_exclusive
                 && pending
@@ -1421,9 +1427,11 @@ impl StandingProgramRuntime for TumblingEventTimeAggregateRuntime {
             {
                 continue;
             }
-            if input.event_time_watermark.as_ref().is_none_or(|watermark| {
-                watermark.event_time_column_id != self.plan.event_time_column_id
-            }) {
+            if !is_published_baseline_slice(input)
+                && input.event_time_watermark.as_ref().is_none_or(|watermark| {
+                    watermark.event_time_column_id != self.plan.event_time_column_id
+                })
+            {
                 return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
                     field: "tumbling_event_time_input_batch",
                 });

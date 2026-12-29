@@ -296,6 +296,7 @@ async fn active_view_read_snapshot_reuses_validated_records_and_refreshes_per_op
         &refreshed_spec,
         &previous_runtime.input_bindings,
         None,
+        velorix_runtime::materialized_view_runtime::RuntimeResourceLimits::default(),
     )
     .unwrap();
     registry

@@ -189,7 +189,7 @@ fn invalid() -> ApiError {
 fn native_restore_family(family: &str) -> bool {
     matches!(
         family,
-        "generic_set_ops_v1" | "typed_join_project_v1" | "native_dag_v1"
+        "generic_set_ops_v1" | "typed_join_project_v1" | "native_dag_v1" | "temporal_join_v1"
     )
 }
 
@@ -203,6 +203,7 @@ fn bag_publication_family(family: &str) -> bool {
         "generic_set_ops_v1"
             | "typed_join_project_v1"
             | "native_dag_v1"
+            | "temporal_join_v1"
             | "ordered_window"
             | "single_key_sum_count"
     )
@@ -2405,7 +2406,8 @@ fn validate_query_family(
     checkpoint: &RuntimeCheckpoint,
 ) -> Result<(), ApiError> {
     if index.family.as_deref() != Some(family)
-        && (family == "native_dag_v1" || validate_checkpoint_binding(manifest, checkpoint).is_err())
+        && (matches!(family, "native_dag_v1" | "temporal_join_v1")
+            || validate_checkpoint_binding(manifest, checkpoint).is_err())
     {
         return Err(invalid());
     }
@@ -2424,6 +2426,7 @@ fn materialized_bag_family(active: &ActiveMaterializedView) -> Option<&'static s
         VelorixLogicalViewExecutionV1::TypedJoinProject { .. } => Some("typed_join_project_v1"),
         VelorixLogicalViewExecutionV1::DataFusionScalar { .. } => Some("datafusion_scalar_v1"),
         VelorixLogicalViewExecutionV1::NativeDag { .. } => Some("native_dag_v1"),
+        VelorixLogicalViewExecutionV1::TemporalJoin { .. } => Some("temporal_join_v1"),
         _ => Some(GENERIC_FAMILY),
     }
 }

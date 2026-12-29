@@ -272,12 +272,14 @@ pub(super) async fn create_view(
         }
         BindingPlan::Lower(slot) => {
             let horizon = request.correction_horizon_ns;
+            let resource_limits = state.runtime_resource_limits();
             *plan_on_admission_workers(slot, move || async move {
                 let binding = materialized_view_runtime_binding_for_spec(
                     &catalogs,
                     &spec,
                     &input_bindings,
                     horizon,
+                    resource_limits,
                 )?;
                 Ok(Box::new((catalogs, spec, binding)))
             })
@@ -1042,10 +1044,12 @@ pub(super) fn materialized_view_runtime_binding_for_spec(
     spec: &StandingViewSpec,
     input_bindings: &[StandingInputBindingV1],
     correction_horizon_ns: Option<i64>,
+    resource_limits: velorix_runtime::materialized_view_runtime::RuntimeResourceLimits,
 ) -> Result<MaterializedViewRuntimeBinding, ApiError> {
     let mut identity =
         standing_program_identity_from_materialized_view_runtime(catalogs, spec, input_bindings)?;
     let output_schema = only_output_relation_for_runtime_binding(spec)?;
+    let temporal_max_rows = 1_000_000u64.max((resource_limits.max_hot_state_bytes / 128) as u64);
     let correction_horizon_ns = correction_horizon_ns.or_else(|| {
         let [catalog] = catalogs else { return None };
         let plan = validate_supported_tumbling_window_sql(&spec.sql, catalog).ok()?;
@@ -1054,15 +1058,37 @@ pub(super) fn materialized_view_runtime_binding_for_spec(
         .then_some(plan.window_size_ns)
     });
     let logical_plan = if let Some(horizon_ns) = correction_horizon_ns {
-        let [catalog] = catalogs else {
+        let plan = if catalogs.len() == 2 {
+            velorix_core::view_plan::lower_supported_temporal_join_sql_to_logical_plan_with_options(
+                &spec.sql,
+                catalogs,
+                output_schema,
+                Some(horizon_ns),
+                temporal_max_rows,
+                temporal_max_rows,
+            )
+            .map_err(|error| {
+                ApiError::bad_request(format!(
+                    "correction_horizon_ns requires a supported TUMBLE, HOP, or ASOF JOIN view without TopK: {error}"
+                ))
+            })?
+        } else if let [catalog] = catalogs {
+            lower_supported_tumbling_window_sql_to_logical_plan_with_policy(
+                &spec.sql,
+                catalog,
+                output_schema,
+                Some(LateRowPolicy::CorrectWithinHorizon { horizon_ns }),
+            )
+            .map_err(|error| {
+                ApiError::bad_request(format!(
+                    "correction_horizon_ns requires a supported TUMBLE, HOP, or ASOF JOIN view without TopK: {error}"
+                ))
+            })?
+        } else {
             return Err(ApiError::bad_request(
-                "correction_horizon_ns requires a single-input TUMBLE or HOP aggregate",
+                "correction_horizon_ns requires a single-input TUMBLE/HOP aggregate or two-input ASOF JOIN",
             ));
         };
-        let plan = lower_supported_tumbling_window_sql_to_logical_plan_with_policy(
-            &spec.sql, catalog, output_schema,
-            Some(LateRowPolicy::CorrectWithinHorizon { horizon_ns }),
-        ).map_err(|error| ApiError::bad_request(format!("correction_horizon_ns requires a supported TUMBLE or HOP aggregate without TopK: {error}")))?;
         // Bind configured execution semantics without changing the raw SQL hash.
         let plan_hash = plan
             .plan_hash
@@ -1070,6 +1096,19 @@ pub(super) fn materialized_view_runtime_binding_for_spec(
             .ok_or_else(|| ApiError::bad_request("correction logical plan is missing plan_hash"))?;
         identity.runtime_compatibility = format!("{}:{plan_hash}", identity.runtime_compatibility);
         plan
+    } else if catalogs.len() == 2
+        && velorix_core::view_plan::validate_supported_temporal_join_sql(&spec.sql, catalogs)
+            .is_ok()
+    {
+        velorix_core::view_plan::lower_supported_temporal_join_sql_to_logical_plan_with_options(
+            &spec.sql,
+            catalogs,
+            output_schema,
+            None,
+            temporal_max_rows,
+            temporal_max_rows,
+        )
+        .map_err(|error| ApiError::bad_request(format!("unsupported temporal join: {error}")))?
     } else {
         lower_materialized_view_runtime_sql_to_logical_plan(
             spec.sql.as_str(),
@@ -1118,6 +1157,13 @@ pub(super) fn published_relation_bindings_for_spec(
                 None
             }
         }),
+        VelorixLogicalViewExecutionV1::TemporalJoin { plan } => {
+            plan.output_columns.iter().find_map(|col| {
+                (col.side == velorix_core::view_plan::TemporalJoinSideV1::Left
+                    && col.column_id == plan.left_event_time_column_id)
+                    .then(|| col.output_name.clone())
+            })
+        }
         _ => None,
     });
     spec.output_relations

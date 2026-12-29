@@ -14006,7 +14006,10 @@ fn probe_temporal_join_admission() {
     let mut nullable_projection = catalogs.clone();
     nullable_projection[0].relation_schema.columns[1].nullable = true;
     refresh_catalog(&mut nullable_projection[0]);
-    assert!(validate_supported_temporal_join_sql(sql, &nullable_projection).is_err());
+    assert!(
+        validate_supported_temporal_join_sql(sql, &nullable_projection).is_ok(),
+        "nullable projected non-key columns should now be admitted"
+    );
 
     for (logical_type, physical_arrow_type) in [
         (VelorixLogicalTypeV1::Int64, ArrowPhysicalTypeV1::Int64),
@@ -15324,4 +15327,252 @@ fn typed_string_literals_admit_date_and_timestamp_and_reject_others() {
             "{rejected}"
         );
     }
+}
+
+#[test]
+fn temporal_join_admits_non_pk_keys_valid_until_and_horizon() {
+    use velorix_core::view_plan::validate_supported_temporal_join_sql_with_options;
+
+    let mk_col = |id: &str,
+                  logical: VelorixLogicalTypeV1,
+                  phys: ArrowPhysicalTypeV1,
+                  nullable: bool,
+                  ordinal: u32,
+                  role: RelationSemanticRoleV1| RelationColumnV1 {
+        column_id: id.to_string(),
+        name: id.to_string(),
+        logical_type: logical,
+        physical_arrow_type: phys,
+        nullable,
+        ordinal,
+        semantic_role: role,
+    };
+    let wrap_catalog = |id: &str, columns: Vec<RelationColumnV1>, et_col: &str| {
+        let schema = VelorixRelationSchemaV1 {
+            relation_id: id.to_string(),
+            relation_name: id.to_string(),
+            relation_version: "v1".to_string(),
+            columns,
+            primary_key_column_ids: Vec::new(), // non-PK join keys!
+            weight_column_id: "delta".to_string(),
+            allowed_operations: vec![RelationOperationV1::Insert, RelationOperationV1::Delete],
+            event_time_column_id: Some(et_col.to_string()),
+        };
+        let fp = SchemaFingerprintV1::for_relation_schema(&schema).unwrap();
+        VelorixRelationCatalogV1 {
+            relation_source: VelorixRelationSourceV1::SourceRelation,
+            schema_version: RELATION_SCHEMA_VERSION_V1,
+            relation_schema: schema,
+            schema_fingerprint: fp.clone(),
+            datafusion_registration: DataFusionRegistrationV1 {
+                name: id.to_string(),
+                mode: DataFusionRegistrationModeV1::Table,
+            },
+            incremental_relation: IncrementalRelationBindingV1 {
+                relation_id: id.to_string(),
+                schema_fingerprint: fp,
+            },
+            incremental_adapter: IncrementalAdapterBindingV1 {
+                adapter_id: CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.to_string(),
+            },
+        }
+    };
+
+    let left = wrap_catalog(
+        "telemetry",
+        vec![
+            mk_col(
+                "device_id",
+                VelorixLogicalTypeV1::Utf8,
+                ArrowPhysicalTypeV1::Utf8,
+                false,
+                0,
+                RelationSemanticRoleV1::Value,
+            ),
+            mk_col(
+                "ts",
+                VelorixLogicalTypeV1::Int64,
+                ArrowPhysicalTypeV1::Int64,
+                false,
+                1,
+                RelationSemanticRoleV1::EventTime,
+            ),
+            mk_col(
+                "v_out",
+                VelorixLogicalTypeV1::Float64,
+                ArrowPhysicalTypeV1::Float64,
+                true,
+                2,
+                RelationSemanticRoleV1::Value,
+            ),
+            mk_col(
+                "delta",
+                VelorixLogicalTypeV1::Int64,
+                ArrowPhysicalTypeV1::Int64,
+                false,
+                3,
+                RelationSemanticRoleV1::Weight,
+            ),
+        ],
+        "ts",
+    );
+    let right_nullable_end = wrap_catalog(
+        "tag_hist",
+        vec![
+            mk_col(
+                "device_id",
+                VelorixLogicalTypeV1::Utf8,
+                ArrowPhysicalTypeV1::Utf8,
+                false,
+                0,
+                RelationSemanticRoleV1::Value,
+            ),
+            mk_col(
+                "reg_ns",
+                VelorixLogicalTypeV1::Int64,
+                ArrowPhysicalTypeV1::Int64,
+                false,
+                1,
+                RelationSemanticRoleV1::EventTime,
+            ),
+            mk_col(
+                "unreg_ns",
+                VelorixLogicalTypeV1::Int64,
+                ArrowPhysicalTypeV1::Int64,
+                true,
+                2,
+                RelationSemanticRoleV1::Value,
+            ),
+            mk_col(
+                "plant_id",
+                VelorixLogicalTypeV1::Utf8,
+                ArrowPhysicalTypeV1::Utf8,
+                false,
+                3,
+                RelationSemanticRoleV1::Value,
+            ),
+            mk_col(
+                "delta",
+                VelorixLogicalTypeV1::Int64,
+                ArrowPhysicalTypeV1::Int64,
+                false,
+                4,
+                RelationSemanticRoleV1::Weight,
+            ),
+        ],
+        "reg_ns",
+    );
+
+    let sql_nullable = "SELECT l.device_id, l.ts, l.v_out, r.plant_id, r.reg_ns \
+        FROM telemetry l ASOF JOIN tag_hist r \
+        MATCH_CONDITION (r.reg_ns <= l.ts) \
+        ON l.device_id = r.device_id \
+        WHERE r.device_id IS NOT NULL AND (r.unreg_ns IS NULL OR l.ts < r.unreg_ns)";
+    let plan = validate_supported_temporal_join_sql_with_options(
+        sql_nullable,
+        &[left.clone(), right_nullable_end.clone()],
+        Some(60_000_000_000),
+        2_000_000,
+        2_000_000,
+    )
+    .expect("non-PK nullable valid-until ASOF join should admit");
+    assert_eq!(
+        plan.right_valid_until_column_id.as_deref(),
+        Some("unreg_ns")
+    );
+    assert!(!plan.right_valid_until_zero_unbounded);
+    assert_eq!(plan.correction_horizon_ns, Some(60_000_000_000));
+    assert_eq!(plan.resource_contract.max_rows_per_side, 2_000_000);
+
+    // Flipped arms & > form
+    let sql_flipped = "SELECT l.device_id, l.ts, r.plant_id \
+        FROM telemetry l ASOF JOIN tag_hist r \
+        MATCH_CONDITION (l.ts >= r.reg_ns) \
+        ON r.device_id = l.device_id \
+        WHERE (r.unreg_ns > l.ts OR r.unreg_ns IS NULL) AND r.device_id IS NOT NULL";
+    assert!(validate_supported_temporal_join_sql(
+        sql_flipped,
+        &[left.clone(), right_nullable_end.clone()]
+    )
+    .is_ok());
+
+    // Zero-unbounded non-nullable Int64 end column
+    let right_zero_end = wrap_catalog(
+        "tag_hist",
+        vec![
+            mk_col(
+                "device_id",
+                VelorixLogicalTypeV1::Utf8,
+                ArrowPhysicalTypeV1::Utf8,
+                false,
+                0,
+                RelationSemanticRoleV1::Value,
+            ),
+            mk_col(
+                "reg_ns",
+                VelorixLogicalTypeV1::Int64,
+                ArrowPhysicalTypeV1::Int64,
+                false,
+                1,
+                RelationSemanticRoleV1::EventTime,
+            ),
+            mk_col(
+                "unreg_ns",
+                VelorixLogicalTypeV1::Int64,
+                ArrowPhysicalTypeV1::Int64,
+                false,
+                2,
+                RelationSemanticRoleV1::Value,
+            ),
+            mk_col(
+                "plant_id",
+                VelorixLogicalTypeV1::Utf8,
+                ArrowPhysicalTypeV1::Utf8,
+                false,
+                3,
+                RelationSemanticRoleV1::Value,
+            ),
+            mk_col(
+                "delta",
+                VelorixLogicalTypeV1::Int64,
+                ArrowPhysicalTypeV1::Int64,
+                false,
+                4,
+                RelationSemanticRoleV1::Weight,
+            ),
+        ],
+        "reg_ns",
+    );
+    let sql_zero = "SELECT l.device_id, l.ts, r.plant_id \
+        FROM telemetry l ASOF JOIN tag_hist r \
+        MATCH_CONDITION (r.reg_ns <= l.ts) \
+        ON l.device_id = r.device_id \
+        WHERE r.device_id IS NOT NULL AND (r.unreg_ns = 0 OR l.ts < r.unreg_ns)";
+    let plan_zero =
+        validate_supported_temporal_join_sql(sql_zero, &[left.clone(), right_zero_end.clone()])
+            .expect("zero-unbounded valid-until ASOF join should admit");
+    assert!(plan_zero.right_valid_until_zero_unbounded);
+    assert_eq!(
+        plan_zero.right_valid_until_column_id.as_deref(),
+        Some("unreg_ns")
+    );
+
+    // Rejections
+    assert!(
+        validate_supported_temporal_join_sql(sql_nullable, &[left.clone(), right_zero_end])
+            .is_err()
+    );
+    assert!(validate_supported_temporal_join_sql(
+        sql_zero,
+        &[left.clone(), right_nullable_end.clone()]
+    )
+    .is_err());
+    assert!(validate_supported_temporal_join_sql_with_options(
+        sql_nullable,
+        &[left, right_nullable_end],
+        Some(0),
+        1_000_000,
+        1_000_000,
+    )
+    .is_err());
 }

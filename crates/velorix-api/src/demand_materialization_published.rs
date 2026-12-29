@@ -1070,11 +1070,12 @@ pub(super) async fn materialize_published_demand(
             scope_hash: requested_scope,
             captured_cut_hash: cut_hash,
         });
-        let mut relation_inputs = if can_coalesce {
+        let mut pending_to_merge = if can_coalesce {
             std::mem::take(&mut pending_inputs)
         } else {
             Vec::new()
         };
+        let mut relation_inputs = Vec::with_capacity(inputs.len());
         let mut direct_inputs = Vec::new();
         let mut proofs = Vec::new();
         for input in &inputs {
@@ -1103,35 +1104,43 @@ pub(super) async fn materialize_published_demand(
                     })
                 })
                 .map_or(0, |frontier| frontier.committed_offset_exclusive);
+            let default_encoding = RelationInputEncodingV1::PublishedRelationDeltaV1 {
+                delta_codec_identity: binding.delta_codec_identity.clone(),
+                output_schema_hash: binding.output_schema_hash.clone(),
+                weight_field_name: PUBLISHED_DELTA_WEIGHT_FIELD_V1.to_owned(),
+                weight_field_index: binding.relation.columns.len(),
+            };
             if can_coalesce {
-                if let Some(existing) = relation_inputs.iter_mut().rev().find(|item| {
-                    item.relation_id == binding.relation.relation_id
+                let mut merged_batches = Vec::new();
+                let mut merged_encoding = None;
+                let mut remaining = Vec::with_capacity(pending_to_merge.len());
+                for item in pending_to_merge.drain(..) {
+                    if item.relation_id == binding.relation.relation_id
                         && item.relation_version == binding.relation.relation_version
                         && item.stream_id == binding.output_stream_id
                         && item.partition_id == 0
-                }) {
-                    existing.start_offset_inclusive = start;
-                    existing.end_offset_exclusive = cursor.output_epoch;
-                    existing.event_time_watermark = event_time_watermark;
-                } else {
-                    relation_inputs.push(RelationInputBatch {
-                        relation_id: binding.relation.relation_id.clone(),
-                        relation_version: binding.relation.relation_version.clone(),
-                        schema_fingerprint: binding.relation.schema_fingerprint.clone(),
-                        stream_id: binding.output_stream_id.clone(),
-                        partition_id: 0,
-                        start_offset_inclusive: start,
-                        end_offset_exclusive: cursor.output_epoch,
-                        event_time_watermark,
-                        encoding: RelationInputEncodingV1::PublishedRelationDeltaV1 {
-                            delta_codec_identity: binding.delta_codec_identity.clone(),
-                            output_schema_hash: binding.output_schema_hash.clone(),
-                            weight_field_name: PUBLISHED_DELTA_WEIGHT_FIELD_V1.to_owned(),
-                            weight_field_index: binding.relation.columns.len(),
-                        },
-                        batches: Vec::new(),
-                    });
+                    {
+                        if merged_encoding.is_none() {
+                            merged_encoding = Some(item.encoding);
+                        }
+                        merged_batches.extend(item.batches);
+                    } else {
+                        remaining.push(item);
+                    }
                 }
+                pending_to_merge = remaining;
+                relation_inputs.push(RelationInputBatch {
+                    relation_id: binding.relation.relation_id.clone(),
+                    relation_version: binding.relation.relation_version.clone(),
+                    schema_fingerprint: binding.relation.schema_fingerprint.clone(),
+                    stream_id: binding.output_stream_id.clone(),
+                    partition_id: 0,
+                    start_offset_inclusive: start,
+                    end_offset_exclusive: cursor.output_epoch,
+                    event_time_watermark,
+                    encoding: merged_encoding.unwrap_or(default_encoding),
+                    batches: merged_batches,
+                });
             } else {
                 relation_inputs.push(RelationInputBatch {
                     relation_id: binding.relation.relation_id.clone(),
@@ -1142,12 +1151,7 @@ pub(super) async fn materialize_published_demand(
                     start_offset_inclusive: start,
                     end_offset_exclusive: cursor.output_epoch,
                     event_time_watermark,
-                    encoding: RelationInputEncodingV1::PublishedRelationDeltaV1 {
-                        delta_codec_identity: binding.delta_codec_identity.clone(),
-                        output_schema_hash: binding.output_schema_hash.clone(),
-                        weight_field_name: PUBLISHED_DELTA_WEIGHT_FIELD_V1.to_owned(),
-                        weight_field_index: binding.relation.columns.len(),
-                    },
+                    encoding: default_encoding,
                     batches: Vec::new(),
                 });
             }
@@ -1156,6 +1160,7 @@ pub(super) async fn materialize_published_demand(
                 cursor,
             });
         }
+        relation_inputs.extend(pending_to_merge);
         guard = commit_demand_unit_locked(
             state,
             active,

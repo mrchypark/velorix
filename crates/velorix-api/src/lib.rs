@@ -7769,7 +7769,7 @@ fn temporal_join_output_schema(
         columns.push(ColumnSchema {
             name: item.output_name.clone(),
             data_type: sql_type_from_catalog_column(input_column)?,
-            nullable: false,
+            nullable: input_column.nullable,
         });
     }
     let primary_key = columns
@@ -7779,7 +7779,7 @@ fn temporal_join_output_schema(
     Ok(RelationSchema {
         relation_id: view_id.to_string(),
         relation_name: view_id.to_string(),
-        relation_version: "2026-08-14.v1".to_string(),
+        relation_version: "v1".to_string(),
         schema_fingerprint: materialized_output_schema_fingerprint(
             view_id,
             "v1",
