@@ -3229,6 +3229,14 @@ pub fn validate_supported_tumbling_window_sql(
         relation_alias,
         global_window,
     )?;
+    if !matches!(
+        projection.value_column.physical_arrow_type,
+        ArrowPhysicalTypeV1::Int64
+    ) {
+        return unsupported(
+            "event-time window aggregate specialized runtime requires an Int64 value column",
+        );
+    }
     let predicate_expr = combine_row_predicate_exprs(
         validate_tumbling_cte_selection(
             cte_source.as_ref(),

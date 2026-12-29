@@ -21002,6 +21002,176 @@ async fn rest_temporal_asof_chained_tumble_s3_efficiency_benchmark() {
 }
 
 #[tokio::test]
+async fn rest_temporal_asof_chained_tumble_float64_avg_routes_to_native_dag() {
+    let sec: i64 = 1_000_000_000;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (state, _raw_meta) =
+        test_api_state_with_in_memory_meta(store, "api-test-temporal-float64-avg", false).await;
+    let router = app(state.clone());
+
+    for payload in [
+        json!({
+            "catalog": {
+                "relation_schema": {
+                    "relation_id": "panel_tel_f64",
+                    "relation_name": "panel_tel_f64",
+                    "relation_version": "v1",
+                    "columns": [
+                        {"column_id": "device_id", "name": "device_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                        {"column_id": "timestamp_ns", "name": "timestamp_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                        {"column_id": "v_out", "name": "v_out", "logical_type": {"kind": "float64"}, "physical_arrow_type": {"kind": "float64"}, "nullable": false, "ordinal": 2}
+                    ],
+                    "primary_key_column_ids": [],
+                    "allowed_operations": ["insert"],
+                    "event_time_column_id": "timestamp_ns"
+                },
+                "adapter_id": "incremental-adapter-generic-v1"
+            }
+        }),
+        json!({
+            "catalog": {
+                "relation_schema": {
+                    "relation_id": "tag_hist_f64",
+                    "relation_name": "tag_hist_f64",
+                    "relation_version": "v1",
+                    "columns": [
+                        {"column_id": "device_id", "name": "device_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                        {"column_id": "registered_ns", "name": "registered_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                        {"column_id": "unregistered_ns", "name": "unregistered_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": true, "ordinal": 2},
+                        {"column_id": "panel_position", "name": "panel_position", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 3}
+                    ],
+                    "primary_key_column_ids": [],
+                    "allowed_operations": ["insert"],
+                    "event_time_column_id": "registered_ns"
+                },
+                "adapter_id": "incremental-adapter-generic-v1"
+            }
+        }),
+    ] {
+        assert_eq!(
+            call_json(&router, Method::POST, "/v1/relations", payload)
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+    }
+
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": "v_asof_enrich_f64",
+                "input_relation_refs": [
+                    {"relation_id": "panel_tel_f64", "relation_version": "v1"},
+                    {"relation_id": "tag_hist_f64", "relation_version": "v1"}
+                ],
+                "sql": "SELECT l.device_id, l.timestamp_ns, l.v_out, r.panel_position, r.registered_ns \
+                        FROM panel_tel_f64 l ASOF JOIN tag_hist_f64 r \
+                        MATCH_CONDITION (r.registered_ns <= l.timestamp_ns) \
+                        ON l.device_id = r.device_id \
+                        WHERE r.device_id IS NOT NULL AND (r.unregistered_ns IS NULL OR l.timestamp_ns < r.unregistered_ns)",
+                "source_kind": "standing_view",
+                "response_formats": ["json"]
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": "v_asof_5m_avg_f64",
+                "input_relation_id": "v_asof_enrich_f64",
+                "input_relation_version": "v1",
+                "sql": "SELECT panel_position, window_start, window_end, COUNT(*) AS cnt, AVG(v_out) AS mean_v_out \
+                        FROM TUMBLE(v_asof_enrich_f64, timestamp_ns, INTERVAL '300 seconds') \
+                        GROUP BY panel_position, window_start, window_end",
+                "source_kind": "standing_view",
+                "response_formats": ["json"]
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/relations/tag_hist_f64/ingest",
+            json!({
+                "relation_id": "tag_hist_f64",
+                "relation_version": "v1",
+                "stream_id": "tags-f64",
+                "partition_id": 0,
+                "start_offset_inclusive": 0,
+                "rows": [
+                    {"device_id": "d1", "registered_ns": 0, "unregistered_ns": 200 * sec, "panel_position": "p1"}
+                ],
+                "event_time_watermark": {"event_time_column_id": "registered_ns", "max_observed_event_time_ns": 0, "watermark_ns": 0}
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/relations/panel_tel_f64/ingest",
+            json!({
+                "relation_id": "panel_tel_f64",
+                "relation_version": "v1",
+                "stream_id": "tel-f64",
+                "partition_id": 0,
+                "start_offset_inclusive": 0,
+                "rows": [
+                    {"device_id": "d1", "timestamp_ns": 10 * sec, "v_out": 30.5},
+                    {"device_id": "d1", "timestamp_ns": 20 * sec, "v_out": 34.5},
+                    {"device_id": "d1", "timestamp_ns": 250 * sec, "v_out": 99.0}
+                ],
+                "event_time_watermark": {"event_time_column_id": "timestamp_ns", "max_observed_event_time_ns": 600 * sec, "watermark_ns": 600 * sec}
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    let q = call_query_until_ok(
+        &router,
+        "/v1/views/v_asof_5m_avg_f64/query",
+        json!({
+            "response_format": "json",
+            "materialization": {
+                "budget": {
+                    "batch_limit": 64,
+                    "max_rows": 200000,
+                    "max_bytes": 134217728,
+                    "max_duration_ms": 60000
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(q.0, StatusCode::OK, "{q:?}");
+    let rows = q.1["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["panel_position"], "p1");
+    assert_eq!(rows[0]["cnt"], 2);
+    let mean = rows[0]["mean_v_out"].as_f64().unwrap();
+    assert!((mean - 32.5).abs() < 1e-9, "expected mean 32.5, got {mean}");
+}
+
+#[tokio::test]
 async fn rest_relation_admission_rejects_internal_published_view_output_source_kind() {
     let state = test_api_state().await;
     let router = app(state);
