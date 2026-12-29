@@ -71,14 +71,25 @@ pub(super) fn decode(
         },
     })
 }
+pub(super) fn is_retained_bundle_key(object_key: &str) -> bool {
+    object_key.contains("/windows/bundle/")
+}
+
 pub(super) fn encode_retained_state(
     reference: &EventTimeStateRef,
     payload: &ArrowState,
 ) -> Result<Vec<u8>, ApiError> {
-    let metadata = [
-        ("record_kind", "retained-state-v2".into()),
+    let mut metadata: HashMap<String, String> = [
+        (
+            "record_kind",
+            if is_retained_bundle_key(&reference.state_root.object_key) {
+                "retained-state-bundle-v1"
+            } else {
+                "retained-state-v2"
+            }
+            .into(),
+        ),
         ("object_key", reference.state_root.object_key.clone()),
-        ("window_key", reference.window_key.clone()),
         ("logical_epoch", reference.logical_epoch.to_string()),
         (
             "state_content_hash",
@@ -89,6 +100,9 @@ pub(super) fn encode_retained_state(
     .into_iter()
     .map(|(k, v)| (k.into(), v))
     .collect();
+    if !is_retained_bundle_key(&reference.state_root.object_key) {
+        metadata.insert("window_key".into(), reference.window_key.clone());
+    }
     ArrowState::replace_metadata(payload.as_bytes(), metadata, payload.len()).map_err(state_error)
 }
 pub(super) fn decode_retained_state(
@@ -98,10 +112,15 @@ pub(super) fn decode_retained_state(
 ) -> Result<ArrowState, ApiError> {
     let m = ArrowState::metadata(bytes, max_state_bytes).map_err(state_error)?;
     let epoch = reference.logical_epoch.to_string();
+    let is_bundle = is_retained_bundle_key(&reference.state_root.object_key);
+    let expected_kind = if is_bundle {
+        "retained-state-bundle-v1"
+    } else {
+        "retained-state-v2"
+    };
     for (key, expected) in [
-        ("record_kind", "retained-state-v2"),
+        ("record_kind", expected_kind),
         ("object_key", reference.state_root.object_key.as_str()),
-        ("window_key", reference.window_key.as_str()),
         ("logical_epoch", epoch.as_str()),
         (
             "state_content_hash",
@@ -112,7 +131,14 @@ pub(super) fn decode_retained_state(
             return Err(invalid());
         }
     }
-    if m.len() != 7 {
+    if is_bundle {
+        if m.len() != 6 {
+            return Err(invalid());
+        }
+    } else if m.len() != 7
+        || m.get("window_key")
+            .is_none_or(|v| v != reference.window_key.as_str())
+    {
         return Err(invalid());
     }
     let payload = ArrowState::from_ipc(bytes, max_state_bytes).map_err(state_error)?;

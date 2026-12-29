@@ -28,9 +28,17 @@ pub(super) async fn prepare_event_time_state(
     } else {
         None
     };
+    let mut fetched: HashMap<String, velorix_core::arrow_state::ArrowState> = HashMap::new();
     for request in requests {
         if let Some(reference) = &request.reference {
-            let payload = read_retained_state(state, reference).await?;
+            let payload = match fetched.get(&reference.state_root.object_key) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let loaded = read_retained_state(state, reference).await?;
+                    fetched.insert(reference.state_root.object_key.clone(), loaded.clone());
+                    loaded
+                }
+            };
             runtime
                 .lock()
                 .map_err(|_| ApiError::internal("standing runtime lock poisoned"))?
@@ -87,15 +95,25 @@ fn retained_cache_key(
     reference: &EventTimeStateRef,
     path: &ObjectPath,
 ) -> materialized_read_cache::MaterializedReadCacheKey {
+    let is_bundle = checkpoint_arrow::is_retained_bundle_key(&reference.state_root.object_key);
     materialized_read_cache::MaterializedReadCacheKey {
         store_id: state.materialized_read_cache_store_id().into(),
         namespace: state.materialized_read_cache_namespace().into(),
         tenant_id: String::new(),
         program_id: String::new(),
-        output_id: reference.window_key.clone(),
+        output_id: if is_bundle {
+            String::new()
+        } else {
+            reference.window_key.clone()
+        },
         object_path: path.to_string(),
         content_hash: reference.state_root.content_hash.clone(),
-        codec: "checkpoint-retained-arrow-zstd-v2".into(),
+        codec: if is_bundle {
+            "checkpoint-retained-bundle-arrow-zstd-v1"
+        } else {
+            "checkpoint-retained-arrow-zstd-v2"
+        }
+        .into(),
         root_hash: reference.state_root.content_hash.clone(),
         checkpoint_epoch: reference.logical_epoch,
     }
@@ -164,8 +182,28 @@ pub(super) async fn persist_event_time_state(
         if objects.is_empty() {
             break;
         }
+        let mut persisted_keys: HashMap<String, (velorix_core::engine::LogicalEpoch, String)> =
+            HashMap::new();
         for object in &objects {
+            if let Some((epoch, hash)) = persisted_keys.get(&object.reference.state_root.object_key)
+            {
+                if *epoch != object.reference.logical_epoch
+                    || *hash != object.reference.state_root.content_hash
+                {
+                    return Err(ApiError::bad_request(
+                        "retained window bundle object identity mismatch",
+                    ));
+                }
+                continue;
+            }
             persist_event_time_state_object(state, object).await?;
+            persisted_keys.insert(
+                object.reference.state_root.object_key.clone(),
+                (
+                    object.reference.logical_epoch,
+                    object.reference.state_root.content_hash.clone(),
+                ),
+            );
         }
         let chunk = objects
             .into_iter()

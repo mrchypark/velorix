@@ -214,6 +214,9 @@ fn merge_demand_watermark(
     advance_input_event_time_frontier(frontiers, input)
 }
 
+const COLD_BUNDLE_MAX_WINDOWS: usize = 1024;
+const COLD_BUNDLE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ColdWindowAccumulator {
@@ -222,6 +225,15 @@ struct ColdWindowAccumulator {
     window_key: String,
     logical_epoch: LogicalEpoch,
     row: TumblingWindowStateRow,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ColdWindowBundle {
+    schema_version: u32,
+    runtime_binding: String,
+    logical_epoch: LogicalEpoch,
+    rows: BTreeMap<String, TumblingWindowStateRow>,
 }
 
 pub struct TumblingEventTimeAggregateRuntime {
@@ -444,6 +456,48 @@ impl TumblingEventTimeAggregateRuntime {
             reference.logical_epoch,
             reference.state_root.content_hash,
         )
+    }
+
+    fn cold_bundle_object_key(
+        binding: &str,
+        logical_epoch: LogicalEpoch,
+        content_hash: &str,
+    ) -> String {
+        format!(
+            "v1/state/materialized-view-runtime/{binding}/windows/bundle/{logical_epoch}/{content_hash}.arrow"
+        )
+    }
+
+    fn is_cold_bundle_key(object_key: &str) -> bool {
+        object_key.contains("/windows/bundle/")
+    }
+
+    fn cold_bundle_payload_at(
+        &self,
+        keys: &[String],
+        logical_epoch: LogicalEpoch,
+    ) -> Result<(String, String, velorix_core::arrow_state::ArrowState), StandingProgramRuntimeError>
+    {
+        let binding = self.runtime_binding()?;
+        let mut rows = BTreeMap::new();
+        for key in keys {
+            let row = self
+                .state
+                .rows
+                .get(key)
+                .ok_or_else(|| event_time_state_error("event_time_state_stale_export"))?;
+            rows.insert(key.clone(), row.clone());
+        }
+        let payload = velorix_core::arrow_state::to_state(&ColdWindowBundle {
+            schema_version: 2,
+            runtime_binding: binding.clone(),
+            logical_epoch,
+            rows,
+        })
+        .map_err(|_| invalid_runtime_state())?;
+        let content_hash = stable_bytes_hash(payload.as_bytes());
+        let object_key = Self::cold_bundle_object_key(&binding, logical_epoch, &content_hash);
+        Ok((object_key, content_hash, payload))
     }
 
     fn cold_object(
@@ -820,7 +874,14 @@ impl TumblingEventTimeAggregateRuntime {
                         .is_some_and(|hash| {
                             hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
                         })
-                    || reference.state_root.object_key != Self::cold_object_key(&binding, reference)
+                    || (reference.state_root.object_key
+                        != Self::cold_object_key(&binding, reference)
+                        && reference.state_root.object_key
+                            != Self::cold_bundle_object_key(
+                                &binding,
+                                reference.logical_epoch,
+                                &reference.state_root.content_hash,
+                            ))
                     || cutoff.is_none_or(|cutoff| end > cutoff)
                     || !fixed_window_assignments(&payload.plan, start)?.contains(&(start, end))
                 {
@@ -1200,19 +1261,42 @@ impl StandingProgramRuntime for TumblingEventTimeAggregateRuntime {
         if stable_bytes_hash(payload.as_bytes()) != reference.state_root.content_hash {
             return Err(event_time_state_error("event_time_state_content_hash"));
         }
-        let accumulator: ColdWindowAccumulator =
-            velorix_core::arrow_state::from_state(payload).map_err(|_| invalid_checkpoint())?;
         let binding = self.runtime_binding()?;
-        if accumulator.schema_version != 1
-            || accumulator.runtime_binding != binding
-            || accumulator.window_key != request.window_key
-            || accumulator.logical_epoch != reference.logical_epoch
-            || reference.state_root.object_key != Self::cold_object_key(&binding, reference)
-        {
+        let row = if reference.state_root.object_key
+            == Self::cold_bundle_object_key(
+                &binding,
+                reference.logical_epoch,
+                &reference.state_root.content_hash,
+            ) {
+            let bundle: ColdWindowBundle =
+                velorix_core::arrow_state::from_state(payload).map_err(|_| invalid_checkpoint())?;
+            if bundle.schema_version != 2
+                || bundle.runtime_binding != binding
+                || bundle.logical_epoch != reference.logical_epoch
+            {
+                return Err(event_time_state_error("event_time_state_identity"));
+            }
+            bundle
+                .rows
+                .get(&request.window_key)
+                .cloned()
+                .ok_or_else(|| event_time_state_error("event_time_state_identity"))?
+        } else if reference.state_root.object_key == Self::cold_object_key(&binding, reference) {
+            let accumulator: ColdWindowAccumulator =
+                velorix_core::arrow_state::from_state(payload).map_err(|_| invalid_checkpoint())?;
+            if accumulator.schema_version != 1
+                || accumulator.runtime_binding != binding
+                || accumulator.window_key != request.window_key
+                || accumulator.logical_epoch != reference.logical_epoch
+            {
+                return Err(event_time_state_error("event_time_state_identity"));
+            }
+            accumulator.row
+        } else {
             return Err(event_time_state_error("event_time_state_identity"));
-        }
-        self.validate_hydrated_row(&request.window_key, &accumulator.row)?;
-        self.install_hydrated_row(request.window_key.clone(), accumulator.row);
+        };
+        self.validate_hydrated_row(&request.window_key, &row)?;
+        self.install_hydrated_row(request.window_key.clone(), row);
         Ok(())
     }
 
@@ -1299,26 +1383,38 @@ impl StandingProgramRuntime for TumblingEventTimeAggregateRuntime {
         ) else {
             return Ok(Vec::new());
         };
-        let mut objects = Vec::new();
-        let mut bytes = 0usize;
-        for key in self
+        let mut keys: Vec<String> = self
             .windows_by_end
             .range(..=watermark.saturating_sub(horizon))
             .flat_map(|(_, keys)| keys)
             .filter(|key| !self.cold_state_refs.contains_key(*key))
-        {
-            let object =
-                self.cold_object(key, self.state.rows.get(key).expect("hot window index"))?;
-            // A single accumulator is indivisible; batches otherwise stay below 4 MiB / 64 windows.
-            if !objects.is_empty() && bytes.saturating_add(object.payload.len()) > 4 * 1024 * 1024 {
-                break;
-            }
-            bytes = bytes.saturating_add(object.payload.len());
-            objects.push(object);
-            if objects.len() == 64 {
-                break;
-            }
+            .take(COLD_BUNDLE_MAX_WINDOWS)
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return Ok(Vec::new());
         }
+        let (object_key, content_hash, payload) = loop {
+            let encoded = self.cold_bundle_payload_at(&keys, self.logical_epoch)?;
+            if keys.len() == 1 || encoded.2.len() <= COLD_BUNDLE_MAX_BYTES {
+                break encoded;
+            }
+            keys.truncate(keys.len() / 2);
+        };
+        let objects = keys
+            .into_iter()
+            .map(|window_key| EventTimeStateObject {
+                reference: EventTimeStateRef {
+                    window_key,
+                    logical_epoch: self.logical_epoch,
+                    state_root: DurableStateRoot {
+                        object_key: object_key.clone(),
+                        content_hash: content_hash.clone(),
+                    },
+                },
+                payload: payload.clone(),
+            })
+            .collect();
         Ok(objects)
     }
 
@@ -1336,18 +1432,51 @@ impl StandingProgramRuntime for TumblingEventTimeAggregateRuntime {
                 Err(event_time_state_error("event_time_state_stale_export"))
             };
         };
+        let cutoff = watermark.saturating_sub(horizon);
         let mut seen = BTreeSet::new();
+        let mut groups: BTreeMap<&str, Vec<&EventTimeStateRef>> = BTreeMap::new();
         for reference in references {
             let row = self
                 .state
                 .rows
                 .get(&reference.window_key)
                 .ok_or_else(|| event_time_state_error("event_time_state_stale_export"))?;
-            if row.window_end_ns > watermark.saturating_sub(horizon)
-                || !seen.insert(&reference.window_key)
-                || self.cold_object(&reference.window_key, row)?.reference != *reference
-            {
+            if row.window_end_ns > cutoff || !seen.insert(&reference.window_key) {
                 return Err(event_time_state_error("event_time_state_stale_export"));
+            }
+            groups
+                .entry(reference.state_root.object_key.as_str())
+                .or_default()
+                .push(reference);
+        }
+        for (object_key, group) in groups {
+            if Self::is_cold_bundle_key(object_key) {
+                let first = group[0];
+                if first.logical_epoch != self.logical_epoch
+                    || group.iter().any(|r| {
+                        r.logical_epoch != first.logical_epoch
+                            || r.state_root.content_hash != first.state_root.content_hash
+                    })
+                {
+                    return Err(event_time_state_error("event_time_state_stale_export"));
+                }
+                let keys: Vec<String> = group.iter().map(|r| r.window_key.clone()).collect();
+                let (expected_key, expected_hash, _) =
+                    self.cold_bundle_payload_at(&keys, first.logical_epoch)?;
+                if expected_key != object_key || expected_hash != first.state_root.content_hash {
+                    return Err(event_time_state_error("event_time_state_stale_export"));
+                }
+            } else {
+                for reference in group {
+                    let row = self
+                        .state
+                        .rows
+                        .get(&reference.window_key)
+                        .expect("validated hot row");
+                    if self.cold_object(&reference.window_key, row)?.reference != *reference {
+                        return Err(event_time_state_error("event_time_state_stale_export"));
+                    }
+                }
             }
         }
         for reference in references {
@@ -1362,20 +1491,49 @@ impl StandingProgramRuntime for TumblingEventTimeAggregateRuntime {
         references: &[EventTimeStateRef],
     ) -> Result<(), StandingProgramRuntimeError> {
         let mut seen = BTreeSet::new();
+        let mut groups: BTreeMap<&str, Vec<&EventTimeStateRef>> = BTreeMap::new();
         for reference in references {
-            let row = self
-                .state
-                .rows
-                .get(&reference.window_key)
-                .ok_or_else(|| event_time_state_error("event_time_state_stale_export"))?;
-            if !seen.insert(&reference.window_key)
+            if !self.state.rows.contains_key(&reference.window_key)
+                || !seen.insert(&reference.window_key)
                 || self.cold_state_refs.get(&reference.window_key) != Some(reference)
-                || self
-                    .cold_object_at(&reference.window_key, row, reference.logical_epoch)?
-                    .reference
-                    != *reference
             {
                 return Err(event_time_state_error("event_time_state_stale_export"));
+            }
+            groups
+                .entry(reference.state_root.object_key.as_str())
+                .or_default()
+                .push(reference);
+        }
+        for (object_key, group) in groups {
+            if Self::is_cold_bundle_key(object_key) {
+                let first = group[0];
+                if group.iter().any(|r| {
+                    r.logical_epoch != first.logical_epoch
+                        || r.state_root.content_hash != first.state_root.content_hash
+                }) {
+                    return Err(event_time_state_error("event_time_state_stale_export"));
+                }
+                let keys: Vec<String> = group.iter().map(|r| r.window_key.clone()).collect();
+                let (expected_key, expected_hash, _) =
+                    self.cold_bundle_payload_at(&keys, first.logical_epoch)?;
+                if expected_key != object_key || expected_hash != first.state_root.content_hash {
+                    return Err(event_time_state_error("event_time_state_stale_export"));
+                }
+            } else {
+                for reference in group {
+                    let row = self
+                        .state
+                        .rows
+                        .get(&reference.window_key)
+                        .expect("validated hot row");
+                    if self
+                        .cold_object_at(&reference.window_key, row, reference.logical_epoch)?
+                        .reference
+                        != *reference
+                    {
+                        return Err(event_time_state_error("event_time_state_stale_export"));
+                    }
+                }
             }
         }
         for reference in references {

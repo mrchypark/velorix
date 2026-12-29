@@ -34,7 +34,6 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::ipc::reader::StreamReader;
 use arrow::ipc::writer::StreamWriter;
-use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 
 use super::*;
 use crate::materialized_view_runtime::semi_anti_join::catalog_for_relation_id;
@@ -495,7 +494,7 @@ impl TemporalJoinRuntime {
                 }
                 let output_cols = output_col_specs(&payload.output_schema)?;
                 let batches =
-                    decode_ipc_b64_to_change_batches(&payload.published_ipc_b64, &output_cols)?;
+                    decode_ipc_bytes_to_change_batches(&payload.published_ipc, &output_cols)?;
                 Ok((payload.output_schema, batches))
             }
             DecodedPayload::V2(payload) => {
@@ -1091,10 +1090,10 @@ impl StandingProgramRuntime for TemporalJoinRuntime {
     }
 
     fn checkpoint(&self) -> Result<RuntimeCheckpoint, StandingProgramRuntimeError> {
-        let left_ipc_b64 = encode_index_to_ipc_b64(&self.wiring.left_cols, &self.left_rows)?;
-        let right_ipc_b64 = encode_index_to_ipc_b64(&self.wiring.right_cols, &self.right_index)?;
-        let published_ipc_b64 =
-            encode_counts_to_ipc_b64(&self.wiring.output_cols, &self.published_counts)?;
+        let left_ipc = encode_index_to_ipc_bytes(&self.wiring.left_cols, &self.left_rows)?;
+        let right_ipc = encode_index_to_ipc_bytes(&self.wiring.right_cols, &self.right_index)?;
+        let published_ipc =
+            encode_counts_to_ipc_bytes(&self.wiring.output_cols, &self.published_counts)?;
         let payload = TemporalJoinCheckpointPayloadV3 {
             schema_version: CHECKPOINT_PAYLOAD_SCHEMA_VERSION_V3,
             runtime_kind: TEMPORAL_JOIN_RUNTIME_KIND.to_string(),
@@ -1108,9 +1107,9 @@ impl StandingProgramRuntime for TemporalJoinRuntime {
             logical_plan: self.logical_plan.clone(),
             input_frontiers: self.input_frontiers.clone(),
             input_event_time_frontiers: self.input_event_time_frontiers.clone(),
-            left_ipc_b64,
-            right_ipc_b64,
-            published_ipc_b64,
+            left_ipc,
+            right_ipc,
+            published_ipc,
             applied_epochs: self
                 .applied_epochs
                 .iter()
@@ -1216,22 +1215,22 @@ impl StandingProgramRuntime for TemporalJoinRuntime {
                     &payload.plan,
                 )?;
                 let mut interner = HashSet::new();
-                let (left_rows, left_row_count) = decode_ipc_b64_to_index(
-                    &payload.left_ipc_b64,
+                let (left_rows, left_row_count) = decode_ipc_bytes_to_index(
+                    &payload.left_ipc,
                     &wiring.left_cols,
                     wiring.left_key_slot,
                     wiring.left_time_slot,
                     &mut interner,
                 )?;
-                let (right_index, right_row_count) = decode_ipc_b64_to_index(
-                    &payload.right_ipc_b64,
+                let (right_index, right_row_count) = decode_ipc_bytes_to_index(
+                    &payload.right_ipc,
                     &wiring.right_cols,
                     wiring.right_key_slot,
                     wiring.right_time_slot,
                     &mut interner,
                 )?;
-                let published_counts = decode_ipc_b64_to_counts(
-                    &payload.published_ipc_b64,
+                let published_counts = decode_ipc_bytes_to_counts(
+                    &payload.published_ipc,
                     &wiring.output_cols,
                     &mut interner,
                 )?;
@@ -1924,10 +1923,10 @@ fn build_output_change_batches(
     Ok(out)
 }
 
-fn encode_entries_iter_to_ipc_b64<'a>(
+fn encode_entries_iter_to_ipc_bytes<'a>(
     cols: &[ColSpec],
     entries: impl Iterator<Item = (&'a CompactRow, i64)>,
-) -> Result<String, StandingProgramRuntimeError> {
+) -> Result<Vec<u8>, StandingProgramRuntimeError> {
     let schema = arrow_schema_from_specs(cols, true);
     let mut buf = Vec::new();
     {
@@ -1960,41 +1959,38 @@ fn encode_entries_iter_to_ipc_b64<'a>(
         }
         writer.finish().map_err(|_| invalid_checkpoint())?;
     }
-    Ok(BASE64_STANDARD.encode(&buf))
+    Ok(buf)
 }
 
-fn encode_index_to_ipc_b64(
+fn encode_index_to_ipc_bytes(
     cols: &[ColSpec],
     index: &HashMap<Arc<str>, BTreeMap<i64, Vec<CompactEntry>>>,
-) -> Result<String, StandingProgramRuntimeError> {
+) -> Result<Vec<u8>, StandingProgramRuntimeError> {
     let iter = index
         .values()
         .flat_map(|m| m.values())
         .flat_map(|v| v.iter())
         .map(|e| (&e.row, e.weight));
-    encode_entries_iter_to_ipc_b64(cols, iter)
+    encode_entries_iter_to_ipc_bytes(cols, iter)
 }
 
-fn encode_counts_to_ipc_b64(
+fn encode_counts_to_ipc_bytes(
     cols: &[ColSpec],
     counts: &HashMap<CompactRow, i64>,
-) -> Result<String, StandingProgramRuntimeError> {
+) -> Result<Vec<u8>, StandingProgramRuntimeError> {
     let sorted = sort_positive_counts(cols, counts);
-    encode_entries_iter_to_ipc_b64(cols, sorted.into_iter())
+    encode_entries_iter_to_ipc_bytes(cols, sorted.into_iter())
 }
 
 type TimeIndexedEntries = HashMap<Arc<str>, BTreeMap<i64, Vec<CompactEntry>>>;
 
-fn decode_ipc_b64_to_index(
-    b64: &str,
+fn decode_ipc_bytes_to_index(
+    bytes: &[u8],
     cols: &[ColSpec],
     key_slot: usize,
     time_slot: usize,
     interner: &mut HashSet<Arc<str>>,
 ) -> Result<(TimeIndexedEntries, u64), StandingProgramRuntimeError> {
-    let bytes = BASE64_STANDARD
-        .decode(b64.as_bytes())
-        .map_err(|_| invalid_checkpoint())?;
     let reader =
         StreamReader::try_new(Cursor::new(bytes), None).map_err(|_| invalid_checkpoint())?;
     let mut index: HashMap<Arc<str>, BTreeMap<i64, Vec<CompactEntry>>> = HashMap::new();
@@ -2038,14 +2034,11 @@ fn decode_ipc_b64_to_index(
     Ok((index, total))
 }
 
-fn decode_ipc_b64_to_counts(
-    b64: &str,
+fn decode_ipc_bytes_to_counts(
+    bytes: &[u8],
     cols: &[ColSpec],
     interner: &mut HashSet<Arc<str>>,
 ) -> Result<HashMap<CompactRow, i64>, StandingProgramRuntimeError> {
-    let bytes = BASE64_STANDARD
-        .decode(b64.as_bytes())
-        .map_err(|_| invalid_checkpoint())?;
     let reader =
         StreamReader::try_new(Cursor::new(bytes), None).map_err(|_| invalid_checkpoint())?;
     let mut counts: HashMap<CompactRow, i64> = HashMap::new();
@@ -2080,13 +2073,10 @@ fn decode_ipc_b64_to_counts(
     Ok(counts)
 }
 
-fn decode_ipc_b64_to_change_batches(
-    b64: &str,
+fn decode_ipc_bytes_to_change_batches(
+    bytes: &[u8],
     cols: &[ColSpec],
 ) -> Result<Vec<(RecordBatch, Int64Array)>, StandingProgramRuntimeError> {
-    let bytes = BASE64_STANDARD
-        .decode(b64.as_bytes())
-        .map_err(|_| invalid_checkpoint())?;
     let reader =
         StreamReader::try_new(Cursor::new(bytes), None).map_err(|_| invalid_checkpoint())?;
     let data_schema = arrow_schema_from_specs(cols, false);
@@ -2112,6 +2102,47 @@ fn decode_ipc_b64_to_change_batches(
     Ok(out)
 }
 
+mod raw_bytes {
+    use serde::{de, Deserializer, Serializer};
+    use std::fmt;
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        struct RawBytesVisitor;
+
+        impl<'de> de::Visitor<'de> for RawBytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a byte buffer")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(byte) = seq.next_element()? {
+                    out.push(byte);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_bytes(RawBytesVisitor)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct TemporalJoinCheckpointPayloadV3 {
@@ -2127,9 +2158,12 @@ struct TemporalJoinCheckpointPayloadV3 {
     logical_plan: VelorixLogicalViewPlanV1,
     input_frontiers: Vec<RelationFrontier>,
     input_event_time_frontiers: Vec<InputEventTimeFrontier>,
-    left_ipc_b64: String,
-    right_ipc_b64: String,
-    published_ipc_b64: String,
+    #[serde(with = "raw_bytes")]
+    left_ipc: Vec<u8>,
+    #[serde(with = "raw_bytes")]
+    right_ipc: Vec<u8>,
+    #[serde(with = "raw_bytes")]
+    published_ipc: Vec<u8>,
     applied_epochs: Vec<GenericAppliedEpoch>,
     logical_epoch: LogicalEpoch,
 }

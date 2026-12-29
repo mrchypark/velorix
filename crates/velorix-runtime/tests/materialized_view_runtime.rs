@@ -29125,11 +29125,23 @@ fn cold_correction_expired_extrema_avg_missing_corrupt_and_fault_rollback() {
     // Rehashed but misbound objects still fail the key/epoch/plan checks.
     for field in ["window_key", "logical_epoch", "runtime_binding"] {
         let mut object: Value = velorix_core::arrow_state::from_state(payload).unwrap();
-        object[field] = if field == "logical_epoch" {
-            json!(0)
+        if field == "window_key" && object.get("rows").is_some() {
+            let entry = object["rows"]
+                .as_object_mut()
+                .unwrap()
+                .remove(&request.window_key)
+                .unwrap();
+            object["rows"]
+                .as_object_mut()
+                .unwrap()
+                .insert("wrong".to_string(), entry);
         } else {
-            json!("wrong")
-        };
+            object[field] = if field == "logical_epoch" {
+                json!(0)
+            } else {
+                json!("wrong")
+            };
+        }
         let object = velorix_core::arrow_state::to_state(&object).unwrap();
         let hash = stable_bytes_hash(object.as_bytes());
         let mut altered = checkpoint.clone();
@@ -29416,7 +29428,7 @@ fn cold_correction_exports_bounded_chunks_and_keeps_pending_rows_in_rollback_che
             horizon_ns: 60_000_000_000,
         }),
     );
-    let names: Vec<_> = (0..150).map(|index| format!("user-{index:03}")).collect();
+    let names: Vec<_> = (0..1_100).map(|index| format!("user-{index:04}")).collect();
     let rows: Vec<_> = names
         .iter()
         .map(|name| (name.as_str(), 10, 10_000_000_000, 1))
@@ -29429,7 +29441,16 @@ fn cold_correction_exports_bounded_chunks_and_keeps_pending_rows_in_rollback_che
         )
         .unwrap();
     let objects = runtime.export_event_time_state().unwrap();
-    assert_eq!(objects.len(), 64);
+    assert_eq!(objects.len(), 1_024);
+    let unique_keys: std::collections::BTreeSet<_> = objects
+        .iter()
+        .map(|object| object.reference.state_root.object_key.as_str())
+        .collect();
+    assert_eq!(
+        unique_keys.len(),
+        1,
+        "exported windows should share one bundle object"
+    );
     let refs: Vec<_> = objects
         .iter()
         .map(|object| object.reference.clone())
@@ -29439,9 +29460,9 @@ fn cold_correction_exports_bounded_chunks_and_keeps_pending_rows_in_rollback_che
     let payload: Value =
         velorix_core::arrow_state::from_state(&checkpoint.state_payload.as_ref().unwrap().payload)
             .unwrap();
-    assert_eq!(payload["state"]["rows"].as_object().unwrap().len(), 86);
-    assert_eq!(payload["cold_state_refs"].as_object().unwrap().len(), 64);
-    assert_eq!(runtime.export_event_time_state().unwrap().len(), 64);
+    assert_eq!(payload["state"]["rows"].as_object().unwrap().len(), 76);
+    assert_eq!(payload["cold_state_refs"].as_object().unwrap().len(), 1_024);
+    assert_eq!(runtime.export_event_time_state().unwrap().len(), 76);
     runtime.acknowledge_event_time_state(&refs).unwrap();
     runtime = restore_standing_runtime(checkpoint).unwrap();
     let inputs = vec![correction_input(

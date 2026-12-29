@@ -967,6 +967,7 @@ fn legacy_key(prefix: &str, suffix: &str) -> String {
 pub(super) struct ObjectStoreAccessCounts {
     logical: Arc<Mutex<LogicalObjectStoreCounts>>,
     get_paths: Arc<Mutex<Vec<String>>>,
+    put_paths: Arc<Mutex<Vec<(String, usize)>>>,
     get_object_bytes: Arc<Mutex<Vec<(String, u64)>>>,
     list_prefixes: Arc<Mutex<Vec<String>>>,
     active_ingest_puts: Arc<std::sync::atomic::AtomicUsize>,
@@ -993,6 +994,7 @@ impl ObjectStoreAccessCounts {
     pub(super) fn clear(&self) {
         *self.logical.lock().unwrap() = LogicalObjectStoreCounts::default();
         self.get_paths.lock().unwrap().clear();
+        self.put_paths.lock().unwrap().clear();
         self.get_object_bytes.lock().unwrap().clear();
         self.list_prefixes.lock().unwrap().clear();
         self.active_ingest_puts
@@ -1007,6 +1009,10 @@ impl ObjectStoreAccessCounts {
 
     pub(super) fn get_paths(&self) -> Vec<String> {
         self.get_paths.lock().unwrap().clone()
+    }
+
+    pub(super) fn put_paths(&self) -> Vec<(String, usize)> {
+        self.put_paths.lock().unwrap().clone()
     }
 
     pub(super) fn get_object_bytes(&self) -> Vec<(String, u64)> {
@@ -1189,6 +1195,11 @@ impl ObjectStore for CountingObjectStore {
                 .put_attempt_bytes
                 .saturating_add(payload.content_length() as u64);
         }
+        self.counts
+            .put_paths
+            .lock()
+            .unwrap()
+            .push((location.to_string(), payload.content_length()));
         let track_ingest_put = location.to_string().starts_with("v1/ingest/");
         if track_ingest_put {
             self.counts.start_ingest_put();
@@ -20973,6 +20984,21 @@ async fn rest_temporal_asof_chained_tumble_s3_efficiency_benchmark() {
         snap.put_attempt_bytes,
         snap.list_calls,
     );
+    let mut put_by_cat: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for (p, len) in counts.put_paths() {
+        let cat = p.split('/').take(4).collect::<Vec<_>>().join("/");
+        let entry = put_by_cat.entry(cat).or_default();
+        entry.0 += 1;
+        entry.1 += len;
+    }
+    for (cat, (n, bytes)) in put_by_cat {
+        eprintln!("  PUT {cat}: count={n} bytes={bytes}");
+    }
+    assert!(
+        snap.put_attempts <= 20,
+        "expected packed cold-window bundle S3 PUTs <= 20, got {}",
+        snap.put_attempts
+    );
 }
 
 #[tokio::test]
@@ -23384,8 +23410,8 @@ async fn rest_window_archival_drains_multiple_bounded_export_chunks() {
         .filter(|object| object.location.as_ref().contains("/windows/"))
         .count();
     assert_eq!(
-        archived, 130,
-        "all three export chunks must be durable before checkpoint publication"
+        archived, 1,
+        "all 130 expired windows should be packed into one durable bundle object"
     );
     let runtime = state
         .standing_runtime(&identity, "archive_chunks")
