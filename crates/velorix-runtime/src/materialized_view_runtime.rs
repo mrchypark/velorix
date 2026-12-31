@@ -9204,6 +9204,12 @@ fn update_tumbling_extrema(
     Ok(())
 }
 
+fn is_published_baseline_slice(input: &RelationInputBatch) -> bool {
+    input.encoding.is_published_delta()
+        && input.start_offset_inclusive == input.end_offset_exclusive
+        && input.event_time_watermark.is_none()
+}
+
 fn apply_tumbling_input(
     state: &mut TumblingWindowState,
     undo: &mut TumblingEpochUndoLog,
@@ -9218,6 +9224,7 @@ fn apply_tumbling_input(
         return Ok(());
     }
     if selected_windows.is_none()
+        && !is_published_baseline_slice(input)
         && input
             .event_time_watermark
             .as_ref()
@@ -12063,6 +12070,31 @@ pub fn native_dag_checkpoint_publication_output_with_limits(
     checkpoint: &RuntimeCheckpoint,
     limits: RuntimeResourceLimits,
 ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
+    if checkpoint
+        .state_payload
+        .as_ref()
+        .and_then(|p| p.payload.field::<String>("runtime_kind").ok().flatten())
+        .is_some_and(|k| k == temporal_join::TEMPORAL_JOIN_RUNTIME_KIND)
+    {
+        let (schema, batches) =
+            temporal_join::TemporalJoinRuntime::checkpoint_published_output_batches(
+                checkpoint, limits,
+            )?;
+        let mut records = Vec::new();
+        for (rb, weights) in &batches {
+            if rb.num_rows() == 0 {
+                continue;
+            }
+            records.extend(native_dag_output_slice_to_delta(
+                &schema,
+                rb,
+                weights,
+                0,
+                rb.num_rows(),
+            )?);
+        }
+        return Ok(DeltaBatch::from_records(records));
+    }
     native_dag_runtime::NativeDagRuntime::checkpoint_published_output(checkpoint, limits)
 }
 
@@ -12075,6 +12107,16 @@ pub fn native_dag_checkpoint_output_batches_with_limits(
     checkpoint: &RuntimeCheckpoint,
     limits: RuntimeResourceLimits,
 ) -> Result<NativeDagOutputBatches, StandingProgramRuntimeError> {
+    if checkpoint
+        .state_payload
+        .as_ref()
+        .and_then(|p| p.payload.field::<String>("runtime_kind").ok().flatten())
+        .is_some_and(|k| k == temporal_join::TEMPORAL_JOIN_RUNTIME_KIND)
+    {
+        return temporal_join::TemporalJoinRuntime::checkpoint_published_output_batches(
+            checkpoint, limits,
+        );
+    }
     let (schema, changes) =
         native_dag_runtime::NativeDagRuntime::checkpoint_published_output_batches(
             checkpoint, limits,
@@ -12088,27 +12130,31 @@ pub fn native_dag_checkpoint_output_batches_with_limits(
     ))
 }
 
-/// Extracts output batches directly from a live `NativeDagRuntime` without
-/// rebuilding `ArrowDag` or decompressing checkpoint IPC state.
+/// Extracts output batches directly from a live `NativeDagRuntime` or
+/// `TemporalJoinRuntime` without JSON conversion or checkpoint decompression.
 pub fn native_dag_live_output_batches(
     runtime: &dyn StandingProgramRuntime,
 ) -> Option<Result<NativeDagOutputBatches, StandingProgramRuntimeError>> {
-    let native = runtime
-        .as_any()?
-        .downcast_ref::<native_dag_runtime::NativeDagRuntime>()?;
-    Some(
-        native
-            .live_output_change_batches()
-            .map(|(schema, changes)| {
-                (
-                    schema,
-                    changes
-                        .into_iter()
-                        .map(|change| (change.rows, change.weights))
-                        .collect(),
-                )
-            }),
-    )
+    let any = runtime.as_any()?;
+    if let Some(native) = any.downcast_ref::<native_dag_runtime::NativeDagRuntime>() {
+        return Some(
+            native
+                .live_output_change_batches()
+                .map(|(schema, changes)| {
+                    (
+                        schema,
+                        changes
+                            .into_iter()
+                            .map(|change| (change.rows, change.weights))
+                            .collect(),
+                    )
+                }),
+        );
+    }
+    if let Some(temporal) = any.downcast_ref::<temporal_join::TemporalJoinRuntime>() {
+        return Some(temporal.live_output_change_batches());
+    }
+    None
 }
 
 pub fn native_dag_output_slice_to_delta(

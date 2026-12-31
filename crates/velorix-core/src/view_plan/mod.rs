@@ -3229,6 +3229,14 @@ pub fn validate_supported_tumbling_window_sql(
         relation_alias,
         global_window,
     )?;
+    if !matches!(
+        projection.value_column.physical_arrow_type,
+        ArrowPhysicalTypeV1::Int64
+    ) {
+        return unsupported(
+            "event-time window aggregate specialized runtime requires an Int64 value column",
+        );
+    }
     let predicate_expr = combine_row_predicate_exprs(
         validate_tumbling_cte_selection(
             cte_source.as_ref(),
@@ -25475,6 +25483,12 @@ pub struct SupportedTemporalJoinPlanV1 {
     pub right_event_time_column_id: String,
     pub output_columns: Vec<TemporalJoinOutputColumnV1>,
     pub resource_contract: TemporalJoinResourceContractV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_valid_until_column_id: Option<String>,
+    #[serde(default)]
+    pub right_valid_until_zero_unbounded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction_horizon_ns: Option<i64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -25499,21 +25513,166 @@ pub struct TemporalJoinResourceContractV1 {
     pub max_output_rows_per_epoch: u64,
 }
 
-/// Phase 8.3: validates an explicit `ASOF JOIN ... MATCH_CONDITION
-/// (r.event_time <= l.event_time) ON left_pk = right_pk WHERE right_pk IS NOT
-/// NULL` shape. Admission requires a plain projection of direct non-nullable
-/// columns and no GROUP BY, DISTINCT, or aggregates.
+/// Validates an explicit `ASOF JOIN ... MATCH_CONDITION (r.event_time <= l.event_time)
+/// ON left_key = right_key WHERE right_key IS NOT NULL [AND (r.end_col IS NULL|r.end_col = 0 OR l.event_time < r.end_col)]`
+/// shape. Join keys must be non-nullable UTF-8 columns and event-time columns must be
+/// non-nullable Int64/TimestampNanosecond columns. Direct column projections may be nullable.
 pub fn validate_supported_temporal_join_sql(
     sql: &str,
     catalogs: &[VelorixRelationCatalogV1],
 ) -> Result<SupportedTemporalJoinPlanV1, ViewPlanError> {
-    validate_supported_temporal_join_sql_inner(sql, catalogs)
+    validate_supported_temporal_join_sql_with_options(sql, catalogs, None, 1_000_000, 1_000_000)
+}
+
+pub fn validate_supported_temporal_join_sql_with_options(
+    sql: &str,
+    catalogs: &[VelorixRelationCatalogV1],
+    correction_horizon_ns: Option<i64>,
+    max_rows_per_side: u64,
+    max_output_rows_per_epoch: u64,
+) -> Result<SupportedTemporalJoinPlanV1, ViewPlanError> {
+    validate_supported_temporal_join_sql_inner(
+        sql,
+        catalogs,
+        correction_horizon_ns,
+        max_rows_per_side,
+        max_output_rows_per_epoch,
+    )
+}
+
+fn unwrap_nested_expr(mut expr: &Expr) -> &Expr {
+    while let Expr::Nested(inner) = expr {
+        expr = inner.as_ref();
+    }
+    expr
+}
+
+fn parse_temporal_valid_until_conjunct(
+    expr: &Expr,
+    left_alias: &str,
+    right_alias: &str,
+    left_event_time_col: &str,
+    right_catalog: &VelorixRelationCatalogV1,
+) -> Result<(String, bool), ViewPlanError> {
+    let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Or,
+        right,
+    } = unwrap_nested_expr(expr)
+    else {
+        return unsupported(
+            "temporal ASOF valid-until predicate must be (r.end IS NULL OR l.ts < r.end) or (r.end = 0 OR l.ts < r.end)",
+        );
+    };
+    let arm_a = unwrap_nested_expr(left.as_ref());
+    let arm_b = unwrap_nested_expr(right.as_ref());
+
+    let parse_unbounded = |e: &Expr| -> Option<(String, bool)> {
+        match e {
+            Expr::IsNull(inner) => {
+                let r = qualified_column_ref(unwrap_nested_expr(inner.as_ref())).ok()?;
+                if identifier_eq(r.qualifier.as_str(), right_alias) {
+                    Some((r.column, false))
+                } else {
+                    None
+                }
+            }
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } => {
+                let l = unwrap_nested_expr(left.as_ref());
+                let r = unwrap_nested_expr(right.as_ref());
+                let is_zero = |x: &Expr| matches!(x, Expr::Value(v) if v.value.to_string() == "0");
+                if is_zero(r) {
+                    let cref = qualified_column_ref(l).ok()?;
+                    identifier_eq(cref.qualifier.as_str(), right_alias)
+                        .then_some((cref.column, true))
+                } else if is_zero(l) {
+                    let cref = qualified_column_ref(r).ok()?;
+                    identifier_eq(cref.qualifier.as_str(), right_alias)
+                        .then_some((cref.column, true))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+
+    let parse_lt_bound = |e: &Expr| -> Option<String> {
+        let Expr::BinaryOp { left, op, right } = e else {
+            return None;
+        };
+        let lref = qualified_column_ref(unwrap_nested_expr(left.as_ref())).ok()?;
+        let rref = qualified_column_ref(unwrap_nested_expr(right.as_ref())).ok()?;
+        if matches!(op, BinaryOperator::Lt)
+            && identifier_eq(lref.qualifier.as_str(), left_alias)
+            && identifier_eq(lref.column.as_str(), left_event_time_col)
+            && identifier_eq(rref.qualifier.as_str(), right_alias)
+        {
+            Some(rref.column)
+        } else if matches!(op, BinaryOperator::Gt)
+            && identifier_eq(lref.qualifier.as_str(), right_alias)
+            && identifier_eq(rref.qualifier.as_str(), left_alias)
+            && identifier_eq(rref.column.as_str(), left_event_time_col)
+        {
+            Some(lref.column)
+        } else {
+            None
+        }
+    };
+
+    let (unbounded_col, zero_unbounded, bound_col) =
+        if let (Some((uc, zu)), Some(bc)) = (parse_unbounded(arm_a), parse_lt_bound(arm_b)) {
+            (uc, zu, bc)
+        } else if let (Some(bc), Some((uc, zu))) = (parse_lt_bound(arm_a), parse_unbounded(arm_b)) {
+            (uc, zu, bc)
+        } else {
+            return unsupported(
+            "temporal ASOF valid-until predicate must compare left event time < right end column",
+        );
+        };
+    if !identifier_eq(unbounded_col.as_str(), bound_col.as_str()) {
+        return unsupported(
+            "temporal ASOF valid-until predicate must reference the same right end column",
+        );
+    }
+    let end_col = catalog_column_by_id(right_catalog, unbounded_col.as_str())?;
+    if !matches!(
+        end_col.physical_arrow_type,
+        ArrowPhysicalTypeV1::Int64 | ArrowPhysicalTypeV1::TimestampNanosecond { .. }
+    ) {
+        return unsupported(
+            "temporal ASOF valid-until column must be Int64 or TimestampNanosecond",
+        );
+    }
+    if zero_unbounded {
+        if end_col.nullable || !matches!(end_col.physical_arrow_type, ArrowPhysicalTypeV1::Int64) {
+            return unsupported(
+                "temporal ASOF zero-unbounded valid-until column must be non-nullable Int64",
+            );
+        }
+    } else if !end_col.nullable {
+        return unsupported("temporal ASOF IS NULL valid-until column must be nullable");
+    }
+    Ok((end_col.column_id.clone(), zero_unbounded))
 }
 
 fn validate_supported_temporal_join_sql_inner(
     sql: &str,
     catalogs: &[VelorixRelationCatalogV1],
+    correction_horizon_ns: Option<i64>,
+    max_rows_per_side: u64,
+    max_output_rows_per_epoch: u64,
 ) -> Result<SupportedTemporalJoinPlanV1, ViewPlanError> {
+    if correction_horizon_ns.is_some_and(|h| h <= 0) {
+        return unsupported("temporal join correction_horizon_ns must be positive");
+    }
+    if max_rows_per_side == 0 || max_output_rows_per_epoch == 0 {
+        return unsupported("temporal join resource contract limits must be positive");
+    }
     let [left_catalog, right_catalog] = catalogs else {
         return unsupported("temporal join SQL requires exactly two input relations");
     };
@@ -25559,23 +25718,12 @@ fn validate_supported_temporal_join_sql_inner(
     if right_table.name != right_catalog.relation_schema.relation_id {
         return unsupported("temporal join right relation must be the second registered relation");
     }
-    let left_key = catalog_primary_key_column(left_catalog)?;
-    let right_key = catalog_primary_key_column(right_catalog)?;
-    if left_key.nullable || right_key.nullable {
-        return unsupported("temporal join primary keys must be non-nullable");
-    }
-    if left_key.physical_arrow_type != right_key.physical_arrow_type {
-        return unsupported("temporal ASOF primary keys must use the same physical type");
-    }
-    if !matches!(left_key.physical_arrow_type, ArrowPhysicalTypeV1::Utf8) {
-        return unsupported("temporal ASOF primary keys currently require the UTF-8 physical type");
-    }
     let JoinConstraint::On(on_expr) = constraint else {
-        return unsupported("temporal ASOF join requires an ON primary-key equality");
+        return unsupported("temporal ASOF join requires an ON key equality");
     };
     let conjuncts = split_and_conjuncts(on_expr);
     let [conjunct] = conjuncts.as_slice() else {
-        return unsupported("temporal ASOF join ON must be one primary-key equality");
+        return unsupported("temporal ASOF join ON must be one key equality");
     };
     let Expr::BinaryOp {
         left: on_left,
@@ -25583,21 +25731,32 @@ fn validate_supported_temporal_join_sql_inner(
         right: on_right,
     } = conjunct
     else {
-        return unsupported("temporal ASOF join ON must be a primary-key equality");
+        return unsupported("temporal ASOF join ON must be a key equality");
     };
     let on_left_ref = qualified_column_ref(on_left.as_ref())?;
     let on_right_ref = qualified_column_ref(on_right.as_ref())?;
-    let key_pair_matches =
-        (identifier_eq(on_left_ref.qualifier.as_str(), left_table.alias.as_str())
-            && column_identifier_eq(left_key, on_left_ref.column.as_str())
+    let (l_key_name, r_key_name) =
+        if identifier_eq(on_left_ref.qualifier.as_str(), left_table.alias.as_str())
             && identifier_eq(on_right_ref.qualifier.as_str(), right_table.alias.as_str())
-            && column_identifier_eq(right_key, on_right_ref.column.as_str()))
-            || (identifier_eq(on_left_ref.qualifier.as_str(), right_table.alias.as_str())
-                && column_identifier_eq(right_key, on_left_ref.column.as_str())
-                && identifier_eq(on_right_ref.qualifier.as_str(), left_table.alias.as_str())
-                && column_identifier_eq(left_key, on_right_ref.column.as_str()));
-    if !key_pair_matches {
-        return unsupported("temporal ASOF join ON must equate the two primary keys");
+        {
+            (on_left_ref.column.as_str(), on_right_ref.column.as_str())
+        } else if identifier_eq(on_left_ref.qualifier.as_str(), right_table.alias.as_str())
+            && identifier_eq(on_right_ref.qualifier.as_str(), left_table.alias.as_str())
+        {
+            (on_right_ref.column.as_str(), on_left_ref.column.as_str())
+        } else {
+            return unsupported("temporal ASOF join ON must equate one column from each relation");
+        };
+    let left_key = catalog_column_by_id(left_catalog, l_key_name)?;
+    let right_key = catalog_column_by_id(right_catalog, r_key_name)?;
+    if left_key.nullable || right_key.nullable {
+        return unsupported("temporal join keys must be non-nullable");
+    }
+    if left_key.physical_arrow_type != right_key.physical_arrow_type {
+        return unsupported("temporal ASOF join keys must use the same physical type");
+    }
+    if !matches!(left_key.physical_arrow_type, ArrowPhysicalTypeV1::Utf8) {
+        return unsupported("temporal ASOF join keys currently require the UTF-8 physical type");
     }
     let match_conjuncts = split_and_conjuncts(match_condition);
     let [match_conjunct] = match_conjuncts.as_slice() else {
@@ -25660,16 +25819,48 @@ fn validate_supported_temporal_join_sql_inner(
         return unsupported("temporal ASOF event time columns must be Int64 nanoseconds");
     }
     let Some(selection) = &select.selection else {
-        return unsupported("temporal ASOF join requires WHERE right_pk IS NOT NULL");
+        return unsupported("temporal ASOF join requires WHERE right_key IS NOT NULL");
     };
-    let Expr::IsNotNull(where_expr) = selection else {
-        return unsupported("temporal ASOF WHERE must be right_pk IS NOT NULL");
-    };
-    let where_ref = qualified_column_ref(where_expr.as_ref())?;
-    if !identifier_eq(where_ref.qualifier.as_str(), right_table.alias.as_str())
-        || !column_identifier_eq(right_key, where_ref.column.as_str())
-    {
-        return unsupported("temporal ASOF WHERE must filter the right primary key");
+    let where_conjuncts = split_and_conjuncts(selection);
+    if where_conjuncts.is_empty() || where_conjuncts.len() > 2 {
+        return unsupported(
+            "temporal ASOF WHERE must be right_key IS NOT NULL with optional valid-until predicate",
+        );
+    }
+    let mut saw_right_not_null = false;
+    let mut right_valid_until_column_id = None;
+    let mut right_valid_until_zero_unbounded = false;
+    let single_right_pk = catalog_primary_key_column(right_catalog).ok();
+    for wc in where_conjuncts {
+        if let Expr::IsNotNull(where_expr) = unwrap_nested_expr(&wc) {
+            let where_ref = qualified_column_ref(unwrap_nested_expr(where_expr.as_ref()))?;
+            let matches_key =
+                identifier_eq(where_ref.qualifier.as_str(), right_table.alias.as_str())
+                    && (column_identifier_eq(right_key, where_ref.column.as_str())
+                        || single_right_pk
+                            .is_some_and(|pk| column_identifier_eq(pk, where_ref.column.as_str())));
+            if !matches_key || saw_right_not_null {
+                return unsupported(
+                    "temporal ASOF WHERE must filter the right join key with IS NOT NULL",
+                );
+            }
+            saw_right_not_null = true;
+        } else if right_valid_until_column_id.is_none() {
+            let (end_col_id, zero_unbounded) = parse_temporal_valid_until_conjunct(
+                &wc,
+                left_table.alias.as_str(),
+                right_table.alias.as_str(),
+                left_event_time_col.column_id.as_str(),
+                right_catalog,
+            )?;
+            right_valid_until_column_id = Some(end_col_id);
+            right_valid_until_zero_unbounded = zero_unbounded;
+        } else {
+            return unsupported("temporal ASOF WHERE contains unsupported extra predicate");
+        }
+    }
+    if !saw_right_not_null {
+        return unsupported("temporal ASOF join requires WHERE right_key IS NOT NULL");
     }
     let mut output_columns = Vec::new();
     let left_alias = left_table.alias.as_str();
@@ -25691,9 +25882,6 @@ fn validate_supported_temporal_join_sql_inner(
             );
         };
         let column = qualified_ref_catalog_column(&reference, catalog)?;
-        if column.nullable {
-            return unsupported("temporal ASOF projections must use non-nullable columns");
-        }
         let output_name = alias_item.unwrap_or(column.name.as_str()).to_string();
         output_columns.push(TemporalJoinOutputColumnV1 {
             side,
@@ -25714,9 +25902,12 @@ fn validate_supported_temporal_join_sql_inner(
         right_event_time_column_id: right_event_time_col.column_id.clone(),
         output_columns,
         resource_contract: TemporalJoinResourceContractV1 {
-            max_rows_per_side: 1_000_000,
-            max_output_rows_per_epoch: 1_000_000,
+            max_rows_per_side,
+            max_output_rows_per_epoch,
         },
+        right_valid_until_column_id,
+        right_valid_until_zero_unbounded,
+        correction_horizon_ns,
     })
 }
 
@@ -25912,7 +26103,31 @@ pub fn lower_supported_temporal_join_sql_to_logical_plan(
     catalogs: &[VelorixRelationCatalogV1],
     output_schema: &RelationSchema,
 ) -> Result<VelorixLogicalViewPlanV1, ViewPlanError> {
-    let supported = validate_supported_temporal_join_sql(sql, catalogs)?;
+    lower_supported_temporal_join_sql_to_logical_plan_with_options(
+        sql,
+        catalogs,
+        output_schema,
+        None,
+        1_000_000,
+        1_000_000,
+    )
+}
+
+pub fn lower_supported_temporal_join_sql_to_logical_plan_with_options(
+    sql: &str,
+    catalogs: &[VelorixRelationCatalogV1],
+    output_schema: &RelationSchema,
+    correction_horizon_ns: Option<i64>,
+    max_rows_per_side: u64,
+    max_output_rows_per_epoch: u64,
+) -> Result<VelorixLogicalViewPlanV1, ViewPlanError> {
+    let supported = validate_supported_temporal_join_sql_with_options(
+        sql,
+        catalogs,
+        correction_horizon_ns,
+        max_rows_per_side,
+        max_output_rows_per_epoch,
+    )?;
     let output_relation = logical_relation_from_schema(output_schema);
     let left_catalog = catalog_for_relation_in_slice(catalogs, &supported.left_input_relation_id)?;
     let right_catalog =

@@ -967,6 +967,7 @@ fn legacy_key(prefix: &str, suffix: &str) -> String {
 pub(super) struct ObjectStoreAccessCounts {
     logical: Arc<Mutex<LogicalObjectStoreCounts>>,
     get_paths: Arc<Mutex<Vec<String>>>,
+    put_paths: Arc<Mutex<Vec<(String, usize)>>>,
     get_object_bytes: Arc<Mutex<Vec<(String, u64)>>>,
     list_prefixes: Arc<Mutex<Vec<String>>>,
     active_ingest_puts: Arc<std::sync::atomic::AtomicUsize>,
@@ -993,6 +994,7 @@ impl ObjectStoreAccessCounts {
     pub(super) fn clear(&self) {
         *self.logical.lock().unwrap() = LogicalObjectStoreCounts::default();
         self.get_paths.lock().unwrap().clear();
+        self.put_paths.lock().unwrap().clear();
         self.get_object_bytes.lock().unwrap().clear();
         self.list_prefixes.lock().unwrap().clear();
         self.active_ingest_puts
@@ -1007,6 +1009,10 @@ impl ObjectStoreAccessCounts {
 
     pub(super) fn get_paths(&self) -> Vec<String> {
         self.get_paths.lock().unwrap().clone()
+    }
+
+    pub(super) fn put_paths(&self) -> Vec<(String, usize)> {
+        self.put_paths.lock().unwrap().clone()
     }
 
     pub(super) fn get_object_bytes(&self) -> Vec<(String, u64)> {
@@ -1189,6 +1195,11 @@ impl ObjectStore for CountingObjectStore {
                 .put_attempt_bytes
                 .saturating_add(payload.content_length() as u64);
         }
+        self.counts
+            .put_paths
+            .lock()
+            .unwrap()
+            .push((location.to_string(), payload.content_length()));
         let track_ingest_put = location.to_string().starts_with("v1/ingest/");
         if track_ingest_put {
             self.counts.start_ingest_put();
@@ -4674,6 +4685,7 @@ fn materialized_runtime_binding_persists_admitted_logical_plan() {
         &spec,
         &[],
         None,
+        velorix_runtime::materialized_view_runtime::RuntimeResourceLimits::default(),
     )
     .unwrap();
     let logical_plan = binding.logical_plan.unwrap();
@@ -20265,6 +20277,901 @@ async fn rest_temporal_asof_join_materializes_retracts_and_restores() {
 }
 
 #[tokio::test]
+async fn rest_temporal_asof_non_pk_valid_until_and_horizon_roundtrip() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (state, raw_meta) =
+        test_api_state_with_in_memory_meta(store.clone(), "api-test-temporal-enrich-a", false)
+            .await;
+    let restart_meta = Arc::clone(
+        state
+            .meta_store
+            .as_ref()
+            .expect("restart fixture requires Meta"),
+    );
+    let restart_owner_id = state.owner_id.clone();
+    let router = app(state);
+
+    let telemetry = json!({
+        "catalog": {
+            "relation_schema": {
+                "relation_id": "panel_tel",
+                "relation_name": "panel_tel",
+                "relation_version": "v1",
+                "columns": [
+                    {"column_id": "device_id", "name": "device_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                    {"column_id": "timestamp_ns", "name": "timestamp_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                    {"column_id": "v_out", "name": "v_out", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": true, "ordinal": 2}
+                ],
+                "primary_key_column_ids": [],
+                "allowed_operations": ["insert"],
+                "event_time_column_id": "timestamp_ns"
+            },
+            "adapter_id": "incremental-adapter-generic-v1"
+        }
+    });
+    let tags = json!({
+        "catalog": {
+            "relation_schema": {
+                "relation_id": "tag_hist",
+                "relation_name": "tag_hist",
+                "relation_version": "v1",
+                "columns": [
+                    {"column_id": "device_id", "name": "device_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                    {"column_id": "registered_ns", "name": "registered_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                    {"column_id": "unregistered_ns", "name": "unregistered_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": true, "ordinal": 2},
+                    {"column_id": "panel_position", "name": "panel_position", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 3}
+                ],
+                "primary_key_column_ids": [],
+                "allowed_operations": ["insert"],
+                "event_time_column_id": "registered_ns"
+            },
+            "adapter_id": "incremental-adapter-generic-v1"
+        }
+    });
+    for payload in [telemetry, tags] {
+        let resp = call_json(&router, Method::POST, "/v1/relations", payload).await;
+        assert_eq!(resp.0, StatusCode::CREATED, "{resp:?}");
+    }
+
+    let sql = "SELECT l.device_id, l.timestamp_ns, l.v_out, r.panel_position, r.registered_ns \
+        FROM panel_tel l ASOF JOIN tag_hist r \
+        MATCH_CONDITION (r.registered_ns <= l.timestamp_ns) \
+        ON l.device_id = r.device_id \
+        WHERE r.device_id IS NOT NULL AND (r.unregistered_ns IS NULL OR l.timestamp_ns < r.unregistered_ns)";
+    let view_resp = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id": "temporal_panel_enrich",
+            "input_relation_refs": [
+                {"relation_id": "panel_tel", "relation_version": "v1"},
+                {"relation_id": "tag_hist", "relation_version": "v1"}
+            ],
+            "sql": sql,
+            "correction_horizon_ns": 100,
+            "source_kind": "standing_view",
+            "response_formats": ["json"]
+        }),
+    )
+    .await;
+    assert_eq!(view_resp.0, StatusCode::CREATED, "{view_resp:?}");
+
+    let ing_tags = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/tag_hist/ingest",
+        json!({
+            "relation_id": "tag_hist",
+            "relation_version": "v1",
+            "stream_id": "tags-s1",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "rows": [
+                {"device_id": "d1", "registered_ns": 10, "unregistered_ns": 50, "panel_position": "p_old"},
+                {"device_id": "d1", "registered_ns": 100, "unregistered_ns": null, "panel_position": "p_new"}
+            ],
+            "event_time_watermark": {"event_time_column_id": "registered_ns", "max_observed_event_time_ns": 100, "watermark_ns": 100}
+        }),
+    )
+    .await;
+    assert_eq!(ing_tags.0, StatusCode::CREATED, "{ing_tags:?}");
+
+    let ing_tel = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations/panel_tel/ingest",
+        json!({
+            "relation_id": "panel_tel",
+            "relation_version": "v1",
+            "stream_id": "tel-s1",
+            "partition_id": 0,
+            "start_offset_inclusive": 0,
+            "rows": [
+                {"device_id": "d1", "timestamp_ns": 20, "v_out": 35},
+                {"device_id": "d1", "timestamp_ns": 60, "v_out": 40},
+                {"device_id": "d1", "timestamp_ns": 120, "v_out": null}
+            ],
+            "event_time_watermark": {"event_time_column_id": "timestamp_ns", "max_observed_event_time_ns": 120, "watermark_ns": 120}
+        }),
+    )
+    .await;
+    assert_eq!(ing_tel.0, StatusCode::CREATED, "{ing_tel:?}");
+
+    let q1 = call_query_until_ok(
+        &router,
+        "/v1/views/temporal_panel_enrich/query",
+        json!({"response_format": "json"}),
+    )
+    .await;
+    assert_eq!(q1.0, StatusCode::OK, "{q1:?}");
+    let rows1 = q1.1["rows"].as_array().unwrap();
+    assert_eq!(rows1.len(), 2, "expired ts=60 must be excluded: {rows1:?}");
+    let row_20 = rows1.iter().find(|r| r["timestamp_ns"] == 20).unwrap();
+    let row_120 = rows1.iter().find(|r| r["timestamp_ns"] == 120).unwrap();
+    assert_eq!(row_20["panel_position"], "p_old");
+    assert_eq!(row_120["panel_position"], "p_new");
+    assert!(row_120["v_out"].is_null());
+
+    // Restart recovery preserves non-PK + valid-until + correction_horizon_ns contract
+    raw_meta
+        .set_partition_authority_clock_for_test(60_000)
+        .await;
+    let restarted_state = restart_test_api_state_with_store(
+        restart_meta.clone(),
+        restart_owner_id.clone(),
+        store,
+        "api-test-temporal-enrich-b",
+        true,
+    )
+    .await;
+    assert_eq!(
+        restarted_state
+            .restore_standing_program_runtimes_from_active_views()
+            .await
+            .unwrap(),
+        1
+    );
+    let restarted_router = app(restarted_state);
+    let q2 = call_query_until_ok(
+        &restarted_router,
+        "/v1/views/temporal_panel_enrich/query",
+        json!({"response_format": "json"}),
+    )
+    .await;
+    assert_eq!(q2.0, StatusCode::OK, "{q2:?}");
+    assert_eq!(q2.1["rows"], q1.1["rows"], "{q2:?}");
+}
+
+#[tokio::test]
+async fn rest_temporal_asof_chained_tumble_propagates_watermarks_and_retractions() {
+    let sec: i64 = 1_000_000_000;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (state, raw_meta) =
+        test_api_state_with_in_memory_meta(store.clone(), "api-test-temporal-chain-a", false).await;
+    let restart_meta = Arc::clone(
+        state
+            .meta_store
+            .as_ref()
+            .expect("restart fixture requires Meta"),
+    );
+    let restart_owner_id = state.owner_id.clone();
+    let router = app(state.clone());
+
+    let telemetry = json!({
+        "catalog": {
+            "relation_schema": {
+                "relation_id": "panel_tel",
+                "relation_name": "panel_tel",
+                "relation_version": "v1",
+                "columns": [
+                    {"column_id": "device_id", "name": "device_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                    {"column_id": "timestamp_ns", "name": "timestamp_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                    {"column_id": "v_out", "name": "v_out", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 2}
+                ],
+                "primary_key_column_ids": [],
+                "allowed_operations": ["insert"],
+                "event_time_column_id": "timestamp_ns"
+            },
+            "adapter_id": "incremental-adapter-generic-v1"
+        }
+    });
+    let tags = json!({
+        "catalog": {
+            "relation_schema": {
+                "relation_id": "tag_hist",
+                "relation_name": "tag_hist",
+                "relation_version": "v1",
+                "columns": [
+                    {"column_id": "device_id", "name": "device_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                    {"column_id": "registered_ns", "name": "registered_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                    {"column_id": "unregistered_ns", "name": "unregistered_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": true, "ordinal": 2},
+                    {"column_id": "panel_position", "name": "panel_position", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 3}
+                ],
+                "primary_key_column_ids": [],
+                "allowed_operations": ["insert"],
+                "event_time_column_id": "registered_ns"
+            },
+            "adapter_id": "incremental-adapter-generic-v1"
+        }
+    });
+    for payload in [telemetry, tags] {
+        let resp = call_json(&router, Method::POST, "/v1/relations", payload).await;
+        assert_eq!(resp.0, StatusCode::CREATED, "{resp:?}");
+    }
+
+    let asof_sql = "SELECT l.device_id, l.timestamp_ns, l.v_out, r.panel_position, r.registered_ns \
+        FROM panel_tel l ASOF JOIN tag_hist r \
+        MATCH_CONDITION (r.registered_ns <= l.timestamp_ns) \
+        ON l.device_id = r.device_id \
+        WHERE r.device_id IS NOT NULL AND (r.unregistered_ns IS NULL OR l.timestamp_ns < r.unregistered_ns)";
+
+    // Part A: Zero-holdback ASOF JOIN -> chained 5m TUMBLE (relation_version: "v1")
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": "v_asof_enrich",
+                "input_relation_refs": [
+                    {"relation_id": "panel_tel", "relation_version": "v1"},
+                    {"relation_id": "tag_hist", "relation_version": "v1"}
+                ],
+                "sql": asof_sql,
+                "source_kind": "standing_view",
+                "response_formats": ["json"]
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": "v_asof_5m_agg",
+                "input_relation_id": "v_asof_enrich",
+                "input_relation_version": "v1",
+                "sql": "SELECT panel_position, window_start, window_end, COUNT(*) AS cnt, SUM(v_out) AS sum_v \
+                        FROM TUMBLE(v_asof_enrich, timestamp_ns, INTERVAL '300 seconds') \
+                        GROUP BY panel_position, window_start, window_end",
+                "source_kind": "standing_view",
+                "response_formats": ["json"]
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    // Part B: ASOF JOIN with 600s correction_horizon_ns -> chained 5m TUMBLE
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": "v_asof_enrich_horizon",
+                "input_relation_refs": [
+                    {"relation_id": "panel_tel", "relation_version": "v1"},
+                    {"relation_id": "tag_hist", "relation_version": "v1"}
+                ],
+                "sql": asof_sql,
+                "correction_horizon_ns": 600 * sec,
+                "source_kind": "standing_view",
+                "response_formats": ["json"]
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": "v_asof_5m_agg_horizon",
+                "input_relation_id": "v_asof_enrich_horizon",
+                "input_relation_version": "v1",
+                "sql": "SELECT panel_position, window_start, window_end, COUNT(*) AS cnt, SUM(v_out) AS sum_v \
+                        FROM TUMBLE(v_asof_enrich_horizon, timestamp_ns, INTERVAL '300 seconds') \
+                        GROUP BY panel_position, window_start, window_end",
+                "source_kind": "standing_view",
+                "response_formats": ["json"]
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    // Right-side tag watermark deliberately stays at 0!
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/relations/tag_hist/ingest",
+            json!({
+                "relation_id": "tag_hist",
+                "relation_version": "v1",
+                "stream_id": "tags-s1",
+                "partition_id": 0,
+                "start_offset_inclusive": 0,
+                "rows": [
+                    {"device_id": "d1", "registered_ns": 0, "unregistered_ns": 200 * sec, "panel_position": "p_init"}
+                ],
+                "event_time_watermark": {"event_time_column_id": "registered_ns", "max_observed_event_time_ns": 0, "watermark_ns": 0}
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/relations/panel_tel/ingest",
+            json!({
+                "relation_id": "panel_tel",
+                "relation_version": "v1",
+                "stream_id": "tel-s1",
+                "partition_id": 0,
+                "start_offset_inclusive": 0,
+                "rows": [
+                    {"device_id": "d1", "timestamp_ns": 100 * sec, "v_out": 30},
+                    {"device_id": "d1", "timestamp_ns": 150 * sec, "v_out": 40},
+                    {"device_id": "d1", "timestamp_ns": 250 * sec, "v_out": 50} // expired (>200s)
+                ],
+                "event_time_watermark": {"event_time_column_id": "timestamp_ns", "max_observed_event_time_ns": 700 * sec, "watermark_ns": 700 * sec}
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    // Part A: zero-holdback chained TUMBLE closes window [0, 300s) immediately even though tag_hist wm=0
+    let q_a = call_query_until_ok(
+        &router,
+        "/v1/views/v_asof_5m_agg/query",
+        json!({"response_format": "json"}),
+    )
+    .await;
+    assert_eq!(q_a.0, StatusCode::OK, "{q_a:?}");
+    let rows_a = q_a.1["rows"].as_array().unwrap();
+    assert_eq!(
+        rows_a.len(),
+        1,
+        "expired ts=250s must be excluded: {rows_a:?}"
+    );
+    assert_eq!(rows_a[0]["panel_position"], "p_init");
+    assert_eq!(rows_a[0]["cnt"], 2);
+    assert_eq!(rows_a[0]["sum_v"], 70);
+
+    // Verify committed watermarks on both producer views
+    let enr_active = read_test_active_view(&state, "v_asof_enrich")
+        .await
+        .unwrap();
+    let enr_hdr = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+        &state,
+        active_standing_runtime_identity(&enr_active).unwrap(),
+        "v_asof_enrich",
+    )
+    .await
+    .unwrap()
+    .expect("v_asof_enrich header");
+    assert_eq!(enr_hdr.output_event_time_watermarks.len(), 1);
+    assert_eq!(
+        enr_hdr.output_event_time_watermarks[0].watermark_ns,
+        700 * sec
+    );
+
+    // Part B: retroactive tag at 120s arrives while left_wm=700s -> holdback w_out=100s keeps [0,300s) open
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/relations/tag_hist/ingest",
+            json!({
+                "relation_id": "tag_hist",
+                "relation_version": "v1",
+                "stream_id": "tags-s1",
+                "partition_id": 0,
+                "start_offset_inclusive": 1,
+                "rows": [
+                    {"device_id": "d1", "registered_ns": 120 * sec, "unregistered_ns": null, "panel_position": "p_retro"}
+                ],
+                "event_time_watermark": {"event_time_column_id": "registered_ns", "max_observed_event_time_ns": 120 * sec, "watermark_ns": 0}
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    // Advance left watermark to 1500s so holdback w_out = 900s closes [0, 300s)
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/relations/panel_tel/ingest",
+            json!({
+                "relation_id": "panel_tel",
+                "relation_version": "v1",
+                "stream_id": "tel-s1",
+                "partition_id": 0,
+                "start_offset_inclusive": 3,
+                "rows": [
+                    {"device_id": "d1", "timestamp_ns": 1500 * sec, "v_out": 10}
+                ],
+                "event_time_watermark": {"event_time_column_id": "timestamp_ns", "max_observed_event_time_ns": 1500 * sec, "watermark_ns": 1500 * sec}
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    let q_b = call_query_until_ok(
+        &router,
+        "/v1/views/v_asof_5m_agg_horizon/query",
+        json!({"response_format": "json"}),
+    )
+    .await;
+    assert_eq!(q_b.0, StatusCode::OK, "{q_b:?}");
+    let rows_b = q_b.1["rows"].as_array().unwrap();
+    let p_init_row = rows_b
+        .iter()
+        .find(|r| r["panel_position"] == "p_init" && r["window_start"] == 0)
+        .unwrap_or_else(|| panic!("missing p_init: {rows_b:?}"));
+    let p_retro_row = rows_b
+        .iter()
+        .find(|r| r["panel_position"] == "p_retro" && r["window_start"] == 0)
+        .unwrap_or_else(|| panic!("missing p_retro: {rows_b:?}"));
+    assert_eq!(p_init_row["cnt"], 1);
+    assert_eq!(p_init_row["sum_v"], 30);
+    assert_eq!(p_retro_row["cnt"], 2);
+    assert_eq!(p_retro_row["sum_v"], 90); // ts=150 (40) + ts=250 (50)
+
+    let enr_h_active = read_test_active_view(&state, "v_asof_enrich_horizon")
+        .await
+        .unwrap();
+    let enr_h_hdr = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+        &state,
+        active_standing_runtime_identity(&enr_h_active).unwrap(),
+        "v_asof_enrich_horizon",
+    )
+    .await
+    .unwrap()
+    .expect("v_asof_enrich_horizon header");
+    assert_eq!(
+        enr_h_hdr.output_event_time_watermarks[0].watermark_ns,
+        900 * sec
+    );
+
+    // Restart recovery preserves both stages
+    raw_meta
+        .set_partition_authority_clock_for_test(60_000)
+        .await;
+    let restarted_state = restart_test_api_state_with_store(
+        restart_meta.clone(),
+        restart_owner_id.clone(),
+        store,
+        "api-test-temporal-chain-b",
+        true,
+    )
+    .await;
+    assert_eq!(
+        restarted_state
+            .restore_standing_program_runtimes_from_active_views()
+            .await
+            .unwrap(),
+        4
+    );
+    let restarted_router = app(restarted_state);
+    let q_b_after = call_query_until_ok(
+        &restarted_router,
+        "/v1/views/v_asof_5m_agg_horizon/query",
+        json!({"response_format": "json"}),
+    )
+    .await;
+    assert_eq!(q_b_after.0, StatusCode::OK, "{q_b_after:?}");
+    assert_eq!(q_b_after.1["rows"], q_b.1["rows"], "{q_b_after:?}");
+}
+
+#[tokio::test]
+async fn rest_temporal_asof_chained_tumble_s3_efficiency_benchmark() {
+    let sec: i64 = 1_000_000_000;
+    let counts = ObjectStoreAccessCounts::default();
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(inner, counts.clone()));
+    let (state, _raw_meta) =
+        test_api_state_with_in_memory_meta(store, "api-test-temporal-s3-bench", false).await;
+    let router = app(state.clone());
+
+    for payload in [
+        json!({
+            "catalog": {
+                "relation_schema": {
+                    "relation_id": "panel_tel",
+                    "relation_name": "panel_tel",
+                    "relation_version": "v1",
+                    "columns": [
+                        {"column_id": "device_id", "name": "device_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                        {"column_id": "timestamp_ns", "name": "timestamp_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                        {"column_id": "v_out", "name": "v_out", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 2}
+                    ],
+                    "primary_key_column_ids": [],
+                    "allowed_operations": ["insert"],
+                    "event_time_column_id": "timestamp_ns"
+                },
+                "adapter_id": "incremental-adapter-generic-v1"
+            }
+        }),
+        json!({
+            "catalog": {
+                "relation_schema": {
+                    "relation_id": "tag_hist",
+                    "relation_name": "tag_hist",
+                    "relation_version": "v1",
+                    "columns": [
+                        {"column_id": "device_id", "name": "device_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                        {"column_id": "registered_ns", "name": "registered_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                        {"column_id": "unregistered_ns", "name": "unregistered_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": true, "ordinal": 2},
+                        {"column_id": "panel_position", "name": "panel_position", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 3}
+                    ],
+                    "primary_key_column_ids": [],
+                    "allowed_operations": ["insert"],
+                    "event_time_column_id": "registered_ns"
+                },
+                "adapter_id": "incremental-adapter-generic-v1"
+            }
+        }),
+    ] {
+        assert_eq!(
+            call_json(&router, Method::POST, "/v1/relations", payload)
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+    }
+
+    let asof_sql = "SELECT l.device_id, l.timestamp_ns, l.v_out, r.panel_position, r.registered_ns \
+        FROM panel_tel l ASOF JOIN tag_hist r \
+        MATCH_CONDITION (r.registered_ns <= l.timestamp_ns) \
+        ON l.device_id = r.device_id \
+        WHERE r.device_id IS NOT NULL AND (r.unregistered_ns IS NULL OR l.timestamp_ns < r.unregistered_ns)";
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": "v_asof_enrich",
+                "input_relation_refs": [
+                    {"relation_id": "panel_tel", "relation_version": "v1"},
+                    {"relation_id": "tag_hist", "relation_version": "v1"}
+                ],
+                "sql": asof_sql,
+                "correction_horizon_ns": 300 * sec,
+                "source_kind": "standing_view",
+                "response_formats": ["json"]
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": "v_asof_5m_agg",
+                "input_relation_id": "v_asof_enrich",
+                "input_relation_version": "v1",
+                "sql": "SELECT panel_position, window_start, window_end, COUNT(*) AS cnt, SUM(v_out) AS sum_v \
+                        FROM TUMBLE(v_asof_enrich, timestamp_ns, INTERVAL '300 seconds') \
+                        GROUP BY panel_position, window_start, window_end",
+                "source_kind": "standing_view",
+                "response_formats": ["json"]
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    let num_devs = 100usize;
+    let total_rows = 10_000usize;
+    let tag_rows: Vec<Value> = (0..num_devs)
+        .map(|i| {
+            json!({
+                "device_id": format!("dev_{i:03}"),
+                "registered_ns": 0i64,
+                "unregistered_ns": Value::Null,
+                "panel_position": format!("pos_{i:03}")
+            })
+        })
+        .collect();
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/relations/tag_hist/ingest",
+            json!({
+                "relation_id": "tag_hist",
+                "relation_version": "v1",
+                "stream_id": "tags-s1",
+                "partition_id": 0,
+                "start_offset_inclusive": 0,
+                "rows": tag_rows,
+                "event_time_watermark": {"event_time_column_id": "registered_ns", "max_observed_event_time_ns": 0, "watermark_ns": 0}
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    let tel_rows: Vec<Value> = (0..total_rows)
+        .map(|i| {
+            let d = i % num_devs;
+            json!({
+                "device_id": format!("dev_{d:03}"),
+                "timestamp_ns": (i as i64) * (sec / 10),
+                "v_out": 30 + (i % 15) as i64
+            })
+        })
+        .collect();
+    let max_ts = ((total_rows - 1) as i64) * (sec / 10);
+
+    counts.clear();
+    let t0 = std::time::Instant::now();
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/relations/panel_tel/ingest",
+            json!({
+                "relation_id": "panel_tel",
+                "relation_version": "v1",
+                "stream_id": "tel-s1",
+                "partition_id": 0,
+                "start_offset_inclusive": 0,
+                "rows": tel_rows,
+                "event_time_watermark": {"event_time_column_id": "timestamp_ns", "max_observed_event_time_ns": max_ts, "watermark_ns": max_ts}
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let q = call_query_until_ok(
+        &router,
+        "/v1/views/v_asof_5m_agg/query",
+        json!({
+            "response_format": "json",
+            "materialization": {
+                "budget": {
+                    "batch_limit": 64,
+                    "max_rows": 200000,
+                    "max_bytes": 134217728,
+                    "max_duration_ms": 60000
+                }
+            }
+        }),
+    )
+    .await;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let snap = counts.logical_snapshot();
+    assert_eq!(q.0, StatusCode::OK, "{q:?}");
+    let out_rows = q.1["rows"].as_array().unwrap().len();
+    assert!(out_rows > 0, "expected materialized 5m aggregate rows");
+    eprintln!(
+        "temporal_asof chained 10k S3 bench: elapsed={:.2}ms out_rows={} puts={} gets={} put_bytes={} list={}",
+        elapsed_ms,
+        out_rows,
+        snap.put_attempts,
+        snap.get_attempts,
+        snap.put_attempt_bytes,
+        snap.list_calls,
+    );
+    let mut put_by_cat: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for (p, len) in counts.put_paths() {
+        let cat = p.split('/').take(4).collect::<Vec<_>>().join("/");
+        let entry = put_by_cat.entry(cat).or_default();
+        entry.0 += 1;
+        entry.1 += len;
+    }
+    for (cat, (n, bytes)) in put_by_cat {
+        eprintln!("  PUT {cat}: count={n} bytes={bytes}");
+    }
+    assert!(
+        snap.put_attempts <= 20,
+        "expected packed cold-window bundle S3 PUTs <= 20, got {}",
+        snap.put_attempts
+    );
+}
+
+#[tokio::test]
+async fn rest_temporal_asof_chained_tumble_float64_avg_routes_to_native_dag() {
+    let sec: i64 = 1_000_000_000;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (state, _raw_meta) =
+        test_api_state_with_in_memory_meta(store, "api-test-temporal-float64-avg", false).await;
+    let router = app(state.clone());
+
+    for payload in [
+        json!({
+            "catalog": {
+                "relation_schema": {
+                    "relation_id": "panel_tel_f64",
+                    "relation_name": "panel_tel_f64",
+                    "relation_version": "v1",
+                    "columns": [
+                        {"column_id": "device_id", "name": "device_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                        {"column_id": "timestamp_ns", "name": "timestamp_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                        {"column_id": "v_out", "name": "v_out", "logical_type": {"kind": "float64"}, "physical_arrow_type": {"kind": "float64"}, "nullable": false, "ordinal": 2}
+                    ],
+                    "primary_key_column_ids": [],
+                    "allowed_operations": ["insert"],
+                    "event_time_column_id": "timestamp_ns"
+                },
+                "adapter_id": "incremental-adapter-generic-v1"
+            }
+        }),
+        json!({
+            "catalog": {
+                "relation_schema": {
+                    "relation_id": "tag_hist_f64",
+                    "relation_name": "tag_hist_f64",
+                    "relation_version": "v1",
+                    "columns": [
+                        {"column_id": "device_id", "name": "device_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                        {"column_id": "registered_ns", "name": "registered_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                        {"column_id": "unregistered_ns", "name": "unregistered_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": true, "ordinal": 2},
+                        {"column_id": "panel_position", "name": "panel_position", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 3}
+                    ],
+                    "primary_key_column_ids": [],
+                    "allowed_operations": ["insert"],
+                    "event_time_column_id": "registered_ns"
+                },
+                "adapter_id": "incremental-adapter-generic-v1"
+            }
+        }),
+    ] {
+        assert_eq!(
+            call_json(&router, Method::POST, "/v1/relations", payload)
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+    }
+
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": "v_asof_enrich_f64",
+                "input_relation_refs": [
+                    {"relation_id": "panel_tel_f64", "relation_version": "v1"},
+                    {"relation_id": "tag_hist_f64", "relation_version": "v1"}
+                ],
+                "sql": "SELECT l.device_id, l.timestamp_ns, l.v_out, r.panel_position, r.registered_ns \
+                        FROM panel_tel_f64 l ASOF JOIN tag_hist_f64 r \
+                        MATCH_CONDITION (r.registered_ns <= l.timestamp_ns) \
+                        ON l.device_id = r.device_id \
+                        WHERE r.device_id IS NOT NULL AND (r.unregistered_ns IS NULL OR l.timestamp_ns < r.unregistered_ns)",
+                "source_kind": "standing_view",
+                "response_formats": ["json"]
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": "v_asof_5m_avg_f64",
+                "input_relation_id": "v_asof_enrich_f64",
+                "input_relation_version": "v1",
+                "sql": "SELECT panel_position, window_start, window_end, COUNT(*) AS cnt, AVG(v_out) AS mean_v_out \
+                        FROM TUMBLE(v_asof_enrich_f64, timestamp_ns, INTERVAL '300 seconds') \
+                        GROUP BY panel_position, window_start, window_end",
+                "source_kind": "standing_view",
+                "response_formats": ["json"]
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/relations/tag_hist_f64/ingest",
+            json!({
+                "relation_id": "tag_hist_f64",
+                "relation_version": "v1",
+                "stream_id": "tags-f64",
+                "partition_id": 0,
+                "start_offset_inclusive": 0,
+                "rows": [
+                    {"device_id": "d1", "registered_ns": 0, "unregistered_ns": 200 * sec, "panel_position": "p1"}
+                ],
+                "event_time_watermark": {"event_time_column_id": "registered_ns", "max_observed_event_time_ns": 0, "watermark_ns": 0}
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call_json(
+            &router,
+            Method::POST,
+            "/v1/relations/panel_tel_f64/ingest",
+            json!({
+                "relation_id": "panel_tel_f64",
+                "relation_version": "v1",
+                "stream_id": "tel-f64",
+                "partition_id": 0,
+                "start_offset_inclusive": 0,
+                "rows": [
+                    {"device_id": "d1", "timestamp_ns": 10 * sec, "v_out": 30.5},
+                    {"device_id": "d1", "timestamp_ns": 20 * sec, "v_out": 34.5},
+                    {"device_id": "d1", "timestamp_ns": 250 * sec, "v_out": 99.0}
+                ],
+                "event_time_watermark": {"event_time_column_id": "timestamp_ns", "max_observed_event_time_ns": 600 * sec, "watermark_ns": 600 * sec}
+            }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    let q = call_query_until_ok(
+        &router,
+        "/v1/views/v_asof_5m_avg_f64/query",
+        json!({
+            "response_format": "json",
+            "materialization": {
+                "budget": {
+                    "batch_limit": 64,
+                    "max_rows": 200000,
+                    "max_bytes": 134217728,
+                    "max_duration_ms": 60000
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(q.0, StatusCode::OK, "{q:?}");
+    let rows = q.1["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["panel_position"], "p1");
+    assert_eq!(rows[0]["cnt"], 2);
+    let mean = rows[0]["mean_v_out"].as_f64().unwrap();
+    assert!((mean - 32.5).abs() < 1e-9, "expected mean 32.5, got {mean}");
+}
+
+#[tokio::test]
 async fn rest_relation_admission_rejects_internal_published_view_output_source_kind() {
     let state = test_api_state().await;
     let router = app(state);
@@ -21733,6 +22640,7 @@ fn correction_configuration_defaults_and_binds_runtime_identity() {
             &spec,
             &[],
             horizon,
+            velorix_runtime::materialized_view_runtime::RuntimeResourceLimits::default(),
         )
         .unwrap()
     };
@@ -22672,8 +23580,8 @@ async fn rest_window_archival_drains_multiple_bounded_export_chunks() {
         .filter(|object| object.location.as_ref().contains("/windows/"))
         .count();
     assert_eq!(
-        archived, 130,
-        "all three export chunks must be durable before checkpoint publication"
+        archived, 1,
+        "all 130 expired windows should be packed into one durable bundle object"
     );
     let runtime = state
         .standing_runtime(&identity, "archive_chunks")

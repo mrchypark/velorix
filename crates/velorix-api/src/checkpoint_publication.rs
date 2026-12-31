@@ -374,7 +374,9 @@ async fn persist_standing_runtime_checkpoint_inner(
                         .field::<String>("runtime_kind")
                         .ok()
                         .flatten()
-                        .is_some_and(|kind| kind == "native_dag_v1")
+                        .is_some_and(|kind| {
+                            matches!(kind.as_str(), "native_dag_v1" | "temporal_join_v1")
+                        })
                 });
                 let streamed = if is_native_dag {
                     let (schema, batches) = if let Some(precomputed) =
@@ -1851,7 +1853,7 @@ fn standing_runtime_output_manifest_record_for_new_runtime_checkpoint(
                 .ok()
                 .flatten()
         })
-        .is_some_and(|kind| kind == "native_dag_v1");
+        .is_some_and(|kind| matches!(kind.as_str(), "native_dag_v1" | "temporal_join_v1"));
     let output = if is_native_dag {
         Some(velorix_runtime::materialized_view_runtime::native_dag_checkpoint_publication_output_with_limits(checkpoint, limits).map_err(|error| ApiError::internal(error.to_string()))?)
     } else {
@@ -2388,6 +2390,7 @@ fn derive_producer_output_watermarks_for_checkpoint(
                 _ => None,
             })
             .unwrap_or((None, 0)),
+        VelorixLogicalViewExecutionV1::TemporalJoin { plan } => (plan.correction_horizon_ns, 0),
         _ => (None, 0),
     };
     let col_idx = binding
@@ -2486,6 +2489,12 @@ pub(super) fn derive_published_output_watermarks(
                     .min()?
             }
         }
+        VelorixLogicalViewExecutionV1::TemporalJoin { plan } => checkpoint
+            .input_event_time_frontiers
+            .iter()
+            .filter(|f| f.relation_id == plan.left_input_relation_id)
+            .map(|f| f.watermark_ns)
+            .min()?,
         _ => checkpoint
             .input_event_time_frontiers
             .iter()
@@ -6301,5 +6310,180 @@ mod published_bag_count_tests {
         )
         .unwrap();
         assert_eq!(wm_sess[0].watermark_ns, 55); // 100 - 15 - 30 = 55
+    }
+
+    #[test]
+    fn derive_published_output_watermarks_temporal_join_uses_left_frontier_and_holdback() {
+        use velorix_core::standing_program::{
+            BuiltinRuntimeIdentity, InputEventTimeFrontier, NativeCodePolicy,
+            StandingProgramIdentity,
+        };
+        use velorix_core::view_contract::{
+            published_relation_binding_v1, ColumnSchema, RelationSchema, SqlDataType,
+        };
+        use velorix_core::view_plan::{
+            LogicalPlanRelationRef, SupportedTemporalJoinPlanV1, TemporalJoinOutputColumnV1,
+            TemporalJoinResourceContractV1, TemporalJoinSideV1, VelorixLogicalViewExecutionV1,
+            VelorixLogicalViewPlanV1, INCREMENTAL_BAG_SEMANTICS_VERSION_V1,
+            INCREMENTAL_KEY_SEMANTICS_VERSION_V1, LOGICAL_VIEW_OUTPUT_CODEC_VERSION_V1,
+            LOGICAL_VIEW_PLAN_CAPABILITY_VERSION_V2, LOGICAL_VIEW_PLAN_VERSION_V2,
+        };
+
+        let make_plan = |correction_horizon_ns: Option<i64>| {
+            let rel = LogicalPlanRelationRef {
+                relation_id: "v_asof".into(),
+                relation_name: "v_asof".into(),
+                relation_version: "v1".into(),
+                schema_fingerprint: "sha256:0".into(),
+            };
+            VelorixLogicalViewPlanV1 {
+                plan_version: LOGICAL_VIEW_PLAN_VERSION_V2,
+                plan_hash: Some("sha256:plan".into()),
+                view_sql: "SELECT 1".into(),
+                capability_version: LOGICAL_VIEW_PLAN_CAPABILITY_VERSION_V2.into(),
+                key_semantics_version: INCREMENTAL_KEY_SEMANTICS_VERSION_V1.into(),
+                bag_semantics_version: INCREMENTAL_BAG_SEMANTICS_VERSION_V1.into(),
+                input_relations: vec![],
+                output_relation: rel,
+                nodes: vec![],
+                operator_dag_contract: velorix_core::operator_contract::OperatorDagContractV1 {
+                    contract_version: "1".into(),
+                    operators: Vec::new(),
+                    edges: Vec::new(),
+                },
+                state_requirements: vec![],
+                output_codec_version: LOGICAL_VIEW_OUTPUT_CODEC_VERSION_V1.into(),
+                execution_implementation: None,
+                execution: VelorixLogicalViewExecutionV1::TemporalJoin {
+                    plan: Box::new(SupportedTemporalJoinPlanV1 {
+                        schema_version: 1,
+                        left_input_relation_id: "panel_tel".into(),
+                        right_input_relation_id: "tag_hist".into(),
+                        left_join_column_id: "device_id".into(),
+                        right_join_column_id: "device_id".into(),
+                        left_event_time_column_id: "timestamp_ns".into(),
+                        right_event_time_column_id: "registered_ns".into(),
+                        output_columns: vec![TemporalJoinOutputColumnV1 {
+                            side: TemporalJoinSideV1::Left,
+                            column_id: "timestamp_ns".into(),
+                            output_name: "timestamp_ns".into(),
+                        }],
+                        resource_contract: TemporalJoinResourceContractV1 {
+                            max_rows_per_side: 1_000_000,
+                            max_output_rows_per_epoch: 1_000_000,
+                        },
+                        right_valid_until_column_id: None,
+                        right_valid_until_zero_unbounded: false,
+                        correction_horizon_ns,
+                    }),
+                },
+            }
+        };
+
+        let out_schema = RelationSchema {
+            relation_id: "v_asof".into(),
+            relation_name: "v_asof".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint:
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+            columns: vec![ColumnSchema {
+                name: "timestamp_ns".into(),
+                data_type: SqlDataType::Int64,
+                nullable: false,
+            }],
+            primary_key: vec!["timestamp_ns".into()],
+        };
+        let mut binding = published_relation_binding_v1(
+            "v_asof",
+            1,
+            "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+            &out_schema,
+        )
+        .unwrap();
+        binding.event_time_column_id = Some("timestamp_ns".into());
+
+        // Right-side tag_hist watermark is stagnant at 0; left panel_tel is at 1000.
+        let cp = RuntimeCheckpoint {
+            identity: StandingProgramIdentity {
+                tenant_id: "t".into(),
+                program_id: "p".into(),
+                view_ids: vec!["v_asof".into()],
+                sql_hash: "sha256:s".into(),
+                input_catalog_hash: "sha256:i".into(),
+                output_schema_hash: "sha256:o".into(),
+                planner_identity: "planner".into(),
+                builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+                    name: "rt".into(),
+                    version: "1".into(),
+                }],
+                runtime_capabilities: vec![],
+                runtime_compatibility: "compat".into(),
+                checkpoint_codec_identity: "codec".into(),
+                native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+            },
+            logical_epoch: 1,
+            input_frontiers: vec![],
+            input_event_time_frontiers: vec![
+                InputEventTimeFrontier {
+                    relation_id: "panel_tel".into(),
+                    relation_version: "v1".into(),
+                    schema_fingerprint: "sha256:tel".into(),
+                    stream_id: "tel-s1".into(),
+                    partition_id: 0,
+                    event_time_column_id: "timestamp_ns".into(),
+                    max_observed_event_time_ns: 1000,
+                    watermark_ns: 1000,
+                },
+                InputEventTimeFrontier {
+                    relation_id: "tag_hist".into(),
+                    relation_version: "v1".into(),
+                    schema_fingerprint: "sha256:tag".into(),
+                    stream_id: "tag-s1".into(),
+                    partition_id: 0,
+                    event_time_column_id: "registered_ns".into(),
+                    max_observed_event_time_ns: 0,
+                    watermark_ns: 0,
+                },
+            ],
+            output_frontiers: vec![],
+            checkpoint_codec_identity: "codec".into(),
+            state_root: velorix_core::standing_program::DurableStateRoot {
+                object_key: "k".into(),
+                content_hash: "h".into(),
+            },
+            state_payload: None,
+            output_manifest_refs: vec![],
+            owner_epoch: None,
+            input_coverage: None,
+            causal_cut: None,
+        };
+
+        // Without correction_horizon_ns: w_out == left watermark (1000), ignoring stagnant right (0).
+        let wm_none = derive_published_output_watermarks(
+            &cp,
+            &make_plan(None),
+            &binding,
+            Some(950),
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(wm_none[0].watermark_ns, 1000);
+        assert_eq!(wm_none[0].max_observed_event_time_ns, 1000);
+
+        // With correction_horizon_ns=600: w_out == 1000 - 600 = 400.
+        let wm_hold = derive_published_output_watermarks(
+            &cp,
+            &make_plan(Some(600)),
+            &binding,
+            Some(950),
+            None,
+            Some(600),
+            0,
+        )
+        .unwrap();
+        assert_eq!(wm_hold[0].watermark_ns, 400);
+        assert_eq!(wm_hold[0].max_observed_event_time_ns, 950);
     }
 }
