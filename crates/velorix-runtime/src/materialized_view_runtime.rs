@@ -5405,6 +5405,30 @@ enum FilteredAggregateUpdate {
     },
 }
 
+// A retraction cancels only its own image. Consolidate the previous row
+// together with the entire epoch before deciding which image survives.
+fn corrected_input_image(
+    mut changes: Vec<DeltaRecord>,
+    previous: Option<(&Value, &BTreeMap<String, Value>, i64)>,
+) -> Result<Option<DeltaRecord>, StandingProgramRuntimeError> {
+    if let Some((key, values, weight)) = previous {
+        changes.push(DeltaRecord::new(
+            DeltaKey::from_json(key.clone()),
+            DeltaValue::from_json(Value::Object(
+                values.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            )),
+            weight,
+        ));
+    }
+    let mut net = DeltaBatch::from_records(changes)
+        .net_rows()
+        .map_err(|_| invalid_runtime_state())?;
+    if net.len() > 1 || net.first().is_some_and(|row| row.weight < 1) {
+        return Err(invalid_runtime_state());
+    }
+    Ok(net.pop())
+}
+
 fn delta_batch_to_keyed_map(
     batch: &DeltaBatch,
 ) -> Result<BTreeMap<String, DeltaRecord>, StandingProgramRuntimeError> {

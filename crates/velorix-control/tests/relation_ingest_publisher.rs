@@ -1123,6 +1123,54 @@ mod staging_races {
     }
 
     #[tokio::test]
+    async fn successor_commits_before_stale_put_resumes() {
+        let (meta, store, startup) = setup(FaultMode::PassThrough).await;
+        let old = RelationIngestPublisher::new(meta.clone(), &startup, config("a")).unwrap();
+        let next = RelationIngestPublisher::new(meta.clone(), &startup, config("b")).unwrap();
+        let first = old.start().await.unwrap();
+        let publications = || {
+            meta.inner
+                .list_relation_authoritative_ingest_publications(&first.key)
+        };
+        let mut committed = Vec::new();
+        let result = store
+            .publish_during(&old, async {
+                meta.inner
+                    .set_partition_authority_clock_for_test(first.expires_at_unix_ms)
+                    .await;
+                let successor = next.start().await.unwrap();
+                assert!(successor.owner_epoch > first.owner_epoch);
+                let adopted = next
+                    .publish(0, 10, Bytes::from_static(PAYLOAD))
+                    .await
+                    .unwrap();
+                assert_eq!(adopted.outcome, PublishIngestReservationOutcome::Committed);
+                assert_eq!(adopted.reservation.writer_epoch, successor.owner_epoch);
+                committed = publications().await.unwrap();
+                assert_eq!(committed.len(), 1);
+                assert_eq!(committed[0].reservation, adopted.reservation);
+                assert_eq!(committed[0].request_id, adopted.request_id);
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(RelationIngestPublisherError::AuthorityLost { .. })
+        ));
+        assert!(old.session().token().await.is_none());
+        assert_eq!(meta.calls(), 2); // Both publishers reached the Meta fence.
+        assert_eq!(publications().await.unwrap(), committed);
+
+        let retry = next
+            .publish(0, 10, Bytes::from_static(PAYLOAD))
+            .await
+            .unwrap();
+        assert_eq!(retry.outcome, PublishIngestReservationOutcome::Duplicate);
+        assert_eq!(retry.request_id, committed[0].request_id);
+        assert_eq!(retry.reservation, committed[0].reservation);
+        assert_eq!(publications().await.unwrap(), committed);
+    }
+
+    #[tokio::test]
     async fn failed_renewal_or_new_local_epoch_aborts_before_publish_without_clearing_successor() {
         for fail in [true, false] {
             let (meta, store, startup) = setup(FaultMode::PassThrough).await;

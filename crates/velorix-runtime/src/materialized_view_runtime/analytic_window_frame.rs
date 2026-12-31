@@ -322,7 +322,7 @@ impl StandingProgramRuntime for AnalyticWindowFrameRuntime {
         // frontier, cached partition output or epoch is committed in this scope.
         let mut output_rollback = Vec::new();
         let staged = (|| -> Result<_, StandingProgramRuntimeError> {
-            let mut dirty_partitions = BTreeSet::new();
+            let mut changes = BTreeMap::<String, Vec<DeltaRecord>>::new();
             for input in &input_changes {
                 validate_input_matches_schema(input, &self.input_schema, "analytic_frame_input")?;
                 let delta =
@@ -346,78 +346,70 @@ impl StandingProgramRuntime for AnalyticWindowFrameRuntime {
                         })?
                     };
                 for record in delta.net_rows().map_err(|_| invalid_runtime_state())? {
-                    let key = canonical_json(record.key.as_json());
-                    let old_partition = self.key_partitions.get(&key).cloned();
-                    let current = old_partition
-                        .as_ref()
-                        .and_then(|p| self.partitions.get(p))
-                        .and_then(|rows| rows.get(&key));
-                    rollback_rows.entry(key.clone()).or_insert_with(|| {
-                        old_partition
-                            .as_ref()
-                            .zip(current)
-                            .map(|(p, row)| (p.clone(), row.clone()))
-                    });
-                    let mut entry = current.cloned().unwrap_or_else(|| AnalyticFrameRow {
-                        key: record.key.as_json().clone(),
-                        partition_value: Value::Null,
-                        order_value: Value::Null,
-                        values: BTreeMap::new(),
-                        weight: 0,
-                    });
-                    entry.weight = entry
-                        .weight
-                        .checked_add(record.weight)
-                        .filter(|weight| *weight >= 0)
-                        .ok_or_else(invalid_runtime_state)?;
-                    if entry.weight == 0 {
-                        if let Some(p) = self.key_partitions.remove(&key) {
-                            if let Some(m) = self.partitions.get_mut(&p) {
-                                m.remove(&key);
-                                if m.is_empty() {
-                                    self.partitions.remove(&p);
-                                }
-                            }
-                            dirty_partitions.insert(p);
-                        }
-                        continue;
-                    }
-                    let value = record
-                        .value
-                        .as_json()
-                        .as_object()
-                        .ok_or_else(invalid_runtime_state)?;
-                    entry.partition_value = value
-                        .get(&self.plan.partition_column_id)
-                        .cloned()
-                        .ok_or_else(invalid_runtime_state)?;
-                    entry.order_value = value
-                        .get(&self.plan.order_column_id)
-                        .cloned()
-                        .ok_or_else(invalid_runtime_state)?;
-                    entry.values = value.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                    let new_partition = sql_equality_key(&entry.partition_value);
-                    if let Some(old_p) = old_partition {
-                        if old_p != new_partition {
-                            if let Some(m) = self.partitions.get_mut(&old_p) {
-                                m.remove(&key);
-                                if m.is_empty() {
-                                    self.partitions.remove(&old_p);
-                                }
-                            }
-                            dirty_partitions.insert(old_p);
-                        }
-                    }
-                    self.key_partitions
-                        .insert(key.clone(), new_partition.clone());
-                    self.partitions
-                        .entry(new_partition.clone())
+                    changes
+                        .entry(canonical_json(record.key.as_json()))
                         .or_default()
-                        .insert(key, entry);
-                    dirty_partitions.insert(new_partition);
+                        .push(record);
                 }
                 advance_input_frontier(&mut next_frontiers, input)?;
                 advance_input_event_time_frontier(&mut next_event_time_frontiers, input)?;
+            }
+
+            let mut dirty_partitions = BTreeSet::new();
+            for (key, records) in changes {
+                let old = if let Some(p) = self.key_partitions.get(&key).cloned() {
+                    let rows = self
+                        .partitions
+                        .get_mut(&p)
+                        .ok_or_else(invalid_runtime_state)?;
+                    let row = rows.remove(&key).ok_or_else(invalid_runtime_state)?;
+                    if rows.is_empty() {
+                        self.partitions.remove(&p);
+                    }
+                    self.key_partitions.remove(&key);
+                    dirty_partitions.insert(p.clone());
+                    Some((p, row))
+                } else {
+                    None
+                };
+                let previous = rollback_rows.entry(key.clone()).or_insert(old);
+                let Some(record) = corrected_input_image(
+                    records,
+                    previous
+                        .as_ref()
+                        .map(|(_, row)| (&row.key, &row.values, row.weight)),
+                )?
+                else {
+                    continue;
+                };
+                if record.weight != 1 {
+                    return Err(invalid_runtime_state());
+                }
+                let values = record
+                    .value
+                    .as_json()
+                    .as_object()
+                    .ok_or_else(invalid_runtime_state)?;
+                let row = AnalyticFrameRow {
+                    key: record.key.as_json().clone(),
+                    partition_value: values
+                        .get(&self.plan.partition_column_id)
+                        .cloned()
+                        .ok_or_else(invalid_runtime_state)?,
+                    order_value: values
+                        .get(&self.plan.order_column_id)
+                        .cloned()
+                        .ok_or_else(invalid_runtime_state)?,
+                    values: values.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    weight: record.weight,
+                };
+                let p = sql_equality_key(&row.partition_value);
+                self.key_partitions.insert(key.clone(), p.clone());
+                self.partitions
+                    .entry(p.clone())
+                    .or_default()
+                    .insert(key, row);
+                dirty_partitions.insert(p);
             }
             let mut delta_records = Vec::new();
             let mut next_partition_outputs = Vec::new();
@@ -628,7 +620,13 @@ impl AnalyticWindowFrameRuntime {
         if compiled != payload.plan {
             return Err(invalid_checkpoint());
         }
-        validate_published_output(&payload.published_output)?;
+        let mut unmatched = BTreeMap::new();
+        for row in payload.published_output.records() {
+            let key = sql_equality_key(row.key.as_json());
+            if row.weight != 1 || unmatched.insert(key, row).is_some() {
+                return Err(invalid_checkpoint());
+            }
+        }
         let mut applied_epochs = payload
             .applied_epochs
             .into_iter()
@@ -638,11 +636,17 @@ impl AnalyticWindowFrameRuntime {
         let mut partitions: BTreeMap<String, BTreeMap<String, AnalyticFrameRow>> = BTreeMap::new();
         let mut key_partitions = BTreeMap::new();
         for (key, row) in payload.rows {
+            if row.weight != 1
+                || key != canonical_json(&row.key)
+                || row.values.get(&payload.plan.partition_column_id) != Some(&row.partition_value)
+                || row.values.get(&payload.plan.order_column_id) != Some(&row.order_value)
+            {
+                return Err(invalid_checkpoint());
+            }
             let p = sql_equality_key(&row.partition_value);
             key_partitions.insert(key.clone(), p.clone());
             partitions.entry(p).or_default().insert(key, row);
         }
-        let published_output_map = delta_batch_to_keyed_map(&payload.published_output)?;
         let mut runtime = Self {
             limits,
             identity: checkpoint.identity,
@@ -655,7 +659,7 @@ impl AnalyticWindowFrameRuntime {
             partitions,
             key_partitions,
             partition_outputs: BTreeMap::new(),
-            published_output_map,
+            published_output_map: BTreeMap::new(),
             input_frontiers: checkpoint.input_frontiers,
             input_event_time_frontiers: checkpoint.input_event_time_frontiers,
             applied_epochs,
@@ -663,7 +667,7 @@ impl AnalyticWindowFrameRuntime {
         };
         // Page reads use published_output_map, but the next correction diffs
         // partition_outputs. Never resume with different baselines.
-        if runtime.published_output_map.len() != runtime.key_partitions.len() {
+        if unmatched.len() != runtime.key_partitions.len() {
             return Err(invalid_checkpoint());
         }
         let mut expansion = (0, 0);
@@ -678,13 +682,17 @@ impl AnalyticWindowFrameRuntime {
                 })?;
             for row in batch.records() {
                 let key = sql_equality_key(row.key.as_json());
-                if runtime.published_output_map.get(&key) != Some(row) {
+                if unmatched.remove(&key) != Some(row) {
                     return Err(invalid_checkpoint());
                 }
+                runtime.published_output_map.insert(key, row.clone());
             }
             if !batch.records().is_empty() {
                 runtime.partition_outputs.insert(p.clone(), batch);
             }
+        }
+        if !unmatched.is_empty() {
+            return Err(invalid_checkpoint());
         }
         Ok(runtime)
     }
@@ -1920,39 +1928,124 @@ impl OrderedWindowRuntime {
         Ok(())
     }
 
-    fn qualify_matches(qualify: &OrderedWindowQualifyV1, row: &Map<String, Value>) -> bool {
-        let Some(val) = row.get(&qualify.output_column_id) else {
-            return false;
-        };
-        if val.is_null() {
-            return false;
-        }
-        let ord = match qualify.value {
-            OrderedWindowQualifyValueV1::Int(rhs) => {
-                if let Some(lhs) = val.as_i64() {
-                    lhs.cmp(&rhs)
-                } else if let Some(lhs) = val.as_f64() {
-                    lhs.partial_cmp(&(rhs as f64)).unwrap_or(Ordering::Equal)
-                } else {
-                    return false;
+    // The values already contain every input column. The identity is a scalar,
+    // tuple or whole bag row, never a replacement for a predicate operand.
+    fn where_matches(
+        predicate: &RowPredicateExpr,
+        catalog: &VelorixRelationCatalogV1,
+        input: &Map<String, Value>,
+    ) -> Result<bool, StandingProgramRuntimeError> {
+        match predicate {
+            RowPredicateExpr::Atom { predicate } => {
+                let column = catalog_column_by_id(catalog, &predicate.column_id)?;
+                let actual = input
+                    .get(&predicate.column_id)
+                    .ok_or_else(invalid_runtime_state)?;
+                let literal = &predicate.literal;
+                if literal.is_null() {
+                    return Ok(
+                        compare_distinct_null_predicate(actual, literal, predicate.op)
+                            .or_else(|| compare_null_predicate(actual, predicate.op))
+                            .unwrap_or(false),
+                    );
                 }
+                if !actual.is_null() {
+                    let op = non_null_predicate_op(predicate.op);
+                    match column.physical_arrow_type {
+                        ArrowPhysicalTypeV1::Int32
+                        | ArrowPhysicalTypeV1::Int64
+                        | ArrowPhysicalTypeV1::Decimal128 { .. } => {
+                            return Self::compare_exact(actual, op, Self::exact_number(literal)?);
+                        }
+                        ArrowPhysicalTypeV1::Float32 => {
+                            return compare_ord(actual_f64(actual)?, op, literal_f64(literal)?);
+                        }
+                        _ => {}
+                    }
+                }
+                compare_catalog_scalar(column, actual, predicate.op, literal)
+            }
+            RowPredicateExpr::ScalarInt64Comparison {
+                left,
+                comparison_op,
+                literal,
+            } => {
+                scalar_int64_comparison_matches_input(left, *comparison_op, literal, input, catalog)
+            }
+            RowPredicateExpr::ScalarInt64ExpressionComparison {
+                left,
+                comparison_op,
+                right,
+            } => scalar_int64_expression_comparison_matches_input(
+                left,
+                *comparison_op,
+                right,
+                input,
+                catalog,
+            ),
+            RowPredicateExpr::And { left, right } => Ok(Self::where_matches(left, catalog, input)?
+                && Self::where_matches(right, catalog, input)?),
+            RowPredicateExpr::Or { left, right } => Ok(Self::where_matches(left, catalog, input)?
+                || Self::where_matches(right, catalog, input)?),
+        }
+    }
+
+    fn exact_number(value: &Value) -> Result<(i128, u8), StandingProgramRuntimeError> {
+        if let Some(integer) = value.as_i64() {
+            return Ok((i128::from(integer), 0));
+        }
+        let text = value.as_str().ok_or_else(invalid_runtime_state)?;
+        let scale = text
+            .split_once('.')
+            .map_or(0, |(_, fraction)| fraction.len());
+        let scale = u8::try_from(scale).map_err(|_| invalid_runtime_state())?;
+        let unscaled = parse_decimal128(text, 38, scale).ok_or_else(invalid_runtime_state)?;
+        Ok((unscaled, scale))
+    }
+
+    fn compare_exact(
+        actual: &Value,
+        op: PredicateOp,
+        (right, right_scale): (i128, u8),
+    ) -> Result<bool, StandingProgramRuntimeError> {
+        use arrow::datatypes::i256;
+        let (left, left_scale) = Self::exact_number(actual)?;
+        if left_scale == right_scale {
+            return compare_ord(left, op, right);
+        }
+        // Align without rounding or overflowing Decimal128 at the larger scale.
+        let scale = left_scale.max(right_scale);
+        let align = |value: i128, from: u8| {
+            let factor = 10_i128.checked_pow(u32::from(scale - from))?;
+            i256::from_i128(value).checked_mul(i256::from_i128(factor))
+        };
+        compare_ord(
+            align(left, left_scale).ok_or_else(invalid_runtime_state)?,
+            op,
+            align(right, right_scale).ok_or_else(invalid_runtime_state)?,
+        )
+    }
+
+    fn qualify_matches(
+        qualify: &OrderedWindowQualifyV1,
+        row: &Map<String, Value>,
+    ) -> Result<bool, StandingProgramRuntimeError> {
+        let value = row
+            .get(&qualify.output_column_id)
+            .ok_or_else(invalid_runtime_state)?;
+        if value.is_null() {
+            return Ok(false);
+        }
+        match qualify.value {
+            OrderedWindowQualifyValueV1::Int(rhs) => {
+                Self::compare_exact(value, qualify.op, (i128::from(rhs), 0))
+            }
+            OrderedWindowQualifyValueV1::Decimal { unscaled, scale } => {
+                Self::compare_exact(value, qualify.op, (unscaled.value(), scale))
             }
             OrderedWindowQualifyValueV1::FloatBits(bits) => {
-                let rhs = f64::from_bits(bits);
-                let Some(lhs) = val.as_f64() else {
-                    return false;
-                };
-                lhs.partial_cmp(&rhs).unwrap_or(Ordering::Equal)
+                compare_ord(actual_f64(value)?, qualify.op, f64::from_bits(bits))
             }
-        };
-        match qualify.op {
-            PredicateOp::Eq => ord == Ordering::Equal,
-            PredicateOp::NotEq => ord != Ordering::Equal,
-            PredicateOp::Lt => ord == Ordering::Less,
-            PredicateOp::LtEq => ord != Ordering::Greater,
-            PredicateOp::Gt => ord == Ordering::Greater,
-            PredicateOp::GtEq => ord != Ordering::Less,
-            _ => false,
         }
     }
 
@@ -1965,19 +2058,18 @@ impl OrderedWindowRuntime {
         let records = rows
             .iter()
             .zip(values)
-            .filter(|(_, vals)| {
-                self.plan
-                    .qualify_expr
-                    .as_ref()
-                    .is_none_or(|q| Self::qualify_matches(q, vals))
-            })
             .map(|(row, mut values)| {
+                if let Some(qualify) = &self.plan.qualify_expr {
+                    if !Self::qualify_matches(qualify, &values)? {
+                        return Ok(None);
+                    }
+                }
                 if self.plan.schema_version == 3 {
-                    return Ok(DeltaRecord::new(
+                    return Ok(Some(DeltaRecord::new(
                         DeltaKey::from_json(Value::Object(values)),
                         DeltaValue::from_json(Value::Null),
                         1,
-                    ));
+                    )));
                 }
                 let key = if self.plan.schema_version == 2 {
                     let aliases =
@@ -2007,12 +2099,13 @@ impl OrderedWindowRuntime {
                     return Err(invalid_runtime_state());
                 }
                 values.remove(&self.plan.output_key_column_id);
-                Ok(DeltaRecord::new(
+                Ok(Some(DeltaRecord::new(
                     DeltaKey::from_json(key),
                     DeltaValue::from_json(Value::Object(values)),
                     1,
-                ))
+                )))
             })
+            .filter_map(Result::transpose)
             .collect::<Result<Vec<_>, StandingProgramRuntimeError>>()?;
         Ok(DeltaBatch::from_records(records))
     }
@@ -2292,11 +2385,12 @@ impl StandingProgramRuntime for OrderedWindowRuntime {
             let delta = self.input_delta(input)?;
             for record in delta.net_rows().map_err(|_| invalid_runtime_state())? {
                 if let Some(predicate_expr) = &self.plan.predicate_expr {
-                    if !analytic_row_number_predicate_expr_matches_record(
-                        predicate_expr,
-                        &self.catalog,
-                        &record,
-                    )? {
+                    let input = record
+                        .value
+                        .as_json()
+                        .as_object()
+                        .ok_or_else(invalid_runtime_state)?;
+                    if !Self::where_matches(predicate_expr, &self.catalog, input)? {
                         continue;
                     }
                 }
@@ -2669,6 +2763,13 @@ impl OrderedWindowRuntime {
                 return Err(invalid_checkpoint());
             }
             for (key, row) in rows {
+                if let Some(predicate) = &runtime.plan.predicate_expr {
+                    if !Self::where_matches(predicate, &runtime.catalog, &row.values)
+                        .map_err(|_| invalid_checkpoint())?
+                    {
+                        return Err(invalid_checkpoint());
+                    }
+                }
                 if runtime.row_identity(&row.key) != *key
                     || runtime.row_key(&row.values)? != row.key
                     || row.multiplicity < 1
@@ -2946,4 +3047,207 @@ fn growing_all_null_frames_visit_the_input_once() {
         assert!(index.frame(0, end).is_empty());
     }
     assert_eq!(visits, column.len());
+}
+
+#[cfg(test)]
+mod ordered_predicate_tests {
+    use super::*;
+    use arrow::array::Decimal128Array;
+    use std::sync::Arc;
+    use velorix_core::relation::*;
+    use velorix_core::standing_program::{BuiltinRuntimeIdentity, NativeCodePolicy};
+    use velorix_core::view_plan::{
+        lower_supported_ordered_window_sql_to_logical_plan,
+        supported_ordered_window_output_columns, supported_ordered_window_output_primary_key,
+    };
+
+    fn catalog(keys: &[&str]) -> VelorixRelationCatalogV1 {
+        use ArrowPhysicalTypeV1 as A;
+        use VelorixLogicalTypeV1 as L;
+        let columns = [
+            ("k", L::Int64, A::Int64),
+            ("j", L::Utf8, A::Utf8),
+            (
+                "x",
+                L::Decimal {
+                    precision: 24,
+                    scale: 2,
+                },
+                A::Decimal128 {
+                    precision: 24,
+                    scale: 2,
+                },
+            ),
+            ("w", L::Int64, A::Int64),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(
+            |(ordinal, (name, logical_type, physical_arrow_type))| RelationColumnV1 {
+                column_id: name.into(),
+                name: name.into(),
+                logical_type,
+                physical_arrow_type,
+                nullable: name == "x",
+                ordinal: ordinal as u32,
+                semantic_role: if name == "w" {
+                    RelationSemanticRoleV1::Weight
+                } else if keys.contains(&name) {
+                    RelationSemanticRoleV1::PrimaryKey
+                } else {
+                    RelationSemanticRoleV1::Value
+                },
+            },
+        )
+        .collect();
+        VelorixRelationCatalogV1::from_relation_schema(
+            VelorixRelationSchemaV1 {
+                relation_id: "r".into(),
+                relation_name: "r".into(),
+                relation_version: "v1".into(),
+                columns,
+                primary_key_column_ids: keys.iter().map(|k| (*k).into()).collect(),
+                weight_column_id: "w".into(),
+                allowed_operations: vec![RelationOperationV1::Insert, RelationOperationV1::Delete],
+                event_time_column_id: None,
+            },
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap()
+    }
+
+    fn runtime(keys: &[&str], filter: &str) -> OrderedWindowRuntime {
+        let catalog = catalog(keys);
+        let sql = format!(
+            "SELECT k, j, FIRST_VALUE(x) OVER (ORDER BY k ROWS CURRENT ROW) AS v FROM r {filter}"
+        );
+        let plan = validate_supported_ordered_window_sql(&sql, &catalog).unwrap();
+        let output = RelationSchema {
+            relation_id: "o".into(),
+            relation_name: "o".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: stable_bytes_hash(b"o"),
+            primary_key: supported_ordered_window_output_primary_key(&catalog, &plan).unwrap(),
+            columns: supported_ordered_window_output_columns(&sql, &catalog, &plan).unwrap(),
+        };
+        let logical =
+            lower_supported_ordered_window_sql_to_logical_plan(&sql, &catalog, &output).unwrap();
+        let identity = StandingProgramIdentity {
+            tenant_id: "t".into(),
+            program_id: "p".into(),
+            view_ids: vec!["o".into()],
+            sql_hash: stable_bytes_hash(sql.as_bytes()),
+            input_catalog_hash: stable_bytes_hash(b"r"),
+            output_schema_hash: output.schema_fingerprint.clone(),
+            planner_identity: "velorix-logical-view-planner@1".into(),
+            builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+                name: CRATE_NAME.into(),
+                version: "0.1.0".into(),
+            }],
+            runtime_capabilities: vec!["materialized-view-runtime-v1".into()],
+            runtime_compatibility: "velorix-materialized-view-runtime-v1".into(),
+            checkpoint_codec_identity: "velorix-standing-program-checkpoint-v1".into(),
+            native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+        };
+        let input = catalog_input_relation_schema(&catalog).unwrap();
+        OrderedWindowRuntime::new_with_logical_plan(
+            identity, catalog, input, output, sql, plan, logical,
+        )
+        .unwrap()
+    }
+
+    fn apply(
+        rt: &mut OrderedWindowRuntime,
+        rows: &[(i64, &str, Option<i128>, i64)],
+    ) -> RecordBatch {
+        let x = Decimal128Array::from_iter(rows.iter().map(|r| r.2))
+            .with_precision_and_scale(24, 2)
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            datafusion_schema_from_catalog(&rt.catalog).unwrap(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(x),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.3))),
+            ],
+        )
+        .unwrap();
+        let start = rt
+            .input_frontiers
+            .first()
+            .map_or(0, |f| f.committed_offset_exclusive);
+        let input = RelationInputBatch::source_relation(
+            "r".into(),
+            "v1".into(),
+            "s".into(),
+            0,
+            rt.catalog.schema_fingerprint.to_string(),
+            start,
+            start + rows.len() as u64,
+            None,
+            vec![batch],
+        );
+        let epoch = rt.logical_epoch + 1;
+        let key = EpochIdempotencyKey::new(epoch.to_string()).unwrap();
+        let commit = rt.apply_changes(epoch, key, vec![input]).unwrap();
+        commit.output_batches[0].batches[0].clone()
+    }
+
+    #[test]
+    fn where_uses_columns_across_identity_modes_and_filter_crossings() {
+        for keys in [&["j"][..], &["k"], &["k", "j"], &[]] {
+            let mut rt = runtime(keys, "WHERE k = 7 AND j = 'a' AND x > 1.0");
+            let row = (7, "a", Some(101), 1);
+            assert_eq!(apply(&mut rt, &[row, (8, "b", Some(101), 1)]).num_rows(), 1);
+            let mut rt = OrderedWindowRuntime::restore(rt.checkpoint().unwrap()).unwrap();
+            let removed = apply(&mut rt, &[(7, "a", Some(101), -1), (7, "a", Some(100), 1)]);
+            assert_eq!(removed.num_rows(), 0);
+            let added = apply(&mut rt, &[(7, "a", Some(100), -1), row]);
+            assert_eq!(added.num_rows(), 1);
+            assert_eq!(apply(&mut rt, &[(7, "a", Some(101), -1)]).num_rows(), 0);
+        }
+    }
+
+    #[test]
+    fn bag_predicates_preserve_signed_multiplicity_and_fractional_bounds() {
+        let mut rt = runtime(&[], "WHERE k > 0 QUALIFY v < 1.005");
+        let rows = [
+            (0, "a", Some(100), 1),
+            (1, "a", Some(100), 2),
+            (2, "b", Some(101), 1),
+        ];
+        assert_eq!(apply(&mut rt, &rows).num_rows(), 2);
+        assert_eq!(apply(&mut rt, &[(1, "a", Some(100), -1)]).num_rows(), 1);
+    }
+
+    #[test]
+    fn qualify_decimal_is_exact_and_null_does_not_match() {
+        for (filter, value) in [
+            ("QUALIFY v = 20", 2000),
+            ("QUALIFY v = -1.2", -120),
+            ("QUALIFY v = 9007199254740993.01", 900719925474099301),
+        ] {
+            let mut rt = runtime(&["k"], filter);
+            let output = apply(
+                &mut rt,
+                &[
+                    (1, "a", None, 1),
+                    (2, "b", Some(value), 1),
+                    (3, "c", Some(value + 1), 1),
+                ],
+            );
+            assert_eq!(output.num_rows(), 1, "{filter}");
+            let k = output
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(k.value(0), 2);
+            let restored = OrderedWindowRuntime::restore(rt.checkpoint().unwrap()).unwrap();
+            assert_eq!(restored.published_output, rt.published_output);
+        }
+        let sql = "SELECT k, FIRST_VALUE(j) OVER (ORDER BY k) AS v FROM r QUALIFY v = 1";
+        assert!(validate_supported_ordered_window_sql(sql, &catalog(&["k"])).is_err());
+    }
 }

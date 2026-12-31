@@ -1765,6 +1765,23 @@ pub(crate) struct InMemoryMetaState {
     pub(crate) relation_reservation_publications: HashMap<IngestRangeReservation, String>,
 }
 
+impl InMemoryMetaState {
+    // Mirror the legacy checks in reserve_relation_authoritative_ingest_range.
+    // Ranges are partition-local, but the batch key names a shared object.
+    fn conflicts_with_relation_reservation(
+        &self,
+        key: &(String, u32),
+        reservation: &IngestRangeReservation,
+    ) -> bool {
+        self.relation_batch_keys
+            .contains_key(&reservation.batch_key)
+            || self
+                .relation_ingest_reservations
+                .get(key)
+                .is_some_and(|entries| entries.iter().any(|entry| entry.overlaps(reservation)))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct InMemoryIngestPublication {
     pub(crate) publication: AuthoritativeIngestPublication,
@@ -2244,7 +2261,7 @@ impl MetaStore for InMemoryMetaStore {
                     })
             })
         });
-        if below_sealed_base {
+        if below_sealed_base || guard.conflicts_with_relation_reservation(&key, &reservation) {
             return Ok(ReserveIngestRangeOutcome::Conflict);
         }
         let exact = guard
@@ -2324,6 +2341,9 @@ impl MetaStore for InMemoryMetaStore {
             request.reservation.stream_id.clone(),
             request.reservation.partition_id,
         );
+        if guard.conflicts_with_relation_reservation(&key, &request.reservation) {
+            return Ok(ReserveIngestRangeOutcome::Conflict);
+        }
         let exact = guard
             .ingest_reservations
             .get(&key)

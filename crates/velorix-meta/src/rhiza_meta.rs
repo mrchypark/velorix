@@ -1225,6 +1225,8 @@ impl MetaStore for RhizaKvMetaStore {
         let scope = MutationScope::default()
             .strict_tick()
             .full_section("view_bootstraps")
+            .guarded_key("relation_ingest_reservations", &sp_key)?
+            .guarded_key("relation_batch_keys", &reservation.batch_key)?
             .key("ingest_reservations", &sp_key)?
             .key("legacy_batch_keys", &reservation.batch_key)?;
         self.mutate_scoped("reserve_ingest_range", scope, move |store| {
@@ -1249,6 +1251,8 @@ impl MetaStore for RhizaKvMetaStore {
         let scope = MutationScope::default()
             .strict_tick()
             .guarded_key("partition_authorities", &request.authority.key)?
+            .guarded_key("relation_ingest_reservations", &sp_key)?
+            .guarded_key("relation_batch_keys", &request.reservation.batch_key)?
             .key("ingest_reservations", &sp_key)?
             .key("legacy_batch_keys", &request.reservation.batch_key)?
             .scope("authoritative_ingest_reservation_keys", sp_scope);

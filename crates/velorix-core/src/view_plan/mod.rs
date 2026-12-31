@@ -838,6 +838,10 @@ pub struct OrderedWindowSpecV1 {
 pub enum OrderedWindowQualifyValueV1 {
     Int(i64),
     FloatBits(u64),
+    Decimal {
+        unscaled: CanonicalI128V1,
+        scale: u8,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -24470,7 +24474,12 @@ pub fn validate_supported_ordered_window_sql(
         return unsupported("ordered windows require at least one window output");
     }
     if let Some(qualify) = &select.qualify {
-        plan.qualify_expr = Some(parse_ordered_window_qualify(qualify, &plan.outputs)?);
+        let columns = ordered_window_output_columns(select, catalog, &plan)?;
+        plan.qualify_expr = Some(parse_ordered_window_qualify(
+            qualify,
+            &plan.outputs,
+            &columns,
+        )?);
     }
     supported_ordered_window_output_primary_key(catalog, &plan)?;
     Ok(plan)
@@ -24545,9 +24554,70 @@ fn ordered_window_constant_json(expr: &Expr) -> Result<serde_json::Value, ViewPl
     }
 }
 
+fn ordered_window_qualify_value(
+    expr: &Expr,
+    data_type: &SqlDataType,
+) -> Result<OrderedWindowQualifyValueV1, ViewPlanError> {
+    use OrderedWindowQualifyValueV1 as Literal;
+    let (expr, negative) = match expr {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => (expr.as_ref(), true),
+        _ => (expr, false),
+    };
+    let Expr::Value(ValueWithSpan {
+        value: SqlValue::Number(text, false),
+        ..
+    }) = expr
+    else {
+        return unsupported("ordered window QUALIFY right side must be a numeric literal");
+    };
+    let text = if negative {
+        format!("-{text}")
+    } else {
+        text.clone()
+    };
+    match data_type {
+        SqlDataType::Float32 | SqlDataType::Float64 => {
+            let Ok(value) = text.parse::<f64>() else {
+                return unsupported("invalid floating-point QUALIFY literal");
+            };
+            if !value.is_finite() {
+                return unsupported("non-finite QUALIFY literal");
+            }
+            Ok(Literal::FloatBits(value.to_bits()))
+        }
+        SqlDataType::Int32 | SqlDataType::Int64 | SqlDataType::Decimal { .. } => {
+            if let Ok(value) = text.parse::<i64>() {
+                return Ok(Literal::Int(value));
+            }
+            // Preserve the SQL digits and scale; converting through f64 loses adjacent cents.
+            let Ok(value) = text.parse::<bigdecimal::BigDecimal>() else {
+                return unsupported("invalid decimal QUALIFY literal");
+            };
+            let digits = value.digits();
+            let (unscaled, scale) = value.into_bigint_and_exponent();
+            if digits > 38 || !(0..=38).contains(&scale) {
+                return unsupported("QUALIFY literal exceeds Decimal128");
+            }
+            let unscaled =
+                i128::try_from(unscaled).map_err(|_| ViewPlanError::UnsupportedShape {
+                    reason: "QUALIFY literal overflow".into(),
+                })?;
+            Ok(Literal::Decimal {
+                unscaled: unscaled.into(),
+                scale: scale as u8,
+            })
+        }
+        _ => unsupported("numeric QUALIFY requires a numeric window output"),
+    }
+}
+
 fn parse_ordered_window_qualify(
     qualify: &Expr,
     outputs: &[OrderedWindowOutputV1],
+    columns: &[ColumnSchema],
 ) -> Result<OrderedWindowQualifyV1, ViewPlanError> {
     let Expr::BinaryOp { left, op, right } = qualify else {
         return unsupported(
@@ -24572,18 +24642,10 @@ fn parse_ordered_window_qualify(
         BinaryOperator::GtEq => PredicateOp::GtEq,
         _ => return unsupported("ordered window QUALIFY operator is unsupported"),
     };
-    let value = match ordered_window_constant_json(right)? {
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                OrderedWindowQualifyValueV1::Int(i)
-            } else if let Some(f) = n.as_f64() {
-                OrderedWindowQualifyValueV1::FloatBits(f.to_bits())
-            } else {
-                return unsupported("ordered window QUALIFY literal must be int or float");
-            }
-        }
-        _ => return unsupported("ordered window QUALIFY right side must be a numeric literal"),
+    let Some(column) = columns.iter().find(|c| c.name == output.output_column_id) else {
+        return unsupported("ordered window QUALIFY output type is missing");
     };
+    let value = ordered_window_qualify_value(right, &column.data_type)?;
     Ok(OrderedWindowQualifyV1 {
         output_column_id: output.output_column_id.clone(),
         op: pred_op,
@@ -24678,6 +24740,14 @@ pub fn supported_ordered_window_output_columns(
     let SetExpr::Select(select) = query.body.as_ref() else {
         return unsupported("ordered windows require SELECT");
     };
+    ordered_window_output_columns(select, catalog, supported)
+}
+
+fn ordered_window_output_columns(
+    select: &Select,
+    catalog: &VelorixRelationCatalogV1,
+    supported: &SupportedOrderedWindowPlanV1,
+) -> Result<Vec<ColumnSchema>, ViewPlanError> {
     let input = catalog_input_relation_schema(catalog).map_err(|error| {
         ViewPlanError::UnsupportedShape {
             reason: error.to_string(),
