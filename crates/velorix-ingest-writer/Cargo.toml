@@ -22,3 +22,4 @@ velorix-storage = { path = "../velorix-storage" }
 
 [dev-dependencies]
 arrow = { workspace = true, features = ["ipc"] }
+tokio = { workspace = true, features = ["test-util"] }

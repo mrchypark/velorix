@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{bail, Context};
@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{watch, Mutex, RwLock},
     task::JoinHandle,
+    time::Instant,
 };
 use velorix_control::lease::{
     LeaseAcquireRequest, PartitionLeaseClient, PartitionLeaseGrant, PartitionLeaseKey,
@@ -510,8 +511,11 @@ impl PartitionAuthoritySession {
                 {
                     return;
                 }
+                // The deadline is based on RPC start. Waiting a full cadence
+                // after the response would also spend the last RPC's latency.
+                let renew_at = *session.safety_deadline.read().await - cadence;
                 tokio::select! {
-                    _ = tokio::time::sleep(cadence) => {},
+                    _ = tokio::time::sleep_until(renew_at) => {},
                     changed = cancellation.changed() => {
                         if changed.is_err() || *cancellation.borrow() { return; }
                         continue;
@@ -620,6 +624,63 @@ impl PartitionAuthoritySession {
         }
         Ok(())
     }
+
+    async fn verify_current<F>(
+        &self,
+        phase: IngestCommitGuardPhase,
+        mut read: impl FnMut() -> F,
+    ) -> Result<(), String>
+    where
+        F: std::future::Future<
+            Output = Result<Option<PartitionAuthorityToken>, velorix_meta::MetaStoreError>,
+        >,
+    {
+        for _ in 0..2 {
+            // Serialize both observations with installation, not the network
+            // wait. A read can otherwise consume the entire renewal margin.
+            let before = {
+                let token = self.token.read().await;
+                self.ensure_local_safety(phase.as_str()).await?;
+                token.clone()
+            };
+            let observed = match tokio::time::timeout(self.rpc_timeout, read()).await {
+                Ok(Ok(token)) => token,
+                Ok(Err(error)) => {
+                    self.fence();
+                    return Err(format!(
+                        "partition authority verification failed at {}: {error}",
+                        phase.as_str()
+                    ));
+                }
+                Err(_) => {
+                    self.fence();
+                    return Err(format!(
+                        "partition authority verification timed out at {}",
+                        phase.as_str()
+                    ));
+                }
+            };
+            let current = self.token.read().await;
+            self.ensure_local_safety(phase.as_str()).await?;
+            if observed.as_ref() == Some(&*current) {
+                return Ok(());
+            }
+            // Only our own successful same-epoch renewal can replace the
+            // local token. Retry only an exact pre-renewal observation.
+            if observed.as_ref() != Some(&before) {
+                self.fence();
+                return Err(format!(
+                    "partition authority token is stale at {}",
+                    phase.as_str()
+                ));
+            }
+        }
+        // Two overlapping renewals: refuse this operation, not the live session.
+        Err(format!(
+            "partition authority verification superseded at {}",
+            phase.as_str()
+        ))
+    }
 }
 
 #[async_trait]
@@ -629,10 +690,6 @@ impl IngestCommitGuard for PartitionAuthoritySession {
         phase: IngestCommitGuardPhase,
         descriptor: &IngestBatchDescriptor,
     ) -> Result<(), String> {
-        // A shared guard permits concurrent checks but excludes renewal
-        // throughout the bounded Meta read and exact token comparison.
-        let expected = self.token.read().await;
-        self.ensure_local_safety(phase.as_str()).await?;
         if self.key.stream_id != descriptor.stream_id
             || self.key.partition_id != descriptor.partition_id
         {
@@ -645,40 +702,10 @@ impl IngestCommitGuard for PartitionAuthoritySession {
                 descriptor.partition_id
             ));
         }
-        let current = tokio::time::timeout(
-            self.rpc_timeout,
-            self.meta_store.read_partition_authority(&self.key),
-        )
-        .await;
-        let current = match current {
-            Ok(Ok(current)) => current,
-            Ok(Err(error)) => {
-                self.fence();
-                return Err(format!(
-                    "partition authority verification failed at {}: {error}",
-                    phase.as_str()
-                ));
-            }
-            Err(_) => {
-                self.fence();
-                return Err(format!(
-                    "partition authority verification timed out at {}",
-                    phase.as_str()
-                ));
-            }
-        };
-        self.ensure_local_safety(phase.as_str()).await?;
-        if current.as_ref() != Some(&*expected) {
-            self.fence();
-            return Err(format!(
-                "partition authority token is stale at {}",
-                phase.as_str()
-            ));
-        }
-        // Meta filters expired authority records using its authoritative clock.
-        // A writer's wall clock is deliberately not consulted here: it may be
-        // skewed in either direction and must not grant or revoke authority.
-        Ok(())
+        self.verify_current(phase, || {
+            self.meta_store.read_partition_authority(&self.key)
+        })
+        .await
     }
 
     fn admission_binding(
@@ -2803,7 +2830,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verifier_holds_off_renewal_and_observes_shutdown_while_waiting() {
+    async fn verifier_snapshot_excludes_installation_and_observes_shutdown() {
         for shutdown in [false, true] {
             let session = test_partition_authority_session().await;
             let descriptor = test_partition_descriptor();
@@ -2817,12 +2844,15 @@ mod tests {
                 session.fence();
             }
             drop(barrier);
+            // The verifier releases its snapshot lock for the Meta read.
+            // Drive the queued writer too, before awaiting the final comparison.
+            let (verified, renewed) = tokio::join!(check, renewal);
             if shutdown {
-                assert!(check.await.unwrap_err().contains("fenced"));
-                assert!(renewal.await.unwrap_err().contains("fenced"));
+                assert!(verified.unwrap_err().contains("fenced"));
+                assert!(renewed.unwrap_err().contains("fenced"));
             } else {
-                check.await.unwrap();
-                renewal.await.unwrap();
+                verified.unwrap();
+                renewed.unwrap();
             }
         }
     }
@@ -2845,6 +2875,137 @@ mod tests {
         assert!(check.await.unwrap_err().contains("fenced"));
         assert_eq!(*session.token.read().await, initial);
         assert!(session.fenced.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_verification_leaves_room_for_renewal_and_rechecks_the_exact_token() {
+        for takeover in [false, true] {
+            let store = Arc::new(velorix_meta::InMemoryMetaStore::default());
+            let mut session = test_session_with_store(store.clone()).await;
+            // Rebase the 60 s fixture onto the normal 3 s TTL / 1 s RPC budget.
+            session.ttl = Duration::from_secs(3);
+            store.set_partition_authority_clock_for_test(57_000).await;
+            let start = Instant::now();
+            session.renew_once().await.unwrap();
+            let original = session.token.read().await.clone();
+            assert_eq!(
+                *session.safety_deadline.read().await,
+                start + Duration::from_secs(2)
+            );
+
+            // Delayed scheduling must not move the 1 s wakeup to 1.4 s.
+            tokio::time::advance(Duration::from_millis(400)).await;
+            session
+                .start_renewal(session.cancellation.subscribe())
+                .await;
+            tokio::time::sleep_until(start + Duration::from_millis(950)).await;
+            store.set_partition_authority_clock_for_test(58_000).await;
+            let barrier = session.safety_deadline.read().await;
+            let reads = std::cell::Cell::new(0);
+            let mut check = std::pin::pin!(session.verify_current(
+                IngestCommitGuardPhase::BeforeCommit,
+                || async {
+                    let result = store.read_partition_authority(&session.key).await;
+                    reads.set(reads.get() + 1);
+                    if reads.get() == 1 {
+                        tokio::time::sleep(Duration::from_millis(850)).await;
+                    }
+                    result
+                }
+            ));
+            expect_blocked(check.as_mut()).await;
+            assert_eq!(reads.get(), 1);
+            // Meta must have renewed while the old reply is in flight. Hold
+            // installation for 300 ms, as in the deadline-margin regression.
+            tokio::time::sleep_until(start + Duration::from_millis(1_300)).await;
+            let renewed = store
+                .read_partition_authority(&session.key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(renewed.owner_epoch, original.owner_epoch);
+            assert!(renewed.expires_at_unix_ms > original.expires_at_unix_ms);
+            drop(barrier);
+            if takeover {
+                store
+                    .set_partition_authority_clock_for_test(renewed.expires_at_unix_ms)
+                    .await;
+                let next = store
+                    .acquire_partition_authority(AcquirePartitionAuthorityRequest {
+                        key: session.key.clone(),
+                        owner_id: "writer-b".into(),
+                        current_token: None,
+                        ttl_ms: 3_000,
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    next,
+                    AcquirePartitionAuthorityOutcome::Acquired(_)
+                ));
+                assert!(check.await.unwrap_err().contains("stale"));
+            } else {
+                check.await.unwrap();
+                assert_eq!(*session.token.read().await, renewed);
+                store.set_partition_authority_clock_for_test(59_000).await;
+                tokio::time::sleep_until(start + Duration::from_millis(2_100)).await;
+                // The 300 ms installation delay did not shift the next tick.
+                assert!(session.token.read().await.expires_at_unix_ms > renewed.expires_at_unix_ms);
+                session
+                    .verify(
+                        IngestCommitGuardPhase::BeforeAdmission,
+                        &test_partition_descriptor(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(reads.get(), 2);
+            assert_eq!(session.fenced.load(Ordering::SeqCst), takeover);
+            session.shutdown().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_supersession_rejects_only_the_check_but_timeout_fences() {
+        let store = Arc::new(velorix_meta::InMemoryMetaStore::default());
+        let session = test_session_with_store(store.clone()).await;
+        let phase = IngestCommitGuardPhase::BeforeCommit;
+        let reads = std::cell::Cell::new(0);
+        let check = session.verify_current(phase, || async {
+            let observed = store.read_partition_authority(&session.key).await;
+            reads.set(reads.get() + 1);
+            store
+                .set_partition_authority_clock_for_test(reads.get())
+                .await;
+            session.renew_once().await.unwrap();
+            observed
+        });
+        assert!(check.await.unwrap_err().contains("superseded"));
+        assert_eq!(reads.get(), 2);
+        session
+            .verify(phase, &test_partition_descriptor())
+            .await
+            .unwrap();
+        let timeout = session.verify_current(phase, std::future::pending).await;
+        assert!(timeout.unwrap_err().contains("timed out"));
+        assert!(session.fenced.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_installation_at_old_deadline_cannot_resurrect_session() {
+        let store = Arc::new(velorix_meta::InMemoryMetaStore::default());
+        let session = test_session_with_store(store.clone()).await;
+        let original = session.token.read().await.clone();
+        store.set_partition_authority_clock_for_test(10).await;
+        *session.safety_deadline.write().await = Instant::now() + Duration::from_millis(300);
+        let barrier = session.safety_deadline.read().await;
+        let mut renewal = std::pin::pin!(session.renew_once());
+        expect_blocked(renewal.as_mut()).await;
+        tokio::time::advance(Duration::from_millis(300)).await;
+        drop(barrier);
+        assert!(renewal.await.unwrap_err().contains("deadline"));
+        assert!(session.fenced.load(Ordering::SeqCst));
+        assert_eq!(*session.token.read().await, original);
     }
 
     #[tokio::test]

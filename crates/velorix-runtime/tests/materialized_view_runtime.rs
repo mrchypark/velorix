@@ -24284,7 +24284,7 @@ fn assert_direct_epoch_retry(
     runtime: &mut dyn StandingProgramRuntime,
     failures: impl IntoIterator<Item = (Vec<RelationInputBatch>, &'static str)>,
     corrected: Vec<RelationInputBatch>,
-) {
+) -> velorix_core::standing_program::EpochCommit {
     let before = runtime.checkpoint().unwrap();
     let epoch = before.logical_epoch + 1;
     let key = EpochIdempotencyKey::new("retry-after-rejected-epoch").unwrap();
@@ -24330,6 +24330,75 @@ fn assert_direct_epoch_retry(
     let duplicate = runtime.apply_changes(epoch, key, vec![]).unwrap();
     assert!(duplicate.output_deltas.is_empty());
     assert_eq!(runtime.checkpoint().unwrap(), after);
+    actual
+}
+
+#[test]
+fn specialized_frame_nets_same_key_images_before_updating_partitions() {
+    let catalog = generic_adapter_catalog(scores_with_adjustment_catalog());
+    let mut runtime = specialized_frame_runtime(&catalog, "LAG(score, 1)");
+    apply_frame_batch(
+        runtime.as_mut(),
+        &catalog,
+        1,
+        0,
+        scores_with_adjustment_rows_batch(&[("a", 30, 1, 1), ("b", 20, 1, 1)]),
+    );
+    let input = |start, rows: &[(&str, i64, i64, i64)]| {
+        relation_input(
+            &catalog,
+            "scores-stream",
+            start,
+            start + rows.len() as u64,
+            scores_with_adjustment_rows_batch(rows),
+        )
+    };
+    let down = assert_direct_epoch_retry(
+        runtime.as_mut(),
+        [
+            (vec![input(2, &[("a", 30, 1, 1)])], "generic_runtime_state"),
+            (vec![input(2, &[("a", 10, 1, 1)])], "generic_runtime_state"),
+            (
+                vec![input(2, &[("a", 30, 1, -1), ("b", 21, 1, -1)])],
+                "generic_runtime_state",
+            ),
+        ],
+        vec![input(2, &[("a", 30, 1, -1), ("a", 10, 1, 1)])],
+    );
+    let change = |key: &str, value: Option<i64>, weight| {
+        DeltaRecord::new(
+            DeltaKey::from_json(json!(key)),
+            DeltaValue::from_json(json!({"prev_score": value})),
+            weight,
+        )
+    };
+    let expected = DeltaBatch::from_records([
+        change("a", Some(20), -1),
+        change("a", None, 1),
+        change("b", None, -1),
+        change("b", Some(10), 1),
+    ]);
+    assert_eq!(
+        down.output_deltas[0].delta.net_rows().unwrap(),
+        expected.net_rows().unwrap()
+    );
+    let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+    assert_frame_page(restored.as_ref(), 2, &[("a", None), ("b", Some(10))]);
+
+    // Insert first, in a separate input batch of the same epoch.
+    let up = restored
+        .apply_changes(
+            3,
+            EpochIdempotencyKey::new("reverse").unwrap(),
+            vec![input(4, &[("a", 30, 1, 1)]), input(5, &[("a", 10, 1, -1)])],
+        )
+        .unwrap();
+    assert_eq!(
+        up.output_deltas[0].delta.net_rows().unwrap(),
+        expected.inverse().unwrap().net_rows().unwrap()
+    );
+    let restored = restore_standing_runtime(restored.checkpoint().unwrap()).unwrap();
+    assert_frame_page(restored.as_ref(), 3, &[("a", Some(20)), ("b", None)]);
 }
 
 #[test]
@@ -24385,6 +24454,117 @@ fn analytic_frame_rejected_epoch_preserves_checkpoint_and_retries_in_place() {
         vec![retract, insert],
     );
     assert_frame_page(runtime.as_ref(), 2, &[("a", None), ("b", None)]);
+}
+
+#[test]
+fn scalar_filter_nets_corrections_and_rejects_unmatched_retractions() {
+    let catalogs = [scores_catalog(), accounts_catalog()];
+    let schemas = catalogs
+        .each_ref()
+        .map(|c| catalog_input_relation_schema(c).unwrap());
+    let outer = |start, rows: &[(&str, i64, i64)]| {
+        relation_input(
+            &catalogs[0],
+            "scores-stream",
+            start,
+            start + rows.len() as u64,
+            scores_rows_batch(rows),
+        )
+    };
+    let inner = |start, weight| {
+        relation_input(
+            &catalogs[1],
+            "accounts-stream",
+            start,
+            start + 1,
+            accounts_rows_batch(&[("a1", 20, "gold", weight)]),
+        )
+    };
+    for function in ["avg", "min", "max"] {
+        let sql = format!(
+            "select s.user_id, s.score from scores s where s.score > (select {function}(a.limit) from accounts a)"
+        );
+        let output = scores_projection_output_schema();
+        let plan =
+            velorix_core::view_plan::lower_supported_scalar_aggregate_filter_sql_to_logical_plan(
+                &sql, &catalogs, &output,
+            )
+            .unwrap();
+        let mut runtime = create_standing_runtime_with_logical_plan_and_catalogs(
+            &standing_identity_with_view(&sql, "positive_scores"),
+            &catalogs,
+            plan,
+            &schemas,
+            &[output],
+        )
+        .unwrap();
+        runtime
+            .apply_changes(
+                1,
+                EpochIdempotencyKey::new("seed").unwrap(),
+                // The invisible outer bag may contain two identical images.
+                vec![outer(0, &[("a", 30, 1), ("b", 10, 2)]), inner(0, 1)],
+            )
+            .unwrap();
+        let down = outer(2, &[("a", 30, -1), ("a", 10, 1)]);
+        let commit = assert_direct_epoch_retry(
+            runtime.as_mut(),
+            [
+                (vec![outer(2, &[("a", 31, -1)])], "generic_runtime_state"),
+                (vec![outer(2, &[("a", 10, 1)])], "generic_runtime_state"),
+                (vec![down.clone(), inner(1, -2)], "generic_runtime_state"),
+            ],
+            vec![down],
+        );
+        let removed = DeltaRecord::new(
+            DeltaKey::from_json(json!("a")),
+            DeltaValue::from_json(json!({"score": 30})),
+            -1,
+        );
+        assert_eq!(
+            commit.output_deltas[0].delta.net_rows().unwrap(),
+            vec![removed.clone()]
+        );
+        let checkpoint = runtime.checkpoint().unwrap();
+        let mut restored = restore_standing_runtime(checkpoint.clone()).unwrap();
+        assert_projected_scores_page(restored.as_ref(), 2, &[]);
+        let mut torn = checkpoint;
+        let state = torn.state_payload.as_mut().unwrap();
+        let mut payload: Value = velorix_core::arrow_state::from_state(&state.payload).unwrap();
+        let score = &mut payload["outer_rows"]["\"a\""]["values"]["score"];
+        assert_eq!(*score, json!(10));
+        *score = json!(30);
+        state.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
+        torn.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
+        assert!(restore_standing_runtime(torn).is_err());
+        let up = restored
+            .apply_changes(
+                3,
+                EpochIdempotencyKey::new("reverse").unwrap(),
+                vec![
+                    outer(4, &[("a", 30, 1)]),
+                    outer(5, &[("a", 10, -1), ("b", 10, -2)]),
+                    inner(1, -2),
+                    inner(2, 2),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            up.output_deltas[0].delta.net_rows().unwrap(),
+            vec![removed.inverse().unwrap()]
+        );
+        let mut restored = restore_standing_runtime(restored.checkpoint().unwrap()).unwrap();
+        assert_projected_scores_page(restored.as_ref(), 3, &[("a", 30)]);
+        // Exactly one inner occurrence survived the compensating batches.
+        restored
+            .apply_changes(
+                4,
+                EpochIdempotencyKey::new("empty").unwrap(),
+                vec![inner(3, -1)],
+            )
+            .unwrap();
+        assert_projected_scores_page(restored.as_ref(), 4, &[]);
+    }
 }
 
 #[test]
@@ -25299,13 +25479,33 @@ fn analytic_frame_late_insert_and_retraction_correct_nulls_across_restore() {
 
     // An old row-dropping snapshot must not seed reads while corrections
     // retract a different, recomputed baseline.
-    let mut torn = checkpoint;
-    let state = torn.state_payload.as_mut().unwrap();
-    let mut payload: Value = velorix_core::arrow_state::from_state(&state.payload).unwrap();
-    payload["published_output"] = json!({"records": []});
-    state.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
-    torn.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
-    assert!(restore_standing_runtime(torn).is_err());
+    let rehash = |edit: fn(&mut Value)| {
+        let mut torn = checkpoint.clone();
+        let state = torn.state_payload.as_mut().unwrap();
+        let mut payload: Value = velorix_core::arrow_state::from_state(&state.payload).unwrap();
+        assert_eq!(payload["rows"]["\"z\""]["key"], json!("z"));
+        edit(&mut payload);
+        state.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
+        torn.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
+        torn
+    };
+    assert!(restore_standing_runtime(rehash(|_| {})).is_ok());
+    for torn in [
+        rehash(|p| p["published_output"]["records"] = json!([])),
+        // Both singleton z and a navigate to NULL. Equal lengths alone cannot
+        // detect a duplicated embedded key and an unchecked output row.
+        rehash(|p| p["rows"]["\"z\""]["key"] = json!("a")),
+        rehash(|p| p["rows"]["\"z\""]["weight"] = json!(0)),
+        rehash(|p| p["rows"]["\"z\""]["weight"] = json!(2)),
+        rehash(|p| {
+            p["published_output"]["records"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"key": "a", "value": {"prev_score": 30}, "weight": 1}));
+        }),
+    ] {
+        assert!(restore_standing_runtime(torn).is_err());
+    }
 
     for (epoch, weight, expected) in [(2, 1, &corrected[..]), (3, -1, &initial[..])] {
         let commit = apply_frame_batch(

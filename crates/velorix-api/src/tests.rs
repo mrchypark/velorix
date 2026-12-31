@@ -1190,6 +1190,7 @@ pub(super) struct CountingObjectStore {
     inner: Arc<dyn ObjectStore>,
     counts: ObjectStoreAccessCounts,
     ingest_put_delay: Duration,
+    staging_put_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     page_get_gate: Option<(
         Arc<tokio::sync::Notify>,
         Arc<tokio::sync::Notify>,
@@ -1350,6 +1351,7 @@ impl CountingObjectStore {
             inner,
             counts,
             ingest_put_delay: Duration::ZERO,
+            staging_put_gate: None,
             page_get_gate: None,
         }
     }
@@ -1388,6 +1390,12 @@ impl ObjectStore for CountingObjectStore {
             logical.put_attempt_bytes = logical
                 .put_attempt_bytes
                 .saturating_add(payload.content_length() as u64);
+        }
+        if location.as_ref().starts_with("v1/ingest-staging/") {
+            if let Some((entered, resume)) = &self.staging_put_gate {
+                entered.notify_one();
+                resume.notified().await;
+            }
         }
         self.counts
             .put_paths
@@ -13810,6 +13818,160 @@ pub(super) async fn test_authoritative_api_state_with_store(
 }
 
 #[tokio::test]
+async fn authoritative_publish_renewal_is_scoped_to_the_blocked_request() {
+    const TTL: u64 = 90;
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        Commit,
+        Takeover,
+        Expire,
+        Cancel,
+    }
+
+    for end in [End::Commit, End::Takeover, End::Expire, End::Cancel] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let entered = Arc::new(Notify::new());
+            let resume = Arc::new(Notify::new());
+            let mut store = CountingObjectStore::new(Arc::new(InMemory::new()), Default::default());
+            store.staging_put_gate = Some((entered.clone(), resume.clone()));
+            let meta = Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+            let mut state =
+                test_authoritative_api_state_with_store(Arc::new(store), "owner-a", meta.clone())
+                    .await;
+            let config = state.relation_ingest_config.as_mut().unwrap();
+            config.authority_ttl_ms = TTL;
+            let key = RelationPartitionAuthorityKey {
+                namespace: config.namespace.clone(),
+                relation_id: "r".into(),
+                stream_id: "s".into(),
+                partition_id: 0,
+            };
+            let router = app(state);
+            let catalog = test_relation_catalog_for_e2e(
+                &key.relation_id,
+                &[
+                    ("k", VelorixLogicalTypeV1::Utf8, false),
+                    ("v", VelorixLogicalTypeV1::Int64, false),
+                ],
+            );
+            let registered = call_json(
+                &router,
+                Method::POST,
+                "/v1/relations",
+                json!({"catalog": public_catalog_fixture(&catalog)}),
+            )
+            .await;
+            assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+            let mut request = Box::pin(call_json(
+                &router,
+                Method::POST,
+                "/v1/relations/ingest",
+                json!({"batches":[{
+                    "relation_id":key.relation_id,
+                    "relation_version":catalog.relation_schema.relation_version,
+                    "stream_id":key.stream_id, "partition_id":0, "start_offset_inclusive":0,
+                    "rows":[{"k":"a","v":1}]
+                }]}),
+            ));
+            let clock = &meta.inner;
+            let token = || async {
+                clock
+                    .read_relation_partition_authority(&key)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            let (first, extended) = tokio::select! {
+                response = &mut request => panic!("finished before renewal: {response:?}"),
+                tokens = async {
+                    entered.notified().await;
+                    let first = token().await;
+                    clock
+                        .set_partition_authority_clock_for_test(first.expires_at_unix_ms - 10)
+                        .await;
+                    loop {
+                        let next = token().await;
+                        if next.expires_at_unix_ms > first.expires_at_unix_ms {
+                            break (first, next);
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                } => tokens,
+            };
+            assert_eq!(extended.key, key);
+            assert_eq!(extended.owner_epoch, first.owner_epoch);
+            assert_eq!(extended.owner_id, first.owner_id);
+            clock
+                .set_partition_authority_clock_for_test(first.expires_at_unix_ms + 1)
+                .await;
+            match end {
+                End::Commit => {
+                    resume.notify_one();
+                    let result = request.await;
+                    assert_eq!(result.0, StatusCode::CREATED, "{result:?}");
+                    assert_eq!(result.1["outcome"], "appended");
+                }
+                End::Cancel => drop(request),
+                End::Takeover | End::Expire => {
+                    clock
+                        .set_partition_authority_clock_for_test(extended.expires_at_unix_ms)
+                        .await;
+                    let expected = if matches!(end, End::Takeover) {
+                        let acquired = clock
+                            .acquire_relation_partition_authority(
+                                meta::AcquireRelationPartitionAuthorityRequest {
+                                    key: key.clone(),
+                                    owner_id: "owner-b".into(),
+                                    current_token: None,
+                                    ttl_ms: TTL,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        assert!(matches!(
+                            acquired,
+                            meta::AcquireRelationPartitionAuthorityOutcome::Acquired(_)
+                        ));
+                        StatusCode::CONFLICT
+                    } else {
+                        // renew() can acquire a successor epoch even for the same owner.
+                        StatusCode::SERVICE_UNAVAILABLE
+                    };
+                    // Leave PUT blocked: termination must come from renewal, not publish.
+                    let result = request.await;
+                    assert_eq!(result.0, expected, "{result:?}");
+                }
+            }
+            // A leaked renewer would move expiry after the clock advances again.
+            resume.notify_one();
+            let stopped = token().await;
+            match end {
+                End::Takeover => assert_eq!(stopped.owner_id, "owner-b"),
+                End::Expire => assert!(stopped.owner_epoch > first.owner_epoch),
+                End::Commit | End::Cancel => assert_eq!(stopped.owner_epoch, first.owner_epoch),
+            }
+            clock
+                .set_partition_authority_clock_for_test(stopped.expires_at_unix_ms - 1)
+                .await;
+            tokio::time::sleep(Duration::from_millis(TTL)).await;
+            assert_eq!(token().await, stopped);
+            let commits = clock
+                .list_relation_authoritative_ingest_publications(&key)
+                .await
+                .unwrap();
+            if matches!(end, End::Commit) {
+                assert_eq!(commits.len(), 1);
+                assert_eq!(commits[0].reservation.writer_epoch, first.owner_epoch);
+            } else {
+                assert!(commits.is_empty(), "{end:?}: {commits:?}");
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("stalled publication: {end:?}"));
+    }
+}
+
+#[tokio::test]
 async fn authoritative_publisher_reacquires_same_owner_token_on_new_api_startup() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let meta = Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
@@ -24750,6 +24912,163 @@ async fn seed_legacy_eager_checkpoint_for_compatibility(state: &ApiState, view_i
         .unwrap()
         .unwrap();
     assert!(checkpoint.demand_materialization.is_none());
+}
+
+#[tokio::test]
+async fn eager_retry_authenticates_receipt_inputs_at_the_published_ancestor() {
+    const VIEW: &str = "correctable";
+    const INGEST: &str = "/v1/relations/purchases/ingest";
+    const OWNER: &str = "stable-correction-owner";
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let meta = Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let state = test_authoritative_api_state_with_store(store.clone(), OWNER, meta.clone()).await;
+    let router = app(state.clone());
+    let catalog = test_purchases_event_time_catalog();
+    let relation = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog": public_catalog_fixture(&catalog)}),
+    )
+    .await;
+    assert_eq!(relation.0, StatusCode::CREATED, "{relation:?}");
+    let created = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id": VIEW, "input_relation_id": "purchases",
+            "input_relation_version": "2026-05-24.v1",
+            "sql": "select user_id, window_start, window_end, sum(amount) as total, count(*) as count from tumble(purchases, event_time, interval '60 seconds') group by user_id, window_start, window_end",
+            "correction_horizon_ns": 120_000_000_000i64
+        }),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{created:?}");
+    seed_legacy_eager_checkpoint_for_compatibility(&state, VIEW).await;
+    let active = read_test_active_view(&state, VIEW).await.unwrap();
+    let identity = active_standing_runtime_identity(&active).unwrap();
+    let head =
+        || meta.read_standing_runtime_checkpoint(&identity.tenant_id, &identity.program_id, VIEW);
+    let batch = |offset: u64, amount: i64| {
+        json!({
+            "relation_version": "2026-05-24.v1", "stream_id": "correction-stream",
+            "partition_id": 0, "start_offset_inclusive": offset,
+            "event_time_watermark": {
+                "event_time_column_id": "event_time",
+                "max_observed_event_time_ns": 60_000_000_000i64, "watermark_ns": 60_000_000_000i64
+            },
+            "rows": [{"user_id": "alice", "amount": amount, "event_time": (offset + 1) * 10_000_000_000u64}]
+        })
+    };
+    let a = call_json(&router, Method::POST, INGEST, batch(0, 10)).await;
+    assert_eq!(a.0, StatusCode::CREATED, "{a:?}");
+    let first = head().await.unwrap().unwrap();
+    let b = call_json(&router, Method::POST, INGEST, batch(1, 7)).await;
+    assert_eq!(b.0, StatusCode::CREATED, "{b:?}");
+    let second = head().await.unwrap().unwrap();
+    assert!(second.logical_epoch > first.logical_epoch);
+    assert_eq!(second.previous_checkpoint_key, first.checkpoint_key);
+    assert_eq!(a.1["materialized_through"], first.logical_epoch);
+    assert_eq!(b.1["materialized_through"], second.logical_epoch);
+
+    drop(router);
+    let runtime_owner = state.owner_id.clone();
+    drop(state);
+    let mut restarted =
+        test_authoritative_api_state_with_store(store.clone(), OWNER, meta.clone()).await;
+    restarted.owner_id = runtime_owner;
+    assert_eq!(
+        restarted
+            .restore_standing_program_runtimes_from_active_views()
+            .await
+            .unwrap(),
+        1
+    );
+    let router = app(restarted);
+    let retry = call_json(&router, Method::POST, INGEST, batch(0, 10)).await;
+    assert_eq!(retry.0, StatusCode::OK, "{retry:?}");
+    assert_eq!(retry.1["outcome"], "duplicate");
+    assert_eq!(retry.1["materialized_through"], first.logical_epoch);
+    assert_eq!(retry.1["materialization"]["active_views"], 1);
+    assert_eq!(retry.1["materialization"]["applied_batches"], 0);
+    assert_eq!(retry.1["materialization"]["checkpoint_writes"], 0);
+    assert_eq!(
+        retry.1["materialization"]["checkpoint_publication_writes"],
+        0
+    );
+    assert_eq!(head().await.unwrap().unwrap(), second);
+
+    let key = ObjectKey::ingest_epoch_view_convergence(
+        b.1["epoch_manifest_id"].as_str().unwrap(),
+        &identity.tenant_id,
+        &identity.program_id,
+        VIEW,
+    )
+    .unwrap();
+    let path = Path::from(key.as_str());
+    let original = store.get(&path).await.unwrap().bytes().await.unwrap();
+    let receipt: Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(receipt["replay_checkpoints"][0]["end_offset_exclusive"], 2);
+
+    // A is a real published ancestor, but does not cover B's second row.
+    let mut swapped = receipt.clone();
+    swapped["logical_epoch"] = json!(first.logical_epoch);
+    swapped["checkpoint_key"] = json!(first.checkpoint_key);
+    swapped["checkpoint_content_hash"] = json!(first.content_hash);
+    swapped["output_refs"] = json!(first.output_manifest_refs);
+    // A well-formed key at A's epoch outside B's published predecessor chain.
+    let mut detached = swapped.clone();
+    detached["checkpoint_content_hash"] = json!(second.content_hash);
+    detached["checkpoint_key"] = json!(ObjectKey::standing_runtime_checkpoint(
+        &identity.tenant_id,
+        &identity.program_id,
+        VIEW,
+        first.logical_epoch,
+        &second.content_hash,
+    )
+    .unwrap()
+    .as_str());
+    // B covers this smaller end too; coverage alone must not accept it.
+    let mut shortened = receipt.clone();
+    shortened["replay_checkpoints"][0]["end_offset_exclusive"] = json!(1);
+    let mut changed = receipt.clone();
+    changed["replay_checkpoints"][0]["partition_id"] = json!(1);
+    let mut repeated = receipt.clone();
+    repeated["replay_checkpoints"]
+        .as_array_mut()
+        .unwrap()
+        .push(receipt["replay_checkpoints"][0].clone());
+    let mut empty = receipt;
+    empty["replay_checkpoints"] = json!([]);
+    for (tampered, reason) in [
+        (swapped, "checkpoint lacks input coverage"),
+        (detached, "checkpoint pointer mismatch"),
+        (shortened, "replay vector mismatch"),
+        (changed, "replay vector mismatch"),
+        (repeated, "replay vector mismatch"),
+        (empty, "replay vector mismatch"),
+    ] {
+        store
+            .put(&path, serde_json::to_vec(&tampered).unwrap().into())
+            .await
+            .unwrap();
+        let (status, body) = call_json(&router, Method::POST, INGEST, batch(1, 7)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains(reason), "{body}");
+        assert_eq!(head().await.unwrap().unwrap(), second);
+    }
+    store.put(&path, original.into()).await.unwrap();
+    let query = call_json(
+        &router,
+        Method::POST,
+        "/v1/views/correctable/query",
+        json!({}),
+    )
+    .await;
+    assert_eq!(query.0, StatusCode::OK, "{query:?}");
+    assert_eq!(query.1["rows"][0]["total"], 17);
+    assert_eq!(query.1["rows"][0]["count"], 2);
 }
 
 fn test_output_commit_ref(checkpoint: &RuntimeCheckpoint) -> &str {

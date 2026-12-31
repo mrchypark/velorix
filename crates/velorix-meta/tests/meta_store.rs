@@ -732,6 +732,103 @@ async fn relation_reservation_scopes_namespace_and_rejects_legacy_batch_collisio
 }
 
 #[tokio::test]
+async fn mixed_reservations_exclude_each_other_in_both_orders() {
+    let store = InMemoryMetaStore::default();
+    check_mixed_reservations(&store, &store).await;
+}
+
+#[cfg(feature = "rhiza-backend")]
+#[tokio::test]
+async fn rhiza_mixed_reservations_exclude_each_other_in_both_orders() {
+    use velorix_meta::{
+        rhiza_kv::RhizaKvStore, rhiza_meta::RhizaKvMetaStore, rhiza_sql_store::RhizaSqlStateStore,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let kv = RhizaKvStore::open_config(rhizadb::Config::new(dir.path()).node_id("a").local())
+        .await
+        .unwrap();
+    // Independent tick locks over one database: the race must be safe at SQL commit.
+    let sql = RhizaSqlStateStore::new(kv);
+    let relation = RhizaKvMetaStore::from_sql_store(sql.clone());
+    let legacy = RhizaKvMetaStore::from_sql_store(sql);
+    check_mixed_reservations(&relation, &legacy).await;
+    drop(legacy);
+    relation.close().await.unwrap();
+}
+
+async fn check_mixed_reservations(relation_store: &dyn MetaStore, legacy_store: &dyn MetaStore) {
+    use ReserveIngestRangeOutcome::{Conflict, Duplicate, Reserved};
+
+    let range = |start: u64| relation_reservation(start, start + 10, &start.to_string());
+    let token = match relation_store
+        .acquire_relation_partition_authority(AcquireRelationPartitionAuthorityRequest {
+            key: relation_authority_key(&range(0).relation_id),
+            owner_id: "a".into(),
+            current_token: None,
+            ttl_ms: 100,
+        })
+        .await
+        .unwrap()
+    {
+        AcquireRelationPartitionAuthorityOutcome::Acquired(token) => token,
+        other => panic!("unexpected relation authority: {other:?}"),
+    };
+    let relation = |reservation| {
+        relation_store.reserve_relation_authoritative_ingest_range(
+            ReserveRelationAuthoritativeIngestRangeRequest {
+                reservation,
+                authority: token.clone(),
+            },
+        )
+    };
+    let partition = acquire_partition(legacy_store, partition_key(), "b", None).await;
+    for (base, authority) in [(0, None), (100, Some(partition))] {
+        let legacy = |reservation| match &authority {
+            None => legacy_store.reserve_ingest_range(reservation),
+            Some(token) => legacy_store.reserve_authoritative_ingest_range(
+                ReserveAuthoritativeIngestRangeRequest {
+                    reservation,
+                    authority: token.clone(),
+                },
+            ),
+        };
+
+        // Relation first: reject an exact cross-path retry, overlap alone and key alone.
+        let left = range(base);
+        let right = range(base + 10);
+        let mut reused = range(base + 20);
+        assert_eq!(relation(left.clone()).await.unwrap(), Reserved);
+        assert_eq!(legacy(left.clone()).await.unwrap(), Conflict);
+        assert_eq!(legacy(range(base + 5)).await.unwrap(), Conflict);
+        reused.batch_key.clone_from(&left.batch_key);
+        assert_eq!(legacy(reused.clone()).await.unwrap(), Conflict);
+
+        // An adjacent range with a different key is valid. Now reverse the roles.
+        assert_eq!(legacy(right.clone()).await.unwrap(), Reserved);
+        assert_eq!(relation(right.clone()).await.unwrap(), Conflict);
+        assert_eq!(relation(range(base + 15)).await.unwrap(), Conflict);
+        reused.batch_key.clone_from(&right.batch_key);
+        assert_eq!(relation(reused).await.unwrap(), Conflict);
+        assert_eq!(relation(left).await.unwrap(), Duplicate);
+        assert_eq!(legacy(right).await.unwrap(), Duplicate);
+
+        // Race an overlap and, in reverse order, a disjoint batch-key reuse.
+        let mut disjoint = range(base + 60);
+        disjoint.batch_key = range(base + 50).batch_key;
+        for (a, b) in [
+            tokio::join!(relation(range(base + 30)), legacy(range(base + 35))),
+            tokio::join!(legacy(range(base + 50)), relation(disjoint)),
+        ] {
+            assert!(matches!(
+                (a.unwrap(), b.unwrap()),
+                (Reserved, Conflict) | (Conflict, Reserved)
+            ));
+        }
+    }
+}
+
+#[tokio::test]
 async fn relation_source_cut_uses_committed_publications_only_and_stops_at_holes() {
     let store = InMemoryMetaStore::default();
     let key = relation_authority_key("orders");
@@ -2498,7 +2595,7 @@ fn partition_pointer(key: PartitionAuthorityKey, suffix: &str) -> PartitionCheck
 }
 
 async fn acquire_partition(
-    store: &InMemoryMetaStore,
+    store: &dyn MetaStore,
     key: PartitionAuthorityKey,
     owner_id: &str,
     current_token: Option<PartitionAuthorityToken>,

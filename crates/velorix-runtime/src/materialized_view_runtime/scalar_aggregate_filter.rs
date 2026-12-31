@@ -331,9 +331,10 @@ impl StandingProgramRuntime for ScalarAggregateFilterRuntime {
         // Both input mutators can fail after changing state. Keep all fallible
         // work inside one boundary, including frontier and Arrow validation.
         let staged = (|| {
+            let mut changes = BTreeMap::<String, Vec<DeltaRecord>>::new();
             for input in &input_changes {
                 if input.relation_id == self.plan.outer_input_relation_id {
-                    self.apply_outer_input(input)?;
+                    self.collect_outer_input(input, &mut changes)?;
                 } else if input.relation_id == self.plan.scalar_input_relation_id {
                     self.apply_scalar_input(input)?;
                 } else {
@@ -343,6 +344,41 @@ impl StandingProgramRuntime for ScalarAggregateFilterRuntime {
                 }
                 advance_input_frontier(&mut next_frontiers, input)?;
                 advance_input_event_time_frontier(&mut next_event_time_frontiers, input)?;
+            }
+            for (key, records) in changes {
+                let previous = self.outer_rows.remove(&key);
+                if let Some(record) = corrected_input_image(
+                    records,
+                    previous
+                        .as_ref()
+                        .map(|row| (&row.key, &row.values, row.weight)),
+                )? {
+                    let values = record
+                        .value
+                        .as_json()
+                        .as_object()
+                        .ok_or_else(invalid_runtime_state)?;
+                    self.outer_rows.insert(
+                        key,
+                        ScalarOuterRow {
+                            key: record.key.as_json().clone(),
+                            values: values.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                            weight: record.weight,
+                        },
+                    );
+                }
+            }
+            // A later batch in the epoch may compensate an earlier retraction.
+            if matches!(
+                self.plan.scalar_aggregate.function,
+                LogicalPlanAggregateFunctionV1::Min | LogicalPlanAggregateFunctionV1::Max
+            ) && self
+                .scalar_state
+                .values
+                .values()
+                .any(|entry| entry.weight < 0)
+            {
+                return Err(invalid_runtime_state());
             }
             if u64::try_from(self.outer_rows.len()).unwrap_or(u64::MAX)
                 > self.plan.resource_contract.max_outer_rows
@@ -533,11 +569,21 @@ impl StandingProgramRuntime for ScalarAggregateFilterRuntime {
             &payload.output_schema,
             &payload.plan,
         )?;
+        if payload
+            .outer_rows
+            .iter()
+            .any(|(key, row)| row.weight <= 0 || *key != canonical_json(&row.key))
+            || payload
+                .scalar_state
+                .values
+                .iter()
+                .any(|(key, entry)| entry.weight <= 0 || *key != canonical_json(&entry.value))
+        {
+            return Err(invalid_checkpoint());
+        }
         if payload.outer_rows.values().any(|row| {
-            row.weight > 0
-                && !row
-                    .values
-                    .contains_key(&payload.plan.outer_comparison_column_id)
+            !row.values
+                .contains_key(&payload.plan.outer_comparison_column_id)
         }) {
             return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
                 field: "scalar_aggregate_filter_checkpoint_outer_comparison_column",
@@ -568,7 +614,7 @@ impl StandingProgramRuntime for ScalarAggregateFilterRuntime {
             .map(|entry| (entry.idempotency_key, entry.logical_epoch))
             .collect();
         retain_recent_applied_epochs(&mut applied_epochs);
-        Ok(Self {
+        let runtime = Self {
             identity: checkpoint.identity,
             outer_catalog: payload.outer_catalog,
             scalar_catalog: payload.scalar_catalog,
@@ -585,7 +631,15 @@ impl StandingProgramRuntime for ScalarAggregateFilterRuntime {
             input_event_time_frontiers: checkpoint.input_event_time_frontiers,
             applied_epochs,
             logical_epoch: checkpoint.logical_epoch,
-        })
+        };
+        if runtime
+            .recompute_all_outputs()
+            .map_err(|_| invalid_checkpoint())?
+            != runtime.published_output
+        {
+            return Err(invalid_checkpoint());
+        }
+        Ok(runtime)
     }
 }
 
@@ -612,9 +666,10 @@ struct ScalarAggregateFilterCheckpointPayload {
 }
 
 impl ScalarAggregateFilterRuntime {
-    fn apply_outer_input(
-        &mut self,
+    fn collect_outer_input(
+        &self,
         input: &RelationInputBatch,
+        changes: &mut BTreeMap<String, Vec<DeltaRecord>>,
     ) -> Result<(), StandingProgramRuntimeError> {
         validate_input_matches_schema(input, &self.outer_input_schema, "scalar_aggregate_outer")?;
         let mut columns = filter_project_input_column_ids(&self.plan.projection);
@@ -643,36 +698,10 @@ impl ScalarAggregateFilterRuntime {
             })?
         };
         for record in delta.net_rows().map_err(|_| invalid_runtime_state())? {
-            let key = canonical_json(record.key.as_json());
-            let entry = self
-                .outer_rows
-                .entry(key)
-                .or_insert_with(|| ScalarOuterRow {
-                    key: record.key.as_json().clone(),
-                    values: BTreeMap::new(),
-                    weight: 0,
-                });
-            entry.weight = entry
-                .weight
-                .checked_add(record.weight)
-                .ok_or_else(invalid_runtime_state)?;
-            if entry.weight < 0 {
-                return Err(invalid_runtime_state());
-            }
-            if entry.weight == 0 {
-                self.outer_rows
-                    .remove(&canonical_json(record.key.as_json()));
-                continue;
-            }
-            let value = record
-                .value
-                .as_json()
-                .as_object()
-                .ok_or_else(invalid_runtime_state)?;
-            entry.values = value
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
+            changes
+                .entry(canonical_json(record.key.as_json()))
+                .or_default()
+                .push(record);
         }
         Ok(())
     }
@@ -834,7 +863,8 @@ impl ScalarAggregateFilterRuntime {
                         .weight
                         .checked_add(record.weight)
                         .ok_or_else(invalid_runtime_state)?;
-                    if entry.weight <= 0 {
+                    // Retain signed debt until all batches have been seen.
+                    if entry.weight == 0 {
                         self.scalar_state.values.remove(&key);
                     }
                 }

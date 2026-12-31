@@ -307,6 +307,37 @@ pub(super) async fn ingest_relation_rows(
     .await
 }
 
+// Dropped with the publish attempt, including on request cancellation. Meta's
+// expiry is in logical ticks; this cadence is not evidence of continued ownership.
+async fn renew_during_publication(
+    publisher: &RelationIngestPublisher,
+    pinned: &velorix_control::meta_admin::RelationPartitionAuthorityToken,
+) -> RelationIngestPublisherError {
+    let session = publisher.session();
+    let ttl = publisher.config().authority_ttl_ms;
+    let interval = std::time::Duration::from_millis((ttl / 3).max(1));
+    let same_fence = |token: &velorix_control::meta_admin::RelationPartitionAuthorityToken| {
+        token.key == pinned.key
+            && token.owner_id == pinned.owner_id
+            && token.owner_epoch == pinned.owner_epoch
+    };
+    loop {
+        tokio::time::sleep(interval).await;
+        if !session.token().await.as_ref().is_some_and(same_fence) {
+            break;
+        }
+        // An expired token can yield a new acquisition, not a renewal.
+        match publisher.renew().await {
+            Ok(token) if same_fence(&token) => {}
+            Ok(_) => break,
+            Err(error) => return error,
+        }
+    }
+    RelationIngestPublisherError::AuthorityLost {
+        source: Box::new(MetaStoreError::PartitionAuthorityInvalidToken),
+    }
+}
+
 /// Ingest an epoch of batches atomically.
 ///
 /// This endpoint processes all batches in the request as a single atomic transaction.
@@ -536,7 +567,8 @@ pub(super) async fn ingest_epoch(
                         &state,
                         &epoch_manifest,
                         identity,
-                        &active.spec.view_id,
+                        active,
+                        &prepared_batches,
                     )
                     .await?
                     .is_some();
@@ -568,14 +600,18 @@ pub(super) async fn ingest_epoch(
             publication_outcomes.push(PublishIngestReservationOutcome::Duplicate);
             continue;
         }
-        let publication = publisher
-            .publish(
+        // Poll both futures here: publish can hold the token during a Meta RPC, so
+        // awaiting renewal in a timer arm would stop the very future releasing it.
+        let publication = tokio::select! {
+            biased;
+            result = publisher.publish(
                 prepared.request.start_offset_inclusive,
                 prepared.end_offset_exclusive,
                 prepared.envelope.clone(),
-            )
-            .await
-            .map_err(relation_ingest_publisher_error_to_api)?;
+            ) => result,
+            error = renew_during_publication(&publisher, &authority) => Err(error),
+        }
+        .map_err(relation_ingest_publisher_error_to_api)?;
         if let Some(cache) = state.materialized_read_cache.as_ref() {
             if let Some(cache_key) = demand_source::demand_source_cache_key(
                 &state,
@@ -1427,12 +1463,30 @@ pub(super) async fn persist_ingest_epoch_view_convergence(
     }
 }
 
+// Manifest identity is independent of batch order. Keep every end offset:
+// merging by partition or deduplicating would hide altered receipt entries.
+fn canonical_receipt_points(points: &[ReplayCheckpoint]) -> Vec<&ReplayCheckpoint> {
+    let mut ordered = points.iter().collect::<Vec<_>>();
+    ordered.sort_unstable_by_key(|&point| {
+        (
+            point.relation_id.as_deref(),
+            point.relation_version.as_deref(),
+            point.stream_id.as_str(),
+            point.partition_id,
+            point.end_offset_exclusive,
+        )
+    });
+    ordered
+}
+
 pub(super) async fn read_ingest_epoch_view_convergence(
     state: &ApiState,
     epoch_manifest: &PersistedIngestEpochManifest,
     identity: &StandingProgramIdentity,
-    view_id: &str,
+    active: &ActiveMaterializedView,
+    prepared_batches: &[PreparedIngestBatch],
 ) -> Result<Option<IngestEpochViewConvergenceRecord>, ApiError> {
+    let view_id = active.spec.view_id.as_str();
     let key = ObjectKey::ingest_epoch_view_convergence(
         &epoch_manifest.epoch_manifest_id,
         &identity.tenant_id,
@@ -1455,6 +1509,25 @@ pub(super) async fn read_ingest_epoch_view_convergence(
         view_id,
         key.as_str(),
     )?;
+    let matching = prepared_batches
+        .iter()
+        .filter(|batch| view_uses_prepared_ingest_batch(active, batch))
+        .collect::<Vec<_>>();
+    let expected = matching
+        .iter()
+        .copied()
+        .map(replay_checkpoint_from_prepared_ingest)
+        .collect::<Vec<_>>();
+    if expected.is_empty()
+        || expected.len() != record.replay_checkpoints.len()
+        || canonical_receipt_points(&expected)
+            != canonical_receipt_points(&record.replay_checkpoints)
+    {
+        return Err(ApiError::bad_request(format!(
+            "ingest epoch view convergence replay vector mismatch at {}",
+            key.as_str()
+        )));
+    }
     let mut checkpoint = if let Some(meta_store) = state.meta_store.as_ref() {
         let pointer = meta_store
             .read_standing_runtime_checkpoint(
@@ -1508,6 +1581,14 @@ pub(super) async fn read_ingest_epoch_view_convergence(
     {
         return Err(ApiError::bad_request(format!(
             "ingest epoch view convergence checkpoint mismatch at {}",
+            key.as_str()
+        )));
+    }
+    // Only the acknowledged ancestor may prove coverage, not a later head.
+    let replay = standing_runtime_replay_plan_from_record_ref(&checkpoint);
+    if !prepared_batches_are_covered_by_replay_plan(&replay, &matching) {
+        return Err(ApiError::bad_request(format!(
+            "ingest epoch view convergence checkpoint lacks input coverage at {}",
             key.as_str()
         )));
     }
@@ -2043,9 +2124,15 @@ async fn ensure_no_ingest_epoch_view_runtime_failures_with_snapshot(
         {
             continue;
         }
-        if read_ingest_epoch_view_convergence(state, epoch_manifest, identity, &active.spec.view_id)
-            .await?
-            .is_some()
+        if read_ingest_epoch_view_convergence(
+            state,
+            epoch_manifest,
+            identity,
+            active,
+            prepared_batches,
+        )
+        .await?
+        .is_some()
         {
             continue;
         }
@@ -2118,7 +2205,8 @@ async fn apply_standing_runtime_prepared_ingests_with_snapshot(
                 state,
                 epoch_manifest,
                 identity,
-                &active.spec.view_id,
+                active,
+                prepared_batches,
             )
             .await?
             {
