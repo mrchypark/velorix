@@ -9374,6 +9374,8 @@ fn meta_error_to_api(error: MetaStoreError) -> ApiError {
         MetaStoreError::Remote(_)
         | MetaStoreError::Oss(_)
         | MetaStoreError::Rhiza(_)
+        | MetaStoreError::RhizaMutationTooLarge { .. }
+        | MetaStoreError::RhizaInvalidRequest { .. }
         | MetaStoreError::RhizaIndeterminate { .. }
         | MetaStoreError::RhizaContention { .. } => ApiError::internal(error),
     }

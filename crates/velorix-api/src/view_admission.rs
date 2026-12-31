@@ -436,6 +436,31 @@ pub(super) fn view_has_published_view_inputs(runtime: &MaterializedViewRuntimeBi
         .any(|binding| matches!(binding, StandingInputBindingV1::PublishedView { .. }))
 }
 
+// Only the mutations carrying the submitted view spec or active record can
+// attribute this preflight failure to the registration. Not registry reads,
+// empty initialization, admin imports or later lifecycle changes.
+fn view_registration_meta_error(error: MetaStoreError) -> ApiError {
+    let MetaStoreError::RhizaMutationTooLarge {
+        operation,
+        estimated_bytes,
+        preflight_limit_bytes,
+        statement_count,
+    } = error
+    else {
+        return meta_error_to_api(error);
+    };
+    let mut response = ApiError::payload_too_large(format!(
+        "{error}; simplify the view definition or reduce its metadata before retrying"
+    ));
+    response.details = Some(json!({
+        "operation": operation,
+        "estimated_bytes": estimated_bytes,
+        "preflight_limit_bytes": preflight_limit_bytes,
+        "statement_count": statement_count,
+    }));
+    response
+}
+
 async fn begin_authoritative_view_bootstrap(
     state: &ApiState,
     spec: &StandingViewSpec,
@@ -518,7 +543,7 @@ async fn begin_authoritative_view_bootstrap(
     match meta_store
         .begin_view_bootstrap(request)
         .await
-        .map_err(meta_error_to_api)?
+        .map_err(view_registration_meta_error)?
     {
         BeginViewBootstrapOutcome::Created(control)
         | BeginViewBootstrapOutcome::Duplicate(control) => Ok(control),
@@ -866,7 +891,7 @@ pub(super) async fn register_materialized_view_execution(
             record: record.clone(),
         })
         .await
-        .map_err(meta_error_to_api)?;
+        .map_err(view_registration_meta_error)?;
     match outcome {
         CreateActiveViewRecordOutcomeV1::Created(versioned) => {
             if versioned.record != record {
@@ -1613,4 +1638,32 @@ pub(super) fn process_incarnation_owner_id(operator_id: String) -> Result<String
         "{operator_id}/pid-{}/boot-{boot_nanos}",
         std::process::id()
     ))
+}
+
+#[test]
+fn only_registration_maps_the_rhiza_preflight_to_413() {
+    let limit = || MetaStoreError::RhizaMutationTooLarge {
+        operation: "begin_view_bootstrap",
+        estimated_bytes: 132_000,
+        preflight_limit_bytes: 131_072,
+        statement_count: 2,
+    };
+    let rejected = view_registration_meta_error(limit());
+    assert_eq!(rejected.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let details = rejected.details.unwrap();
+    assert_eq!(details["operation"], "begin_view_bootstrap");
+    assert_eq!(details["estimated_bytes"], 132_000);
+    assert_eq!(details["preflight_limit_bytes"], 131_072);
+    assert_eq!(
+        meta_error_to_api(limit()).status,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let opaque = MetaStoreError::RhizaInvalidRequest {
+        operation: "create_active_view_record",
+        context: "stage=commit_scoped_diff".into(),
+    };
+    assert_eq!(
+        view_registration_meta_error(opaque).status,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
 }

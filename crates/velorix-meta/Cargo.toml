@@ -6,7 +6,7 @@ rust-version.workspace = true
 license = "MIT OR Apache-2.0"
 
 [features]
-rhiza-backend = ["dep:rhizadb", "dep:uuid", "dep:axum"]
+rhiza-backend = ["dep:rhizadb", "dep:uuid", "dep:axum", "dep:zstd"]
 
 [dependencies]
 axum = { workspace = true, optional = true }
@@ -15,6 +15,7 @@ base64 = { workspace = true }
 async-trait = { workspace = true }
 rhizadb = { version = "=0.55.2", optional = true }
 uuid = { workspace = true, optional = true }
+zstd = { version = "=0.14.5", default-features = false, optional = true }
 rustls = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true }

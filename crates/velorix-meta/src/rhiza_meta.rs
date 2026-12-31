@@ -406,7 +406,10 @@ impl RhizaKvMetaStore {
                 return;
             }
         };
-        let loaded = match self.load_scoped(&point_scope).await {
+        let loaded = match self
+            .load_scoped("sync_view_dependency_edges", &point_scope)
+            .await
+        {
             Ok(loaded) => loaded,
             Err(err) => {
                 if std::env::var_os("VELORIX_META_DIAGNOSTICS").is_some() {
@@ -536,12 +539,16 @@ impl RhizaKvMetaStore {
         self.sql.close().await.map_err(sql_store_error)
     }
 
-    async fn load_scoped(&self, scope: &MutationScope) -> Result<LoadedScoped, MetaStoreError> {
+    async fn load_scoped(
+        &self,
+        operation: &'static str,
+        scope: &MutationScope,
+    ) -> Result<LoadedScoped, MetaStoreError> {
         let (clock, rows) = self
             .sql
             .load_scoped(&scope.exact_keys, &scope.scopes, &scope.full_sections)
             .await
-            .map_err(sql_store_error)?;
+            .map_err(|error| scoped_sql_error(operation, "load_scoped", error))?;
         let state = match clock {
             Some(c) => scoped_rows_to_state(c, &rows).map_err(sql_store_error)?,
             None => InMemoryMetaState::default(),
@@ -560,7 +567,7 @@ impl RhizaKvMetaStore {
         Fut: Future<Output = Result<R, MetaStoreError>>,
     {
         let started = std::time::Instant::now();
-        let loaded = self.load_scoped(&scope).await;
+        let loaded = self.load_scoped(operation, &scope).await;
         let result = match loaded {
             Ok(loaded) => {
                 let logical_tick = loaded.state.partition_authority_now_unix_ms;
@@ -602,7 +609,7 @@ impl RhizaKvMetaStore {
             attempts: MAX_CAS_ATTEMPTS,
         });
         for attempt in 0..MAX_CAS_ATTEMPTS {
-            let loaded = match self.load_scoped(&scope).await {
+            let loaded = match self.load_scoped(operation, &scope).await {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     result = Err(error);
@@ -655,7 +662,7 @@ impl RhizaKvMetaStore {
             {
                 Ok(committed) => committed,
                 Err(error) => {
-                    result = Err(sql_store_error(error));
+                    result = Err(scoped_sql_error(operation, "commit_scoped_diff", error));
                     break;
                 }
             };
@@ -789,9 +796,53 @@ fn rhiza_error(error: RhizaKvError) -> MetaStoreError {
     }
 }
 
+fn scoped_sql_error(
+    operation: &'static str,
+    stage: &'static str,
+    error: SqlStoreError,
+) -> MetaStoreError {
+    match error {
+        SqlStoreError::Commit {
+            source: RhizaKvError::RequestTooLarge {
+                encoded_bytes,
+                limit,
+                statement_count,
+                ..
+            },
+            ..
+        } => MetaStoreError::RhizaMutationTooLarge {
+            operation,
+            estimated_bytes: encoded_bytes,
+            preflight_limit_bytes: limit,
+            statement_count,
+        },
+        // The SDK rejection and rejected receipt already converge on Operation.
+        // Do not expose native text, request IDs, SQL or bound values.
+        SqlStoreError::Commit {
+            source: RhizaKvError::Operation { code, .. },
+            statement_count,
+            changed_value_json_bytes,
+        } if code == "invalid_request" => MetaStoreError::RhizaInvalidRequest {
+            operation,
+            context: format!(
+                "stage=commit_scoped_diff statements={statement_count} changed_value_json_bytes={changed_value_json_bytes}"
+            ),
+        },
+        SqlStoreError::Rhiza(RhizaKvError::Operation { code, .. }) if code == "invalid_request" => {
+            MetaStoreError::RhizaInvalidRequest {
+                operation,
+                context: format!("stage={stage}"),
+            }
+        }
+        other => sql_store_error(other),
+    }
+}
+
 fn sql_store_error(error: SqlStoreError) -> MetaStoreError {
     match error {
-        SqlStoreError::Rhiza(error) => rhiza_error(error),
+        SqlStoreError::Rhiza(error) | SqlStoreError::Commit { source: error, .. } => {
+            rhiza_error(error)
+        }
         SqlStoreError::Invalid(detail) => MetaStoreError::Serialization(detail),
     }
 }
@@ -1965,6 +2016,34 @@ mod tests {
         .await
         .unwrap();
         (directory, store)
+    }
+
+    #[test]
+    fn opaque_commit_rejection_reports_only_operation_and_sizes() {
+        let operation = "create_active_view_record";
+        let error = scoped_sql_error(
+            operation,
+            "commit_scoped_diff",
+            SqlStoreError::Commit {
+                source: RhizaKvError::Operation {
+                    code: "invalid_request".into(),
+                    message: "private SQL and bound values".into(),
+                },
+                statement_count: 3,
+                changed_value_json_bytes: 66_350,
+            },
+        );
+        let status = crate::meta_status(error);
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(status.details().is_empty());
+        let remote = crate::view_mutation_error(operation, status);
+        let message = remote.to_string();
+        assert!(matches!(remote, MetaStoreError::Remote(_)));
+        assert!(message.contains("invalid_request"));
+        assert!(message.contains("op=create_active_view_record"));
+        assert!(message.contains("changed_value_json_bytes=66350"));
+        assert!(!message.contains("private"));
+        assert!(!message.contains("preflight"));
     }
 
     #[tokio::test]

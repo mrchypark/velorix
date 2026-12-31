@@ -981,6 +981,116 @@ async fn relation_reservation_takeover_is_fenced_and_preserves_committed_ranges(
 }
 
 #[tokio::test]
+async fn incompressible_active_view_rejection_preserves_registry_across_reopen() {
+    use velorix_meta::{
+        CreateActiveViewRecordOutcomeV1, CreateActiveViewRecordRequestV1, MetaStoreError,
+    };
+
+    // #97: unlike the repeated bytes in the multi-record test below, this single
+    // value must still exceed the command budget after the store's zstd encoding.
+    fn incompressible_suffix() -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut state = 0x97ab_41c5_6e83_2df1_u64;
+        (0..180 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                ALPHABET[(state % ALPHABET.len() as u64) as usize] as char
+            })
+            .collect()
+    }
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().display().to_string();
+    let kv = RhizaKvStore::open(path.clone(), "meta-avr-oversize")
+        .await
+        .unwrap();
+    let store = RhizaKvMetaStore::new(kv.clone());
+    let scope = ActiveViewRegistryScopeV1 {
+        authority_store_id: "store-a".into(),
+        namespace: "issue-97".into(),
+    };
+    let original = ActiveMaterializedViewRecord {
+        schema_version: 3,
+        view_id: "original".into(),
+        spec_hash: format!("velorix-view-spec-sha256-v1:{}", "a".repeat(64)),
+        execution_mode: None,
+        api: None,
+        artifact: None,
+        runtime: None,
+        lifecycle: None,
+    };
+    let created = store
+        .create_active_view_record(CreateActiveViewRecordRequestV1 {
+            scope: scope.clone(),
+            record: original.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        created,
+        CreateActiveViewRecordOutcomeV1::Created(_)
+    ));
+    let read = || ActiveViewRegistryReadRequestV1 {
+        scope: scope.clone(),
+    };
+    let committed = store
+        .read_active_view_registry_snapshot(read())
+        .await
+        .unwrap();
+    assert!(committed.imported);
+    assert_eq!(committed.snapshot_revision, 1);
+    assert_eq!(committed.records.len(), 1);
+    assert_eq!(committed.records[0].generation, 1);
+    assert_eq!(committed.records[0].record, original);
+
+    let oversized = ActiveMaterializedViewRecord {
+        view_id: "oversized".into(),
+        spec_hash: format!("velorix-view-spec-sha256-v1:{}", incompressible_suffix()),
+        ..original
+    };
+    match store
+        .create_active_view_record(CreateActiveViewRecordRequestV1 {
+            scope: scope.clone(),
+            record: oversized,
+        })
+        .await
+    {
+        Err(MetaStoreError::RhizaMutationTooLarge {
+            operation,
+            estimated_bytes,
+            ..
+        }) => {
+            assert_eq!(operation, "create_active_view_record");
+            assert!(estimated_bytes > 128 * 1024, "estimate: {estimated_bytes}");
+        }
+        Err(error) => panic!("expected RhizaMutationTooLarge, got {error:?}"),
+        Ok(_) => panic!("oversized active view was not rejected"),
+    }
+    assert_eq!(
+        store
+            .read_active_view_registry_snapshot(read())
+            .await
+            .unwrap(),
+        committed
+    );
+
+    drop(store);
+    kv.close().await.unwrap();
+    let reopened = RhizaKvMetaStore::open(path, "meta-avr-oversize")
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened
+            .read_active_view_registry_snapshot(read())
+            .await
+            .unwrap(),
+        committed
+    );
+}
+
+#[tokio::test]
 async fn normalized_active_view_registry_exceeds_128kib_and_migrates_legacy_row() {
     use serde_json::json;
     use velorix_meta::CreateActiveViewRecordOutcomeV1;
