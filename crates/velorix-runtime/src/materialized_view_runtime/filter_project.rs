@@ -92,11 +92,19 @@ impl FilterProjectRuntime {
         &self,
         page: SnapshotPageRequest,
     ) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
-        materialized_generic_delta_page_batch(
+        super::output::keyed_read_page(
+            &self.logical_plan,
             &self.output_schema,
-            &self.current_output(),
             self.logical_epoch,
             page,
+            |page| {
+                materialized_generic_delta_page_batch(
+                    &self.output_schema,
+                    &self.current_output(),
+                    self.logical_epoch,
+                    page,
+                )
+            },
         )
     }
 
@@ -295,6 +303,8 @@ impl StandingProgramRuntime for FilterProjectRuntime {
                 next_published_output,
                 self.plan.top_k.as_ref(),
                 &self.plan,
+                &self.output_schema,
+                &self.catalog,
             )?;
             strip_filter_project_hidden_order_value(next_published_output, &self.plan)?
         };
@@ -568,6 +578,18 @@ impl StandingProgramRuntime for FilterProjectRuntime {
         let full_output = payload
             .full_output
             .unwrap_or_else(|| payload.published_output.clone());
+        // A top-k snapshot can hide retained rows that will become visible later.
+        for column in &payload.output_schema.columns {
+            if column.data_type == SqlDataType::Null
+                && full_output
+                    .records()
+                    .iter()
+                    .chain(payload.published_output.records())
+                    .any(|row| row.value.as_json().get(&column.name) != Some(&Value::Null))
+            {
+                return Err(invalid_checkpoint());
+            }
+        }
         if payload.plan.output_key_input_column_id.is_some() {
             filter_project_published_output_from_full_output(full_output.clone(), &payload.plan)
                 .map_err(|_| invalid_checkpoint())?;

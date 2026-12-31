@@ -2,12 +2,9 @@
 //!
 //! Materializes `SELECT ... FROM left INNER JOIN right ON
 //! left.start < right.end AND right.start < left.end` for non-null
-//! timestamp endpoints. Every epoch applies both sides atomically and
-//! recomputes the full overlap match set from the interval states, then
-//! diffs against the previous output (exact, same class as the window
-//! full-output diff). Retractions are exact because matches are recomputed
-//! from the post-epoch states; the resource contract bounds state and
-//! per-epoch work and fails the epoch closed on overflow.
+//! timestamp endpoints. Probe left changes against the old right state,
+//! then right changes against the updated left state. Both scans share
+//! one candidate budget, including pairs rejected by the end predicate.
 
 use super::*;
 use crate::materialized_view_runtime::{
@@ -29,8 +26,8 @@ pub struct IntervalJoinRuntime {
     right_intervals: BTreeMap<String, IntervalRow>,
     left_by_start: BTreeSet<(i64, String)>,
     right_by_start: BTreeSet<(i64, String)>,
-    left_lengths: BTreeMap<i64, usize>,
-    right_lengths: BTreeMap<i64, usize>,
+    left_lengths: BTreeMap<u64, usize>,
+    right_lengths: BTreeMap<u64, usize>,
     published_output_map: BTreeMap<String, DeltaRecord>,
     published_batch: RecordBatch,
     input_frontiers: Vec<RelationFrontier>,
@@ -39,7 +36,7 @@ pub struct IntervalJoinRuntime {
     logical_epoch: LogicalEpoch,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct IntervalRow {
     key: Value,
@@ -150,15 +147,16 @@ impl IntervalJoinRuntime {
         )
     }
 
-    fn max_len(lengths: &BTreeMap<i64, usize>) -> i64 {
+    // A valid i64 endpoint pair can span more than i64::MAX nanoseconds.
+    fn max_len(lengths: &BTreeMap<u64, usize>) -> u64 {
         lengths.keys().next_back().copied().unwrap_or(0)
     }
 
-    fn inc_len(lengths: &mut BTreeMap<i64, usize>, len: i64) {
+    fn inc_len(lengths: &mut BTreeMap<u64, usize>, len: u64) {
         *lengths.entry(len).or_insert(0) += 1;
     }
 
-    fn dec_len(lengths: &mut BTreeMap<i64, usize>, len: i64) {
+    fn dec_len(lengths: &mut BTreeMap<u64, usize>, len: u64) {
         if let Some(count) = lengths.get_mut(&len) {
             if *count <= 1 {
                 lengths.remove(&len);
@@ -171,138 +169,138 @@ impl IntervalJoinRuntime {
     fn apply_side_incremental(
         intervals: &mut BTreeMap<String, IntervalRow>,
         by_start: &mut BTreeSet<(i64, String)>,
-        lengths: &mut BTreeMap<i64, usize>,
+        lengths: &mut BTreeMap<u64, usize>,
         start_column: &str,
         end_column: &str,
-        records: &[DeltaRecord],
+        mut records: Vec<DeltaRecord>,
     ) -> Result<IntervalSidePatch, StandingProgramRuntimeError> {
-        let mut before_map: BTreeMap<String, Option<IntervalRow>> = BTreeMap::new();
-        for record in records {
-            let key = canonical_json(record.key.as_json());
-            before_map
-                .entry(key.clone())
-                .or_insert_with(|| intervals.get(&key).cloned());
-            let old_bounds = intervals.get(&key).map(|r| (r.start_ns, r.end_ns));
-            let entry = intervals.entry(key.clone()).or_insert_with(|| IntervalRow {
-                key: record.key.as_json().clone(),
-                start_ns: 0,
-                end_ns: 0,
-                values: BTreeMap::new(),
-                weight: 0,
-            });
-            entry.weight = entry
-                .weight
-                .checked_add(record.weight)
+        // Net the entire epoch with each touched key's prior row. A correction
+        // is a signed pair, not a last-write-wins update in encoded value order.
+        let mut staged = BTreeMap::<String, Option<IntervalRow>>::new();
+        for record in &records {
+            staged.insert(canonical_json(record.key.as_json()), None);
+        }
+        for key in staged.keys() {
+            if let Some(row) = intervals.get(key) {
+                records.push(DeltaRecord::new(
+                    DeltaKey::from_json(row.key.clone()),
+                    DeltaValue::from_json(Value::Object(row.values.clone().into_iter().collect())),
+                    row.weight,
+                ));
+            }
+        }
+        let survivors = DeltaBatch::from_records(records)
+            .net_rows()
+            .map_err(|_| invalid_runtime_state())?;
+        for record in survivors {
+            let key = record.key.as_json();
+            let slot = staged
+                .get_mut(&canonical_json(key))
                 .ok_or_else(invalid_runtime_state)?;
-            if entry.weight < 0 {
-                let rollback: Vec<_> = before_map.into_iter().collect();
-                Self::rollback_side(intervals, by_start, lengths, rollback);
+            // A key can have multiplicity, but only one surviving value.
+            if record.weight <= 0 || key.is_null() || slot.is_some() {
                 return Err(invalid_runtime_state());
             }
-            if entry.weight == 0 {
-                if let Some((s, e)) = old_bounds {
-                    by_start.remove(&(s, key.clone()));
-                    Self::dec_len(lengths, e.saturating_sub(s));
-                }
-                intervals.remove(&key);
+            let values = record
+                .value
+                .as_json()
+                .as_object()
+                .ok_or_else(invalid_runtime_state)?;
+            let endpoint = |column: &str| {
+                values
+                    .get(column)
+                    .and_then(Value::as_i64)
+                    .ok_or_else(invalid_runtime_state)
+            };
+            let start_ns = endpoint(start_column)?;
+            let end_ns = endpoint(end_column)?;
+            if start_ns >= end_ns {
+                return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                    field: "interval_join_endpoint_order",
+                });
+            }
+            *slot = Some(IntervalRow {
+                key: key.clone(),
+                start_ns,
+                end_ns,
+                values: values.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                weight: record.weight,
+            });
+        }
+
+        let mut deltas = Vec::new();
+        let mut rollback = Vec::new();
+        for (key, after) in staged {
+            let before = intervals.get(&key);
+            if before == after.as_ref() {
                 continue;
             }
-            let parse_res =
-                (|| -> Result<(i64, i64, BTreeMap<String, Value>), StandingProgramRuntimeError> {
-                    let value = record
-                        .value
-                        .as_json()
-                        .as_object()
-                        .ok_or_else(invalid_runtime_state)?;
-                    let start = value
-                        .get(start_column)
-                        .and_then(Value::as_i64)
-                        .ok_or_else(invalid_runtime_state)?;
-                    let end = value
-                        .get(end_column)
-                        .and_then(Value::as_i64)
-                        .ok_or_else(invalid_runtime_state)?;
-                    if start >= end {
-                        return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                            field: "interval_join_endpoint_order",
-                        });
-                    }
-                    let values = value.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                    Ok((start, end, values))
-                })();
-            match parse_res {
-                Ok((start, end, values)) => {
-                    if old_bounds != Some((start, end)) {
-                        if let Some((s, e)) = old_bounds {
-                            by_start.remove(&(s, key.clone()));
-                            Self::dec_len(lengths, e.saturating_sub(s));
-                        }
-                        by_start.insert((start, key));
-                        Self::inc_len(lengths, end.saturating_sub(start));
-                    }
-                    entry.start_ns = start;
-                    entry.end_ns = end;
-                    entry.values = values;
-                }
-                Err(err) => {
-                    let rollback: Vec<_> = before_map.into_iter().collect();
-                    Self::rollback_side(intervals, by_start, lengths, rollback);
-                    return Err(err);
-                }
+            if let Some(row) = before {
+                // Both restore and staging require strictly positive weights.
+                deltas.push((row.clone(), -row.weight));
             }
-        }
-        let mut deltas = Vec::with_capacity(before_map.len() * 2);
-        let mut rollback = Vec::with_capacity(before_map.len());
-        for (key, before) in before_map {
-            let after = intervals.get(&key).cloned();
-            if let Some(ref b) = before {
-                let neg = b.weight.checked_neg().ok_or_else(invalid_runtime_state)?;
-                deltas.push((b.clone(), neg));
+            if let Some(row) = &after {
+                deltas.push((row.clone(), row.weight));
             }
-            if let Some(a) = after {
-                let w = a.weight;
-                deltas.push((a, w));
-            }
-            rollback.push((key, before));
+            let old = Self::replace_interval(intervals, by_start, lengths, &key, after);
+            rollback.push((key, old));
         }
         Ok((rollback, deltas))
+    }
+
+    fn replace_interval(
+        intervals: &mut BTreeMap<String, IntervalRow>,
+        by_start: &mut BTreeSet<(i64, String)>,
+        lengths: &mut BTreeMap<u64, usize>,
+        key: &str,
+        next: Option<IntervalRow>,
+    ) -> Option<IntervalRow> {
+        let old = intervals.remove(key);
+        if let Some(row) = &old {
+            by_start.remove(&(row.start_ns, key.to_owned()));
+            Self::dec_len(lengths, row.end_ns.abs_diff(row.start_ns));
+        }
+        if let Some(row) = next {
+            by_start.insert((row.start_ns, key.to_owned()));
+            Self::inc_len(lengths, row.end_ns.abs_diff(row.start_ns));
+            intervals.insert(key.to_owned(), row);
+        }
+        old
     }
 
     fn rollback_side(
         intervals: &mut BTreeMap<String, IntervalRow>,
         by_start: &mut BTreeSet<(i64, String)>,
-        lengths: &mut BTreeMap<i64, usize>,
+        lengths: &mut BTreeMap<u64, usize>,
         rollback: Vec<(String, Option<IntervalRow>)>,
     ) {
         for (key, before) in rollback {
-            if let Some(cur) = intervals.remove(&key) {
-                by_start.remove(&(cur.start_ns, key.clone()));
-                Self::dec_len(lengths, cur.end_ns.saturating_sub(cur.start_ns));
-            }
-            if let Some(row) = before {
-                by_start.insert((row.start_ns, key.clone()));
-                Self::inc_len(lengths, row.end_ns.saturating_sub(row.start_ns));
-                intervals.insert(key, row);
-            }
+            let _ = Self::replace_interval(intervals, by_start, lengths, &key, before);
         }
     }
 
-    fn emit_interval_match(
+    fn probe_interval_pair(
         &self,
         left_row: &IntervalRow,
         right_row: &IntervalRow,
-        weight: i64,
+        weights: (i64, i64),
         touched: &mut BTreeMap<String, DeltaRecord>,
-        op_count: &mut u64,
+        remaining: &mut u64,
     ) -> Result<(), StandingProgramRuntimeError> {
-        if weight == 0 {
+        *remaining = remaining.checked_sub(1).ok_or(
+            StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "interval_join_resource_contract",
+            },
+        )?;
+        if left_row.start_ns >= right_row.end_ns || right_row.start_ns >= left_row.end_ns {
             return Ok(());
         }
-        *op_count = op_count.saturating_add(1);
-        if *op_count > self.plan.resource_contract.max_matches_per_epoch {
-            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                field: "interval_join_resource_contract",
-            });
+        let weight = weights
+            .0
+            .checked_mul(weights.1)
+            .ok_or_else(invalid_runtime_state)?;
+        if weight == 0 {
+            return Ok(());
         }
         let mut output = serde_json::Map::new();
         for column in &self.plan.output_columns {
@@ -342,23 +340,23 @@ impl IntervalJoinRuntime {
 
     /// Left columns the runtime must carry in state: the output projection
     /// plus the left endpoints.
-    fn left_state_columns(&self) -> Vec<String> {
+    fn left_state_columns(plan: &SupportedIntervalJoinPlanV1) -> Vec<String> {
         let mut columns = BTreeSet::new();
-        for column in &self.plan.output_columns {
+        for column in &plan.output_columns {
             columns.insert(column.left_column_id.clone());
         }
-        columns.insert(self.plan.left_start_column_id.clone());
-        columns.insert(self.plan.left_end_column_id.clone());
+        columns.insert(plan.left_start_column_id.clone());
+        columns.insert(plan.left_end_column_id.clone());
         columns.into_iter().collect()
     }
 
     /// Right columns the runtime must carry in state: the right endpoints
     /// and the right key.
-    fn right_state_columns(&self) -> Vec<String> {
+    fn right_state_columns(plan: &SupportedIntervalJoinPlanV1) -> Vec<String> {
         let mut columns = BTreeSet::new();
-        columns.insert(self.plan.right_start_column_id.clone());
-        columns.insert(self.plan.right_end_column_id.clone());
-        columns.insert(self.plan.right_key_column_id.clone());
+        columns.insert(plan.right_start_column_id.clone());
+        columns.insert(plan.right_end_column_id.clone());
+        columns.insert(plan.right_key_column_id.clone());
         columns.into_iter().collect()
     }
 }
@@ -420,8 +418,8 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
 
         let mut next_frontiers = self.input_frontiers.clone();
         let mut next_event_time_frontiers = self.input_event_time_frontiers.clone();
-        let left_value_columns = self.left_state_columns();
-        let right_value_columns = self.right_state_columns();
+        let left_value_columns = Self::left_state_columns(&self.plan);
+        let right_value_columns = Self::right_state_columns(&self.plan);
         let mut left_records = Vec::new();
         let mut right_records = Vec::new();
         for input in &input_changes {
@@ -484,7 +482,7 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
                     }
                 })?
             };
-            target.extend(delta.net_rows().map_err(|_| invalid_runtime_state())?);
+            target.extend_from_slice(delta.records());
             advance_input_frontier(&mut next_frontiers, input)?;
             advance_input_event_time_frontier(&mut next_event_time_frontiers, input)?;
         }
@@ -495,7 +493,7 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
             &mut self.left_lengths,
             self.plan.left_start_column_id.as_str(),
             self.plan.left_end_column_id.as_str(),
-            &left_records,
+            left_records,
         )?;
         if u64::try_from(self.left_intervals.len()).unwrap_or(u64::MAX)
             > self.plan.resource_contract.max_intervals_per_side
@@ -511,36 +509,23 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
             });
         }
         let mut touched_pairs = BTreeMap::new();
-        let mut op_count = 0u64;
+        // V1 has no separate comparison limit. Each candidate can emit at most
+        // one match, so the same ceiling bounds both work and emitted matches.
+        let mut remaining = self.plan.resource_contract.max_matches_per_epoch;
         let right_max_len = Self::max_len(&self.right_lengths);
         for (left_row, dw_left) in &left_deltas {
-            let min_start = left_row.start_ns.saturating_sub(right_max_len);
+            let min_start = left_row.start_ns.saturating_sub_unsigned(right_max_len);
             for (_, right_key) in self.right_by_start.range((
                 std::ops::Bound::Included((min_start, String::new())),
                 std::ops::Bound::Excluded((left_row.end_ns, String::new())),
             )) {
                 let right_row = &self.right_intervals[right_key];
-                if left_row.start_ns >= right_row.end_ns {
-                    continue;
-                }
-                let weight = match dw_left.checked_mul(right_row.weight) {
-                    Some(w) => w,
-                    None => {
-                        Self::rollback_side(
-                            &mut self.left_intervals,
-                            &mut self.left_by_start,
-                            &mut self.left_lengths,
-                            left_rollback,
-                        );
-                        return Err(invalid_runtime_state());
-                    }
-                };
-                if let Err(err) = self.emit_interval_match(
+                if let Err(err) = self.probe_interval_pair(
                     left_row,
                     right_row,
-                    weight,
+                    (*dw_left, right_row.weight),
                     &mut touched_pairs,
-                    &mut op_count,
+                    &mut remaining,
                 ) {
                     Self::rollback_side(
                         &mut self.left_intervals,
@@ -558,7 +543,7 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
             &mut self.right_lengths,
             self.plan.right_start_column_id.as_str(),
             self.plan.right_end_column_id.as_str(),
-            &right_records,
+            right_records,
         ) {
             Ok(res) => res,
             Err(err) => {
@@ -592,39 +577,18 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
         }
         let left_max_len = Self::max_len(&self.left_lengths);
         for (right_row, dw_right) in &right_deltas {
-            let min_start = right_row.start_ns.saturating_sub(left_max_len);
+            let min_start = right_row.start_ns.saturating_sub_unsigned(left_max_len);
             for (_, left_key) in self.left_by_start.range((
                 std::ops::Bound::Included((min_start, String::new())),
                 std::ops::Bound::Excluded((right_row.end_ns, String::new())),
             )) {
                 let left_row = &self.left_intervals[left_key];
-                if right_row.start_ns >= left_row.end_ns {
-                    continue;
-                }
-                let weight = match left_row.weight.checked_mul(*dw_right) {
-                    Some(w) => w,
-                    None => {
-                        Self::rollback_side(
-                            &mut self.right_intervals,
-                            &mut self.right_by_start,
-                            &mut self.right_lengths,
-                            right_rollback,
-                        );
-                        Self::rollback_side(
-                            &mut self.left_intervals,
-                            &mut self.left_by_start,
-                            &mut self.left_lengths,
-                            left_rollback,
-                        );
-                        return Err(invalid_runtime_state());
-                    }
-                };
-                if let Err(err) = self.emit_interval_match(
+                if let Err(err) = self.probe_interval_pair(
                     left_row,
                     right_row,
-                    weight,
+                    (left_row.weight, *dw_right),
                     &mut touched_pairs,
-                    &mut op_count,
+                    &mut remaining,
                 ) {
                     Self::rollback_side(
                         &mut self.right_intervals,
@@ -899,6 +863,44 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
         if compiled != payload.plan {
             return Err(invalid_checkpoint());
         }
+        // Indexes are reconstructed, not serialized. Never build a range
+        // from reversed bounds or a key inconsistent with its retained row.
+        let plan = &payload.plan;
+        for (rows, key, start, end, columns) in [
+            (
+                &payload.left_intervals,
+                &plan.left_key_column_id,
+                &plan.left_start_column_id,
+                &plan.left_end_column_id,
+                Self::left_state_columns(plan),
+            ),
+            (
+                &payload.right_intervals,
+                &plan.right_key_column_id,
+                &plan.right_start_column_id,
+                &plan.right_end_column_id,
+                Self::right_state_columns(plan),
+            ),
+        ] {
+            if u64::try_from(rows.len()).unwrap_or(u64::MAX)
+                > plan.resource_contract.max_intervals_per_side
+            {
+                return Err(invalid_checkpoint());
+            }
+            for (id, row) in rows {
+                if row.weight <= 0
+                    || row.start_ns >= row.end_ns
+                    || row.key.is_null()
+                    || *id != canonical_json(&row.key)
+                    || row.values.keys().ne(columns.iter())
+                    || row.values.get(key) != Some(&row.key)
+                    || row.values.get(start).and_then(Value::as_i64) != Some(row.start_ns)
+                    || row.values.get(end).and_then(Value::as_i64) != Some(row.end_ns)
+                {
+                    return Err(invalid_checkpoint());
+                }
+            }
+        }
         validate_published_output(&payload.published_output)?;
         let mut applied_epochs = payload
             .applied_epochs
@@ -918,11 +920,11 @@ impl StandingProgramRuntime for IntervalJoinRuntime {
             .collect();
         let mut left_lengths = BTreeMap::new();
         for r in payload.left_intervals.values() {
-            Self::inc_len(&mut left_lengths, r.end_ns.saturating_sub(r.start_ns));
+            Self::inc_len(&mut left_lengths, r.end_ns.abs_diff(r.start_ns));
         }
         let mut right_lengths = BTreeMap::new();
         for r in payload.right_intervals.values() {
-            Self::inc_len(&mut right_lengths, r.end_ns.saturating_sub(r.start_ns));
+            Self::inc_len(&mut right_lengths, r.end_ns.abs_diff(r.start_ns));
         }
         let published_output_map = delta_batch_to_keyed_map(&payload.published_output)?;
         let published_batch = materialized_delta_refs_to_record_batch(
@@ -1035,6 +1037,434 @@ fn validate_interval_join_contract(
             field: "interval_join_input_schemas",
         });
     }
-    let _ = output_schema;
+    if output_schema.columns.len() != plan.output_columns.len() + 1
+        || output_schema
+            .primary_key
+            .iter()
+            .ne(output_schema.columns.iter().map(|column| &column.name))
+    {
+        return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+            field: "interval_join_output_schema",
+        });
+    }
+    let projection = plan
+        .output_columns
+        .iter()
+        .map(|column| (left_catalog, &column.left_column_id, &column.output_name))
+        .chain(std::iter::once((
+            right_catalog,
+            &plan.right_key_column_id,
+            &plan.right_key_output_name,
+        )));
+    for ((catalog, id, name), column) in projection.zip(&output_schema.columns) {
+        if &column.name != name
+            || column.nullable
+            || column.data_type != sql_type_from_catalog_column(catalog_column(catalog, id)?)?
+        {
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "interval_join_output_schema",
+            });
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use velorix_core::{
+        example_fixtures::orders_sum_count_relation_catalog,
+        relation::{datafusion_schema_from_catalog, CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID},
+        standing_program::{BuiltinRuntimeIdentity, NativeCodePolicy},
+        view_plan::lower_supported_interval_join_sql_to_logical_plan,
+    };
+
+    fn catalog(name: &str, key: &str) -> VelorixRelationCatalogV1 {
+        let mut schema = orders_sum_count_relation_catalog().unwrap().relation_schema;
+        schema.relation_id = name.into();
+        schema.relation_name = name.into();
+        schema.primary_key_column_ids = vec![key.into()];
+        let endpoint = schema.columns[1].clone();
+        schema.columns.insert(2, endpoint);
+        for (index, name) in [key, "slot_start", "slot_end", "weight"].iter().enumerate() {
+            let column = &mut schema.columns[index];
+            column.name = (*name).into();
+            column.column_id = (*name).into();
+            column.ordinal = index as u32;
+        }
+        VelorixRelationCatalogV1::from_relation_schema(
+            schema,
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap()
+    }
+
+    fn runtime() -> IntervalJoinRuntime {
+        let catalogs = vec![
+            catalog("rides", "ride_id"),
+            catalog("vehicles", "vehicle_id"),
+        ];
+        let schemas = catalogs
+            .iter()
+            .map(|c| catalog_input_relation_schema(c).unwrap())
+            .collect::<Vec<_>>();
+        let mut output = schemas[0].clone();
+        output.relation_id = "pairs".into();
+        output.relation_name = "pairs".into();
+        output.schema_fingerprint = "interval-v1".into();
+        output.columns.push(schemas[1].columns[0].clone());
+        output.primary_key = output.columns.iter().map(|c| c.name.clone()).collect();
+        let sql = "select r.ride_id, r.slot_start, r.slot_end from rides r join vehicles v \
+                   on r.slot_start < v.slot_end and v.slot_start < r.slot_end";
+        let identity = StandingProgramIdentity {
+            tenant_id: "tenant".into(),
+            program_id: "join".into(),
+            view_ids: vec![output.relation_id.clone()],
+            sql_hash: stable_bytes_hash(sql.as_bytes()),
+            input_catalog_hash: stable_bytes_hash(b"input"),
+            output_schema_hash: stable_bytes_hash(b"output"),
+            planner_identity: "planner".into(),
+            builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+                name: CRATE_NAME.into(),
+                version: "1".into(),
+            }],
+            runtime_capabilities: vec!["materialized-view-runtime-v1".into()],
+            runtime_compatibility: "velorix-materialized-view-runtime-v1".into(),
+            checkpoint_codec_identity: "velorix-standing-program-checkpoint-v1".into(),
+            native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+        };
+        let plan = validate_supported_interval_join_sql(sql, &catalogs).unwrap();
+        let logical =
+            lower_supported_interval_join_sql_to_logical_plan(sql, &catalogs, &output).unwrap();
+        IntervalJoinRuntime::new_with_logical_plan(
+            identity,
+            catalogs,
+            schemas,
+            output,
+            sql.into(),
+            plan,
+            logical,
+        )
+        .unwrap()
+    }
+
+    fn input(
+        catalog: &VelorixRelationCatalogV1,
+        offset: u64,
+        rows: &[(&str, i64, i64, i64)],
+    ) -> RelationInputBatch {
+        let batch = RecordBatch::try_new(
+            datafusion_schema_from_catalog(catalog).unwrap(),
+            vec![
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.3))),
+            ],
+        )
+        .unwrap();
+        RelationInputBatch::source_relation(
+            catalog.relation_schema.relation_id.clone(),
+            catalog.relation_schema.relation_version.clone(),
+            "stream".into(),
+            0,
+            catalog.schema_fingerprint.to_string(),
+            offset,
+            offset + rows.len() as u64,
+            None,
+            vec![batch],
+        )
+    }
+
+    #[test]
+    fn nonmatches_share_one_budget_and_failed_epoch_is_retryable() {
+        let mut rt = runtime();
+        // Long intervals widen both probes, but no two opposite intervals overlap.
+        let seed = vec![
+            input(&rt.left_catalog, 0, &[("z", 0, 100, 1)]),
+            input(
+                &rt.right_catalog,
+                0,
+                &[("a", 110, 120, 1), ("b", 1000, 1100, 1)],
+            ),
+        ];
+        rt.apply_changes(1, EpochIdempotencyKey::new("seed").unwrap(), seed)
+            .unwrap();
+        rt.plan.resource_contract.max_matches_per_epoch = 1;
+        let before = rt.checkpoint().unwrap();
+        let key = EpochIdempotencyKey::new("probe").unwrap();
+        let changes = vec![
+            input(&rt.left_catalog, 1, &[("x", 130, 135, 1)]),
+            input(&rt.right_catalog, 2, &[("c", 150, 160, 1)]),
+        ];
+        assert!(matches!(
+            rt.apply_changes(2, key.clone(), changes.clone()),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "interval_join_resource_contract"
+            })
+        ));
+        assert_eq!(rt.checkpoint().unwrap(), before);
+        assert_eq!(rt.left_by_start.len(), 1);
+        assert_eq!(rt.right_by_start.len(), 2);
+        assert_eq!(rt.left_lengths, BTreeMap::from([(100, 1)]));
+        assert_eq!(rt.right_lengths, BTreeMap::from([(10, 1), (100, 1)]));
+
+        // Exhaustion in the first pass also rolls back the whole side.
+        let two_left = input(
+            &rt.left_catalog,
+            1,
+            &[("x", 130, 135, 1), ("y", 140, 145, 1)],
+        );
+        assert!(matches!(
+            rt.apply_changes(2, key.clone(), vec![two_left]),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "interval_join_resource_contract"
+            })
+        ));
+        assert_eq!(rt.checkpoint().unwrap(), before);
+
+        // An earlier edit on this side must also roll back on repeated key overflow.
+        let overflow = input(
+            &rt.left_catalog,
+            1,
+            &[("x", 130, 135, 1), ("z", 0, 100, i64::MAX)],
+        );
+        assert!(rt.apply_changes(2, key.clone(), vec![overflow]).is_err());
+        assert_eq!(rt.checkpoint().unwrap(), before);
+        rt.plan.resource_contract.max_matches_per_epoch = 2;
+        let commit = rt.apply_changes(2, key, changes).unwrap();
+        assert!(commit.output_deltas[0].delta.records().is_empty());
+        assert_eq!(rt.logical_epoch(), 2);
+    }
+
+    #[test]
+    fn wide_interval_survives_restore_and_weight_product_overflow_rolls_back() {
+        let mut rt = runtime();
+        let left = input(&rt.left_catalog, 0, &[("wide", i64::MIN, i64::MAX, 1)]);
+        rt.apply_changes(1, EpochIdempotencyKey::new("wide").unwrap(), vec![left])
+            .unwrap();
+        let before = rt.checkpoint().unwrap();
+        let mut rt = IntervalJoinRuntime::restore(before.clone()).unwrap();
+        let key = EpochIdempotencyKey::new("right").unwrap();
+        let increment = input(&rt.left_catalog, 1, &[("wide", i64::MIN, i64::MAX, 1)]);
+        let overflow = input(&rt.right_catalog, 0, &[("r", 10, 11, i64::MAX)]);
+        assert!(rt
+            .apply_changes(2, key.clone(), vec![increment, overflow])
+            .is_err());
+        assert_eq!(rt.checkpoint().unwrap(), before);
+        let right = input(&rt.right_catalog, 0, &[("r", 10, 11, 1)]);
+        let commit = rt.apply_changes(2, key, vec![right]).unwrap();
+        assert_eq!(commit.output_deltas[0].delta.records().len(), 1);
+        assert_eq!(commit.output_deltas[0].delta.records()[0].weight, 1);
+    }
+
+    #[test]
+    fn same_key_corrections_match_in_both_value_orders_on_either_side() {
+        for left in [true, false] {
+            let mut rt = runtime();
+            let (changing, fixed) = if left {
+                (rt.left_catalog.clone(), &rt.right_catalog)
+            } else {
+                (rt.right_catalog.clone(), &rt.left_catalog)
+            };
+            let seed = vec![
+                input(&changing, 0, &[("k", 30, 40, 1)]),
+                input(fixed, 0, &[("v", 11, 12, 1)]),
+            ];
+            rt.apply_changes(1, EpochIdempotencyKey::new("seed").unwrap(), seed)
+                .unwrap();
+            for (epoch, offset, old, new, weight) in [(2, 1, 30, 10, 1), (3, 3, 10, 30, -1)] {
+                let change = input(
+                    &changing,
+                    offset,
+                    &[("k", old, old + 10, -1), ("k", new, new + 10, 1)],
+                );
+                let commit = rt
+                    .apply_changes(
+                        epoch,
+                        EpochIdempotencyKey::new(epoch.to_string()).unwrap(),
+                        vec![change],
+                    )
+                    .unwrap();
+                let delta = commit.output_deltas[0].delta.records();
+                assert_eq!(delta.len(), 1);
+                assert_eq!(delta[0].weight, weight);
+                let checkpoint = rt.checkpoint().unwrap();
+                rt = IntervalJoinRuntime::restore(checkpoint.clone()).unwrap();
+                assert_eq!(rt.checkpoint().unwrap(), checkpoint);
+                assert_eq!(rt.published_batch.num_rows(), usize::from(weight > 0));
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_values_and_unmatched_retractions_are_atomic() {
+        let mut rt = runtime();
+        let seed = input(&rt.left_catalog, 0, &[("k", 10, 20, 1)]);
+        rt.apply_changes(1, EpochIdempotencyKey::new("seed").unwrap(), vec![seed])
+            .unwrap();
+        let before = rt.checkpoint().unwrap();
+        let key = EpochIdempotencyKey::new("replace").unwrap();
+        for weight in [1, -1] {
+            let change = input(&rt.left_catalog, 1, &[("k", 30, 40, weight)]);
+            assert!(rt.apply_changes(2, key.clone(), vec![change]).is_err());
+            assert_eq!(rt.checkpoint().unwrap(), before);
+        }
+        let changes = vec![
+            input(&rt.left_catalog, 1, &[("k", 30, 40, 1)]),
+            input(&rt.left_catalog, 2, &[("k", 10, 20, -1)]),
+        ];
+        rt.apply_changes(2, key, changes).unwrap();
+        assert_eq!(rt.left_intervals.values().next().unwrap().start_ns, 30);
+    }
+
+    #[test]
+    fn cancelling_matches_still_charge_both_probes() {
+        let mut rt = runtime();
+        let seed = input(&rt.right_catalog, 0, &[("v", 0, 2, 1)]);
+        rt.apply_changes(1, EpochIdempotencyKey::new("seed").unwrap(), vec![seed])
+            .unwrap();
+        let changes = vec![
+            input(&rt.left_catalog, 0, &[("k", 1, 3, 1)]),
+            input(&rt.right_catalog, 1, &[("v", 0, 2, -1)]),
+        ];
+        let key = EpochIdempotencyKey::new("cancel").unwrap();
+        rt.plan.resource_contract.max_matches_per_epoch = 1;
+        let before = rt.checkpoint().unwrap();
+        let index = rt.right_by_start.clone();
+        assert!(matches!(
+            rt.apply_changes(2, key.clone(), changes.clone()),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "interval_join_resource_contract"
+            })
+        ));
+        assert_eq!(rt.checkpoint().unwrap(), before);
+        assert!(rt.left_by_start.is_empty() && rt.left_lengths.is_empty());
+        assert_eq!(rt.right_by_start, index);
+        assert_eq!(rt.right_lengths, BTreeMap::from([(2, 1)]));
+        rt.plan.resource_contract.max_matches_per_epoch = 2;
+        let commit = rt.apply_changes(2, key, changes).unwrap();
+        assert!(commit.output_deltas[0].delta.records().is_empty());
+        assert!(rt.published_output_map.is_empty());
+        assert!(rt.right_by_start.is_empty() && rt.right_lengths.is_empty());
+        assert_eq!(rt.left_by_start.len(), 1);
+    }
+
+    #[test]
+    fn touching_and_one_tick_overlap_at_both_limits() {
+        for start in [i64::MIN, i64::MAX - 4] {
+            for left in [true, false] {
+                let mut rt = runtime();
+                let (fixed, changing) = if left {
+                    (&rt.left_catalog, &rt.right_catalog)
+                } else {
+                    (&rt.right_catalog, &rt.left_catalog)
+                };
+                let seed = input(fixed, 0, &[("v", start, start + 2, 1)]);
+                let probe = input(
+                    changing,
+                    0,
+                    &[
+                        ("a", start + 2, start + 4, 1),
+                        ("b", start + 1, start + 4, 1),
+                    ],
+                );
+                rt.apply_changes(1, EpochIdempotencyKey::new("seed").unwrap(), vec![seed])
+                    .unwrap();
+                let commit = rt
+                    .apply_changes(2, EpochIdempotencyKey::new("probe").unwrap(), vec![probe])
+                    .unwrap();
+                let delta = commit.output_deltas[0].delta.records();
+                assert_eq!(delta.len(), 1);
+                let name = if left {
+                    &rt.plan.right_key_output_name
+                } else {
+                    &rt.plan.output_columns[0].output_name
+                };
+                assert_eq!(delta[0].key.as_json()[name.as_str()], "b");
+            }
+        }
+    }
+
+    #[test]
+    fn restore_rejects_inconsistent_rows_even_with_fresh_content_hash() {
+        let mut rt = runtime();
+        let seed = vec![
+            input(&rt.left_catalog, 0, &[("k", 10, 20, 1)]),
+            input(&rt.right_catalog, 0, &[("v", 30, 40, 1)]),
+        ];
+        rt.apply_changes(1, EpochIdempotencyKey::new("seed").unwrap(), seed)
+            .unwrap();
+        let checkpoint = rt.checkpoint().unwrap();
+        for left in [true, false] {
+            for case in 0..5 {
+                let mut changed = IntervalJoinRuntime::restore(checkpoint.clone()).unwrap();
+                let (rows, start, key) = if left {
+                    (
+                        &mut changed.left_intervals,
+                        &changed.plan.left_start_column_id,
+                        &changed.plan.left_key_column_id,
+                    )
+                } else {
+                    (
+                        &mut changed.right_intervals,
+                        &changed.plan.right_start_column_id,
+                        &changed.plan.right_key_column_id,
+                    )
+                };
+                let row = rows.values_mut().next().unwrap();
+                match case {
+                    0 => {
+                        row.start_ns = row.end_ns + 1;
+                        row.values.insert(start.clone(), row.start_ns.into());
+                    }
+                    1 => row.weight = 0,
+                    2 => row.start_ns += 1,
+                    3 => row.key = Value::from("other"),
+                    _ => {
+                        row.values.insert(key.clone(), Value::from("other"));
+                    }
+                }
+                assert!(IntervalJoinRuntime::restore(changed.checkpoint().unwrap()).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn projection_schema_is_checked_on_create_and_restore() {
+        let mut rt = runtime();
+        let valid = rt.output_schema.clone();
+        for case in 0..4 {
+            let mut schema = valid.clone();
+            match case {
+                0 => schema.primary_key.swap(0, 1),
+                1 => {
+                    schema.columns.swap(1, 2);
+                    schema.primary_key.swap(1, 2);
+                }
+                2 => schema.columns.last_mut().unwrap().data_type = SqlDataType::Int64,
+                _ => schema.columns[0].nullable = true,
+            }
+            let created = IntervalJoinRuntime::new_with_logical_plan(
+                rt.identity.clone(),
+                vec![rt.left_catalog.clone(), rt.right_catalog.clone()],
+                rt.input_schemas(),
+                schema.clone(),
+                rt.view_sql.clone(),
+                rt.plan.clone(),
+                rt.logical_plan.clone(),
+            );
+            rt.output_schema = schema;
+            let restored = IntervalJoinRuntime::restore(rt.checkpoint().unwrap());
+            for result in [created, restored] {
+                assert!(matches!(
+                    result,
+                    Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                        field: "interval_join_output_schema"
+                    })
+                ));
+            }
+        }
+    }
 }

@@ -1,7 +1,40 @@
 use super::*;
+
+#[test]
+fn ingest_unsigned_dictionary_keeps_key_width_nulls_and_duplicates() {
+    for (key, expected) in [
+        (DictionaryKeyTypeV1::UInt8, DataType::UInt8),
+        (DictionaryKeyTypeV1::UInt16, DataType::UInt16),
+        (DictionaryKeyTypeV1::UInt32, DataType::UInt32),
+        (DictionaryKeyTypeV1::UInt64, DataType::UInt64),
+    ] {
+        let array = dictionary_utf8_array(
+            &key,
+            vec![Some("z".into()), None, Some("z".into()), Some("a".into())],
+        )
+        .unwrap();
+        assert_eq!(
+            array.data_type(),
+            &DataType::Dictionary(Box::new(expected), Box::new(DataType::Utf8))
+        );
+        let decoded = arrow::compute::cast(&array, &DataType::Utf8).unwrap();
+        let text = decoded.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(
+            text.iter().collect::<Vec<_>>(),
+            vec![Some("z"), None, Some("z"), Some("a")]
+        );
+    }
+    let too_many = (0..257).map(|value| Some(value.to_string())).collect();
+    assert!(dictionary_utf8_array(&DictionaryKeyTypeV1::UInt8, too_many).is_err());
+}
+
 use velorix_control::meta_admin::{
     CommitIngestRangeOutcome, IngestRangeReservation, ReserveIngestRangeOutcome,
 };
+#[path = "analytic_registration_tests.rs"]
+mod analytic_registration_tests;
+#[path = "array_unnest_bind_tests.rs"]
+mod array_unnest_bind_tests;
 #[path = "auth_admin_query_tests.rs"]
 mod auth_admin_query_tests;
 #[path = "bounded_demand_test_requests.rs"]
@@ -919,6 +952,108 @@ async fn sql_template_response_schema_sources_are_admitted_against_result_schema
 }
 
 #[tokio::test]
+async fn rest_sql_template_admission_uses_projected_timestamp_units() {
+    use bounded_demand_requests::post;
+
+    let (state, _) = test_api_state_with_in_memory_meta(
+        Arc::new(InMemory::new()),
+        "template-clock-owner",
+        false,
+    )
+    .await;
+    let state = state.with_experimental_advanced_view_features(false);
+    let router = app(state.clone());
+    // A projected primary key selects FilterProject, whose timestamp scalars
+    // are nanoseconds. Exercise the native TypedMap physical units instead.
+    let mut catalog = public_catalog_fixture(&test_relation_catalog_for_e2e(
+        "clock_inputs",
+        &[
+            ("clock_id", VelorixLogicalTypeV1::Utf8, false),
+            ("ticks", VelorixLogicalTypeV1::Int64, true),
+        ],
+    ));
+    catalog.relation_schema.primary_key_column_ids.clear();
+    catalog.relation_schema.allowed_operations = vec![RelationOperationV1::Insert];
+    post(
+        &router,
+        "/v1/relations",
+        json!({"catalog": catalog}),
+        StatusCode::CREATED,
+    )
+    .await;
+
+    const VIEW: &str = "clock_readings";
+    let mut request = json!({
+        "view_id": VIEW,
+        "input_relation_id": "clock_inputs",
+        "input_relation_version": catalog.relation_schema.relation_version,
+        "sql": "SELECT clock_id, to_timestamp_seconds(ticks) AS by_second, \
+                to_timestamp_millis(ticks) AS by_milli, to_timestamp_micros(ticks) AS by_micro, \
+                to_timestamp_nanos(ticks) AS by_nano FROM clock_inputs",
+        "response_schema": {"columns": [
+            {"name": "reading", "source": "projected", "type": "integer"}
+        ]}
+    });
+    // No ingest: the result type must come from the admitted projection,
+    // not a sample value. The incompatible binding exposes the planner type.
+    let units = [
+        ("by_second", TimeUnit::Second),
+        ("by_milli", TimeUnit::Millisecond),
+        ("by_micro", TimeUnit::Microsecond),
+        ("by_nano", TimeUnit::Nanosecond),
+    ];
+    for (name, unit) in units {
+        request["sql_template"] = json!(format!("SELECT {name} AS projected FROM {VIEW}"));
+        let rejected = post(
+            &router,
+            "/v1/views",
+            request.clone(),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        let expected = format!(
+            "is incompatible with template result source `projected` type `{:?}`",
+            DataType::Timestamp(unit, None)
+        );
+        assert!(
+            rejected["error"].as_str().unwrap().contains(&expected),
+            "{name}: expected {expected}, got {rejected}"
+        );
+    }
+    assert!(list_test_active_views(&state)
+        .await
+        .unwrap()
+        .iter()
+        .all(|view| view.spec.view_id != VIEW));
+
+    request["sql_template"] = json!("SELECT by_second AS projected FROM clock_readings");
+    request["response_schema"]["columns"][0]["type"] = json!("json");
+    post(&router, "/v1/views", request, StatusCode::CREATED).await;
+    let active = read_test_active_view(&state, VIEW).await.unwrap();
+    let plan = active
+        .runtime
+        .as_ref()
+        .unwrap()
+        .logical_plan
+        .as_ref()
+        .unwrap();
+    assert!(
+        matches!(
+            &plan.execution,
+            VelorixLogicalViewExecutionV1::TypedMap { .. }
+        ),
+        "expected native TypedMap, got {:?}",
+        plan.execution
+    );
+    let schema = active_output_arrow_schema(&active, &active.spec.output_relations[0]).unwrap();
+    for (name, unit) in units {
+        let field = schema.field_with_name(name).unwrap();
+        assert_eq!(field.data_type(), &DataType::Timestamp(unit, None));
+        assert!(field.is_nullable());
+    }
+}
+
+#[tokio::test]
 async fn sql_template_response_schema_rejects_unknown_wrong_type_and_ambiguous_sources() {
     let output = template_result_schema();
     let schema = arrow_schema_from_incremental_relation_schema(&output).unwrap();
@@ -1063,21 +1198,48 @@ pub(super) struct CountingObjectStore {
 }
 
 #[derive(Debug)]
+enum PutFailure {
+    Once(String),
+    Persistent { prefix: String, failed: Vec<Path> },
+}
+
+#[derive(Debug)]
 pub(super) struct ArmedPrefixFailingObjectStore {
     inner: Arc<dyn ObjectStore>,
-    failing_prefix: Mutex<Option<String>>,
+    failure: Mutex<Option<PutFailure>>,
 }
 
 impl ArmedPrefixFailingObjectStore {
     pub(super) fn new(inner: Arc<dyn ObjectStore>) -> Self {
         Self {
             inner,
-            failing_prefix: Mutex::new(None),
+            failure: Mutex::new(None),
         }
     }
 
     pub(super) fn arm(&self, prefix: impl Into<String>) {
-        *self.failing_prefix.lock().unwrap() = Some(prefix.into());
+        *self.failure.lock().unwrap() = Some(PutFailure::Once(prefix.into()));
+    }
+
+    fn arm_persistent(&self, prefix: String) {
+        *self.failure.lock().unwrap() = Some(PutFailure::Persistent {
+            prefix,
+            failed: Vec::new(),
+        });
+    }
+
+    fn failed_put_count(&self) -> usize {
+        match self.failure.lock().unwrap().as_ref() {
+            Some(PutFailure::Persistent { failed, .. }) => failed.len(),
+            _ => panic!("persistent PUT fault is not armed"),
+        }
+    }
+
+    fn disarm_persistent(&self) -> Vec<Path> {
+        match self.failure.lock().unwrap().take() {
+            Some(PutFailure::Persistent { failed, .. }) => failed,
+            _ => panic!("persistent PUT fault is not armed"),
+        }
     }
 }
 
@@ -1096,13 +1258,22 @@ impl ObjectStore for ArmedPrefixFailingObjectStore {
         opts: PutOptions,
     ) -> ObjectStoreResult<PutResult> {
         let should_fail = {
-            let mut failing_prefix = self.failing_prefix.lock().unwrap();
-            failing_prefix
-                .as_ref()
-                .is_some_and(|prefix| location.as_ref().starts_with(prefix.as_str()))
-                .then(|| failing_prefix.take())
-                .flatten()
-                .is_some()
+            let mut failure = self.failure.lock().unwrap();
+            match failure.as_mut() {
+                Some(PutFailure::Once(prefix))
+                    if location.as_ref().starts_with(prefix.as_str()) =>
+                {
+                    *failure = None;
+                    true
+                }
+                Some(PutFailure::Persistent { prefix, failed })
+                    if location.as_ref().starts_with(prefix.as_str()) =>
+                {
+                    failed.push(location.clone());
+                    true
+                }
+                _ => false,
+            }
         };
         if should_fail {
             return Err(object_store::Error::Generic {
@@ -1148,6 +1319,29 @@ impl ObjectStore for ArmedPrefixFailingObjectStore {
     ) -> ObjectStoreResult<()> {
         self.inner.copy_opts(from, to, options).await
     }
+}
+
+#[tokio::test]
+async fn checkpoint_put_fault_is_one_shot_unless_armed_persistently() {
+    use object_store::ObjectStoreExt;
+
+    let store = ArmedPrefixFailingObjectStore::new(Arc::new(InMemory::new()));
+    let key = Path::from("view/epochs/2");
+    let other = Path::from("other/epochs/2");
+    let payload = PutPayload::from_static(b"checkpoint");
+    store.arm("view/epochs/");
+    store.put(&other, payload.clone()).await.unwrap();
+    assert!(store.put(&key, payload.clone()).await.is_err());
+    store.put(&key, payload.clone()).await.unwrap();
+
+    store.arm_persistent("view/epochs/".into());
+    store.put(&other, payload.clone()).await.unwrap();
+    for attempt in 1..=2 {
+        assert!(store.put(&key, payload.clone()).await.is_err());
+        assert_eq!(store.failed_put_count(), attempt);
+    }
+    assert_eq!(store.disarm_persistent(), vec![key.clone(), key.clone()]);
+    store.put(&key, payload).await.unwrap();
 }
 
 impl CountingObjectStore {
@@ -8814,6 +9008,237 @@ async fn rest_anonymous_derived_projection_and_aggregate_restore_and_append() {
         expected.sort_by_key(Value::to_string);
         assert_eq!(arrow_rows, expected);
     }
+}
+
+#[tokio::test]
+async fn rest_global_count_empty_args_matches_star_and_one_across_restart() {
+    check_public_count_recovery(
+        "SELECT COUNT() AS empty_args, COUNT(*) AS star_rows, count(1) AS one_rows FROM readings AS r",
+        5,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rest_global_count_empty_args_retracts_one_duplicate_after_restart() {
+    check_public_count_recovery(
+        "SELECT COUNT() AS empty_args, COUNT(*) AS star_rows, count(1) AS one_rows FROM readings AS r WHERE r.amount IS NULL OR r.amount > 0",
+        4,
+    )
+    .await;
+}
+
+async fn check_public_count_recovery(sql: &str, corrected_count: i64) {
+    let row = |n: i64| json!({"empty_args": n, "star_rows": n, "one_rows": n});
+    check_public_aggregate_recovery(
+        sql,
+        &[
+            ("empty_args", "int64", false),
+            ("star_rows", "int64", false),
+            ("one_rows", "int64", false),
+        ],
+        row(3),
+        row(5),
+        row(corrected_count),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rest_post_aggregate_count_products_recover_and_retract_one_duplicate() {
+    // Both NULLs pass the filter but neither contributes to COUNT(amount).
+    let row = |pairs, rows, present, present_pairs| {
+        json!({
+            "pair_count": pairs, "star_rows": rows, "one_rows": rows,
+            "present_rows": present, "present_pairs": present_pairs
+        })
+    };
+    check_public_aggregate_recovery(
+        "SELECT COUNT(1) * COUNT(*) AS pair_count, COUNT(*) AS star_rows, \
+                COUNT(1) AS one_rows, COUNT(r.amount) AS present_rows, \
+                COUNT(r.amount) * COUNT(*) AS present_pairs \
+         FROM readings AS r WHERE r.amount IS NULL OR r.amount > 0",
+        &[
+            ("pair_count", "int64", false),
+            ("star_rows", "int64", false),
+            ("one_rows", "int64", false),
+            ("present_rows", "int64", false),
+            ("present_pairs", "int64", false),
+        ],
+        row(9, 3, 2, 6),
+        row(25, 5, 3, 15),
+        row(16, 4, 2, 8),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rest_post_aggregate_bit_and_with_arrow_typeof_survives_restart_and_correction() {
+    // Exclude the appended 9 so the correction changes 7 & 7 to 7 & -7.
+    check_public_aggregate_recovery(
+        "SELECT BIT_AND(amount) AS mask, arrow_typeof(BIT_AND(amount)) AS mask_type \
+         FROM readings WHERE amount IS NULL OR amount < 9",
+        // DF56 declares arrow_typeof(nullable aggregate) nullable even
+        // though the folded type name itself is a non-null string.
+        &[("mask", "int64", true), ("mask_type", "utf8", true)],
+        json!({"mask": 7, "mask_type": "Int64"}),
+        json!({"mask": 7, "mask_type": "Int64"}),
+        json!({"mask": 1, "mask_type": "Int64"}),
+    )
+    .await;
+}
+
+async fn check_public_aggregate_recovery(
+    sql: &str,
+    expected_columns: &[(&str, &str, bool)],
+    initial_row: Value,
+    appended_row: Value,
+    corrected_row: Value,
+) {
+    const INGEST: &str = "/v1/relations/readings/ingest";
+    const VIEW: &str = "reading_counts";
+
+    async fn assert_row(router: &Router, expected: &Value) {
+        let (status, response) =
+            call_query_until_ok(router, "/v1/views/reading_counts/query", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{response:?}");
+        assert_eq!(response["rows"], json!([expected]), "{response:?}");
+    }
+
+    let counts = ObjectStoreAccessCounts::default();
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(
+        Arc::new(InMemory::new()),
+        counts.clone(),
+    ));
+    let (state, raw_meta) =
+        test_api_state_with_in_memory_meta(store.clone(), "count-recovery", false).await;
+    let state = state.with_experimental_advanced_view_features(false);
+    let meta = Arc::clone(state.meta_store.as_ref().unwrap());
+    let owner = state.owner_id.clone();
+    let router = app(state.clone());
+    let (status, relation) = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog": {
+            "relation_schema": {
+                "relation_id": "readings", "relation_name": "readings", "relation_version": "v1",
+                "columns": [{
+                    "column_id": "amount", "name": "amount", "ordinal": 0, "nullable": true,
+                    "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}
+                }],
+                "primary_key_column_ids": [], "allowed_operations": ["insert", "update"],
+                "event_time_column_id": null
+            },
+            "adapter_id": "incremental-adapter-generic-v1"
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{relation:?}");
+    let (status, view) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id": VIEW, "input_relation_id": "readings",
+            "input_relation_version": "v1", "sql": sql
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{sql}: {view:?}");
+    assert_eq!(
+        read_test_active_view(&state, VIEW).await.unwrap().spec.sql,
+        sql
+    );
+    drop(state);
+    let output = &view["output_relations"][0];
+    assert_eq!(output["primary_key"], json!([]));
+    let columns = output["columns"].as_array().unwrap();
+    assert_eq!(columns.len(), expected_columns.len());
+    for (column, &(alias, kind, nullable)) in columns.iter().zip(expected_columns) {
+        assert_eq!(column["name"], alias);
+        assert_eq!(column["data_type"], json!({"kind": kind}));
+        assert_eq!(column["nullable"], nullable);
+    }
+
+    let batch = |offset: u64, rows: Value| {
+        json!({
+            "relation_version": "v1", "stream_id": "reading-stream", "partition_id": 0,
+            "start_offset_inclusive": offset, "rows": rows
+        })
+    };
+    let initial = batch(0, json!([{"amount": 7}, {"amount": 7}, {"amount": null}]));
+    let (status, ingest) = call_json(&router, Method::POST, INGEST, initial.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{ingest:?}");
+    assert_row(&router, &initial_row).await;
+    let checkpoint = || async {
+        meta.read_standing_runtime_checkpoint("default", VIEW, VIEW)
+            .await
+            .unwrap()
+            .expect("materialized aggregate must have a checkpoint")
+    };
+    let original = checkpoint().await;
+    assert!(!original.checkpoint_key.is_empty());
+    drop(router);
+    raw_meta
+        .set_partition_authority_clock_for_test(60_000)
+        .await;
+    counts.clear();
+    let restored = restart_test_api_state_with_store(
+        Arc::clone(&meta),
+        owner,
+        store,
+        "count-recovery-restarted",
+        true,
+    )
+    .await
+    .with_experimental_advanced_view_features(false);
+    assert_eq!(
+        restored
+            .restore_standing_program_runtimes_from_active_views()
+            .await
+            .unwrap(),
+        1
+    );
+    let router = app(restored);
+    assert_row(&router, &initial_row).await;
+    assert!(counts
+        .get_object_bytes()
+        .iter()
+        .any(|(path, bytes)| path == &original.checkpoint_key && *bytes > 0));
+
+    let recovered = checkpoint().await;
+    let (status, retry) = call_json(&router, Method::POST, INGEST, initial).await;
+    assert_eq!(status, StatusCode::OK, "{retry:?}");
+    assert_eq!(retry["outcome"], "duplicate");
+    assert_row(&router, &initial_row).await;
+    let after_retry = checkpoint().await;
+    assert_eq!(after_retry.checkpoint_key, recovered.checkpoint_key);
+    assert_eq!(after_retry.logical_epoch, recovered.logical_epoch);
+
+    let append = batch(3, json!([{"amount": null}, {"amount": 9}]));
+    let (status, ingest) = call_json(&router, Method::POST, INGEST, append).await;
+    assert_eq!(status, StatusCode::CREATED, "{ingest:?}");
+    assert_row(&router, &appended_row).await;
+
+    // Replace one pre-restart duplicate. The positive-or-NULL filter loses a row.
+    let correction = batch(
+        5,
+        json!([{"operation": "update", "before": {"amount": 7}, "after": {"amount": -7}}]),
+    );
+    let (status, update) = call_json(&router, Method::POST, INGEST, correction.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{update:?}");
+    assert_row(&router, &corrected_row).await;
+    let corrected = checkpoint().await;
+    assert!(corrected.logical_epoch > original.logical_epoch);
+
+    let (status, retry) = call_json(&router, Method::POST, INGEST, correction).await;
+    assert_eq!(status, StatusCode::OK, "{retry:?}");
+    assert_eq!(retry["outcome"], "duplicate");
+    assert_row(&router, &corrected_row).await;
+    let retried = checkpoint().await;
+    assert_eq!(retried.logical_epoch, corrected.logical_epoch);
+    assert_eq!(retried.checkpoint_key, corrected.checkpoint_key);
 }
 
 #[tokio::test]
@@ -24887,7 +25312,15 @@ async fn public_source_free_arrow_numeric_widths_survive_reader_restart() {
         ROUND(-2.5::DECIMAL(2,1)) AS negative_tie,
         CAST(-128 AS TINYINT) AS low_signed, 65535::SMALLINT UNSIGNED AS high_unsigned,
         '18446744073709551615'::BIGINT UNSIGNED AS wide_unsigned,
-        NULL::TINYINT UNSIGNED AS absent, levenshtein('한🙂','한글') AS distance";
+        NULL::TINYINT UNSIGNED AS absent, levenshtein('한🙂','한글') AS distance,
+        log(4.0::float, 100.0::float) AS narrow_log,
+        log(4, 100.0::float) AS integer_base_log,
+        log(4.0::float, 100.0) AS wide_value_log";
+    // A non-integral result distinguishes actual f64 evaluation from widening
+    // the result of an f32 calculation. Check both sides of reader recovery.
+    let narrow_log = 100.0_f32.log(4.0);
+    let wide_log = 100.0_f64.log(4.0);
+    assert_ne!(f64::from(narrow_log), wide_log);
     let mut router = app(state);
     let (status, body) = call_json(
         &router,
@@ -24919,7 +25352,8 @@ async fn public_source_free_arrow_numeric_widths_survive_reader_restart() {
                 "physical":"Decimal128(22, 2)","exponent":3.0,"nul_char":"\0",
                 "rounded":"9007199254740993.01","carried":"100","negative_tie":"-3",
                 "low_signed":i8::MIN,"high_unsigned":u16::MAX,"wide_unsigned":u64::MAX,
-                "absent":null,"distance":1}])
+                "absent":null,"distance":1,"narrow_log":narrow_log,
+                "integer_base_log":wide_log,"wide_value_log":wide_log}])
         );
         let response = router
             .clone()
@@ -24961,7 +25395,7 @@ async fn public_source_free_arrow_numeric_widths_survive_reader_restart() {
                 T::Int8,
                 T::Decimal128(22, 2),
                 T::Utf8,
-                T::Float32,
+                T::Float64,
                 T::Utf8,
                 T::Decimal128(20, 2),
                 T::Decimal128(3, 0),
@@ -24971,6 +25405,9 @@ async fn public_source_free_arrow_numeric_widths_survive_reader_restart() {
                 T::UInt64,
                 T::UInt8,
                 T::Int32,
+                T::Float32,
+                T::Float64,
+                T::Float64,
             ]
         );
         assert!(batch.column(19).is_null(0));
@@ -25012,13 +25449,30 @@ async fn public_source_free_arrow_numeric_widths_survive_reader_restart() {
                 .value(0),
             "Decimal128(22, 2)"
         );
+        let log_column = |name: &str| {
+            let column = batch.column_by_name(name).unwrap();
+            assert!(!column.is_null(0), "{name}, restart={restart}");
+            column
+        };
         assert_eq!(
-            batch
-                .column(11)
+            log_column("narrow_log")
                 .as_primitive::<arrow::datatypes::Float32Type>()
                 .value(0),
-            3.0
+            narrow_log
         );
+        for (name, expected) in [
+            ("exponent", 3.0),
+            ("integer_base_log", wide_log),
+            ("wide_value_log", wide_log),
+        ] {
+            assert_eq!(
+                log_column(name)
+                    .as_primitive::<arrow::datatypes::Float64Type>()
+                    .value(0),
+                expected,
+                "{name}, restart={restart}"
+            );
+        }
         assert_eq!(
             batch
                 .column(12)
@@ -26840,7 +27294,7 @@ async fn advance_full_scope_proof_epoch(
     let lease = owner_lease::BackfillOwnerLease::start(state, identity, view)
         .await
         .unwrap();
-    let guard = demand_materialization::commit_demand_unit_locked(
+    let guard = Box::pin(demand_materialization::commit_demand_unit_locked(
         state,
         &active,
         Some(previous),
@@ -26854,7 +27308,7 @@ async fn advance_full_scope_proof_epoch(
         },
         lease.clone(),
         guard,
-    )
+    ))
     .await
     .unwrap();
     drop(guard);
@@ -26869,7 +27323,7 @@ async fn advance_full_scope_proof_epoch(
 
 #[tokio::test]
 async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
-    let (state, meta) = full_scope_proof_fixture().await;
+    let (state, meta) = Box::pin(full_scope_proof_fixture()).await;
     let snapshot =
         view_dependencies::ActiveViewReadSnapshot::load_demand_closure(&state, "proof_output")
             .await
@@ -26883,7 +27337,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
     .await
     .unwrap()
     .unwrap();
-    let baseline = demand_materialization::completed_published_preflight(
+    let baseline = Box::pin(demand_materialization::completed_published_preflight(
         &state,
         active,
         Some("column1 = 1"),
@@ -26891,7 +27345,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
         Some(&record),
         true,
         true,
-    )
+    ))
     .await
     .unwrap()
     .expect("valid full-scope cut must admit a new predicate");
@@ -26937,7 +27391,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
         ("partial bootstrap", partial_bootstrap),
         ("wrong cut digest", mismatched_cut),
     ] {
-        let result = demand_materialization::completed_published_preflight(
+        let result = Box::pin(demand_materialization::completed_published_preflight(
             &state,
             active,
             Some("column1 = 1"),
@@ -26945,7 +27399,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
             Some(&invalid),
             true,
             true,
-        )
+        ))
         .await;
         assert!(
             !matches!(result, Ok(Some(_))),
@@ -26954,7 +27408,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
     }
     for mode in [1, 2, 3] {
         meta.full_scope_control_fault.store(mode, Ordering::SeqCst);
-        let result = demand_materialization::completed_published_preflight(
+        let result = Box::pin(demand_materialization::completed_published_preflight(
             &state,
             active,
             Some("column1 = 1"),
@@ -26962,7 +27416,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
             Some(&record),
             true,
             true,
-        )
+        ))
         .await;
         meta.full_scope_control_fault.store(0, Ordering::SeqCst);
         assert!(
@@ -26976,7 +27430,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
         relation_generation: 1,
     };
     assert!(
-        demand_materialization::completed_published_preflight(
+        Box::pin(demand_materialization::completed_published_preflight(
             &state,
             &physical,
             Some("column1 = 1"),
@@ -26984,7 +27438,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
             Some(&record),
             true,
             true,
-        )
+        ))
         .await
         .unwrap()
         .is_none(),
@@ -26993,10 +27447,10 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
 
     // Use a genuine newly published producer head to test freshness, rather
     // than merely fabricating a digest that never existed.
-    let head = advance_full_scope_proof_epoch(&state, "proof_leaf").await;
+    let head = Box::pin(advance_full_scope_proof_epoch(&state, "proof_leaf")).await;
     assert!(head.checkpoint.logical_epoch > 1);
     assert!(
-        demand_materialization::completed_published_preflight(
+        Box::pin(demand_materialization::completed_published_preflight(
             &state,
             active,
             Some("column1 = 1"),
@@ -27004,7 +27458,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
             Some(&record),
             true,
             true,
-        )
+        ))
         .await
         .unwrap()
         .is_none(),
@@ -27014,7 +27468,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
 
 #[tokio::test]
 async fn full_scope_old_token_survives_same_generation_heads_but_rejects_new_generation() {
-    let (state, meta) = full_scope_proof_fixture().await;
+    let (state, meta) = Box::pin(full_scope_proof_fixture()).await;
     let initial = sourcefree_scope_reuse_snapshot(&state, "proof_output").await;
     let original_owner = meta
         .read_standing_runtime_owner("default", "proof_output", "proof_output")
@@ -27063,8 +27517,8 @@ async fn full_scope_old_token_survives_same_generation_heads_but_rejects_new_gen
         initial["pointer"]["manifest_hash"]
     );
 
-    advance_full_scope_proof_epoch(&state, "proof_leaf").await;
-    let latest = advance_full_scope_proof_epoch(&state, "proof_output").await;
+    Box::pin(advance_full_scope_proof_epoch(&state, "proof_leaf")).await;
+    let latest = Box::pin(advance_full_scope_proof_epoch(&state, "proof_output")).await;
     assert!(latest.checkpoint.logical_epoch > pinned_epoch);
     assert_ne!(
         latest.checkpoint_key,
@@ -27116,8 +27570,16 @@ async fn full_scope_old_token_survives_same_generation_heads_but_rejects_new_gen
     }
 }
 
+#[path = "generic_dag_order_tests.rs"]
+mod generic_dag_order_tests;
+#[path = "in_subquery_http_tests.rs"]
+mod in_subquery_http_tests;
 #[path = "native_dag_lifecycle_tests.rs"]
 mod native_dag_lifecycle_tests;
+#[path = "source_free_array_tests.rs"]
+mod source_free_array_tests;
+#[path = "sql_registry_api_tests.rs"]
+mod sql_registry_api_tests;
 
 #[tokio::test]
 async fn public_values_aggregate_is_demand_materialized_and_recovers() {
@@ -27677,4 +28139,333 @@ async fn public_api_creates_ingests_queries_and_recovers_datafusion_generic_dag_
             json!({"tier": "SILVER", "total": 15}),
         ]
     );
+}
+
+#[test]
+fn timestamp_page_binding_only_retypes_null_placeholders_and_json_checks_overflow() {
+    let schema = |unit| {
+        Arc::new(Schema::new(vec![Field::new(
+            "instant",
+            DataType::Timestamp(unit, None),
+            true,
+        )]))
+    };
+    let nanos = schema(TimeUnit::Nanosecond);
+    let seconds = schema(TimeUnit::Second);
+    let mut batches = [
+        RecordBatch::new_empty(nanos.clone()),
+        RecordBatch::try_new(
+            nanos.clone(),
+            vec![Arc::new(TimestampNanosecondArray::from(vec![None::<i64>]))],
+        )
+        .unwrap(),
+    ];
+    bind_output_timestamp_units(&mut batches, &seconds).unwrap();
+    assert_eq!(batches[0].schema(), seconds);
+    assert_eq!(batches[0].num_rows(), 0);
+    assert_eq!(batches[1].schema(), seconds);
+    assert_eq!(batches[1].column(0).null_count(), 1);
+    assert_eq!(
+        arrow_value_to_json(batches[1].column(0), 0).unwrap(),
+        Value::Null
+    );
+
+    let mut wrong = [RecordBatch::try_new(
+        nanos,
+        vec![Arc::new(TimestampNanosecondArray::from(vec![1_i64]))],
+    )
+    .unwrap()];
+    assert!(bind_output_timestamp_units(&mut wrong, &seconds).is_err());
+    let ticks: ArrayRef = Arc::new(arrow::array::TimestampSecondArray::from(vec![
+        i64::MIN,
+        i64::MAX,
+    ]));
+    for row in 0..2 {
+        assert!(arrow_value_to_json(&ticks, row).is_err());
+    }
+}
+
+#[tokio::test]
+async fn rest_numeric_to_timestamp_family_survives_late_append_and_recovery() {
+    use bounded_demand_requests::post;
+
+    const VIEW: &str = "numeric_timestamps";
+    const SQL: &str = "SELECT event_time, to_timestamp(fraction) AS instant, \
+        to_timestamp_seconds(fraction) AS by_second, to_timestamp_millis(fraction) AS by_milli, \
+        to_timestamp_micros(small_ticks) AS by_micro, to_timestamp_nanos(wide_ticks) AS by_nano \
+        FROM clock_samples";
+
+    async fn ingest(router: &Router, offset: u64, rows: Value) {
+        post(
+            router,
+            "/v1/relations/clock_samples/ingest",
+            json!({
+                "relation_version": "v1", "stream_id": "clock-stream", "partition_id": 0,
+                "start_offset_inclusive": offset, "rows": rows,
+                "event_time_watermark": {
+                    "event_time_column_id": "event_time",
+                    "max_observed_event_time_ns": 110, "watermark_ns": 110
+                }
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+    }
+
+    async fn assert_arrow_ticks(router: &Router, expected_events: &[Value]) {
+        use arrow::array::AsArray;
+        use arrow::datatypes::{
+            TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+            TimestampSecondType,
+        };
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/views/numeric_timestamps/query")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/vnd.apache.arrow.stream")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let reader =
+            arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None).unwrap();
+        let schema = reader.schema();
+        assert_eq!(schema.fields().len(), 6);
+        for (field, (name, unit)) in schema.fields().iter().skip(1).zip([
+            ("instant", TimeUnit::Nanosecond),
+            ("by_second", TimeUnit::Second),
+            ("by_milli", TimeUnit::Millisecond),
+            ("by_micro", TimeUnit::Microsecond),
+            ("by_nano", TimeUnit::Nanosecond),
+        ]) {
+            assert_eq!(field.name(), name);
+            assert_eq!(field.data_type(), &DataType::Timestamp(unit, None));
+            assert!(field.is_nullable());
+        }
+        let mut events = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            for row in 0..batch.num_rows() {
+                let event = batch.column(0).as_primitive::<Int64Type>().value(row);
+                events.push(event);
+                for column in &batch.columns()[1..] {
+                    assert_eq!(column.is_null(row), event == 110);
+                }
+                if event == 110 {
+                    continue;
+                }
+                let ticks = [
+                    batch
+                        .column(1)
+                        .as_primitive::<TimestampNanosecondType>()
+                        .value(row),
+                    batch
+                        .column(2)
+                        .as_primitive::<TimestampSecondType>()
+                        .value(row),
+                    batch
+                        .column(3)
+                        .as_primitive::<TimestampMillisecondType>()
+                        .value(row),
+                    batch
+                        .column(4)
+                        .as_primitive::<TimestampMicrosecondType>()
+                        .value(row),
+                    batch
+                        .column(5)
+                        .as_primitive::<TimestampNanosecondType>()
+                        .value(row),
+                ];
+                match event {
+                    100 => assert_eq!(ticks, [1_001_953_125, 1, 1, 13, 9_007_199_254_740_993]),
+                    50 => assert_eq!(ticks, [-1_750_000_000, -1, -1, -7, 3]),
+                    _ => panic!("unexpected event {event}"),
+                }
+            }
+        }
+        events.sort_unstable();
+        assert_eq!(
+            events,
+            expected_events
+                .iter()
+                .map(|row| row["event_time"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    async fn assert_snapshot(router: &Router, expected: &[Value]) -> u64 {
+        let response = post(
+            router,
+            "/v1/views/numeric_timestamps/query",
+            json!({}),
+            StatusCode::OK,
+        )
+        .await;
+        assert!(response["next_page_token"].is_null(), "{response}");
+        let mut rows = response["rows"].as_array().unwrap().clone();
+        rows.sort_by_key(|row| row["event_time"].as_i64().unwrap());
+        assert_eq!(rows, expected);
+        assert_arrow_ticks(router, expected).await;
+        response["logical_epoch"].as_u64().unwrap()
+    }
+
+    let counts = ObjectStoreAccessCounts::default();
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(
+        Arc::new(InMemory::new()),
+        counts.clone(),
+    ));
+    let (state, raw_meta) =
+        test_api_state_with_in_memory_meta(store.clone(), "clock-owner", false).await;
+    let state = state.with_experimental_advanced_view_features(false);
+    let meta = Arc::clone(state.meta_store.as_ref().unwrap());
+    let owner = state.owner_id.clone();
+    let router = app(state.clone());
+
+    let columns = [
+        (
+            "event_time",
+            VelorixLogicalTypeV1::Int64,
+            ArrowPhysicalTypeV1::Int64,
+        ),
+        (
+            "fraction",
+            VelorixLogicalTypeV1::Float64,
+            ArrowPhysicalTypeV1::Float64,
+        ),
+        (
+            "small_ticks",
+            VelorixLogicalTypeV1::Int16,
+            ArrowPhysicalTypeV1::Int16,
+        ),
+        (
+            "wide_ticks",
+            VelorixLogicalTypeV1::UInt64,
+            ArrowPhysicalTypeV1::UInt64,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(ordinal, (name, logical, physical))| {
+        json!({
+            "column_id": name, "name": name, "ordinal": ordinal, "nullable": name != "event_time",
+            "logical_type": logical, "physical_arrow_type": physical
+        })
+    })
+    .collect::<Vec<_>>();
+    post(
+        &router,
+        "/v1/relations",
+        json!({"catalog": {
+            "relation_schema": {
+                "relation_id": "clock_samples", "relation_name": "clock_samples",
+                "relation_version": "v1", "columns": columns, "primary_key_column_ids": [],
+                "allowed_operations": ["insert"], "event_time_column_id": "event_time"
+            },
+            "adapter_id": CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID
+        }}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let view = post(
+        &router,
+        "/v1/views",
+        json!({
+            "view_id": VIEW, "input_relation_id": "clock_samples",
+            "input_relation_version": "v1", "sql": SQL
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(
+        read_test_active_view(&state, VIEW).await.unwrap().spec.sql,
+        SQL
+    );
+    drop(state);
+    let output = view["output_relations"][0]["columns"].as_array().unwrap();
+    assert_eq!(output.len(), 6);
+    for (column, name) in
+        output[1..]
+            .iter()
+            .zip(["instant", "by_second", "by_milli", "by_micro", "by_nano"])
+    {
+        assert_eq!(column["name"], name);
+        assert_eq!(
+            column["data_type"],
+            json!({"kind": "timestamp", "timezone": null})
+        );
+        assert_eq!(column["nullable"], true);
+    }
+
+    // DF56: fractional seconds scale before truncation only for to_timestamp.
+    // 1 + 1/512 is exact in binary; the UInt64 tick is one above 2^53.
+    ingest(
+        &router,
+        0,
+        json!([
+            {"event_time": 100, "fraction": 1.001953125, "small_ticks": 13,
+             "wide_ticks": 9_007_199_254_740_993_u64},
+            {"event_time": 110, "fraction": null, "small_ticks": null, "wide_ticks": null}
+        ]),
+    )
+    .await;
+    let positive = json!({
+        "event_time": 100, "instant": 1_001_953_125, "by_second": 1_000_000_000,
+        "by_milli": 1_000_000, "by_micro": 13_000, "by_nano": 9_007_199_254_740_993_i64
+    });
+    let missing = json!({
+        "event_time": 110, "instant": null, "by_second": null,
+        "by_milli": null, "by_micro": null, "by_nano": null
+    });
+    let first = assert_snapshot(&router, &[positive.clone(), missing.clone()]).await;
+
+    // This row arrives after the first publication and behind the watermark.
+    ingest(
+        &router,
+        2,
+        json!([{"event_time": 50, "fraction": -1.75, "small_ticks": -7, "wide_ticks": 3}]),
+    )
+    .await;
+    let late = json!({
+        "event_time": 50, "instant": -1_750_000_000, "by_second": -1_000_000_000,
+        "by_milli": -1_000_000, "by_micro": -7_000, "by_nano": 3
+    });
+    let expected = [late, positive, missing];
+    let published = assert_snapshot(&router, &expected).await;
+    assert!(published > first);
+    let checkpoint = meta
+        .read_standing_runtime_checkpoint("default", VIEW, VIEW)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(checkpoint.logical_epoch, published);
+    drop(router);
+    raw_meta
+        .set_partition_authority_clock_for_test(60_000)
+        .await;
+    counts.clear();
+    let restored = restart_test_api_state_with_store(meta, owner, store, "clock-restart", true)
+        .await
+        .with_experimental_advanced_view_features(false);
+    assert_eq!(
+        restored
+            .restore_standing_program_runtimes_from_active_views()
+            .await
+            .unwrap(),
+        1
+    );
+    let router = app(restored);
+    assert_eq!(assert_snapshot(&router, &expected).await, published);
+    assert!(counts
+        .get_object_bytes()
+        .iter()
+        .any(|(path, bytes)| path == &checkpoint.checkpoint_key && *bytes > 0));
 }

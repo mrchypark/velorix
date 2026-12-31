@@ -367,17 +367,19 @@ fn json_boolean_cast_matches_nullable_string_contract() {
 #[test]
 fn temporal_aliases_round_at_microseconds_and_preserve_bucket_edges() {
     let scalar = |expr: &str, ts| eval(expr, V::Float64(0.0), V::Float64(0.0), "", ts);
+    // DF56 to_timestamp(Float64) scales seconds directly to nanoseconds,
+    // without the microsecond rounding used by interval arithmetic below.
     assert_eq!(
         scalar("to_timestamp(0.0000005)", 0),
-        V::TimestampNanosecond(0)
+        V::TimestampNanosecond(500)
     );
     assert_eq!(
         scalar("to_timestamp(0.0000015)", 0),
-        V::TimestampNanosecond(2_000)
+        V::TimestampNanosecond(1_500)
     );
     assert_eq!(
         scalar("CAST(ts AS TIMESTAMP)", 1_999),
-        V::TimestampNanosecond(1_000)
+        V::TimestampNanosecond(1_999)
     );
     assert_eq!(
         scalar("ts + 0.0000015 * INTERVAL '1 second'", 0),
@@ -687,8 +689,51 @@ fn typed_map_admits_temporal_cast_and_json_arrow_independently_and_together() {
     }
     assert_eq!(
         eval(temporal, V::Float64(1_500.0), V::Float64(0.0), "{}", 0),
-        V::TimestampNanosecond(7_200_000_002_000)
+        // DF56 TIMESTAMP defaults to ns: two hours plus the original 1,500 ns.
+        V::TimestampNanosecond(7_200_000_001_500)
     );
+}
+
+#[tokio::test]
+async fn typed_map_timestamp_casts_match_df56() {
+    use arrow::array::AsArray;
+    use arrow::datatypes::TimestampNanosecondType;
+    use datafusion::prelude::SessionContext;
+    use velorix_core::view_plan::validate_supported_typed_map_sql;
+
+    let sql =
+        "SELECT (TO_TIMESTAMP(x / 1000000000.0) + INTERVAL '2 hours')::TIMESTAMP AS instant, \
+               CAST(ts AS TIMESTAMP) AS copied FROM events";
+    let plan = validate_supported_typed_map_sql(sql, &catalog()).unwrap();
+    let ctx = SessionContext::new();
+    for (x, ts) in [(1_500.0, 1_999_i64), (-1_500.0, -1_999)] {
+        let query = format!(
+            "WITH events AS (SELECT CAST({x} AS DOUBLE) AS x, to_timestamp_nanos({ts}) AS ts) {sql}"
+        );
+        let batches = ctx.sql(&query).await.unwrap().collect().await.unwrap();
+        let [batch] = batches.as_slice() else {
+            panic!("expected one DF56 batch");
+        };
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(plan.projection.len(), 2);
+        for (index, program) in plan.projection.iter().enumerate() {
+            let oracle = batch
+                .column(index)
+                .as_primitive::<TimestampNanosecondType>();
+            let value = evaluate_typed_expr(program, &|name| match name {
+                "x" => Some(V::Float64(x)),
+                "ts" => Some(V::TimestampNanosecond(ts)),
+                _ => None,
+            })
+            .unwrap();
+            let expected = oracle
+                .iter()
+                .next()
+                .flatten()
+                .expect("non-null DF56 timestamp");
+            assert_eq!(value, V::TimestampNanosecond(expected), "{query}");
+        }
+    }
 }
 
 #[test]

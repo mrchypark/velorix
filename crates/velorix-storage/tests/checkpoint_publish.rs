@@ -47,7 +47,7 @@ struct PrefixListingFailsStore {
 #[derive(Debug)]
 struct ReadFailsStore {
     inner: Arc<dyn ObjectStore>,
-    failing_key: &'static str,
+    failing_key: String,
 }
 
 impl FullListingFailsStore {
@@ -85,8 +85,11 @@ impl PrefixListingFailsStore {
 }
 
 impl ReadFailsStore {
-    fn new(inner: Arc<dyn ObjectStore>, failing_key: &'static str) -> Self {
-        Self { inner, failing_key }
+    fn new(inner: Arc<dyn ObjectStore>, failing_key: &str) -> Self {
+        Self {
+            inner,
+            failing_key: failing_key.to_owned(),
+        }
     }
 }
 
@@ -2575,6 +2578,8 @@ async fn checkpoint_admin_inspect_treats_gc_retired_parent_payload_as_parent_lin
     let mut manifest_0 = manifest(0, state_ref_0);
     manifest_0.output_objects = vec![output_ref_0];
     publisher.publish_manifest(&manifest_0).await.unwrap();
+    let marker = Path::from(ObjectKey::checkpoint_latest_candidate_marker().as_str());
+    let stale = store.get(&marker).await.unwrap().bytes().await.unwrap();
 
     let state_ref_1 = publisher.write_state_object(&state_1).await.unwrap();
     let output_ref_1 = publisher.write_output_object(&output_1).await.unwrap();
@@ -2608,6 +2613,9 @@ async fn checkpoint_admin_inspect_treats_gc_retired_parent_payload_as_parent_lin
         publisher.latest_manifest().await.unwrap(),
         Some(manifest_1.clone())
     );
+    // Simulate the best-effort marker update being lost before GC.
+    store.put(&marker, stale.into()).await.unwrap();
+    assert_eq!(publisher.latest_manifest().await.unwrap(), Some(manifest_1));
 
     let report = publisher.inspect_checkpoints().await.unwrap();
 
@@ -2730,6 +2738,74 @@ async fn checkpoint_publish_latest_manifest_falls_back_when_marker_is_stale() {
         .unwrap();
 
     assert_eq!(publisher.latest_manifest().await.unwrap(), Some(manifest_1));
+}
+
+#[tokio::test]
+async fn checkpoint_publish_missing_candidate_output_requires_a_valid_newer_manifest() {
+    let (_temp_dir, store) = temp_store();
+    let publisher = CheckpointPublisher::new(Arc::clone(&store));
+    let state_0 = state_write(0, "state-0", b"old");
+    let output = output_write(0, 0, "out-0", b"old");
+    let mut parent = manifest(0, publisher.write_state_object(&state_0).await.unwrap());
+    let peer = output_write(1, 0, "out-1", b"peer");
+    parent.output_objects = vec![
+        publisher.write_output_object(&output).await.unwrap(),
+        publisher.write_output_object(&peer).await.unwrap(),
+    ];
+    publisher.publish_manifest(&parent).await.unwrap();
+    let marker = Path::from(ObjectKey::checkpoint_latest_candidate_marker().as_str());
+    let stale = store.get(&marker).await.unwrap().bytes().await.unwrap();
+
+    store
+        .delete(&Path::from(output.object_key().as_str()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        publisher.latest_manifest().await,
+        Err(CheckpointPublishError::MissingOutputObject(key)) if key == *output.object_key()
+    ));
+
+    let state_1 = state_write(1, "state-1", b"new");
+    let child = manifest(1, publisher.write_state_object(&state_1).await.unwrap());
+    publisher.publish_manifest(&child).await.unwrap();
+    store.put(&marker, stale.into()).await.unwrap();
+    assert_eq!(
+        publisher.latest_manifest().await.unwrap(),
+        Some(child.clone())
+    );
+
+    // A concurrent HEAD error on another output is not evidence of GC.
+    let reader = CheckpointPublisher::new(Arc::new(ReadFailsStore::new(
+        Arc::clone(&store),
+        peer.object_key().as_str(),
+    )));
+    assert!(matches!(
+        reader.latest_manifest().await,
+        Err(CheckpointPublishError::ObjectStore(
+            object_store::Error::Generic { .. }
+        ))
+    ));
+
+    store
+        .delete(&Path::from(state_1.object_key().as_str()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        publisher.latest_manifest().await,
+        Err(CheckpointPublishError::MissingStateObject(key)) if key == *state_1.object_key()
+    ));
+    publisher.write_state_object(&state_1).await.unwrap();
+    store
+        .put(
+            &Path::from(child.object_key().as_str()),
+            Bytes::from_static(b"{bad json").into(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        publisher.latest_manifest().await,
+        Err(CheckpointPublishError::Json(_))
+    ));
 }
 
 #[tokio::test]

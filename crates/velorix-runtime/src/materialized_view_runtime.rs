@@ -126,6 +126,7 @@ pub use latest_by_key::LatestByKeyRuntime;
 pub use recursive_fixpoint::RecursiveFixpointRuntime;
 pub use resource_limits::RuntimeResourceLimits;
 pub use semi_anti_join::TwoInputSemiAntiJoinRuntime;
+pub use set_ops::materialized_output_timestamp_units;
 pub use single_key_aggregate::SingleKeySumCountRuntime;
 pub use temporal_join::TemporalJoinRuntime;
 pub use three_input_join::ThreeInputInnerJoinCountRuntime;
@@ -189,8 +190,12 @@ pub fn create_standing_runtime_with_sql_and_catalogs(
 ) -> Result<Box<dyn StandingProgramRuntime + Send>, String> {
     let output_schema =
         only_schema(output_schemas, "output_schemas").map_err(|error| error.to_string())?;
-    let logical_plan = lower_supported_sql_to_logical_plan(sql, catalogs, &output_schema)
-        .map_err(|error| error.to_string())?;
+    let logical_plan = if catalogs.is_empty() {
+        velorix_core::view_plan::reconstruct_source_free_plan(sql, &output_schema)
+    } else {
+        lower_supported_sql_to_logical_plan(sql, catalogs, &output_schema)
+    }
+    .map_err(|error| error.to_string())?;
     create_standing_runtime_with_logical_plan_and_catalogs(
         identity,
         catalogs,
@@ -251,6 +256,7 @@ pub fn create_standing_runtime_with_logical_plan_and_catalogs_with_limits(
             backend_id,
             projection_sql,
             filter_sql,
+            session_time_zone,
             output_schema: plan_output_schema,
             ..
         } => {
@@ -266,6 +272,7 @@ pub fn create_standing_runtime_with_logical_plan_and_catalogs_with_limits(
                 backend_id,
                 projection_sql.clone(),
                 filter_sql.clone(),
+                session_time_zone.clone(),
                 limits,
             )
             .map(|runtime| Box::new(runtime) as Box<dyn StandingProgramRuntime + Send>)
@@ -415,7 +422,7 @@ pub fn create_standing_runtime_with_logical_plan_and_catalogs_with_limits(
             ).map(|runtime| Box::new(runtime) as Box<dyn StandingProgramRuntime + Send>).map_err(|error| error.to_string())
         }
         VelorixLogicalViewExecutionV1::AnalyticWindowFrames { plan } => {
-            crate::materialized_view_runtime::analytic_window_frame::AnalyticWindowFrameRuntime::new_with_logical_plan(
+            crate::materialized_view_runtime::analytic_window_frame::AnalyticWindowFrameRuntime::new_with_logical_plan_and_limits(
                 identity.clone(),
                 catalogs
                     .first()
@@ -425,9 +432,9 @@ pub fn create_standing_runtime_with_logical_plan_and_catalogs_with_limits(
                     .map_err(|error| error.to_string())?
                     .clone(),
                 output_schema.clone(),
-                logical_plan.view_sql.clone(),
                 *plan.clone(),
                 logical_plan,
+                limits,
             )
             .map(|runtime| Box::new(runtime) as Box<dyn StandingProgramRuntime + Send>)
             .map_err(|error| error.to_string())
@@ -702,7 +709,7 @@ pub fn restore_standing_runtime_with_limits(
             .map_err(|error| error.to_string());
     }
     if checkpoint_has_analytic_frame_payload(&checkpoint) {
-        return crate::materialized_view_runtime::analytic_window_frame::AnalyticWindowFrameRuntime::restore(checkpoint)
+        return crate::materialized_view_runtime::analytic_window_frame::AnalyticWindowFrameRuntime::restore_with_limits(checkpoint, limits)
             .map(|runtime| Box::new(runtime) as Box<dyn StandingProgramRuntime + Send>)
             .map_err(|error| error.to_string());
     }
@@ -1616,9 +1623,13 @@ impl NativeDeltaOperator for NativePlannedJoinPublisherOperator {
             Some(&aggregate_outputs),
         )
         .map_err(|error| NativeOperatorError::InvalidGraph(error.to_string()))?;
-        let visible =
-            apply_top_k_to_published_output(visible, self.plan.top_k.as_ref(), &aggregate_outputs)
-                .map_err(|error| NativeOperatorError::InvalidGraph(error.to_string()))?;
+        let visible = apply_top_k_to_published_output(
+            visible,
+            self.plan.top_k.as_ref(),
+            &aggregate_outputs,
+            &self.output_schema,
+        )
+        .map_err(|error| NativeOperatorError::InvalidGraph(error.to_string()))?;
         let delta = self.published_state.diff(&visible)?;
         self.full_state = next_full;
         self.published_state = visible;
@@ -3617,7 +3628,9 @@ fn validate_filter_project_supported_schemas(
                 field: "filter_project_typed_expression",
             })?;
         let expected_type = typed_result_sql_data_type(program)?;
-        if output_column.data_type != expected_type {
+        if output_column.data_type != expected_type
+            || (expected_type == SqlDataType::Null && !output_column.nullable)
+        {
             return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
                 field: "filter_project_output_schema",
             });
@@ -5410,6 +5423,20 @@ fn apply_delta_to_keyed_map(
     delta: &DeltaBatch,
 ) -> Result<Vec<(String, Option<DeltaRecord>)>, StandingProgramRuntimeError> {
     let mut touched_before = BTreeMap::<String, Option<DeltaRecord>>::new();
+    // On error the caller never receives the undo log. Roll back even if
+    // processing a later record failed before final multiplicity validation.
+    if let Err(error) = apply_delta_to_keyed_map_inner(rows, delta, &mut touched_before) {
+        rollback_keyed_map(rows, touched_before.into_iter().collect());
+        return Err(error);
+    }
+    Ok(touched_before.into_iter().collect())
+}
+
+fn apply_delta_to_keyed_map_inner(
+    rows: &mut BTreeMap<String, DeltaRecord>,
+    delta: &DeltaBatch,
+    touched_before: &mut BTreeMap<String, Option<DeltaRecord>>,
+) -> Result<(), StandingProgramRuntimeError> {
     for record in delta.records() {
         let key = sql_equality_key(record.key.as_json());
         touched_before
@@ -5461,24 +5488,30 @@ fn apply_delta_to_keyed_map(
             }
         }
     }
-    for key in touched_before.keys() {
-        if let Some(row) = rows.get(key) {
-            if row.weight != 1 {
-                for (k, before) in touched_before {
-                    match before {
-                        Some(r) => {
-                            rows.insert(k, r);
-                        }
-                        None => {
-                            rows.remove(&k);
-                        }
-                    }
-                }
-                return Err(invalid_runtime_state());
-            }
-        }
+    if touched_before
+        .keys()
+        .any(|key| rows.get(key).is_some_and(|row| row.weight != 1))
+    {
+        return Err(invalid_runtime_state());
     }
-    Ok(touched_before.into_iter().collect())
+    Ok(())
+}
+
+#[test]
+fn keyed_output_error_restores_earlier_records() {
+    let record = |key: &str, weight| {
+        DeltaRecord::new(
+            DeltaKey::from_json(Value::String(key.into())),
+            DeltaValue::from_json(Value::Null),
+            weight,
+        )
+    };
+    let mut rows = BTreeMap::new();
+    apply_delta_to_keyed_map(&mut rows, &DeltaBatch::from_records([record("a", 1)])).unwrap();
+    let before = rows.clone();
+    let delta = DeltaBatch::from_records([record("a", -1), record("b", 1), record("absent", -1)]);
+    assert!(apply_delta_to_keyed_map(&mut rows, &delta).is_err());
+    assert_eq!(rows, before);
 }
 
 fn rollback_keyed_map(
@@ -7387,6 +7420,7 @@ fn typed_result_sql_data_type(
     program: &TypedExprProgramV1,
 ) -> Result<SqlDataType, StandingProgramRuntimeError> {
     let data_type = match program.root.result_type {
+        RuntimeScalarTypeV1::Null => SqlDataType::Null,
         RuntimeScalarTypeV1::Boolean => SqlDataType::Bool,
         RuntimeScalarTypeV1::Int8 => SqlDataType::Int8,
         RuntimeScalarTypeV1::Int16 => SqlDataType::Int16,
@@ -11158,6 +11192,10 @@ fn sql_type_from_catalog_column(
         | ArrowPhysicalTypeV1::LargeUtf8
         | ArrowPhysicalTypeV1::DictionaryUtf8 { .. } => SqlDataType::Utf8,
         ArrowPhysicalTypeV1::Binary => SqlDataType::Varbinary,
+        ArrowPhysicalTypeV1::FixedSizeBinary { length } => {
+            output::fixed_binary_width(*length)?;
+            SqlDataType::Binary { length: *length }
+        }
         ArrowPhysicalTypeV1::JsonUtf8 => SqlDataType::Json,
         ArrowPhysicalTypeV1::Date32 => SqlDataType::Date,
         ArrowPhysicalTypeV1::Time64Nanosecond => SqlDataType::Time,
@@ -11265,6 +11303,7 @@ fn apply_top_k_to_published_output(
     output: DeltaBatch,
     top_k: Option<&SupportedTopKPlan>,
     aggregate_outputs: &[SupportedAggregateOutput],
+    schema: &RelationSchema,
 ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
     let Some(top_k) = top_k else {
         return Ok(output);
@@ -11273,103 +11312,140 @@ fn apply_top_k_to_published_output(
         .iter()
         .find(|aggregate| aggregate.output_column_id == top_k.order_output_column_id)
         .ok_or_else(invalid_runtime_state)?;
-    let mut rows = output.net_rows().map_err(|_| invalid_runtime_state())?;
-    rows.sort_by(|left, right| {
-        let ordering = top_k_record_value(left, aggregate)
-            .and_then(|left_value| {
-                top_k_record_value(right, aggregate)
-                    .map(|right_value| compare_top_k_record_values(&left_value, &right_value))
-            })
-            .unwrap_or(Ordering::Equal);
-        let ordering = if top_k.descending {
-            ordering.reverse()
-        } else {
-            ordering
-        };
-        ordering.then_with(|| top_k_tie_breaker_ordering(left, right, top_k))
-    });
-    let rows: Vec<_> = rows
-        .into_iter()
-        .skip(top_k.offset)
-        .take(top_k.limit)
-        .collect();
-    let published = DeltaBatch::from_records(rows);
-    validate_published_output(&published)?;
-    Ok(published)
+    rank_top_k(output, top_k, schema, None, |row| {
+        let value = row
+            .value
+            .as_json()
+            .as_object()
+            .ok_or_else(invalid_runtime_state)?;
+        project_aggregate_value(value, aggregate)
+    })
 }
 
 fn apply_latest_top_k_to_published_output(
     output: DeltaBatch,
     top_k: Option<&SupportedTopKPlan>,
     plan: &SupportedLatestByKeyPlan,
+    schema: &RelationSchema,
 ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
     let Some(top_k) = top_k else {
         return Ok(output);
     };
-    let mut rows = output.net_rows().map_err(|_| invalid_runtime_state())?;
-    rows.sort_by(|left, right| {
-        let ordering = latest_top_k_record_value(left, top_k, plan)
-            .and_then(|left_value| {
-                latest_top_k_record_value(right, top_k, plan)
-                    .map(|right_value| compare_json_values(&left_value, &right_value))
-            })
-            .unwrap_or(Ordering::Equal);
-        let ordering = if top_k.descending {
-            ordering.reverse()
-        } else {
-            ordering
-        };
-        ordering.then_with(|| top_k_tie_breaker_ordering(left, right, top_k))
-    });
-    let rows: Vec<_> = rows
-        .into_iter()
-        .skip(top_k.offset)
-        .take(top_k.limit)
-        .collect();
-    let published = DeltaBatch::from_records(rows);
-    validate_published_output(&published)?;
-    Ok(published)
+    rank_top_k(output, top_k, schema, None, |row| {
+        latest_top_k_record_value(row, top_k, plan)
+    })
 }
 
 fn apply_filter_project_top_k_to_published_output(
     output: DeltaBatch,
     top_k: Option<&SupportedTopKPlan>,
     plan: &SupportedFilterProjectPlan,
+    schema: &RelationSchema,
+    catalog: &VelorixRelationCatalogV1,
 ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
     let Some(top_k) = top_k else {
         return Ok(output);
     };
-    let mut rows = output.net_rows().map_err(|_| invalid_runtime_state())?;
-    rows.sort_by(|left, right| {
-        let ordering = filter_project_top_k_record_value(left, top_k, plan)
-            .and_then(|left_value| {
-                filter_project_top_k_record_value(right, top_k, plan)
-                    .map(|right_value| compare_json_values(&left_value, &right_value))
-            })
-            .unwrap_or(Ordering::Equal);
-        let ordering = if top_k.descending {
-            ordering.reverse()
-        } else {
-            ordering
-        };
-        ordering.then_with(|| top_k_tie_breaker_ordering(left, right, top_k))
-    });
-    let rows: Vec<_> = rows
-        .into_iter()
-        .skip(top_k.offset)
-        .take(top_k.limit)
-        .collect();
-    let published = DeltaBatch::from_records(rows);
-    validate_published_output(&published)?;
-    Ok(published)
+    // Hidden ORDER BY inputs have no output field. Bind them to the input
+    // column even when a projected alias happens to use the same name.
+    let hidden = if let Some(id) = &top_k.order_input_column_id {
+        let column = catalog_column_by_id(catalog, id)?;
+        Some(velorix_core::view_contract::ColumnSchema {
+            name: id.clone(),
+            data_type: sql_type_from_catalog_column(column)?,
+            nullable: column.nullable,
+        })
+    } else {
+        None
+    };
+    rank_top_k(output, top_k, schema, hidden.as_ref(), |row| {
+        filter_project_top_k_record_value(row, top_k, plan)
+    })
 }
 
-fn top_k_tie_breaker_ordering(
-    left: &DeltaRecord,
-    right: &DeltaRecord,
-    _top_k: &SupportedTopKPlan,
-) -> Ordering {
-    canonical_json(left.key.as_json()).cmp(&canonical_json(right.key.as_json()))
+// Encode only the admitted ORDER BY columns, once per candidate. In particular,
+// integer and Decimal128 keys must not round through f64, and numeric-looking
+// UTF-8 keys must keep their lexical ordering.
+fn rank_top_k(
+    output: DeltaBatch,
+    top_k: &SupportedTopKPlan,
+    schema: &RelationSchema,
+    hidden: Option<&velorix_core::view_contract::ColumnSchema>,
+    metric: impl Fn(&DeltaRecord) -> Result<Value, StandingProgramRuntimeError>,
+) -> Result<DeltaBatch, StandingProgramRuntimeError> {
+    let rows = output.net_rows().map_err(|_| invalid_runtime_state())?;
+    drop(output);
+    if rows.is_empty() {
+        return Ok(DeltaBatch::default());
+    }
+    let field = |name: &str| {
+        schema
+            .columns
+            .iter()
+            .find(|column| column.name == name)
+            .ok_or_else(invalid_runtime_state)
+    };
+    let primary = match hidden {
+        Some(column) => column,
+        None => field(&top_k.order_output_column_id)?,
+    };
+    let mut values = output::OutputColumnBuilder::new(primary, rows.len())?;
+    for row in &rows {
+        values.push(&metric(row)?)?;
+    }
+    let mut columns = vec![values.finish()?];
+    if let Some(name) = &top_k.tie_breaker_output_column_id {
+        let mut keys = output::OutputColumnBuilder::new(field(name)?, rows.len())?;
+        // Window keys follow primary-key order, not SELECT-list order.
+        let position = schema.primary_key.iter().position(|id| id == name);
+        for row in &rows {
+            let key = match row.key.as_json() {
+                Value::Array(parts) => position
+                    .and_then(|i| parts.get(i))
+                    .ok_or_else(invalid_runtime_state)?,
+                Value::Object(parts) => parts.get(name).ok_or_else(invalid_runtime_state)?,
+                scalar => scalar,
+            };
+            keys.push(key)?;
+        }
+        columns.push(keys.finish()?);
+    }
+    let fields = columns
+        .iter()
+        .enumerate()
+        .map(|(i, column)| {
+            // NullsMax: DESC NULLS FIRST for the metric only. The optional
+            // secondary key is always ASC NULLS LAST.
+            let descending = i == 0 && top_k.descending;
+            SortField::new_with_options(
+                column.data_type().clone(),
+                arrow::compute::SortOptions {
+                    descending,
+                    nulls_first: descending,
+                },
+            )
+        })
+        .collect();
+    let converter = RowConverter::new(fields).map_err(|_| invalid_runtime_state())?;
+    let encoded = converter
+        .convert_columns(&columns)
+        .map_err(|_| invalid_runtime_state())?;
+    drop(columns);
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_by(|&a, &b| {
+        encoded.row(a).cmp(&encoded.row(b)).then_with(|| {
+            canonical_json(rows[a].key.as_json()).cmp(&canonical_json(rows[b].key.as_json()))
+        })
+    });
+    let published = DeltaBatch::from_records(
+        order
+            .into_iter()
+            .skip(top_k.offset)
+            .take(top_k.limit)
+            .map(|index| rows[index].clone()),
+    );
+    validate_published_output(&published)?;
+    Ok(published)
 }
 
 fn filter_project_top_k_record_value(
@@ -11461,19 +11537,6 @@ fn latest_top_k_record_value(
     Err(invalid_runtime_state())
 }
 
-fn compare_json_values(left: &Value, right: &Value) -> Ordering {
-    match (left, right) {
-        (Value::Number(left), Value::Number(right)) => left
-            .as_f64()
-            .and_then(|left| right.as_f64().and_then(|right| left.partial_cmp(&right)))
-            .unwrap_or(Ordering::Equal),
-        (Value::String(left), Value::String(right)) => left.cmp(right),
-        (Value::Bool(left), Value::Bool(right)) => left.cmp(right),
-        (Value::Null, Value::Null) => Ordering::Equal,
-        _ => canonical_json(left).cmp(&canonical_json(right)),
-    }
-}
-
 fn compare_row_number_values(column: &RelationColumnV1, left: &Value, right: &Value) -> Ordering {
     match &column.physical_arrow_type {
         ArrowPhysicalTypeV1::Int8
@@ -11508,59 +11571,10 @@ fn compare_row_number_values(column: &RelationColumnV1, left: &Value, right: &Va
         | ArrowPhysicalTypeV1::JsonUtf8 => left.as_str().cmp(&right.as_str()),
         ArrowPhysicalTypeV1::Boolean => left.as_bool().cmp(&right.as_bool()),
         ArrowPhysicalTypeV1::Binary
+        | ArrowPhysicalTypeV1::FixedSizeBinary { .. }
         | ArrowPhysicalTypeV1::List { .. }
         | ArrowPhysicalTypeV1::Struct { .. }
         | ArrowPhysicalTypeV1::Map { .. } => canonical_json(left).cmp(&canonical_json(right)),
-    }
-}
-
-fn top_k_record_value(
-    record: &DeltaRecord,
-    aggregate: &SupportedAggregateOutput,
-) -> Result<Option<TopKRecordValue>, StandingProgramRuntimeError> {
-    let value = record
-        .value
-        .as_json()
-        .as_object()
-        .ok_or_else(invalid_runtime_state)?;
-    let projected = project_aggregate_value(value, aggregate)?;
-    if projected.is_null() {
-        return Ok(None);
-    }
-    if let Some(value) = projected.as_i64() {
-        return Ok(Some(TopKRecordValue::Int(value)));
-    }
-    Ok(Some(TopKRecordValue::Float(aggregate_sum_as_f64(
-        &projected,
-    )?)))
-}
-
-#[derive(Debug, Clone, Copy)]
-enum TopKRecordValue {
-    Int(i64),
-    Float(f64),
-}
-
-fn compare_top_k_record_values(
-    left: &Option<TopKRecordValue>,
-    right: &Option<TopKRecordValue>,
-) -> Ordering {
-    match (left, right) {
-        (None, None) => Ordering::Equal,
-        // DataFusion's default NullsMax contract is ASC NULLS LAST and DESC
-        // NULLS FIRST; the caller reverses this ordering for DESC.
-        (None, Some(_)) => Ordering::Greater,
-        (Some(_), None) => Ordering::Less,
-        (Some(TopKRecordValue::Int(left)), Some(TopKRecordValue::Int(right))) => left.cmp(right),
-        (Some(TopKRecordValue::Float(left)), Some(TopKRecordValue::Float(right))) => {
-            left.partial_cmp(right).unwrap_or(Ordering::Equal)
-        }
-        (Some(TopKRecordValue::Int(left)), Some(TopKRecordValue::Float(right))) => {
-            (*left as f64).partial_cmp(right).unwrap_or(Ordering::Equal)
-        }
-        (Some(TopKRecordValue::Float(left)), Some(TopKRecordValue::Int(right))) => left
-            .partial_cmp(&(*right as f64))
-            .unwrap_or(Ordering::Equal),
     }
 }
 
@@ -12334,6 +12348,10 @@ pub fn materialized_delta_to_page_with_payload(
         return Err(invalid_checkpoint());
     }
     if matches!(kind, Some(set_ops::RUNTIME_KIND | "typed_join_project_v1"))
+        || (kind == Some(native_dag_runtime::RUNTIME_KIND)
+            && schema.columns.iter().any(|column| {
+                matches!(column.data_type, SqlDataType::Timestamp { timezone: None })
+            }))
         || ordered
             .as_ref()
             .is_some_and(|plan| plan.schema_version >= 2)

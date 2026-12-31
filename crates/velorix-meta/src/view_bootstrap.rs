@@ -237,7 +237,7 @@ fn validate_no_input_spec(
             "invalid no-input output identity".into(),
         ));
     }
-    let plan = velorix_core::view_plan::lower_supported_sql_to_logical_plan(&spec.sql, &[], output)
+    let plan = velorix_core::view_plan::reconstruct_source_free_plan(&spec.sql, output)
         .map_err(|error| MetaStoreError::Serialization(error.to_string()))?;
     if plan.plan_hash.as_deref() != Some(plan_hash) {
         return Err(MetaStoreError::Serialization(

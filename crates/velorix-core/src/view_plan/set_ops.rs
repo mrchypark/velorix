@@ -518,6 +518,7 @@ fn union_selects<'a>(
 
 pub(super) fn scalar_sql_type(value: &RuntimeScalarTypeV1) -> Result<SqlDataType, ViewPlanError> {
     Ok(match value {
+        RuntimeScalarTypeV1::Null => SqlDataType::Null,
         RuntimeScalarTypeV1::Boolean => SqlDataType::Bool,
         RuntimeScalarTypeV1::Int8 => SqlDataType::Int8,
         RuntimeScalarTypeV1::Int16 => SqlDataType::Int16,

@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 pub(super) const SEMI_ANTI_JOIN_RUNTIME_KIND: &str = "two_input_semi_anti_join_project_v1";
 const SEMI_ANTI_JOIN_NODE_ID: &str = "semi_anti_join";
@@ -103,6 +104,32 @@ impl TwoInputSemiAntiJoinRuntime {
 
     fn left_catalog(&self) -> Result<&VelorixRelationCatalogV1, StandingProgramRuntimeError> {
         catalog_for_relation_id(&self.catalogs, &self.plan.left_input_relation_id)
+    }
+
+    fn join_input_batches<'a>(
+        &self,
+        input: &'a RelationInputBatch,
+        catalog: &VelorixRelationCatalogV1,
+        key_id: &str,
+    ) -> Result<Cow<'a, [RecordBatch]>, StandingProgramRuntimeError> {
+        let mut batches = Cow::Borrowed(input.batches.as_slice());
+        // Only the equality semi-join can discard NULL keys on both sides:
+        // they never contribute a TRUE match. Keep the original frontiers
+        // and filter signed rows before the non-null key adapter.
+        let key = catalog_column(catalog, key_id)?;
+        if self.plan.join_kind == SupportedSemiAntiJoinKindV1::Semi && key.nullable {
+            for (index, batch) in input.batches.iter().enumerate() {
+                let keys = batch
+                    .column_by_name(&key.name)
+                    .ok_or_else(invalid_runtime_state)?;
+                if let Some(validity) = keys.logical_nulls().filter(|v| v.null_count() > 0) {
+                    let keep = BooleanArray::new(validity.into_inner(), None);
+                    batches.to_mut()[index] = arrow::compute::filter_record_batch(batch, &keep)
+                        .map_err(|_| invalid_runtime_state())?;
+                }
+            }
+        }
+        Ok(batches)
     }
 
     fn materialized_batch(&self) -> Result<RecordBatch, StandingProgramRuntimeError> {
@@ -343,7 +370,12 @@ impl StandingProgramRuntime for TwoInputSemiAntiJoinRuntime {
                                 &input.schema_fingerprint,
                                 std::slice::from_ref(&self.plan.left_join_key_column_id),
                                 &columns,
-                                &input.batches,
+                                self.join_input_batches(
+                                    input,
+                                    catalog,
+                                    &self.plan.left_join_key_column_id,
+                                )?
+                                .as_ref(),
                             )
                             .map_err(|_| {
                                 StandingProgramRuntimeError::InvalidProgramIdentity {
@@ -374,7 +406,12 @@ impl StandingProgramRuntime for TwoInputSemiAntiJoinRuntime {
                                 &input.schema_fingerprint,
                                 std::slice::from_ref(&self.plan.right_join_key_column_id),
                                 &value_columns,
-                                &input.batches,
+                                self.join_input_batches(
+                                    input,
+                                    catalog,
+                                    &self.plan.right_join_key_column_id,
+                                )?
+                                .as_ref(),
                             )
                             .map_err(|_| {
                                 StandingProgramRuntimeError::InvalidProgramIdentity {

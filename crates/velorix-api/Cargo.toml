@@ -32,6 +32,7 @@ velorix-control = { path = "../velorix-control" }
 velorix-runtime = { path = "../velorix-runtime" }
 
 [dev-dependencies]
+datafusion = { workspace = true }
 http-body-util = "0.1"
 tempfile = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }

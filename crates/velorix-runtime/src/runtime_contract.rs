@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     future::Future,
+    ops::ControlFlow,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -18,19 +19,26 @@ use arrow::{
 use datafusion::{
     catalog::{
         CatalogProvider, CatalogProviderList, MemoryCatalogProvider, MemoryCatalogProviderList,
+        TableProvider,
     },
-    common::ScalarValue,
+    common::{
+        config::{ConfigTimeZone, ExplainOptions as DataFusionExplainOptions, OptimizerOptions},
+        tree_node::TreeNodeRecursion,
+        ScalarValue, TableReference,
+    },
     dataframe::DataFrame,
-    datasource::MemTable,
+    datasource::{cte_worktable::CteWorkTable, DefaultTableSource, MemTable},
     error::DataFusionError,
     execution::{
         runtime_env::RuntimeEnvBuilder,
         session_state::{SessionState, SessionStateBuilder},
     },
-    logical_expr::LogicalPlan,
+    functions_table::generate_series::GenerateSeriesTable,
+    logical_expr::{LogicalPlan, SubqueryAlias, TableSource},
     prelude::{SessionConfig, SessionContext},
+    sql::parser::{DFParser, Statement as DFStatement},
     sql::sqlparser::{
-        ast::{self, SetExpr, Statement, TableFactor, With},
+        ast::{self, SetExpr, Statement, TableFactor, Visit, Visitor, With},
         dialect::GenericDialect,
         parser::Parser,
     },
@@ -108,7 +116,7 @@ impl DataFusionSessionFactory {
         }
     }
 
-    fn session_context(self) -> Result<SessionContext, QueryError> {
+    fn session_context(self, options: ExplainOptions) -> Result<SessionContext, QueryError> {
         let mut config = SessionConfig::new();
         if let Some(batch_size) = self.batch_size {
             config = config.with_batch_size(batch_size);
@@ -138,10 +146,40 @@ impl DataFusionSessionFactory {
             .map_err(QueryError::engine)?;
         catalogs.register_catalog("datafusion".to_string(), default_catalog);
 
-        let state = SessionStateBuilder::new_from_existing(template)
+        let mut state = SessionStateBuilder::new_from_existing(template)
             .with_catalog_list(catalogs)
             .with_runtime_env(runtime_env)
             .build();
+        // Override only the request fork, never the cached template.
+        if options != ExplainOptions::default() {
+            let config = state.config_mut().options_mut();
+            if let Some(optimizer) = options.optimizer {
+                config.optimizer = *optimizer;
+            }
+            if let Some(explain) = options.explain {
+                config.explain = explain;
+            }
+            if let Some(value) = options.parquet_pushdown_filters {
+                config.execution.parquet.pushdown_filters = value;
+            }
+            if let Some(value) = options.collect_statistics {
+                config.execution.collect_statistics = value;
+            }
+            if let Some(value) = options.use_row_number_estimates_to_optimize_partitioning {
+                config
+                    .execution
+                    .use_row_number_estimates_to_optimize_partitioning = value;
+            }
+            if let Some(value) = options.enable_recursive_ctes {
+                config.execution.enable_recursive_ctes = value;
+            }
+            if let Some(value) = options.enable_subquery_sort_elimination {
+                config.sql_parser.enable_subquery_sort_elimination = value;
+            }
+            if let Some(zone) = options.time_zone {
+                config.execution.time_zone = zone;
+            }
+        }
         Ok(SessionContext::new_with_state(state))
     }
 }
@@ -263,14 +301,11 @@ pub async fn query_record_batches_table_with_bindings_and_policy_and_limiter(
     .await
 }
 
-pub async fn query_record_batches_table_with_bindings_and_policy_and_permit(
-    table_name: &str,
-    batches: Vec<RecordBatch>,
+fn validate_query_request(
     sql: &str,
-    bind_values: &[QueryBindValue],
     policy: QueryPolicy,
     permit: &QueryExecutionPermit,
-) -> Result<Vec<RecordBatch>, QueryError> {
+) -> Result<(), QueryError> {
     policy.validate().map_err(QueryError::from)?;
     validate_sql_text_policy(sql, policy).map_err(QueryError::from)?;
     if let Some(required) = policy.max_concurrent_queries {
@@ -288,6 +323,18 @@ pub async fn query_record_batches_table_with_bindings_and_policy_and_permit(
             .into());
         }
     }
+    Ok(())
+}
+
+pub async fn query_record_batches_table_with_bindings_and_policy_and_permit(
+    table_name: &str,
+    batches: Vec<RecordBatch>,
+    sql: &str,
+    bind_values: &[QueryBindValue],
+    policy: QueryPolicy,
+    permit: &QueryExecutionPermit,
+) -> Result<Vec<RecordBatch>, QueryError> {
+    validate_query_request(sql, policy, permit)?;
     let allowed = [table_name];
     if bind_values.is_empty() && is_plain_select_all(sql, table_name) {
         return enforce_passthrough_policy(batches, policy);
@@ -299,18 +346,30 @@ pub async fn query_record_batches_table_with_bindings_and_policy_and_permit(
     let context = record_batches_context(table_name, batches, policy)?;
     let limits = QueryRuntimeLimits::from_policy(policy);
     let dataframe = limits
-        .run_planning(async {
-            let dataframe = context.sql(sql).await.map_err(map_datafusion_error)?;
-            let dataframe = apply_bind_values(dataframe, bind_values)?;
-            // Validate scanned tables on the unoptimized logical plan so
-            // constant-folded predicates (e.g. WHERE false) still succeed and
-            // we avoid optimizing the plan twice.
-            validate_logical_plan_scans_only_allowed_tables(dataframe.logical_plan(), &allowed)?;
-            Ok(dataframe)
-        })
+        .run_planning(plan_read_query(
+            &context,
+            sql,
+            bind_values,
+            ReadScope::Published(&allowed),
+        ))
         .await?;
 
     collect_with_policy(dataframe, policy, limits).await
+}
+
+/// Request-local plan settings. Absent sections leave the policy session untouched.
+/// Keep the full execution config, storage and runtime limits out of this snapshot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExplainOptions {
+    pub optimizer: Option<Box<OptimizerOptions>>,
+    pub explain: Option<DataFusionExplainOptions>,
+    pub parquet_pushdown_filters: Option<bool>,
+    pub collect_statistics: Option<bool>,
+    pub use_row_number_estimates_to_optimize_partitioning: Option<bool>,
+    pub enable_recursive_ctes: Option<bool>,
+    pub enable_subquery_sort_elimination: Option<bool>,
+    /// None leaves the fork untouched; Some(None) replays an unset zone after RESET.
+    pub time_zone: Option<Option<ConfigTimeZone>>,
 }
 
 /// Executes a read-only SQL query across one or more materialized view tables
@@ -322,29 +381,33 @@ pub async fn query_multi_table_record_batches_with_bindings_and_policy_and_permi
     policy: QueryPolicy,
     permit: &QueryExecutionPermit,
 ) -> Result<Vec<RecordBatch>, QueryError> {
-    policy.validate().map_err(QueryError::from)?;
-    validate_sql_text_policy(sql, policy).map_err(QueryError::from)?;
-    if let Some(required) = policy.max_concurrent_queries {
-        let actual =
-            permit
-                .max_concurrent_queries
-                .ok_or(QueryPolicyError::ConcurrencyLimiterRequired {
-                    max_concurrent_queries: required,
-                })?;
-        if actual != required {
-            return Err(QueryPolicyError::ConcurrencyLimiterPolicyMismatch {
-                required_max_concurrent_queries: required,
-                actual_max_concurrent_queries: actual,
-            }
-            .into());
-        }
-    }
+    query_multi_table_with_explain_options(
+        tables,
+        sql,
+        bind_values,
+        policy,
+        permit,
+        ExplainOptions::default(),
+    )
+    .await
+}
+
+/// Executes the same policy-checked read with per-request EXPLAIN plan selection.
+pub async fn query_multi_table_with_explain_options(
+    tables: Vec<(String, Vec<RecordBatch>)>,
+    sql: &str,
+    bind_values: &[QueryBindValue],
+    policy: QueryPolicy,
+    permit: &QueryExecutionPermit,
+    options: ExplainOptions,
+) -> Result<Vec<RecordBatch>, QueryError> {
+    validate_query_request(sql, policy, permit)?;
     if tables.is_empty() {
         return Err(QueryError::engine(DataFusionError::Plan(
             "query must reference at least one materialized view".to_string(),
         )));
     }
-    let context = session_context(policy)?;
+    let context = DataFusionSessionFactory::from_policy(policy).session_context(options)?;
     let mut allowed_names = Vec::with_capacity(tables.len());
     for (table_name, batches) in tables {
         let schema = schema_for_record_batches(&batches)?;
@@ -357,40 +420,395 @@ pub async fn query_multi_table_record_batches_with_bindings_and_policy_and_permi
     let allowed_refs: Vec<&str> = allowed_names.iter().map(String::as_str).collect();
     let limits = QueryRuntimeLimits::from_policy(policy);
     let dataframe = limits
-        .run_planning(async {
-            let dataframe = context.sql(sql).await.map_err(map_datafusion_error)?;
-            let dataframe = apply_bind_values(dataframe, bind_values)?;
-            validate_logical_plan_scans_only_allowed_tables(
-                dataframe.logical_plan(),
-                &allowed_refs,
-            )?;
-            Ok(dataframe)
-        })
+        .run_planning(plan_read_query(
+            &context,
+            sql,
+            bind_values,
+            ReadScope::Published(&allowed_refs),
+        ))
         .await?;
     collect_with_policy(dataframe, policy, limits).await
 }
 
+/// The original EXPLAIN reached DataFusion's planner. Unlike local admission,
+/// scan validation or result collection failures, this error can be compared
+/// against a planner error expected by the caller.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct ExplainPlanningError(DataFusionError);
+
+/// Explain a single read over trusted, caller-supplied providers. Planning may
+/// consult provider metadata; never construct these providers from HTTP input.
+pub async fn explain_table_providers(
+    tables: Vec<(String, Arc<dyn TableProvider>)>,
+    sql: &str,
+    policy: QueryPolicy,
+    permit: &QueryExecutionPermit,
+    options: ExplainOptions,
+) -> Result<Vec<RecordBatch>, QueryError> {
+    validate_query_request(sql, policy, permit)?;
+    if tables.is_empty() {
+        return Err(invalid_read("EXPLAIN requires at least one provider"));
+    }
+    let limits = QueryRuntimeLimits::from_policy(policy);
+    let frame = limits
+        .run_planning(async {
+            let context = DataFusionSessionFactory::from_policy(policy).session_context(options)?;
+            let mut names = Vec::with_capacity(tables.len());
+            let mut views = HashMap::new();
+            for (name, provider) in tables {
+                let reference = TableReference::from(name.as_str());
+                if reference.schema().is_some() || reference.table().trim().is_empty() {
+                    return Err(invalid_read("expected an unqualified provider name"));
+                }
+                names.push(reference.table().to_owned());
+                if let Some(plan) = provider.get_logical_plan() {
+                    views.insert(reference.clone(), plan.into_owned());
+                }
+                context
+                    .register_table(reference, provider)
+                    .map_err(map_datafusion_error)?;
+            }
+            let allowed: Vec<_> = names.iter().map(String::as_str).collect();
+            let scope = ReadScope::Providers {
+                names: &allowed,
+                views: &views,
+            };
+            plan_read_query(&context, sql, &[], scope).await
+        })
+        .await?;
+    collect_with_policy(frame, policy, limits).await
+}
+
+/// Explicit opt-in for EXPLAIN without catalog sources. Local generators
+/// and UNNEST do not require a provider. An empty provider or materialized-view
+/// list never grants access to this mode.
+pub async fn explain_constant_query(
+    sql: &str,
+    policy: QueryPolicy,
+    permit: &QueryExecutionPermit,
+    options: ExplainOptions,
+) -> Result<Vec<RecordBatch>, QueryError> {
+    validate_query_request(sql, policy, permit)?;
+    let limits = QueryRuntimeLimits::from_policy(policy);
+    let frame = limits
+        .run_planning(async {
+            let context = DataFusionSessionFactory::from_policy(policy).session_context(options)?;
+            plan_read_query(&context, sql, &[], ReadScope::Constant).await
+        })
+        .await?;
+    collect_with_policy(frame, policy, limits).await
+}
+
+fn invalid_read(reason: impl Into<String>) -> QueryError {
+    QueryError::engine(DataFusionError::Plan(reason.into()))
+}
+
+fn parse_read_statement(sql: &str) -> Result<DFStatement, QueryError> {
+    let mut statements = DFParser::parse_sql(sql).map_err(map_datafusion_error)?;
+    if statements.len() != 1 {
+        return Err(invalid_read("query must contain exactly one SQL statement"));
+    }
+    Ok(statements.pop_front().expect("one statement"))
+}
+
+fn checked_read_query(statement: &DFStatement) -> Result<&ast::Query, QueryError> {
+    let inner = match statement {
+        DFStatement::Explain(explain) if explain.options.analyze => {
+            return Err(invalid_read(
+                "EXPLAIN ANALYZE executes its input and is not supported",
+            ));
+        }
+        DFStatement::Explain(explain) => explain.statement.as_ref(),
+        other => other,
+    };
+    if let DFStatement::Statement(sql) = inner {
+        if let Statement::Query(query) = sql.as_ref() {
+            return Ok(query);
+        }
+    }
+    Err(invalid_read(
+        "only read-only SELECT/WITH/VALUES queries are supported",
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExplainAccess {
+    Published,
+    PlanOnly,
+}
+
+// These are DF's lazy, in-memory table functions, not arbitrary UDTFs. Keep
+// the arguments literal: planning a table function evaluates its arguments.
+fn series_argument(arg: &ast::FunctionArg) -> bool {
+    use ast::{DataType, Expr, FunctionArg, FunctionArgExpr, UnaryOperator, Value};
+    let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg else {
+        return false;
+    };
+    match expr {
+        Expr::Value(v) => matches!(v.value, Value::Number(..) | Value::Null),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus | UnaryOperator::Plus,
+            expr,
+        } => matches!(expr.as_ref(), Expr::Value(v) if matches!(v.value, Value::Number(..))),
+        Expr::TypedString(s) => matches!(s.data_type, DataType::Date | DataType::Timestamp(..)),
+        Expr::Cast {
+            expr,
+            data_type: DataType::Date | DataType::Timestamp(..),
+            format: None,
+            ..
+        } => matches!(
+            expr.as_ref(),
+            Expr::Value(v) if matches!(v.value, Value::Null | Value::SingleQuotedString(_))
+        ),
+        Expr::Interval(i) => {
+            matches!(i.value.as_ref(), Expr::Value(v) if matches!(v.value, Value::SingleQuotedString(_)))
+        }
+        _ => false,
+    }
+}
+
+fn series_name(name: &ast::ObjectName) -> Option<&'static str> {
+    let [part] = name.0.as_slice() else {
+        return None;
+    };
+    let ident = part.as_ident()?;
+    ["generate_series", "range"]
+        .into_iter()
+        .find(|name| ident_matches_name(ident, name))
+}
+
+// Inspect all query bodies (also CTEs, scalar subqueries and set operands)
+// before planning against the request-local catalog.
+struct ExplainInput {
+    access: ExplainAccess,
+    series_calls: BTreeSet<&'static str>,
+    series_relations: BTreeSet<&'static str>,
+}
+
+impl Visitor for ExplainInput {
+    type Break = &'static str;
+
+    fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<Self::Break> {
+        fn readonly(body: &SetExpr) -> bool {
+            match body {
+                SetExpr::Select(select) => select.into.is_none(),
+                SetExpr::Query(_) | SetExpr::Values(_) => true,
+                SetExpr::SetOperation { left, right, .. } => readonly(left) && readonly(right),
+                _ => false,
+            }
+        }
+        if !readonly(&query.body) || !query.locks.is_empty() {
+            return ControlFlow::Break("EXPLAIN requires a read-only query");
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<Self::Break> {
+        if self.access == ExplainAccess::PlanOnly
+            && matches!(expr, ast::Expr::Value(v) if matches!(v.value, ast::Value::Placeholder(_)))
+        {
+            return ControlFlow::Break("EXPLAIN does not accept parameters");
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+        match factor {
+            TableFactor::Table {
+                name, args: None, ..
+            } if name.0.len() == 1 => {
+                self.series_relations.extend(series_name(name));
+                ControlFlow::Continue(())
+            }
+            TableFactor::Table {
+                name,
+                args: Some(args),
+                with_hints,
+                version: None,
+                with_ordinality: false,
+                partitions,
+                json_path: None,
+                sample: None,
+                index_hints,
+                ..
+            } if self.access == ExplainAccess::PlanOnly
+                && with_hints.is_empty()
+                && partitions.is_empty()
+                && index_hints.is_empty()
+                && args.settings.is_none()
+                && (1..=3).contains(&args.args.len())
+                && args.args.iter().all(series_argument) =>
+            {
+                let Some(series) = series_name(name) else {
+                    return ControlFlow::Break("EXPLAIN does not support this table function");
+                };
+                self.series_calls.insert(series);
+                ControlFlow::Continue(())
+            }
+            // UNNEST is a relational operator. Its arguments, including any
+            // nested queries, are still visited and subject to the same scope.
+            TableFactor::UNNEST {
+                with_offset: false,
+                with_offset_alias: None,
+                with_ordinality: false,
+                ..
+            } if self.access == ExplainAccess::PlanOnly => ControlFlow::Continue(()),
+            TableFactor::Derived { .. } | TableFactor::NestedJoin { .. } => {
+                ControlFlow::Continue(())
+            }
+            _ => ControlFlow::Break("EXPLAIN requires local, unqualified table references"),
+        }
+    }
+}
+
+fn explain_tables(
+    statement: &DFStatement,
+    query: &ast::Query,
+    access: ExplainAccess,
+) -> Result<Vec<String>, QueryError> {
+    let mut input = ExplainInput {
+        access,
+        series_calls: BTreeSet::new(),
+        series_relations: BTreeSet::new(),
+    };
+    if let ControlFlow::Break(reason) = query.visit(&mut input) {
+        return Err(invalid_read(reason));
+    }
+    let (tables, _) = datafusion::sql::resolve::resolve_table_references(statement, true)
+        .map_err(map_datafusion_error)?;
+    // The resolver visits the relation name on Table { args: Some(..) }
+    // too. Never discard a real relation merely because a call shares its name.
+    Ok(tables
+        .into_iter()
+        .filter(|t| {
+            !input.series_calls.contains(t.table()) || input.series_relations.contains(t.table())
+        })
+        .map(|t| t.table().to_owned())
+        .collect())
+}
+
+#[derive(Clone, Copy)]
+enum ReadScope<'a> {
+    Published(&'a [&'a str]),
+    Providers {
+        names: &'a [&'a str],
+        views: &'a HashMap<TableReference, LogicalPlan>,
+    },
+    Constant,
+}
+
+impl<'a> ReadScope<'a> {
+    fn allowed_tables(self) -> &'a [&'a str] {
+        match self {
+            Self::Published(names) | Self::Providers { names, .. } => names,
+            Self::Constant => &[],
+        }
+    }
+
+    fn allows(self, name: &str) -> bool {
+        match self {
+            Self::Published(names) => names.iter().any(|t| t.eq_ignore_ascii_case(name)),
+            // Both the registration and resolved SQL names are already normalized.
+            Self::Providers { names, .. } => names.contains(&name),
+            Self::Constant => false,
+        }
+    }
+}
+
+async fn plan_read_query(
+    context: &SessionContext,
+    sql: &str,
+    binds: &[QueryBindValue],
+    scope: ReadScope<'_>,
+) -> Result<DataFrame, QueryError> {
+    let statement = parse_read_statement(sql)?;
+    let query = checked_read_query(&statement)?;
+    let explaining = matches!(&statement, DFStatement::Explain(_));
+    let explain_only = !matches!(scope, ReadScope::Published(_));
+    if explain_only && !explaining {
+        return Err(invalid_read("expected a plan-only EXPLAIN"));
+    }
+    if explaining {
+        if !binds.is_empty() {
+            return Err(invalid_read("EXPLAIN does not accept parameters"));
+        }
+        let access = if explain_only {
+            ExplainAccess::PlanOnly
+        } else {
+            ExplainAccess::Published
+        };
+        let names = explain_tables(&statement, query, access)?;
+        if (names.is_empty() && !matches!(scope, ReadScope::Constant))
+            || names.iter().any(|name| !scope.allows(name))
+        {
+            return Err(invalid_read(match scope {
+                ReadScope::Published(_) => "EXPLAIN requires published materialized views only",
+                ReadScope::Providers { .. } => "EXPLAIN requires supplied providers only",
+                ReadScope::Constant => "constant EXPLAIN cannot reference tables",
+            }));
+        }
+    }
+    // Reuse the checked AST. Do not plan via an EXPLAIN of a rewritten SQL
+    // string: aliases and the precise DataFusion plan representation matter.
+    let plan = context
+        .state()
+        .statement_to_plan(statement)
+        .await
+        .map_err(|error| {
+            if explain_only {
+                QueryError::engine(ExplainPlanningError(error))
+            } else {
+                map_datafusion_error(error)
+            }
+        })?;
+    if explaining && !matches!(plan, LogicalPlan::Explain(_)) {
+        return Err(invalid_read("expected a plan-only EXPLAIN"));
+    }
+    let frame = context
+        .execute_logical_plan(plan)
+        .await
+        .map_err(map_datafusion_error)?;
+    let frame = apply_bind_values(frame, binds)?;
+    validate_logical_plan_scans_only_allowed_tables(frame.logical_plan(), scope)?;
+    Ok(frame)
+}
+
 /// Parses a single read-only SQL query and returns the deduplicated list of
 /// referenced base table names (excluding CTE aliases defined in `WITH`).
+/// Reject plan-only factors before a published read can load any snapshots.
 pub fn extract_sql_referenced_tables(
     sql: &str,
     policy: QueryPolicy,
 ) -> Result<Vec<String>, QueryError> {
+    extract_read_tables(sql, policy, ExplainAccess::Published)
+}
+
+/// Discover dependencies for trusted Rust callers of [`explain_constant_query`]
+/// or [`explain_table_providers`] only. Local generators are not dependencies.
+/// Published reads must use [`extract_sql_referenced_tables`] instead.
+pub fn extract_explain_plan_tables(
+    sql: &str,
+    policy: QueryPolicy,
+) -> Result<Vec<String>, QueryError> {
+    extract_read_tables(sql, policy, ExplainAccess::PlanOnly)
+}
+
+fn extract_read_tables(
+    sql: &str,
+    policy: QueryPolicy,
+    access: ExplainAccess,
+) -> Result<Vec<String>, QueryError> {
     policy.validate().map_err(QueryError::from)?;
     validate_sql_text_policy(sql, policy).map_err(QueryError::from)?;
-    let dialect = GenericDialect {};
-    let statements = Parser::parse_sql(&dialect, sql)
-        .map_err(|e| QueryError::engine(DataFusionError::Plan(format!("invalid SQL: {e}"))))?;
-    let [statement] = statements.as_slice() else {
-        return Err(QueryError::engine(DataFusionError::Plan(
-            "query must contain exactly one SQL statement".to_string(),
-        )));
-    };
-    let Statement::Query(query) = statement else {
-        return Err(QueryError::engine(DataFusionError::Plan(
-            "only read-only SELECT/WITH/VALUES queries are supported".to_string(),
-        )));
-    };
+    let statement = parse_read_statement(sql)?;
+    let query = checked_read_query(&statement)?;
+    if matches!(statement, DFStatement::Explain(_)) {
+        return explain_tables(&statement, query, access);
+    }
+    if access == ExplainAccess::PlanOnly {
+        return Err(invalid_read("expected a plan-only EXPLAIN"));
+    }
     let mut ctes = BTreeSet::new();
     let mut tables = Vec::new();
     let mut seen_tables = BTreeSet::new();
@@ -457,16 +875,14 @@ pub async fn validate_record_batch_table_query_with_bindings_and_policy(
     let context = record_batches_context(table_name, vec![input], policy)?;
     let limits = QueryRuntimeLimits::from_policy(policy);
     limits
-        .run_planning(async {
-            let dataframe = context.sql(sql).await.map_err(map_datafusion_error)?;
-            let dataframe = apply_bind_values(dataframe, bind_values)?;
-            validate_logical_plan_scans_only_allowed_tables(
-                dataframe.logical_plan(),
-                &[table_name],
-            )?;
-            Ok(())
-        })
+        .run_planning(plan_read_query(
+            &context,
+            sql,
+            bind_values,
+            ReadScope::Published(&[table_name]),
+        ))
         .await
+        .map(|_| ())
 }
 
 fn apply_bind_values(
@@ -592,10 +1008,12 @@ async fn collect_with_policy(
         .max_output_rows
         .and_then(|max_rows| max_rows.checked_add(1))
     {
-        Some(fetch) => dataframe
+        // DataFusion requires EXPLAIN at the root. Enforce the same row and
+        // byte budgets on its complete batches in collect_record_batches.
+        Some(fetch) if !matches!(dataframe.logical_plan(), LogicalPlan::Explain(_)) => dataframe
             .limit(0, Some(fetch))
             .map_err(map_datafusion_error)?,
-        None => dataframe,
+        _ => dataframe,
     };
 
     limits
@@ -914,42 +1332,144 @@ fn collect_expr_subquery_refs(
     }
 }
 
+fn registered_view_matches(
+    views: &HashMap<TableReference, LogicalPlan>,
+    alias: &SubqueryAlias,
+) -> Result<bool, DataFusionError> {
+    let Some(registered) = views.get(&alias.alias) else {
+        return Ok(false);
+    };
+    // DF56 clones the registered plan, preserving schema identity. An alias
+    // over a separately planned, structurally identical query is not a view.
+    let input = alias.input.as_ref();
+    if !matches!(alias.alias, TableReference::Bare { .. })
+        || !Arc::ptr_eq(registered.schema(), input.schema())
+    {
+        return Ok(false);
+    }
+    // create_relation can discard an unbounded outer ORDER BY when inlining.
+    // Only accept that exact input, not a subset of the view's private scans.
+    if registered != input {
+        let LogicalPlan::Sort(sort) = registered else {
+            return Ok(false);
+        };
+        if sort.fetch.is_some() || sort.input.as_ref() != input {
+            return Ok(false);
+        }
+    }
+
+    // TableScan equality omits its source. Check identities in traversal order,
+    // including scans inside expression subqueries, before skipping the view.
+    fn sources(plan: &LogicalPlan) -> Result<Vec<Arc<dyn TableSource>>, DataFusionError> {
+        let mut sources = Vec::new();
+        plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node {
+                sources.push(Arc::clone(&scan.source));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(sources)
+    }
+    let expected = sources(registered)?;
+    let actual = sources(input)?;
+    Ok(expected.len() == actual.len()
+        && expected.iter().zip(&actual).all(|(a, b)| Arc::ptr_eq(a, b)))
+}
+
+// Return whether a real allowed table/view was scanned. A recursive binding is
+// local to its step, never a new catalog permission or a provider scan.
+fn validate_scan_tree(
+    plan: &LogicalPlan,
+    scope: ReadScope<'_>,
+    binding: Option<&str>,
+) -> Result<bool, DataFusionError> {
+    let mut scanned = false;
+    let explain_only = !matches!(scope, ReadScope::Published(_));
+    let mut work_source = None;
+    plan.apply_with_subqueries(|node| {
+        if let (ReadScope::Providers { views, .. }, LogicalPlan::SubqueryAlias(alias)) =
+            (scope, node)
+        {
+            if registered_view_matches(views, alias)? {
+                scanned = true;
+                return Ok(TreeNodeRecursion::Jump);
+            }
+        }
+        if let (true, LogicalPlan::RecursiveQuery(query)) = (explain_only, node) {
+            scanned |= validate_scan_tree(&query.static_term, scope, None)?;
+            scanned |= validate_scan_tree(&query.recursive_term, scope, Some(&query.name))?;
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        if let LogicalPlan::TableScan(scan) = node {
+            let name = scan.table_name.table();
+            let provider = if explain_only {
+                scan.source
+                    .downcast_ref::<DefaultTableSource>()
+                    .map(|source| source.table_provider.as_ref())
+            } else {
+                None
+            };
+            // DF uses a synthetic scan for both series functions. A quoted
+            // table with the same spelling is not a generator, and a generator
+            // is never evidence that a supplied provider was actually used.
+            if provider.is_some_and(|p| p.downcast_ref::<GenerateSeriesTable>().is_some())
+                && matches!(scan.table_name, TableReference::Bare { .. })
+                && (name.eq_ignore_ascii_case("generate_series()")
+                    || name.eq_ignore_ascii_case("range()"))
+            {
+                return Ok(TreeNodeRecursion::Continue);
+            }
+            let work = provider.and_then(|p| p.downcast_ref::<CteWorkTable>());
+            if let Some(work) = work {
+                // DF56 creates one shared source for all self-references. Even
+                // an allowed provider name must not mask an unbound work table.
+                if binding != Some(name)
+                    || work.name() != name
+                    || !matches!(scan.table_name, TableReference::Bare { .. })
+                    || work_source
+                        .as_ref()
+                        .is_some_and(|source| !Arc::ptr_eq(source, &scan.source))
+                {
+                    return Err(DataFusionError::Plan(format!(
+                        "unbound recursive work table `{name}`"
+                    )));
+                }
+                work_source = Some(Arc::clone(&scan.source));
+                return Ok(TreeNodeRecursion::Continue);
+            }
+            if !scope.allows(name) {
+                return Err(DataFusionError::Plan(format!(
+                    "query scans table `{name}` which is not an allowed materialized view"
+                )));
+            }
+            scanned = true;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if binding.is_some() && work_source.is_none() {
+        return Err(DataFusionError::Plan(
+            "recursive term lacks a bound work table".into(),
+        ));
+    }
+    Ok(scanned)
+}
+
 fn validate_logical_plan_scans_only_allowed_tables(
     plan: &LogicalPlan,
-    allowed_tables: &[&str],
+    scope: ReadScope<'_>,
 ) -> Result<(), QueryError> {
-    let mut scanned_tables = Vec::new();
-    collect_logical_plan_table_scans(plan, &mut scanned_tables);
-    if scanned_tables.is_empty() {
+    let scanned = validate_scan_tree(plan, scope, None).map_err(map_datafusion_error)?;
+    if !scanned && !matches!(scope, ReadScope::Constant) {
         return Err(QueryError::engine(DataFusionError::Plan(format!(
             "query must scan at least one allowed view ({})",
-            allowed_tables.join(", ")
+            scope.allowed_tables().join(", ")
         ))));
-    }
-    for scanned_table in scanned_tables {
-        if !allowed_tables
-            .iter()
-            .any(|allowed| scanned_table.eq_ignore_ascii_case(allowed))
-        {
-            return Err(QueryError::engine(DataFusionError::Plan(format!(
-                "query scans table `{scanned_table}` which is not an allowed materialized view"
-            ))));
-        }
     }
     Ok(())
 }
 
-fn collect_logical_plan_table_scans<'a>(plan: &'a LogicalPlan, scanned_tables: &mut Vec<&'a str>) {
-    if let LogicalPlan::TableScan(scan) = plan {
-        scanned_tables.push(scan.table_name.table());
-    }
-    for input in plan.inputs() {
-        collect_logical_plan_table_scans(input, scanned_tables);
-    }
-}
-
 fn session_context(policy: QueryPolicy) -> Result<SessionContext, QueryError> {
-    DataFusionSessionFactory::from_policy(policy).session_context()
+    DataFusionSessionFactory::from_policy(policy).session_context(ExplainOptions::default())
 }
 
 fn memory_limit_usize(memory_limit_bytes: u64) -> Result<usize, QueryError> {
@@ -1500,5 +2020,862 @@ mod tests {
             &[],
         )
         .is_none());
+    }
+}
+
+#[cfg(test)]
+mod explain_read_tests {
+    use super::*;
+    use arrow::datatypes::Field;
+
+    const SQL: &str = "EXPLAIN SELECT amount FROM published;";
+
+    fn published_batch() -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "amount",
+                DataType::Int64,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![42]))],
+        )
+        .unwrap()
+    }
+
+    async fn read(
+        sql: &str,
+        binds: &[QueryBindValue],
+        policy: QueryPolicy,
+    ) -> Result<Vec<RecordBatch>, QueryError> {
+        query_record_batches_table_with_bindings_and_policy_and_limiter(
+            "published",
+            vec![published_batch()],
+            sql,
+            binds,
+            policy,
+            None,
+        )
+        .await
+    }
+
+    fn providers() -> Vec<(String, Arc<dyn TableProvider>)> {
+        let table = datafusion::datasource::empty::EmptyTable::new(published_batch().schema());
+        vec![("published".to_owned(), Arc::new(table))]
+    }
+
+    #[tokio::test]
+    async fn inlined_views_over_values_and_private_leaves_count_as_provider_scans() {
+        let policy = QueryPolicy::default();
+        let permit = acquire_query_permit(policy, None).unwrap();
+        let context = session_context(policy).unwrap();
+        let batch = published_batch();
+        context.register_batch("private_leaf", batch).unwrap();
+        for definition in [
+            "SELECT column1 AS amount FROM (VALUES (42))",
+            "SELECT amount FROM private_leaf",
+        ] {
+            let view = context.sql(definition).await.unwrap().into_view();
+            let tables = vec![("published".to_owned(), view)];
+            let batches =
+                explain_table_providers(tables, SQL, policy, &permit, ExplainOptions::default())
+                    .await
+                    .unwrap();
+            assert_eq!(batches[0].num_rows(), 2, "{definition}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unused_view_and_spoofed_alias_do_not_count_as_a_provider_scan() {
+        let policy = QueryPolicy::default();
+        let permit = acquire_query_permit(policy, None).unwrap();
+        let view = session_context(policy)
+            .unwrap()
+            .sql("SELECT 42 AS amount")
+            .await
+            .unwrap()
+            .into_view();
+        let sql = "EXPLAIN WITH unused AS (SELECT * FROM published)
+                   SELECT amount FROM (SELECT 42 AS amount) AS published";
+        let err = explain_table_providers(
+            vec![("published".to_owned(), view)],
+            sql,
+            policy,
+            &permit,
+            ExplainOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("must scan at least one"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn constant_explain_accepts_recursive_work_tables_in_the_step() {
+        let policy = QueryPolicy::default();
+        let permit = acquire_query_permit(policy, None).unwrap();
+        for sql in [
+            "EXPLAIN WITH RECURSIVE nodes AS (
+                 SELECT 1 AS id UNION ALL SELECT id + 1 AS id FROM nodes WHERE id < 10
+             ) SELECT * FROM nodes",
+            "EXPLAIN WITH RECURSIVE t(n) AS (
+                 SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 10
+             ) SELECT * FROM t",
+            "EXPLAIN WITH RECURSIVE recursive_cte AS (
+                 SELECT 1 AS val UNION ALL (
+                     WITH sub_cte AS (SELECT 2 AS val)
+                     SELECT 2 AS val FROM recursive_cte CROSS JOIN sub_cte
+                     WHERE recursive_cte.val < 2
+                 )
+             ) SELECT * FROM recursive_cte",
+            "EXPLAIN WITH RECURSIVE numbers AS (
+                 SELECT 1 AS n UNION ALL SELECT n + 1 FROM numbers WHERE n < 10
+             ) SELECT * FROM numbers",
+            "EXPLAIN WITH RECURSIVE r AS (
+                 SELECT 0 AS k, 0 AS v UNION ALL (SELECT * FROM r ORDER BY v LIMIT 1)
+             ) SELECT * FROM r LIMIT 5",
+        ] {
+            let batches = explain_constant_query(sql, policy, &permit, ExplainOptions::default())
+                .await
+                .unwrap();
+            let plans = batches[0]
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert!(plans.value(0).contains("RecursiveQuery:"), "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn recursive_explain_requires_a_real_provider_and_does_not_expand_published_reads() {
+        let policy = QueryPolicy::default();
+        let permit = acquire_query_permit(policy, None).unwrap();
+        let sql = "EXPLAIN WITH RECURSIVE r(n) AS (
+                       SELECT amount FROM published UNION ALL SELECT n + 1 FROM r WHERE n < 50
+                   ) SELECT * FROM r";
+        let options = ExplainOptions::default();
+        explain_table_providers(providers(), sql, policy, &permit, options.clone())
+            .await
+            .unwrap();
+        let err = read(sql, &[], policy).await.unwrap_err();
+        assert!(err.to_string().contains("scans table `r`"), "{err}");
+        assert!(
+            explain_constant_query(sql, policy, &permit, options.clone())
+                .await
+                .is_err()
+        );
+
+        let unused = "EXPLAIN WITH RECURSIVE unused AS (SELECT * FROM published),
+                      r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5)
+                      SELECT * FROM r";
+        let err = explain_table_providers(providers(), unused, policy, &permit, options)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("must scan at least one"), "{err}");
+    }
+
+    #[test]
+    fn recursive_binding_checks_type_names_position_and_source_identity() {
+        use datafusion::{
+            datasource::{empty::EmptyTable, provider_as_source},
+            logical_expr::{lit, LogicalPlanBuilder, RecursiveQuery},
+        };
+
+        let scan = |name: &str, provider: Arc<dyn TableProvider>| {
+            LogicalPlanBuilder::scan(name, provider_as_source(provider), None)
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let work = |name: &str, binding: &str| {
+            let table = CteWorkTable::new(binding, published_batch().schema());
+            scan(name, Arc::new(table))
+        };
+        let anchor = LogicalPlanBuilder::values(vec![vec![lit(1_i64)]])
+            .unwrap()
+            .build()
+            .unwrap();
+        let recursive = |seed: LogicalPlan, step: LogicalPlan| {
+            LogicalPlan::RecursiveQuery(
+                RecursiveQuery::try_new("r".into(), Arc::new(seed), Arc::new(step), false).unwrap(),
+            )
+        };
+        let bound = work("r", "r");
+        let ordinary = scan("r", Arc::new(EmptyTable::new(published_batch().schema())));
+        let union = |other| {
+            LogicalPlanBuilder::from(bound.clone())
+                .union(other)
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let validate = |plan: &LogicalPlan| {
+            validate_logical_plan_scans_only_allowed_tables(plan, ReadScope::Constant)
+        };
+        let valid = recursive(anchor.clone(), bound.clone());
+        validate(&valid).unwrap();
+        let providers = ReadScope::Providers {
+            names: &["r"],
+            views: &HashMap::new(),
+        };
+        // Neither a genuine self-reference nor a detached work table can
+        // satisfy the requirement to scan a provider with the same name.
+        assert!(validate_logical_plan_scans_only_allowed_tables(&valid, providers).is_err());
+        assert!(validate_logical_plan_scans_only_allowed_tables(&bound, providers).is_err());
+
+        for invalid in [
+            bound.clone(),
+            recursive(bound.clone(), bound.clone()),
+            recursive(anchor.clone(), work("r", "other")),
+            recursive(anchor.clone(), work("other", "other")),
+            recursive(anchor.clone(), work("public.r", "r")),
+            recursive(anchor.clone(), union(ordinary)),
+            recursive(anchor, union(work("r", "r"))),
+        ] {
+            assert!(validate(&invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sorted_union_view_keeps_its_private_scans_behind_the_registered_alias() {
+        let policy = QueryPolicy::default();
+        let permit = acquire_query_permit(policy, None).unwrap();
+        let context = session_context(policy).unwrap();
+        context.register_batch("u1", published_batch()).unwrap();
+        context.register_batch("u2", published_batch()).unwrap();
+        context
+            .sql(
+                "CREATE VIEW v1 AS
+                 SELECT amount FROM u1 UNION ALL SELECT amount FROM u2 ORDER BY amount",
+            )
+            .await
+            .unwrap();
+        let view = context.table_provider("v1").await.unwrap();
+        let options = ExplainOptions::default();
+        explain_table_providers(
+            vec![("v1".into(), Arc::clone(&view))],
+            "EXPLAIN SELECT * FROM v1",
+            policy,
+            &permit,
+            options.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(explain_table_providers(
+            vec![("v1".into(), view)],
+            "EXPLAIN SELECT * FROM v1 UNION ALL SELECT * FROM u1",
+            policy,
+            &permit,
+            options,
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn view_alias_cannot_hide_a_replaced_source_even_with_the_same_schema() {
+        use datafusion::datasource::{empty::EmptyTable, provider_as_source};
+
+        let context = session_context(QueryPolicy::default()).unwrap();
+        context
+            .register_batch("private", published_batch())
+            .unwrap();
+        let registered = context
+            .table("private")
+            .await
+            .unwrap()
+            .into_unoptimized_plan();
+        let mut replaced = registered.clone();
+        let LogicalPlan::TableScan(scan) = &mut replaced else {
+            panic!("expected a table scan");
+        };
+        scan.source = provider_as_source(Arc::new(EmptyTable::new(scan.source.schema())));
+        assert_eq!(registered, replaced);
+        let views = HashMap::from([(TableReference::bare("v1"), registered)]);
+        let alias = SubqueryAlias::try_new(Arc::new(replaced), "v1").unwrap();
+        assert!(!registered_view_matches(&views, &alias).unwrap());
+    }
+
+    #[tokio::test]
+    async fn provider_explain_uses_the_supplied_physical_source_and_only_its_names() {
+        let policy = QueryPolicy::default();
+        let permit = acquire_query_permit(policy, None).unwrap();
+        let mut options = ExplainOptions::default();
+        options.explain.get_or_insert_default().physical_plan_only = true;
+        let batches = explain_table_providers(providers(), SQL, policy, &permit, options.clone())
+            .await
+            .unwrap();
+        assert_eq!(batches[0].num_rows(), 1);
+        let plans = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert!(plans.value(0).contains("EmptyExec"));
+
+        for name in ["", "  ", "public.published"] {
+            let mut tables = providers();
+            tables[0].0 = name.to_owned();
+            assert!(
+                explain_table_providers(tables, SQL, policy, &permit, options.clone())
+                    .await
+                    .is_err()
+            );
+        }
+
+        for sql in [
+            "SELECT amount FROM published",
+            "EXPLAIN ANALYZE SELECT * FROM published",
+            "EXPLAIN DELETE FROM published",
+            "EXPLAIN SELECT * FROM published; SELECT 1",
+            "EXPLAIN SELECT $1 FROM published",
+            "EXPLAIN SELECT 1",
+            "EXPLAIN SELECT * FROM public.published",
+            "EXPLAIN SELECT (SELECT 1 FROM other) FROM published",
+            "EXPLAIN SELECT * FROM published JOIN public.generate_series(1, 2) g ON true",
+            "EXPLAIN SELECT * FROM generate_series(1, 2)",
+            "EXPLAIN WITH unused AS (SELECT * FROM published) SELECT * FROM range(1, 5)",
+            "EXPLAIN WITH unused AS (SELECT * FROM published) SELECT 1",
+        ] {
+            assert!(
+                explain_table_providers(providers(), sql, policy, &permit, options.clone())
+                    .await
+                    .is_err(),
+                "{sql}"
+            );
+        }
+        assert!(
+            explain_table_providers(vec![], SQL, policy, &permit, options)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn constant_explain_is_source_free_and_requires_explicit_opt_in() {
+        let policy = QueryPolicy::default();
+        let permit = acquire_query_permit(policy, None).unwrap();
+        let mut options = ExplainOptions::default();
+        options.explain.get_or_insert_default().logical_plan_only = true;
+        for sql in [
+            "EXPLAIN SELECT 1",
+            "EXPLAIN VALUES (1), (2)",
+            "EXPLAIN WITH v AS (SELECT '$1' AS s) SELECT s FROM v",
+        ] {
+            let batches = explain_constant_query(sql, policy, &permit, options.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                batches[0].column(0).as_any().downcast_ref::<StringArray>(),
+                Some(&StringArray::from(vec!["logical_plan"]))
+            );
+            assert!(read(sql, &[], policy).await.is_err(), "{sql}");
+            assert!(
+                query_multi_table_with_explain_options(
+                    vec![],
+                    sql,
+                    &[],
+                    policy,
+                    &permit,
+                    options.clone(),
+                )
+                .await
+                .is_err(),
+                "{sql}"
+            );
+        }
+        for sql in [
+            SQL,
+            "SELECT 1",
+            "EXPLAIN ANALYZE SELECT 1",
+            "EXPLAIN CREATE TABLE x AS SELECT 1",
+            "EXPLAIN SELECT 1 INTO copied",
+            "EXPLAIN SELECT 1; SELECT 2",
+            "EXPLAIN SELECT (SELECT 1 FROM published)",
+            "EXPLAIN WITH x AS (SELECT * FROM published) SELECT 1",
+            "EXPLAIN SELECT * FROM generate_series(1, (SELECT max(amount) FROM published))",
+            "EXPLAIN SELECT * FROM UNNEST((SELECT array_agg(amount) FROM published))",
+            "EXPLAIN SELECT (SELECT CAST($1 AS INT))",
+            "EXPLAIN WITH x AS (SELECT CAST($1 AS INT)) SELECT 1",
+            "EXPLAIN VALUES (?)",
+        ] {
+            assert!(
+                explain_constant_query(sql, policy, &permit, options.clone())
+                    .await
+                    .is_err(),
+                "{sql}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn series_explain_preserves_df56_plan_text_without_a_catalog() {
+        let policy = QueryPolicy::default();
+        let permit = acquire_query_permit(policy, None).unwrap();
+        for function in ["generate_series", "range"] {
+            let sql = format!("EXPLAIN SELECT * FROM {function}(1, 5)");
+            assert!(extract_sql_referenced_tables(&sql, policy).is_err());
+            assert!(extract_explain_plan_tables(&sql, policy)
+                .unwrap()
+                .is_empty());
+            let batches = explain_constant_query(&sql, policy, &permit, ExplainOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(batches.len(), 1);
+            let expected = StringArray::from_iter_values([
+                format!("TableScan: {function}() projection=[value]"),
+                format!(
+                    "LazyMemoryExec: partitions=1, batch_generators=[{function}: start=1, end=5, batch_size=8192]\n"
+                ),
+            ]);
+            assert_eq!(
+                batches[0].column(1).as_any().downcast_ref::<StringArray>(),
+                Some(&expected)
+            );
+        }
+        for sql in [
+            "EXPLAIN WITH s AS (SELECT * FROM generate_series(10)) SELECT count(*) FROM s",
+            "EXPLAIN SELECT * FROM range(DATE '1992-09-01', NULL::DATE, INTERVAL '1' MONTH)",
+            "EXPLAIN SELECT * FROM generate_series(3, 1, -1) UNION ALL SELECT * FROM range(1, 4)",
+            "EXPLAIN SELECT * FROM UNNEST([1, 2])",
+        ] {
+            assert!(extract_sql_referenced_tables(sql, policy).is_err(), "{sql}");
+            assert!(extract_explain_plan_tables(sql, policy).unwrap().is_empty());
+            explain_constant_query(sql, policy, &permit, ExplainOptions::default())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn local_explain_factors_do_not_expand_published_reads() {
+        let policy = QueryPolicy::default();
+        let permit = acquire_query_permit(policy, None).unwrap();
+        for sql in [
+            "EXPLAIN SELECT * FROM published JOIN generate_series(1, 2) AS g ON true",
+            "EXPLAIN SELECT * FROM published p WHERE EXISTS (SELECT 1 FROM range(1, 5) r WHERE p.amount > r.value)",
+            "EXPLAIN SELECT * FROM (SELECT make_array(amount) AS items FROM published) p,
+             UNNEST(p.items) AS u(i)",
+            "EXPLAIN SELECT amount, i FROM published p CROSS JOIN LATERAL
+             (SELECT * FROM UNNEST(generate_series(1, amount))) AS series(i)",
+        ] {
+            assert!(extract_sql_referenced_tables(sql, policy).is_err(), "{sql}");
+            assert_eq!(extract_explain_plan_tables(sql, policy).unwrap(), ["published"]);
+            explain_table_providers(providers(), sql, policy, &permit, ExplainOptions::default())
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            assert!(read(sql, &[], policy).await.is_err(), "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn series_names_are_not_catalog_permissions() {
+        let policy = QueryPolicy::default();
+        let permit = acquire_query_permit(policy, None).unwrap();
+        for name in ["range", "generate_series", "range()", "generate_series()"] {
+            let sql = format!(
+                r#"EXPLAIN SELECT * FROM "{name}" t CROSS JOIN range(1, 5) r CROSS JOIN generate_series(1, 2) g"#
+            );
+            assert_eq!(extract_explain_plan_tables(&sql, policy).unwrap(), [name]);
+            assert!(
+                explain_constant_query(&sql, policy, &permit, ExplainOptions::default())
+                    .await
+                    .is_err()
+            );
+        }
+        for sql in [
+            "EXPLAIN SELECT * FROM public.range(1, 5)",
+            "EXPLAIN SELECT * FROM read_parquet('private.parquet')",
+            "EXPLAIN SELECT * FROM UNNEST((SELECT * FROM read_csv('private.csv')))",
+            "EXPLAIN SELECT * FROM range(1, 5); DELETE FROM published",
+            "EXPLAIN SELECT * FROM range(1, $1)",
+            "EXPLAIN SELECT * FROM generate_series(1, random())",
+            "EXPLAIN SELECT * FROM range(1, (SELECT 2))",
+            "EXPLAIN ANALYZE SELECT * FROM range(1, 5)",
+        ] {
+            assert!(extract_sql_referenced_tables(sql, policy).is_err(), "{sql}");
+            assert!(extract_explain_plan_tables(sql, policy).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn plan_discovery_requires_one_unparameterized_explain_and_respects_sql_limits() {
+        let policy = QueryPolicy::default();
+        let plain = "SELECT amount FROM published";
+        assert_eq!(
+            extract_sql_referenced_tables(plain, policy).unwrap(),
+            ["published"]
+        );
+        assert_eq!(
+            extract_sql_referenced_tables(SQL, policy).unwrap(),
+            ["published"]
+        );
+        assert_eq!(
+            extract_explain_plan_tables(SQL, policy).unwrap(),
+            ["published"]
+        );
+        for sql in [
+            plain,
+            "SELECT * FROM range(1, 5)",
+            "EXPLAIN SELECT $1 FROM published",
+            "EXPLAIN WITH s AS (SELECT $1) SELECT * FROM s",
+            "EXPLAIN DELETE FROM published",
+            "EXPLAIN SELECT * INTO copy FROM published",
+            "EXPLAIN SELECT * FROM published; SELECT 1",
+        ] {
+            assert!(extract_explain_plan_tables(sql, policy).is_err(), "{sql}");
+        }
+        let short = QueryPolicy {
+            max_sql_bytes: Some(1),
+            ..policy
+        };
+        assert!(matches!(
+            extract_explain_plan_tables(SQL, short),
+            Err(QueryError::Policy(QueryPolicyError::SqlTextTooLarge { .. }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn explain_only_paths_enforce_permit_sql_and_output_limits() {
+        let policy = QueryPolicy::default();
+        let permit = acquire_query_permit(policy, None).unwrap();
+        let options = ExplainOptions::default();
+        let limited = QueryPolicy {
+            max_concurrent_queries: Some(1),
+            ..policy
+        };
+        assert!(matches!(
+            explain_table_providers(providers(), SQL, limited, &permit, options.clone()).await,
+            Err(QueryError::Policy(
+                QueryPolicyError::ConcurrencyLimiterRequired { .. }
+            ))
+        ));
+        let short = QueryPolicy {
+            max_sql_bytes: Some(1),
+            ..policy
+        };
+        assert!(matches!(
+            explain_constant_query("EXPLAIN SELECT 1", short, &permit, options.clone()).await,
+            Err(QueryError::Policy(QueryPolicyError::SqlTextTooLarge { .. }))
+        ));
+        let one_row = QueryPolicy {
+            max_output_rows: Some(1),
+            ..policy
+        };
+        for result in [
+            explain_table_providers(providers(), SQL, one_row, &permit, options.clone()).await,
+            explain_constant_query("EXPLAIN SELECT 1", one_row, &permit, options).await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(QueryError::Policy(
+                    QueryPolicyError::OutputRowsExceeded { .. }
+                ))
+            ));
+        }
+    }
+
+    fn effective_explain_options(context: &SessionContext) -> ExplainOptions {
+        let state = context.state();
+        let config = state.config_options();
+        ExplainOptions {
+            optimizer: Some(Box::new(config.optimizer.clone())),
+            explain: Some(config.explain.clone()),
+            parquet_pushdown_filters: Some(config.execution.parquet.pushdown_filters),
+            collect_statistics: Some(config.execution.collect_statistics),
+            use_row_number_estimates_to_optimize_partitioning: Some(
+                config
+                    .execution
+                    .use_row_number_estimates_to_optimize_partitioning,
+            ),
+            enable_recursive_ctes: Some(config.execution.enable_recursive_ctes),
+            enable_subquery_sort_elimination: Some(
+                config.sql_parser.enable_subquery_sort_elimination,
+            ),
+            time_zone: Some(config.execution.time_zone.clone()),
+        }
+    }
+
+    #[tokio::test]
+    async fn explain_partition_estimates_override_only_the_requested_fork() {
+        let factory = DataFusionSessionFactory::from_policy(QueryPolicy::default());
+        let baseline = factory.session_context(ExplainOptions::default()).unwrap();
+        let defaults = effective_explain_options(&baseline);
+        for value in [false, true] {
+            let options = ExplainOptions {
+                use_row_number_estimates_to_optimize_partitioning: Some(value),
+                ..ExplainOptions::default()
+            };
+            let fork = factory.session_context(options).unwrap();
+            let mut expected = defaults.clone();
+            expected.use_row_number_estimates_to_optimize_partitioning = Some(value);
+            assert_eq!(effective_explain_options(&fork), expected);
+            assert_eq!(effective_explain_options(&baseline), defaults);
+            let next = factory.session_context(ExplainOptions::default()).unwrap();
+            assert_eq!(effective_explain_options(&next), defaults);
+        }
+    }
+
+    #[tokio::test]
+    async fn explain_optimizer_and_execution_overrides_are_request_local() {
+        let factory = DataFusionSessionFactory::from_policy(QueryPolicy::default());
+        let effective =
+            |options| effective_explain_options(&factory.session_context(options).unwrap());
+        let defaults = effective(ExplainOptions::default());
+        let mut overrides = defaults.clone();
+        let optimizer = overrides.optimizer.as_mut().unwrap();
+        optimizer.repartition_aggregations = false;
+        optimizer.repartition_joins = false;
+        optimizer.prefer_hash_join = false;
+        optimizer.repartition_windows = false;
+        optimizer.enable_window_limits = false;
+        optimizer.enable_piecewise_merge_join = true;
+        optimizer.preserve_file_partitions = 17;
+        overrides.explain.as_mut().unwrap().physical_plan_only = true;
+        overrides.parquet_pushdown_filters = Some(true);
+        overrides.collect_statistics = Some(false);
+        overrides.enable_recursive_ctes = Some(false);
+        overrides.enable_subquery_sort_elimination = Some(false);
+        overrides.time_zone = Some(Some("America/Denver".parse().unwrap()));
+        assert_eq!(effective(overrides.clone()), overrides);
+        assert_eq!(effective(ExplainOptions::default()), defaults);
+    }
+
+    async fn assert_replayed_explain(sql: &str, set: &str, reset: &str) {
+        use arrow::array::{ArrayRef, TimestampNanosecondArray};
+
+        let policy = QueryPolicy::default();
+        let permit = acquire_query_permit(policy, None).unwrap();
+        let replay = session_context(policy).unwrap();
+        let amounts: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+        let times: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![2, 1]));
+        let batch = RecordBatch::try_from_iter([("amount", amounts), ("ts", times)]).unwrap();
+        let table = Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap());
+        replay.register_table("published", table.clone()).unwrap();
+        let isolated = |options| {
+            explain_table_providers(
+                vec![("published".into(), table.clone())],
+                sql,
+                policy,
+                &permit,
+                options,
+            )
+        };
+        let baseline = replay.sql(sql).await.unwrap().collect().await.unwrap();
+        for statement in [set, reset] {
+            replay
+                .sql(statement)
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let options = effective_explain_options(&replay);
+            let expected = replay.sql(sql).await.unwrap().collect().await.unwrap();
+            if statement == set {
+                assert_ne!(expected, baseline, "{statement}");
+            } else {
+                assert_eq!(expected, baseline, "{statement}");
+            }
+            assert_eq!(isolated(options).await.unwrap(), expected, "{statement}");
+            assert_eq!(isolated(ExplainOptions::default()).await.unwrap(), baseline);
+        }
+    }
+
+    #[tokio::test]
+    async fn explain_replays_subquery_sort_elimination_and_reset() {
+        assert_replayed_explain(
+            "EXPLAIN SELECT amount FROM (SELECT amount FROM published ORDER BY ts) AS t",
+            "SET datafusion.sql_parser.enable_subquery_sort_elimination = false",
+            "RESET datafusion.sql_parser.enable_subquery_sort_elimination",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn explain_replays_execution_time_zone_and_reset() {
+        assert_replayed_explain(
+            "EXPLAIN SELECT ts FROM published WHERE ts = '2024-07-01T18:00:00Z'::timestamptz",
+            "SET datafusion.execution.time_zone = 'America/Denver'",
+            "RESET datafusion.execution.time_zone",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn explain_checks_base_tables_including_nested_reads_before_planning() {
+        let policy = QueryPolicy::default();
+        let cte = "EXPLAIN WITH v AS (SELECT amount FROM published) SELECT * FROM v";
+        assert_eq!(
+            extract_sql_referenced_tables(cte, policy).unwrap(),
+            ["published"]
+        );
+        read(cte, &[], policy).await.unwrap();
+        let scalar = "EXPLAIN SELECT (SELECT max(amount) FROM published)";
+        assert_eq!(
+            extract_sql_referenced_tables(scalar, policy).unwrap(),
+            ["published"]
+        );
+        read(scalar, &[], policy).await.unwrap();
+
+        for sql in [
+            "EXPLAIN SELECT 1",
+            "EXPLAIN SELECT * FROM unpublished",
+            "EXPLAIN SELECT * FROM published UNION ALL SELECT * FROM unpublished",
+            "EXPLAIN SELECT (SELECT max(amount) FROM unpublished) FROM published",
+            "EXPLAIN WITH v AS (SELECT * FROM unpublished) SELECT * FROM published JOIN v ON true",
+        ] {
+            let err = read(sql, &[], policy).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("published materialized views only"),
+                "{sql}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn explain_rejects_unsupported_inputs_and_multiple_statements() {
+        let policy = QueryPolicy::default();
+        for sql in [
+            "EXPLAIN ANALYZE SELECT * FROM published",
+            "EXPLAIN DELETE FROM published",
+            "EXPLAIN SELECT * INTO copied FROM published",
+            "EXPLAIN SELECT * FROM public.published",
+            "EXPLAIN SELECT * FROM (SELECT * FROM public.published) AS v",
+            "EXPLAIN SELECT * FROM published JOIN generate_series(1, 2) AS g ON true",
+            "EXPLAIN SELECT * FROM published JOIN unknown_series(1, 2) AS g ON true",
+            "EXPLAIN SELECT * FROM published; SELECT * FROM published",
+            "SELECT * FROM published; EXPLAIN SELECT * FROM published",
+        ] {
+            assert!(extract_sql_referenced_tables(sql, policy).is_err(), "{sql}");
+            assert!(read(sql, &[], policy).await.is_err(), "{sql}");
+        }
+        let err = read(
+            "EXPLAIN SELECT * FROM published WHERE amount = $1",
+            &[QueryBindValue::Int64(42)],
+            policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("EXPLAIN does not accept parameters"));
+    }
+
+    #[tokio::test]
+    async fn explain_preserves_ordered_schema_and_exact_df56_plan_text_at_row_limit() {
+        let policy = QueryPolicy {
+            max_output_rows: Some(2),
+            ..QueryPolicy::default()
+        };
+        let expected = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("plan_type", DataType::Utf8, false),
+                Field::new("plan", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["logical_plan", "physical_plan"])),
+                Arc::new(StringArray::from(vec![
+                    "TableScan: published projection=[amount]",
+                    "DataSourceExec: partitions=1, partition_sizes=[1]\n",
+                ])),
+            ],
+        )
+        .unwrap();
+        assert_eq!(read(SQL, &[], policy).await.unwrap(), vec![expected]);
+    }
+
+    #[tokio::test]
+    async fn explain_options_select_exact_plan_rows_without_leaking_across_requests() {
+        let tables = || vec![("published".to_owned(), vec![published_batch()])];
+        let policy = QueryPolicy::default();
+        let permit = acquire_query_permit(policy, None).unwrap();
+        let one_row = QueryPolicy {
+            max_output_rows: Some(1),
+            ..policy
+        };
+        let mut logical = ExplainOptions::default();
+        logical.explain.get_or_insert_default().logical_plan_only = true;
+        let mut physical = ExplainOptions::default();
+        physical.explain.get_or_insert_default().physical_plan_only = true;
+        let bytes = QueryPolicy {
+            max_output_bytes: Some(1),
+            ..policy
+        };
+        assert!(matches!(
+            query_multi_table_with_explain_options(
+                tables(),
+                SQL,
+                &[],
+                bytes,
+                &permit,
+                logical.clone(),
+            )
+            .await,
+            Err(QueryError::Policy(
+                QueryPolicyError::OutputBytesExceeded { .. }
+            ))
+        ));
+
+        for sql in [SQL, "EXPLAIN SELECT (SELECT max(amount) FROM published)"] {
+            let expected = read(sql, &[], policy).await.unwrap();
+            assert_eq!(expected.len(), 1);
+            let kinds = StringArray::from(vec!["logical_plan", "physical_plan"]);
+            assert_eq!(
+                expected[0].column(0).as_any().downcast_ref::<StringArray>(),
+                Some(&kinds)
+            );
+
+            for (options, index) in [(logical.clone(), 0), (physical.clone(), 1)] {
+                let selected = query_multi_table_with_explain_options(
+                    tables(),
+                    sql,
+                    &[],
+                    one_row,
+                    &permit,
+                    options,
+                )
+                .await
+                .unwrap();
+                assert_eq!(selected, vec![expected[0].slice(index, 1)]);
+
+                let both = query_multi_table_record_batches_with_bindings_and_policy_and_permit(
+                    tables(),
+                    sql,
+                    &[],
+                    policy,
+                    &permit,
+                )
+                .await
+                .unwrap();
+                assert_eq!(both, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn explain_enforces_output_limits_without_truncating_the_plan() {
+        let rows = QueryPolicy {
+            max_output_rows: Some(1),
+            ..QueryPolicy::default()
+        };
+        assert!(matches!(
+            read(SQL, &[], rows).await,
+            Err(QueryError::Policy(QueryPolicyError::OutputRowsExceeded {
+                observed_rows: 2,
+                max_rows: 1,
+            }))
+        ));
+        let bytes = QueryPolicy {
+            max_output_bytes: Some(1),
+            ..QueryPolicy::default()
+        };
+        assert!(matches!(
+            read(SQL, &[], bytes).await,
+            Err(QueryError::Policy(QueryPolicyError::OutputBytesExceeded {
+                observed_bytes,
+                max_bytes: 1,
+            })) if observed_bytes > 1
+        ));
     }
 }

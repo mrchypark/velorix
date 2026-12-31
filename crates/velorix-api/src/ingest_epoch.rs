@@ -917,7 +917,11 @@ pub(super) fn prepare_ingest_batch_with_catalog(
             state.max_ingest_rows
         )));
     }
-    let batch = rows_to_record_batch(&catalog, &request.rows)?;
+    let batch = rows_to_record_batch(
+        &catalog,
+        &request.rows,
+        state.max_standing_runtime_expansion_bytes,
+    )?;
     if let Some(timer) = timer.as_mut() {
         timer.mark("prepare_arrow");
     }

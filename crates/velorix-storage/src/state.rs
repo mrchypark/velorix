@@ -1491,8 +1491,27 @@ impl CheckpointPublisher {
     pub async fn latest_manifest(
         &self,
     ) -> Result<Option<CheckpointManifest>, CheckpointPublishError> {
-        if let Some(manifest) = self.latest_manifest_from_candidate_marker().await? {
-            return Ok(Some(manifest));
+        let mut missing_candidate = None;
+        if let Some(candidate) = self.candidate_manifest().await? {
+            match self.validate_manifest_payloads(&candidate).await {
+                Ok(()) => {}
+                Err(
+                    error @ (CheckpointPublishError::MissingStateObject(_)
+                    | CheckpointPublishError::MissingOutputObject(_)),
+                ) => {
+                    missing_candidate = Some((candidate.checkpoint_version, error));
+                }
+                Err(error) => return Err(error),
+            }
+            if !self
+                .future_checkpoint_manifest_exists(&candidate.object_key())
+                .await?
+            {
+                if let Some((_, error)) = missing_candidate {
+                    return Err(error);
+                }
+                return Ok(Some(candidate));
+            }
         }
 
         let latest = self
@@ -1500,12 +1519,29 @@ impl CheckpointPublisher {
             .await?
             .into_iter()
             .max_by_key(|manifest| manifest.checkpoint_version);
+        // An offset hit is not proof of supersession. Only the strict listing
+        // validates the entire lineage; never search backwards for usable data.
+        if let Some((version, error)) = missing_candidate {
+            if latest
+                .as_ref()
+                .is_none_or(|manifest| manifest.checkpoint_version <= version)
+            {
+                return Err(error);
+            }
+        }
         if let Some(manifest) = &latest {
-            self.validate_state_objects_exist(manifest).await?;
-            self.validate_output_objects_exist(manifest).await?;
+            self.validate_manifest_payloads(manifest).await?;
         }
 
         Ok(latest)
+    }
+
+    async fn validate_manifest_payloads(
+        &self,
+        manifest: &CheckpointManifest,
+    ) -> Result<(), CheckpointPublishError> {
+        self.validate_state_objects_exist(manifest).await?;
+        self.validate_output_objects_exist(manifest).await
     }
 
     pub async fn read_state_object(
@@ -2009,23 +2045,7 @@ impl CheckpointPublisher {
         Ok(())
     }
 
-    async fn latest_manifest_from_candidate_marker(
-        &self,
-    ) -> Result<Option<CheckpointManifest>, CheckpointPublishError> {
-        match self.try_latest_manifest_from_candidate_marker().await {
-            Ok(manifest) => Ok(manifest),
-            Err(CheckpointPublishError::ObjectStore(err)) => Err(err.into()),
-            Err(CheckpointPublishError::MissingStateObject(err)) => {
-                Err(CheckpointPublishError::MissingStateObject(err))
-            }
-            Err(CheckpointPublishError::MissingOutputObject(err)) => {
-                Err(CheckpointPublishError::MissingOutputObject(err))
-            }
-            Err(_) => Ok(None),
-        }
-    }
-
-    async fn try_latest_manifest_from_candidate_marker(
+    async fn candidate_manifest(
         &self,
     ) -> Result<Option<CheckpointManifest>, CheckpointPublishError> {
         let marker_key = ObjectKey::checkpoint_latest_candidate_marker();
@@ -2035,7 +2055,11 @@ impl CheckpointPublisher {
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        let marker = serde_json::from_slice::<LatestCandidateMarker>(&marker_bytes)?;
+        // Only the marker is advisory. Do not swallow errors validating a
+        // matching manifest, its lineage, or the authoritative listing.
+        let Ok(marker) = serde_json::from_slice::<LatestCandidateMarker>(&marker_bytes) else {
+            return Ok(None);
+        };
         if !marker.validate_schema() {
             return Ok(None);
         }
@@ -2062,15 +2086,6 @@ impl CheckpointPublisher {
         }
 
         self.validate_parent_manifest_visible(&manifest).await?;
-        self.validate_state_objects_exist(&manifest).await?;
-        self.validate_output_objects_exist(&manifest).await?;
-        if self
-            .future_checkpoint_manifest_exists(&marker.manifest_key)
-            .await?
-        {
-            return Ok(None);
-        }
-
         Ok(Some(manifest))
     }
 
@@ -2221,11 +2236,19 @@ impl CheckpointPublisher {
         .collect::<Vec<_>>()
         .await;
 
+        // All HEADs have completed. A missing output must not hide a storage
+        // failure from another HEAD just because it completed first.
+        let mut missing = None;
         for result in results {
-            result?;
+            match result {
+                Err(error @ CheckpointPublishError::MissingOutputObject(_)) => {
+                    missing.get_or_insert(error);
+                }
+                other => other?,
+            }
         }
 
-        Ok(())
+        missing.map_or(Ok(()), Err)
     }
 
     async fn validate_manifest_production_owner_claims_current(

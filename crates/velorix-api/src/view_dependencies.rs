@@ -937,23 +937,6 @@ pub(super) async fn resolve_standing_inputs_for_view_request(
     Ok(resolved)
 }
 
-/// Published inputs may form a multi-producer DAG. Mixing physical-source
-/// replay with published commit replay remains a separate admission boundary.
-pub(super) fn validate_resolved_input_scope(
-    inputs: &[ResolvedAdmissionInputV1],
-) -> Result<(), ApiError> {
-    let published_count = inputs
-        .iter()
-        .filter(|input| input.is_published_view())
-        .count();
-    if published_count > 0 && published_count != inputs.len() {
-        return Err(ApiError::bad_request(
-            "view-on-view dependencies cannot be mixed with direct source inputs in the same view",
-        ));
-    }
-    Ok(())
-}
-
 /// Captures the producer's authoritative head as a baseline cursor for a
 /// consumer edge. Requires the producer to have at least one published
 /// checkpoint with an authoritative output commit.
@@ -1431,14 +1414,9 @@ pub(super) fn persisted_consumer_bootstrap_inputs(
         .runtime
         .as_ref()
         .ok_or_else(|| ApiError::bad_request("consumer runtime binding missing"))?;
-    if runtime.input_bindings.is_empty()
-        || runtime
-            .input_bindings
-            .iter()
-            .any(|input| matches!(input, StandingInputBindingV1::Source { .. }))
-    {
+    if !view_has_published_view_inputs(runtime) {
         return Err(ApiError::bad_request(
-            "published bootstrap/replay requires exclusively persisted published-view inputs",
+            "published bootstrap requires a producer binding",
         ));
     }
     let mut inputs = Vec::new();
@@ -1600,16 +1578,82 @@ pub(super) fn dependency_edges_from_input_bindings(
 pub(super) fn published_delta_to_record_batch(
     binding: &PublishedRelationBindingV1,
     delta: &DeltaBatch,
+    max_expansion_bytes: usize,
 ) -> Result<RecordBatch, ApiError> {
     let rows = delta
         .net_rows()
         .map_err(|_| ApiError::bad_request("published output delta is malformed"))?;
-    published_rows_to_record_batch(binding, &rows)
+    published_rows_to_record_batch(binding, &rows, max_expansion_bytes)
+}
+
+// Matches the runtime's output::timestamp_delta_value. A coarse tick is a
+// scalar even when it occupies the entire key of a single-key native DAG.
+pub(super) fn published_timestamp_ticks(value: &Value) -> Option<(TimeUnit, i64)> {
+    if let Some(ns) = value.as_i64() {
+        return Some((TimeUnit::Nanosecond, ns));
+    }
+    let tag = value.as_object().filter(|tag| tag.len() == 1)?;
+    let (name, ticks) = tag.iter().next()?;
+    let unit = match name.as_str() {
+        "timestamp_seconds" => TimeUnit::Second,
+        "timestamp_millis" => TimeUnit::Millisecond,
+        "timestamp_micros" => TimeUnit::Microsecond,
+        _ => return None,
+    };
+    Some((unit, ticks.as_i64()?))
+}
+
+fn published_timestamp_array(
+    column: &ColumnSchema,
+    values: &[Value],
+) -> Result<ArrayRef, ApiError> {
+    use arrow::array::{
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray,
+    };
+    use arrow::compute::{cast_with_options, CastOptions};
+
+    let invalid = || {
+        ApiError::bad_request(format!(
+            "invalid or mixed published timestamp ticks for `{}`",
+            column.name
+        ))
+    };
+    let mut unit = None;
+    let mut ticks = Vec::with_capacity(values.len());
+    for value in values {
+        if column.nullable && value.is_null() {
+            ticks.push(None);
+            continue;
+        }
+        let (actual, tick) = published_timestamp_ticks(value).ok_or_else(invalid)?;
+        if *unit.get_or_insert(actual) != actual {
+            return Err(invalid());
+        }
+        ticks.push(Some(tick));
+    }
+    let native: ArrayRef = match unit.unwrap_or(TimeUnit::Nanosecond) {
+        TimeUnit::Second => Arc::new(TimestampSecondArray::from(ticks)),
+        TimeUnit::Millisecond => Arc::new(TimestampMillisecondArray::from(ticks)),
+        TimeUnit::Microsecond => Arc::new(TimestampMicrosecondArray::from(ticks)),
+        TimeUnit::Nanosecond => return Ok(Arc::new(TimestampNanosecondArray::from(ticks))),
+    };
+    // The published-input catalog requires ns. Arrow's default safe cast
+    // would replace overflow with NULL, corrupting a nullable signed delta.
+    cast_with_options(
+        native.as_ref(),
+        &arrow_data_type_from_sql_data_type(&column.data_type)?,
+        &CastOptions {
+            safe: false,
+            ..Default::default()
+        },
+    )
+    .map_err(ApiError::bad_request)
 }
 
 pub(super) fn published_rows_to_record_batch(
     binding: &PublishedRelationBindingV1,
     rows: &[velorix_core::delta::DeltaRecord],
+    max_expansion_bytes: usize,
 ) -> Result<RecordBatch, ApiError> {
     let columns = &binding.relation.columns;
     if columns.is_empty() {
@@ -1617,6 +1661,8 @@ pub(super) fn published_rows_to_record_batch(
             "published relation delta requires at least one output column",
         ));
     }
+    // Each signed delta record occupies one physical slot, regardless of weight.
+    sql_fixed_binary_bytes(columns, rows.len(), max_expansion_bytes)?;
     let primary_key = binding.relation.primary_key.iter().collect::<BTreeSet<_>>();
     let mut column_values: Vec<Vec<Value>> = vec![Vec::new(); columns.len()];
     let mut weights = Vec::with_capacity(rows.len());
@@ -1633,7 +1679,10 @@ pub(super) fn published_rows_to_record_batch(
             // Published deltas must already be in public-schema shape; missing
             // fields are an encoding violation, never a null default.
             let value_for_column = if primary_key.contains(&column.name) {
-                if key.is_object() {
+                let scalar_timestamp = primary_key.len() == 1
+                    && matches!(column.data_type, SqlDataType::Timestamp { timezone: None })
+                    && published_timestamp_ticks(key).is_some();
+                if key.is_object() && !scalar_timestamp {
                     key.get(column.name.as_str()).cloned().ok_or_else(|| {
                         ApiError::bad_request(format!(
                             "published delta key for `{}` is missing primary key field `{}`",
@@ -1690,12 +1739,17 @@ pub(super) fn published_rows_to_record_batch(
             arrow_data_type_from_sql_data_type(&column.data_type)?,
             column.nullable,
         ));
+        if matches!(column.data_type, SqlDataType::Timestamp { timezone: None }) {
+            arrays.push(published_timestamp_array(column, &column_values[index])?);
+            continue;
+        }
         let object_rows = column_values[index]
             .iter()
             .map(|value| json!({ column.name.as_str(): value }))
             .collect::<Vec<_>>();
         arrays.push(
-            json_reader_column_to_arrow_array(column, &object_rows).map_err(ApiError::internal)?,
+            json_reader_column_to_arrow_array(column, &object_rows, max_expansion_bytes)
+                .map_err(ApiError::internal)?,
         );
     }
     fields.push(Field::new(
@@ -1884,7 +1938,11 @@ async fn bootstrap_legacy_view_checkpoint_inner(
                     .checked_add(weight)
                     .ok_or_else(|| ApiError::bad_request("legacy bootstrap row count overflow"))?;
             }
-            relation_batches.push(published_delta_to_record_batch(&input.binding, &snapshot)?);
+            relation_batches.push(published_rows_to_record_batch(
+                &input.binding,
+                &rows,
+                state.max_standing_runtime_expansion_bytes,
+            )?);
         }
         if applied_rows != total_rows {
             return Err(ApiError::bad_request(
@@ -2372,6 +2430,7 @@ pub(super) fn relation_input_from_validated_producer_commit(
     edge_id: &str,
     cursor: &CausalViewCursorV1,
     commit: &ValidatedProducerCommitV1,
+    max_expansion_bytes: usize,
 ) -> Result<(RelationInputBatch, CausalViewCursorV1), ApiError> {
     if cursor.input_edge != edge_id
         || cursor.output_epoch != commit.previous_epoch
@@ -2381,7 +2440,8 @@ pub(super) fn relation_input_from_validated_producer_commit(
             "producer commit does not extend the dependency cursor",
         ));
     }
-    let batch = published_delta_to_record_batch(binding, &commit.output_delta)?;
+    let batch =
+        published_delta_to_record_batch(binding, &commit.output_delta, max_expansion_bytes)?;
     let relation_input = RelationInputBatch {
         relation_id: binding.relation.relation_id.clone(),
         relation_version: binding.relation.relation_version.clone(),
@@ -2535,8 +2595,13 @@ async fn apply_validated_producer_commit_to_consumer_locked(
             "producer replay cursor differs from durable consumer edge",
         ));
     }
-    let (relation_input, next_cursor) =
-        relation_input_from_validated_producer_commit(binding, edge_id, &input.cursor, commit)?;
+    let (relation_input, next_cursor) = relation_input_from_validated_producer_commit(
+        binding,
+        edge_id,
+        &input.cursor,
+        commit,
+        state.max_standing_runtime_expansion_bytes,
+    )?;
     input.cursor = next_cursor;
     let published_relation = published_relation_binding_for_active_view(active)?;
     let mut cursor_proofs = Vec::with_capacity(direct_inputs.len());

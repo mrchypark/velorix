@@ -310,6 +310,243 @@ fn runtime_materializes_global_count_empty_input_and_final_retract_across_restor
     assert_global_count_batch(&deleted.output_batches[0].batches[0], 0);
 }
 
+#[tokio::test]
+async fn runtime_generic_count_forms_match_datafusion_across_retractions_and_restore() {
+    check_generic_aggregate_forms(
+        &[
+            "select count() from scores",
+            "select count(1), count() from scores",
+            "select count(), count(*) from scores",
+            "select count() as total_rows, count(1) as literal_rows, count(*) as star_rows, count(score) as scored_rows from scores",
+        ],
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runtime_generic_aggregate_project_literal_counts_match_datafusion() {
+    check_generic_aggregate_forms(
+        &["select count(1) as ones, count(2) as twos, count(1) * count(2) as pairs from scores"],
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runtime_generic_aggregate_project_unaliased_counts_match_datafusion() {
+    // Compare DF56's bound expression names, not the SQL text or internal slot names.
+    check_generic_aggregate_forms(
+        &["select count(1), count(2), count(1) * count(2) from scores"],
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runtime_generic_aggregate_project_only_products_match_datafusion() {
+    // No top-level aggregate call can trigger aggregate discovery for these products.
+    check_generic_aggregate_forms(
+        &[
+            "select count(*) * count(*) as pairs, count(1) * count(2) as literal_pairs, \
+           count(score) * count(*) as scored_pairs from scores",
+        ],
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runtime_generic_aggregate_project_repeated_star_match_datafusion() {
+    // The alias must not shadow the nullable source column inside count(score).
+    check_generic_aggregate_forms(
+        &[
+            "select count(*) as score, count(*) as rows_again, count(*) * count(*) as pairs, \
+           count(*) * count(1) as literal_pairs, count(score) as scored_rows, \
+           count(*) * count(score) as scored_pairs from scores",
+        ],
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runtime_generic_aggregate_project_bitwise_match_datafusion() {
+    // The nullable integer results and their type string must coexist even for an empty bag.
+    check_generic_aggregate_forms(
+        &[
+            "select bit_and(score) as and_bits, bit_or(score) as or_bits, \
+           bit_xor(score) as xor_bits, arrow_typeof(bit_xor(score)) as xor_type from scores",
+        ],
+        true,
+    )
+    .await;
+}
+
+async fn check_generic_aggregate_forms(queries: &[&str], require_project: bool) {
+    use velorix_core::view_plan::generic_dag::{
+        infer_generic_dag_output_columns, GenericDagNodeKindV1 as Node,
+    };
+
+    type Row = (&'static str, Option<i64>, i64);
+
+    async fn oracle(sql: &str, live: &[Row]) -> RecordBatch {
+        // Recompute from the explicit live bag, never the signed changelog.
+        let input = scores_nullable_rows_batch(live).project(&[0, 1]).unwrap();
+        let context = datafusion::prelude::SessionContext::new();
+        let table =
+            datafusion::datasource::MemTable::try_new(input.schema(), vec![vec![input]]).unwrap();
+        context.register_table("scores", Arc::new(table)).unwrap();
+        let batches = context.sql(sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(batches.len(), 1, "{sql}");
+        assert_eq!(batches[0].num_rows(), 1, "{sql}");
+        batches.into_iter().next().unwrap()
+    }
+
+    let missing = ("alice", None, 1);
+    let scored = ("bob", Some(7), 1);
+    let retract = ("bob", Some(7), -1);
+    let replacement = ("bob", None, 1);
+    let other = ("alice", Some(10), 1);
+    let updated = ("alice", Some(4), 1);
+    // Changes and independently specified live rows after each epoch.
+    let steps: &[(&[Row], &[Row])] = &[
+        (&[missing], &[missing]),
+        (&[scored, scored], &[missing, scored, scored]),
+        (&[retract], &[missing, scored]),
+        (&[retract, replacement], &[missing, replacement]),
+        (&[("alice", None, -1), ("bob", None, -1)], &[]),
+        (&[scored], &[scored]),
+        // Distinguish AND, OR and XOR, then replace a value without changing the counts.
+        (&[other], &[scored, other]),
+        (&[("alice", Some(10), -1), updated], &[scored, updated]),
+        (&[retract], &[updated]),
+    ];
+    let catalog = generic_adapter_catalog(scores_catalog_with_nullable_score());
+    let input = catalog_input_relation_schema(&catalog).unwrap();
+    for &sql in queries {
+        let empty = oracle(sql, &[]).await;
+        let catalogs = std::slice::from_ref(&catalog);
+        let mut output = RelationSchema {
+            relation_id: "score_count".into(),
+            relation_name: "score_count".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: String::new(),
+            columns: infer_generic_dag_output_columns(sql, catalogs)
+                .unwrap_or_else(|error| panic!("{sql}: {error:?}")),
+            primary_key: vec![],
+        };
+        output.schema_fingerprint = stable_bytes_hash(
+            &serde_json::to_vec(&(
+                &output.relation_id,
+                &output.relation_name,
+                &output.relation_version,
+                &output.columns,
+                &output.primary_key,
+            ))
+            .unwrap(),
+        );
+        let identity = StandingProgramIdentity {
+            input_catalog_hash: catalog.schema_fingerprint.to_string(),
+            output_schema_hash: stable_bytes_hash(&serde_json::to_vec(&[&output]).unwrap()),
+            checkpoint_codec_identity: "velorix-materialized-view-state-v1".into(),
+            ..standing_identity_with_view(sql, &output.relation_id)
+        };
+        let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+            &identity,
+            catalogs,
+            sql,
+            std::slice::from_ref(&input),
+            std::slice::from_ref(&output),
+        )
+        .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+
+        // Inspect what the SQL constructor actually selected, not a supplied plan.
+        let checkpoint = runtime.checkpoint().unwrap();
+        let plan = checkpoint
+            .state_payload
+            .as_ref()
+            .unwrap()
+            .payload
+            .field::<VelorixLogicalViewPlanV1>("logical_plan")
+            .unwrap()
+            .expect("checkpoint must record the SQL plan");
+        assert_eq!(plan.view_sql, sql);
+        let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &plan.execution else {
+            panic!("{sql} did not select NativeDag");
+        };
+        if require_project {
+            let kind = |id: &str| {
+                &plan
+                    .nodes
+                    .iter()
+                    .find(|node| node.node_id == id)
+                    .unwrap_or_else(|| panic!("{sql}: missing node {id}"))
+                    .kind
+            };
+            let Node::Output { input } = kind(&plan.output_node_id) else {
+                panic!("{sql}: expected Output");
+            };
+            let Node::Project { input, .. } = kind(input) else {
+                panic!("{sql}: expected Project feeding Output");
+            };
+            assert!(
+                matches!(kind(input), Node::Aggregate { group_keys, .. } if group_keys.is_empty()),
+                "{sql}: expected global Aggregate feeding Project"
+            );
+        }
+
+        let check =
+            |runtime: &(dyn StandingProgramRuntime + Send), epoch, expected: &RecordBatch| {
+                let page = runtime
+                    .materialized_view_page(
+                        ScopedViewId {
+                            tenant_id: identity.tenant_id.clone(),
+                            program_id: identity.program_id.clone(),
+                            view_id: identity.view_ids[0].clone(),
+                        },
+                        SnapshotPageRequest {
+                            committed_epoch: Some(epoch),
+                            page_token: None,
+                            max_rows: None,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(page.schema_fingerprint, output.schema_fingerprint, "{sql}");
+                assert_eq!(page.batches.len(), 1, "{sql} epoch {epoch}");
+                let actual = &page.batches[0];
+                assert_eq!(actual.schema(), expected.schema(), "{sql} epoch {epoch}");
+                assert_eq!(actual, expected, "{sql} epoch {epoch}");
+            };
+        check(runtime.as_ref(), 0, &empty);
+        let mut offset = 0;
+        for (index, &(changes, live)) in steps.iter().enumerate() {
+            let epoch = index as u64 + 1;
+            let end = offset + changes.len() as u64;
+            runtime
+                .apply_changes(
+                    epoch,
+                    EpochIdempotencyKey::new(format!("generic-count-{epoch}")).unwrap(),
+                    vec![relation_input(
+                        &catalog,
+                        "generic-count",
+                        offset,
+                        end,
+                        scores_nullable_rows_batch(changes),
+                    )],
+                )
+                .unwrap();
+            offset = end;
+            let expected = oracle(sql, live).await;
+            check(runtime.as_ref(), epoch, &expected);
+            if matches!(epoch, 2 | 4 | 5 | 7 | 8) {
+                runtime = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+                check(runtime.as_ref(), epoch, &expected);
+            }
+        }
+    }
+}
+
 #[test]
 fn runtime_materializes_composite_computed_group_keys() {
     let catalog = scores_with_category_catalog();
@@ -2715,6 +2952,99 @@ fn runtime_materializes_count_only_aggregate_and_restores_state() {
 }
 
 #[test]
+fn filter_project_binds_null_columns_and_rejects_corrupt_top_k_state() {
+    use velorix_runtime::materialized_view_runtime::FilterProjectRuntime;
+
+    let sql = "SELECT user_id, score, coalesce(NULL, NULL) AS n
+               FROM scores ORDER BY score DESC LIMIT 1";
+    let catalog = scores_catalog();
+    let identity = standing_identity_with_view(sql, "positive_scores");
+    let mut output = scores_projection_output_schema();
+    output.columns.push(ColumnSchema {
+        name: "n".into(),
+        data_type: SqlDataType::Null,
+        nullable: true,
+    });
+    for (data_type, nullable) in [(SqlDataType::Float64, true), (SqlDataType::Null, false)] {
+        let mut invalid = output.clone();
+        invalid.columns[2].data_type = data_type;
+        invalid.columns[2].nullable = nullable;
+        assert!(
+            lower_supported_filter_project_sql_to_logical_plan(sql, &catalog, &invalid).is_err()
+        );
+    }
+
+    let logical =
+        lower_supported_filter_project_sql_to_logical_plan(sql, &catalog, &output).unwrap();
+    let mut runtime = create_standing_runtime_with_logical_plan_and_catalogs(
+        &identity,
+        std::slice::from_ref(&catalog),
+        logical,
+        &[catalog_input_relation_schema(&catalog).unwrap()],
+        &[output],
+    )
+    .unwrap();
+    let commit = runtime
+        .apply_changes(
+            1,
+            EpochIdempotencyKey::new("null-top-k").unwrap(),
+            vec![relation_input(
+                &catalog,
+                "scores-stream",
+                0,
+                2,
+                scores_rows_batch(&[("alice", 10, 1), ("bob", 20, 1)]),
+            )],
+        )
+        .unwrap();
+    let batch = &commit.output_batches[0].batches[0];
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(batch.column(2).data_type(), &DataType::Null);
+    assert!(batch.schema().field(2).is_nullable());
+    assert_eq!(batch.column(2).logical_null_count(), 1);
+
+    let checkpoint = runtime.checkpoint().unwrap();
+    let payload: Value =
+        velorix_core::arrow_state::from_state(&checkpoint.state_payload.as_ref().unwrap().payload)
+            .unwrap();
+    let restore = |payload: &Value| {
+        let mut saved = checkpoint.clone();
+        let state = saved.state_payload.as_mut().unwrap();
+        state.payload = velorix_core::arrow_state::to_state(payload).unwrap();
+        saved.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
+        saved.validate_identity(&identity).unwrap();
+        FilterProjectRuntime::restore(saved)
+    };
+    restore(&payload).unwrap();
+    let mut invalid = payload.clone();
+    invalid["output_schema"]["columns"][2]["nullable"] = json!(false);
+    assert!(matches!(
+        restore(&invalid),
+        Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+            field: "filter_project_output_schema"
+        })
+    ));
+
+    // Corrupt the hidden row and the visible snapshot independently.
+    for (bag, score) in [("full_output", 10), ("published_output", 20)] {
+        let mut invalid = payload.clone();
+        let index = invalid[bag]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|row| row["value"]["score"] == score)
+            .unwrap();
+        let values = invalid[bag]["records"][index]["value"]
+            .as_object_mut()
+            .unwrap();
+        assert_eq!(values.remove("n"), Some(Value::Null));
+        assert!(restore(&invalid).is_err(), "missing Null in {bag}");
+        invalid[bag]["records"][index]["value"]["n"] = json!(1);
+        assert!(restore(&invalid).is_err(), "non-null in {bag}");
+    }
+}
+
+#[test]
 fn filter_project_delta_only_matches_snapshots_rollback_and_restore() {
     let catalog = scores_catalog();
     for sql in [
@@ -3012,15 +3342,57 @@ fn runtime_materializes_filter_project_view_and_restores_state() {
                 partition_id: 0,
                 schema_fingerprint: catalog.schema_fingerprint.to_string(),
                 start_offset_inclusive: 0,
-                end_offset_exclusive: 2,
+                end_offset_exclusive: 3,
                 event_time_watermark: None,
-                batches: vec![scores_rows_batch(&[("alice", 10, 1), ("bob", -3, 1)])],
+                batches: vec![scores_rows_batch(&[
+                    ("alice", 10, 1),
+                    ("bob", -3, 1),
+                    ("zoe", 20, 1),
+                ])],
             }],
         )
         .unwrap();
-    assert_projected_scores_page(runtime.as_ref(), 1, &[("alice", 10)]);
+    assert_projected_scores_page(runtime.as_ref(), 1, &[("zoe", 20), ("alice", 10)]);
+
+    let view = ScopedViewId {
+        tenant_id: "tenant-a".into(),
+        program_id: "program-purchases".into(),
+        view_id: "positive_scores".into(),
+    };
+    let page = |page_token| SnapshotPageRequest {
+        committed_epoch: None,
+        page_token,
+        max_rows: Some(1),
+    };
+    let first = runtime
+        .materialized_view_page(view.clone(), page(None))
+        .unwrap();
+    assert_eq!(first.batches[0].num_rows(), 1);
+    assert_eq!(
+        first.batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        20
+    );
+    let cursor = first.next_page_token.unwrap();
 
     let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+    let second = restored
+        .materialized_view_page(view.clone(), page(Some(cursor.clone())))
+        .unwrap();
+    assert!(second.next_page_token.is_none());
+    assert_eq!(
+        second.batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        10
+    );
     restored
         .apply_changes(
             2,
@@ -3032,14 +3404,17 @@ fn runtime_materializes_filter_project_view_and_restores_state() {
                 stream_id: "scores-stream".to_string(),
                 partition_id: 0,
                 schema_fingerprint: catalog.schema_fingerprint.to_string(),
-                start_offset_inclusive: 2,
-                end_offset_exclusive: 4,
+                start_offset_inclusive: 3,
+                end_offset_exclusive: 5,
                 event_time_watermark: None,
                 batches: vec![scores_rows_batch(&[("alice", 10, -1), ("carol", 7, 1)])],
             }],
         )
         .unwrap();
-    assert_projected_scores_page(restored.as_ref(), 2, &[("carol", 7)]);
+    assert!(restored
+        .materialized_view_page(view, page(Some(cursor)))
+        .is_err());
+    assert_projected_scores_page(restored.as_ref(), 2, &[("zoe", 20), ("carol", 7)]);
 }
 
 #[test]
@@ -4429,7 +4804,8 @@ fn runtime_materializes_filter_project_with_scalar_expression_predicate() {
             }],
         )
         .unwrap();
-    assert_projected_scores_page(runtime.as_ref(), 1, &[("alice", 10), ("carol", 11)]);
+    // ORDER BY score DESC, independent of the canonical user key.
+    assert_projected_scores_page(runtime.as_ref(), 1, &[("carol", 11), ("alice", 10)]);
 
     let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
     restored
@@ -4450,7 +4826,7 @@ fn runtime_materializes_filter_project_with_scalar_expression_predicate() {
             }],
         )
         .unwrap();
-    assert_projected_scores_page(restored.as_ref(), 2, &[("carol", 11), ("dave", 12)]);
+    assert_projected_scores_page(restored.as_ref(), 2, &[("dave", 12), ("carol", 11)]);
 }
 
 #[test]
@@ -4491,7 +4867,7 @@ fn runtime_materializes_filter_project_with_expression_vs_expression_predicate()
             }],
         )
         .unwrap();
-    assert_projected_scores_page(runtime.as_ref(), 1, &[("alice", 10), ("carol", 12)]);
+    assert_projected_scores_page(runtime.as_ref(), 1, &[("carol", 12), ("alice", 10)]);
 
     let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
     restored
@@ -4580,7 +4956,7 @@ fn runtime_materializes_filter_project_with_unprojected_predicate_column() {
             }],
         )
         .unwrap();
-    assert_projected_scores_page(restored.as_ref(), 2, &[("carol", 7), ("dave", 11)]);
+    assert_projected_scores_page(restored.as_ref(), 2, &[("dave", 11), ("carol", 7)]);
 }
 
 #[test]
@@ -4774,6 +5150,285 @@ fn runtime_materializes_multi_input_count_distinct_by_selected_value_across_rest
         3,
         &[("alice", 7, 1)],
     );
+}
+
+fn materialized_top_one(
+    catalog: &VelorixRelationCatalogV1,
+    output: &RelationSchema,
+    sql: &str,
+    batch: RecordBatch,
+) -> RecordBatch {
+    let input = relation_input(catalog, "top-one", 0, batch.num_rows() as u64, batch);
+    materialized_top_one_from_input(catalog, output, sql, input)
+}
+
+fn materialized_top_one_from_input(
+    catalog: &VelorixRelationCatalogV1,
+    output: &RelationSchema,
+    sql: &str,
+    input: RelationInputBatch,
+) -> RecordBatch {
+    let identity = standing_identity_with_view(sql, &output.relation_id);
+    let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+        &identity,
+        std::slice::from_ref(catalog),
+        sql,
+        &[catalog_input_relation_schema(catalog).unwrap()],
+        std::slice::from_ref(output),
+    )
+    .unwrap();
+    runtime
+        .apply_changes(1, EpochIdempotencyKey::new("epoch-1").unwrap(), vec![input])
+        .unwrap();
+    let page = runtime
+        .materialized_view_page(
+            ScopedViewId {
+                tenant_id: identity.tenant_id,
+                program_id: identity.program_id,
+                view_id: output.relation_id.clone(),
+            },
+            SnapshotPageRequest {
+                committed_epoch: Some(1),
+                page_token: None,
+                max_rows: None,
+            },
+        )
+        .unwrap();
+    assert!(page.next_page_token.is_none(), "{sql}");
+    assert_eq!(page.batches.len(), 1, "{sql}");
+    assert_eq!(page.batches[0].num_rows(), 1, "{sql}");
+    page.batches.into_iter().next().unwrap()
+}
+
+#[test]
+fn filter_project_top_k_defaults_to_asc_nulls_last() {
+    let catalog = scores_catalog_with_nullable_score();
+    let mut output = scores_projection_output_schema();
+    output.columns[1].nullable = true;
+    for (direction, expected) in [("", "low"), ("ASC", "low"), ("DESC", "missing")] {
+        let sql = format!("SELECT user_id, score FROM scores ORDER BY score {direction} LIMIT 1");
+        let batch = materialized_top_one(
+            &catalog,
+            &output,
+            &sql,
+            scores_nullable_rows_batch(&[
+                ("high", Some(10), 1),
+                ("missing", None, 1),
+                ("low", Some(2), 1),
+            ]),
+        );
+        let users = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(users.value(0), expected, "{sql}");
+    }
+}
+
+#[test]
+fn latest_by_key_top_k_defaults_to_asc() {
+    let batch = materialized_top_one(
+        &item_status_catalog(),
+        &latest_item_status_output_schema(),
+        "SELECT key, arg_max(flag, ts) AS flag FROM item_status GROUP BY key ORDER BY key LIMIT 1",
+        item_status_batch(&[("item-b", false, 110, 1), ("item-a", true, 100, 1)]),
+    );
+    let keys = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(keys.value(0), "item-a");
+}
+
+#[test]
+fn aggregate_top_k_breaks_metric_ties_by_exact_ascending_key_nulls_last() {
+    let catalog = scores_catalog_with_nullable_score();
+    let mut output = scores_distinct_score_output_schema();
+    output.columns[0].nullable = true;
+    output.columns.push(ColumnSchema {
+        name: "n".into(),
+        data_type: SqlDataType::Int64,
+        nullable: false,
+    });
+    // Every group has count 1. LIMIT must choose the right member before paging.
+    let expected = [
+        Some(-9_007_199_254_740_993),
+        Some(-9_007_199_254_740_992),
+        Some(2),
+        Some(10),
+        None,
+    ];
+    for (offset, want) in expected.into_iter().enumerate() {
+        let sql = format!(
+            "SELECT score, COUNT(*) AS n FROM scores GROUP BY score \
+             ORDER BY n DESC, score LIMIT 1 OFFSET {offset}"
+        );
+        let batch = materialized_top_one(
+            &catalog,
+            &output,
+            &sql,
+            scores_nullable_rows_batch(&[
+                ("a", None, 1),
+                ("b", Some(10), 1),
+                ("c", Some(2), 1),
+                ("d", Some(-9_007_199_254_740_992), 1),
+                ("e", Some(-9_007_199_254_740_993), 1),
+            ]),
+        );
+        let keys = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(keys.iter().next().unwrap(), want, "{sql}");
+    }
+}
+
+#[test]
+fn filter_project_top_k_keeps_adjacent_integers_exact_even_when_hidden() {
+    let catalog = scores_catalog();
+    for (projection, output) in [
+        ("user_id, score", scores_projection_output_schema()),
+        ("user_id", scores_key_only_output_schema()),
+    ] {
+        for (direction, first, second) in [
+            ("DESC", 9_007_199_254_740_992, 9_007_199_254_740_993),
+            ("ASC", -9_007_199_254_740_992, -9_007_199_254_740_993),
+        ] {
+            // Rounding these to a tie incorrectly selects 'a' by secondary key.
+            let sql = format!(
+                "SELECT {projection} FROM scores ORDER BY score {direction}, user_id LIMIT 1"
+            );
+            let batch = materialized_top_one(
+                &catalog,
+                &output,
+                &sql,
+                scores_rows_batch(&[("a", first, 1), ("b", second, 1)]),
+            );
+            let keys = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert_eq!(keys.value(0), "b", "{sql}");
+        }
+    }
+}
+
+#[test]
+fn filter_project_top_k_uses_input_type_for_hidden_decimal() {
+    // The first two rows are alice=10.00 and bob=5.00.
+    let batch = materialized_top_one(
+        &purchases_decimal_amount_catalog(),
+        &scores_key_only_output_schema(),
+        "SELECT user_id FROM purchases ORDER BY amount ASC, user_id LIMIT 1",
+        purchases_decimal_amount_batch().slice(0, 2),
+    );
+    let keys = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(keys.value(0), "bob");
+}
+
+#[test]
+fn top_k_tie_breaker_distinguishes_decimal_keys_from_numeric_looking_text() {
+    let decimal = materialized_top_one(
+        &decimal_key_catalog(),
+        &decimal_key_output_schema(),
+        "SELECT k, SUM(amount) AS total FROM decimal_events GROUP BY k \
+         ORDER BY total DESC, k LIMIT 1",
+        decimal_events_batch(&[("10.00", 7, 1), ("2.00", 7, 1)]),
+    );
+    let keys = decimal
+        .column(0)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    assert_eq!(keys.value(0), 200);
+
+    let text = materialized_top_one(
+        &scores_catalog(),
+        &scores_projection_output_schema(),
+        "SELECT user_id, score FROM scores ORDER BY score DESC, user_id LIMIT 1",
+        scores_rows_batch(&[("10.00", 7, 1), ("2.00", 7, 1)]),
+    );
+    let keys = text
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(keys.value(0), "10.00");
+}
+
+#[test]
+fn window_top_k_uses_numeric_positional_key_not_select_order_or_json() {
+    let mut catalog = purchases_event_time_catalog();
+    let key = &mut catalog.relation_schema.columns[0];
+    key.logical_type = VelorixLogicalTypeV1::Int64;
+    key.physical_arrow_type = ArrowPhysicalTypeV1::Int64;
+    let fingerprint = SchemaFingerprintV1::for_relation_schema(&catalog.relation_schema).unwrap();
+    catalog.schema_fingerprint = fingerprint.clone();
+    catalog.incremental_relation.schema_fingerprint = fingerprint;
+    let mut output = purchases_window_output_schema();
+    output.columns[0].data_type = SqlDataType::Int64;
+    output.columns.swap(0, 1);
+    let sql = "SELECT window_start, user_id, window_end, SUM(amount) AS total_amount, \
+               COUNT(*) AS event_count FROM TUMBLE(purchases, event_time, INTERVAL '60 seconds') \
+               GROUP BY user_id, window_start, window_end ORDER BY total_amount DESC, user_id LIMIT 1";
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("user_id", DataType::Int64, false),
+            Field::new("amount", DataType::Int64, false),
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("delta", DataType::Int64, false),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(vec![10, 2, 3])),
+            Arc::new(Int64Array::from(vec![7, 7, 100])),
+            Arc::new(Int64Array::from(vec![1, 2, 70_000_000_000])),
+            Arc::new(Int64Array::from(vec![1, 1, 1])),
+        ],
+    )
+    .unwrap();
+    let input = relation_input_with_watermark(
+        &catalog,
+        "purchases-stream",
+        0,
+        3,
+        batch,
+        60_000_000_000,
+        70_000_000_000,
+    );
+    let result = materialized_top_one_from_input(&catalog, &output, sql, input);
+    let keys = result
+        .column_by_name("user_id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(keys.value(0), 2);
+}
+
+#[test]
+fn aggregate_top_k_resolves_named_key_before_composite_fallback() {
+    // Canonical JSON sorts "bucket" before "user_id" and would choose z.
+    let batch = materialized_top_one(
+        &scores_with_category_catalog(),
+        &composite_bucket_output_schema(),
+        "SELECT user_id, score / 10 AS bucket, SUM(score) AS sum, COUNT(*) AS count \
+         FROM scores GROUP BY user_id, bucket ORDER BY count DESC, user_id LIMIT 1",
+        scores_with_category_rows_batch(&[("z", 1, Some("a"), 1), ("a", 20, Some("b"), 1)]),
+    );
+    let keys = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(keys.value(0), "a");
 }
 
 #[test]
@@ -7605,6 +8260,79 @@ fn runtime_materializes_single_key_order_by_limit_offset_top_k() {
 }
 
 #[test]
+fn keyed_top_k_pages_rank_published_rows_before_slicing_and_across_restore() {
+    let catalog = purchases_catalog_without_value_role();
+    let sql = "select user_id, sum(amount) as sum, count(*) as count from purchases \
+               group by user_id order by sum desc, user_id asc limit 3 offset 1";
+    let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+        &standing_identity(sql),
+        std::slice::from_ref(&catalog),
+        sql,
+        &[catalog_input_relation_schema(&catalog).unwrap()],
+        &[purchases_output_schema()],
+    )
+    .unwrap();
+    runtime
+        .apply_changes(
+            1,
+            EpochIdempotencyKey::new("ranked-1").unwrap(),
+            vec![relation_input(
+                &catalog,
+                "ranked",
+                0,
+                5,
+                purchases_rows_batch(&[
+                    ("carol", 8, 1),
+                    ("alice", 1, 1),
+                    ("zoe", 9, 1),
+                    ("bob", 8, 1),
+                    ("dave", 10, 1),
+                ]),
+            )],
+        )
+        .unwrap();
+    // OFFSET already excluded dave. Canonical key order would put zoe last.
+    assert_eq!(
+        top_k_sum_rows(runtime.as_ref(), 1),
+        vec![
+            ("zoe".to_string(), Some(9)),
+            ("bob".to_string(), Some(8)),
+            ("carol".to_string(), Some(8)),
+        ]
+    );
+    let mut token = None;
+    for (index, expected) in ["zoe", "bob", "carol"].into_iter().enumerate() {
+        if index == 1 {
+            runtime = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+        }
+        let page = runtime
+            .materialized_view_page(
+                ScopedViewId {
+                    tenant_id: "tenant-a".into(),
+                    program_id: "program-purchases".into(),
+                    view_id: "purchases_by_user".into(),
+                },
+                SnapshotPageRequest {
+                    committed_epoch: Some(1),
+                    page_token: token,
+                    max_rows: Some(1),
+                },
+            )
+            .unwrap();
+        let batch = &page.batches[0];
+        assert_eq!(batch.num_rows(), 1);
+        let users = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(users.value(0), expected);
+        token = page.next_page_token;
+        assert_eq!(token.is_some(), index < 2);
+    }
+}
+
+#[test]
 fn runtime_materializes_nullable_aggregate_top_k_with_datafusion_default_null_order() {
     let catalog = purchases_catalog_with_nullable_amount();
     let input_schema = catalog_input_relation_schema(&catalog).unwrap();
@@ -7636,8 +8364,8 @@ fn runtime_materializes_nullable_aggregate_top_k_with_datafusion_default_null_or
     assert_eq!(
         top_k_sum_rows(runtime.as_ref(), 1),
         vec![
-            ("carol".to_string(), Some(5)),
-            ("dave".to_string(), Some(0))
+            ("dave".to_string(), Some(0)),
+            ("carol".to_string(), Some(5))
         ]
     );
 
@@ -7646,8 +8374,8 @@ fn runtime_materializes_nullable_aggregate_top_k_with_datafusion_default_null_or
     assert_eq!(
         top_k_sum_rows(restored.as_ref(), 1),
         vec![
-            ("carol".to_string(), Some(5)),
-            ("dave".to_string(), Some(0))
+            ("dave".to_string(), Some(0)),
+            ("carol".to_string(), Some(5))
         ]
     );
     restored
@@ -7665,7 +8393,7 @@ fn runtime_materializes_nullable_aggregate_top_k_with_datafusion_default_null_or
         .unwrap();
     assert_eq!(
         top_k_sum_rows(restored.as_ref(), 2),
-        vec![("alice".to_string(), None), ("carol".to_string(), Some(5))]
+        vec![("carol".to_string(), Some(5)), ("alice".to_string(), None)]
     );
 }
 
@@ -13253,6 +13981,43 @@ fn runtime_materializes_two_relation_join_order_by_limit_top_k_and_restores_stat
 }
 
 #[test]
+fn join_top_k_reads_projected_metric_instead_of_canonical_key_order() {
+    let scores = scores_catalog();
+    let accounts = accounts_catalog();
+    let sql = "select a.account_id, sum(s.score) as sum, count(*) as count from scores s \
+               join accounts a on s.user_id = a.account_id group by a.account_id \
+               order by sum(s.score) desc limit 2";
+    let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+        &standing_identity_with_view(sql, "scores_by_account"),
+        &[scores.clone(), accounts.clone()],
+        sql,
+        &[
+            catalog_input_relation_schema(&scores).unwrap(),
+            catalog_input_relation_schema(&accounts).unwrap(),
+        ],
+        &[join_output_schema()],
+    )
+    .unwrap();
+    runtime
+        .apply_changes(
+            1,
+            EpochIdempotencyKey::new("join-ranked").unwrap(),
+            vec![
+                relation_input(
+                    &scores,
+                    "scores",
+                    0,
+                    3,
+                    scores_rows_batch(&[("alice", 5, 1), ("bob", 10, 1), ("charlie", 20, 1)]),
+                ),
+                relation_input(&accounts, "accounts", 0, 3, accounts_batch()),
+            ],
+        )
+        .unwrap();
+    assert_join_page(runtime.as_ref(), 1, &[("charlie", 20, 1), ("bob", 10, 1)]);
+}
+
+#[test]
 fn runtime_materializes_two_relation_join_order_by_sum_function_top_k() {
     let scores = scores_catalog();
     let accounts = accounts_catalog();
@@ -15214,7 +15979,7 @@ fn runtime_materializes_latest_by_key_order_by_limit_offset_top_k() {
     let catalog = item_status_catalog();
     let input_schema = catalog_input_relation_schema(&catalog).unwrap();
     let output_schema = latest_item_status_output_schema();
-    let sql = "select key, arg_max(flag, ts) as flag from item_status group by key order by key desc limit 1 offset 1";
+    let sql = "select key, arg_max(flag, ts) as flag from item_status group by key order by key desc limit 2 offset 1";
     let identity = standing_identity_with_view(sql, "latest_item_status");
     let mut runtime = create_standing_runtime_with_sql_and_catalogs(
         &identity,
@@ -15247,7 +16012,7 @@ fn runtime_materializes_latest_by_key_order_by_limit_offset_top_k() {
             }],
         )
         .unwrap();
-    assert_latest_status_page(runtime.as_ref(), 1, &[("item-b", false)]);
+    assert_latest_status_page(runtime.as_ref(), 1, &[("item-b", false), ("item-a", true)]);
 
     runtime
         .apply_changes(
@@ -15267,7 +16032,7 @@ fn runtime_materializes_latest_by_key_order_by_limit_offset_top_k() {
             }],
         )
         .unwrap();
-    assert_latest_status_page(runtime.as_ref(), 2, &[("item-c", true)]);
+    assert_latest_status_page(runtime.as_ref(), 2, &[("item-c", true), ("item-b", false)]);
 }
 
 #[test]
@@ -16031,8 +16796,8 @@ fn runtime_materializes_tumbling_event_time_order_by_limit_offset_top_k() {
                 }),
                 batches: vec![purchases_event_time_batch(&[
                     ("alice", 30, 10_000_000_000, 1),
-                    ("bob", 20, 20_000_000_000, 1),
-                    ("carol", 10, 30_000_000_000, 1),
+                    ("bob", 10, 20_000_000_000, 1),
+                    ("carol", 20, 30_000_000_000, 1),
                     ("dave", 5, 40_000_000_000, 1),
                 ])],
             }],
@@ -16043,8 +16808,8 @@ fn runtime_materializes_tumbling_event_time_order_by_limit_offset_top_k() {
         runtime.as_ref(),
         1,
         &[
-            ("bob", 0, 60_000_000_000, 20, 1),
-            ("carol", 0, 60_000_000_000, 10, 1),
+            ("carol", 0, 60_000_000_000, 20, 1),
+            ("bob", 0, 60_000_000_000, 10, 1),
         ],
     );
 }
@@ -23515,6 +24280,171 @@ fn decimal_events_batch(rows: &[(&str, i64, i64)]) -> RecordBatch {
     .unwrap()
 }
 
+fn assert_direct_epoch_retry(
+    runtime: &mut dyn StandingProgramRuntime,
+    failures: impl IntoIterator<Item = (Vec<RelationInputBatch>, &'static str)>,
+    corrected: Vec<RelationInputBatch>,
+) {
+    let before = runtime.checkpoint().unwrap();
+    let epoch = before.logical_epoch + 1;
+    let key = EpochIdempotencyKey::new("retry-after-rejected-epoch").unwrap();
+    for (inputs, expected_field) in failures {
+        let error = runtime
+            .apply_changes(epoch, key.clone(), inputs)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StandingProgramRuntimeError::InvalidProgramIdentity { field } if field == expected_field
+            ),
+            "{error:?}"
+        );
+        assert_eq!(runtime.checkpoint().unwrap(), before);
+    }
+
+    // Only the oracle is restored. Retry on the original, failed instance.
+    let mut clean = restore_standing_runtime(before).unwrap();
+    let expected = clean
+        .apply_changes(epoch, key.clone(), corrected.clone())
+        .unwrap();
+    let actual = runtime
+        .apply_changes(epoch, key.clone(), corrected)
+        .unwrap();
+    assert_eq!(actual.input_frontiers, expected.input_frontiers);
+    assert_eq!(
+        actual.input_event_time_frontiers,
+        expected.input_event_time_frontiers
+    );
+    assert_eq!(actual.output_deltas.len(), 1);
+    assert!(!actual.output_deltas[0].delta.net_rows().unwrap().is_empty());
+    assert_eq!(
+        actual.output_deltas[0].delta,
+        expected.output_deltas[0].delta
+    );
+    assert_eq!(
+        actual.output_batches[0].batches,
+        expected.output_batches[0].batches
+    );
+    let after = clean.checkpoint().unwrap();
+    assert_eq!(runtime.checkpoint().unwrap(), after);
+    let duplicate = runtime.apply_changes(epoch, key, vec![]).unwrap();
+    assert!(duplicate.output_deltas.is_empty());
+    assert_eq!(runtime.checkpoint().unwrap(), after);
+}
+
+#[test]
+fn analytic_frame_rejected_epoch_preserves_checkpoint_and_retries_in_place() {
+    let catalog = generic_adapter_catalog(scores_with_adjustment_catalog());
+    let mut runtime = specialized_frame_runtime(&catalog, "LAG(score, 1)");
+    apply_frame_batch(
+        runtime.as_mut(),
+        &catalog,
+        1,
+        0,
+        scores_with_adjustment_rows_batch(&[("a", 10, 1, 1), ("b", 30, 1, 1)]),
+    );
+    // Move a key between partitions before a late error. Undo must restore
+    // the first image of the key, not its intermediate absence.
+    let retract = relation_input(
+        &catalog,
+        "scores-stream",
+        2,
+        3,
+        scores_with_adjustment_rows_batch(&[("a", 10, 1, -1)]),
+    );
+    let insert = relation_input(
+        &catalog,
+        "scores-stream",
+        3,
+        4,
+        scores_with_adjustment_rows_batch(&[("a", 20, 2, 1)]),
+    );
+    let mut bad_schema = insert.clone();
+    bad_schema.schema_fingerprint = "wrong".into();
+    let mut gap = insert.clone();
+    gap.start_offset_inclusive = 4;
+    gap.end_offset_exclusive = 5;
+    let mut bad_watermark = insert.clone();
+    bad_watermark.event_time_watermark = Some(InputEventTimeWatermark {
+        stream_id: "scores-stream".into(),
+        partition_id: 0,
+        event_time_column_id: "event_time".into(),
+        max_observed_event_time_ns: 10,
+        watermark_ns: 11,
+    });
+    assert_direct_epoch_retry(
+        runtime.as_mut(),
+        [
+            (vec![retract.clone(), bad_schema], "analytic_frame_input"),
+            (vec![retract.clone(), gap], "input_frontier.offset_range"),
+            (
+                vec![retract.clone(), bad_watermark],
+                "input_event_time_watermark",
+            ),
+        ],
+        vec![retract, insert],
+    );
+    assert_frame_page(runtime.as_ref(), 2, &[("a", None), ("b", None)]);
+}
+
+#[test]
+fn scalar_filter_rejected_epoch_preserves_both_inputs_and_retries_in_place() {
+    let catalogs = [scores_catalog(), accounts_catalog()];
+    let schemas = catalogs
+        .each_ref()
+        .map(|c| catalog_input_relation_schema(c).unwrap());
+    let sql = "select s.user_id, s.score from scores s where s.score > (select avg(a.limit) from accounts a)";
+    let mut runtime = create_standing_runtime_with_sql_and_catalogs(
+        &standing_identity_with_view(sql, "positive_scores"),
+        &catalogs,
+        sql,
+        &schemas,
+        &[scores_projection_output_schema()],
+    )
+    .unwrap();
+    let outer = |start, name: &str, score, weight| {
+        relation_input(
+            &catalogs[0],
+            "scores-stream",
+            start,
+            start + 1,
+            scores_rows_batch(&[(name, score, weight)]),
+        )
+    };
+    let scalar = |start, name: &str, limit| {
+        relation_input(
+            &catalogs[1],
+            "accounts-stream",
+            start,
+            start + 1,
+            accounts_rows_batch(&[(name, limit, "gold", 1)]),
+        )
+    };
+    runtime
+        .apply_changes(
+            1,
+            EpochIdempotencyKey::new("seed").unwrap(),
+            vec![outer(0, "alice", 20, 1), scalar(0, "a1", 10)],
+        )
+        .unwrap();
+    let bob = outer(1, "bob", 40, 1);
+    let limit = scalar(1, "a2", 30);
+    assert_direct_epoch_retry(
+        runtime.as_mut(),
+        [
+            (
+                vec![bob.clone(), scalar(2, "a2", 30)],
+                "input_frontier.offset_range",
+            ),
+            (
+                vec![limit.clone(), outer(1, "missing", 5, -1)],
+                "generic_runtime_state",
+            ),
+        ],
+        vec![bob, limit],
+    );
+}
+
 #[test]
 fn scalar_aggregate_filter_materializes_and_restores() {
     let scores = scores_catalog();
@@ -24073,117 +25003,339 @@ fn analytic_window_frames_navigation_materializes_and_restores() {
     )
     .unwrap();
 
+    let first = apply_frame_batch(
+        runtime.as_mut(),
+        &catalog,
+        1,
+        0,
+        scores_rows_batch(&[("alice", 10, 1), ("bob", 10, 1), ("carol", -1, 1)]),
+    );
+    let initial = [("alice", None), ("bob", Some(10)), ("carol", None)];
+    assert_frame_batch(&first.output_batches[0].batches[0], &initial);
+    assert_frame_page(runtime.as_ref(), 1, &initial);
+
+    let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+    assert_frame_page(restored.as_ref(), 1, &initial);
+    apply_frame_batch(
+        restored.as_mut(),
+        &catalog,
+        2,
+        3,
+        scores_rows_batch(&[("dave", 10, 1)]),
+    );
+    assert_frame_page(
+        restored.as_ref(),
+        2,
+        &[
+            ("alice", None),
+            ("bob", Some(10)),
+            ("carol", None),
+            ("dave", Some(10)),
+        ],
+    );
+}
+
+fn apply_frame_batch(
+    runtime: &mut dyn StandingProgramRuntime,
+    catalog: &VelorixRelationCatalogV1,
+    epoch: u64,
+    start: u64,
+    batch: RecordBatch,
+) -> velorix_core::standing_program::EpochCommit {
+    let end = start + batch.num_rows() as u64;
     runtime
         .apply_changes(
-            1,
-            EpochIdempotencyKey::new("epoch-1").unwrap(),
-            vec![RelationInputBatch {
-                encoding: RelationInputEncodingV1::SourceRelationV1,
-                relation_id: catalog.relation_schema.relation_id.clone(),
-                relation_version: catalog.relation_schema.relation_version.clone(),
-                stream_id: "scores-stream".to_string(),
-                partition_id: 0,
-                schema_fingerprint: catalog.schema_fingerprint.to_string(),
-                start_offset_inclusive: 0,
-                end_offset_exclusive: 3,
-                event_time_watermark: None,
-                batches: vec![scores_rows_batch(&[
-                    ("alice", 10, 1),
-                    ("bob", 10, 1),
-                    ("carol", -1, 1),
-                ])],
-            }],
+            epoch,
+            EpochIdempotencyKey::new(format!("epoch-{epoch}")).unwrap(),
+            vec![relation_input(catalog, "scores-stream", start, end, batch)],
         )
-        .unwrap();
+        .unwrap()
+}
 
+fn assert_frame_batch(batch: &RecordBatch, expected: &[(&str, Option<i64>)]) {
+    assert_eq!(batch.num_rows(), expected.len());
+    assert!(batch.schema().field(1).is_nullable());
+    let keys = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let values = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    // Arrow iterators consult the validity bitmap; a valid zero is not NULL.
+    let mut rows = keys
+        .iter()
+        .zip(values.iter())
+        .map(|(key, value)| (key.unwrap(), value))
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+    assert_eq!(rows.as_slice(), expected);
+}
+
+fn assert_frame_page(
+    runtime: &dyn StandingProgramRuntime,
+    epoch: u64,
+    expected: &[(&str, Option<i64>)],
+) {
     let page = runtime
         .materialized_view_page(
             ScopedViewId {
-                tenant_id: "tenant-a".to_string(),
-                program_id: "program-purchases".to_string(),
-                view_id: "frame_view".to_string(),
+                tenant_id: "tenant-a".into(),
+                program_id: "program-purchases".into(),
+                view_id: "frame_view".into(),
             },
             SnapshotPageRequest {
-                committed_epoch: Some(1),
+                committed_epoch: Some(epoch),
                 page_token: None,
                 max_rows: None,
             },
         )
         .unwrap();
-    let batch = &page.batches[0];
-    let user_ids = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    let prev = batch
-        .column(1)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
-    let mut rows = (0..batch.num_rows())
-        .map(|index| (user_ids.value(index).to_string(), prev.value(index)))
-        .collect::<Vec<_>>();
-    rows.sort();
-    // Partition {10}: alice first (lag None -> row dropped), bob lag=10.
-    // Partition {-1}: carol alone (lag None -> dropped).
-    assert_eq!(rows, vec![("bob".to_string(), 10)]);
+    assert_eq!(page.logical_epoch, epoch);
+    assert!(page.next_page_token.is_none());
+    assert_eq!(page.batches.len(), 1);
+    assert_frame_batch(&page.batches[0], expected);
+}
 
-    let checkpoint = runtime.checkpoint().unwrap();
-    let mut restored = restore_standing_runtime(checkpoint).unwrap();
-    restored
-        .apply_changes(
-            2,
-            EpochIdempotencyKey::new("epoch-2").unwrap(),
-            vec![RelationInputBatch {
-                encoding: RelationInputEncodingV1::SourceRelationV1,
-                relation_id: catalog.relation_schema.relation_id.clone(),
-                relation_version: catalog.relation_schema.relation_version.clone(),
-                stream_id: "scores-stream".to_string(),
-                partition_id: 0,
-                schema_fingerprint: catalog.schema_fingerprint.to_string(),
-                start_offset_inclusive: 3,
-                end_offset_exclusive: 4,
-                event_time_watermark: None,
-                batches: vec![scores_rows_batch(&[("dave", 10, 1)])],
-            }],
-        )
-        .unwrap();
-    let page = restored
-        .materialized_view_page(
-            ScopedViewId {
-                tenant_id: "tenant-a".to_string(),
-                program_id: "program-purchases".to_string(),
-                view_id: "frame_view".to_string(),
-            },
-            SnapshotPageRequest {
-                committed_epoch: Some(2),
-                page_token: None,
-                max_rows: None,
-            },
-        )
-        .unwrap();
-    let batch = &page.batches[0];
-    let user_ids = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    let prev = batch
-        .column(1)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
-    let mut rows = (0..batch.num_rows())
-        .map(|index| (user_ids.value(index).to_string(), prev.value(index)))
-        .collect::<Vec<_>>();
-    rows.sort();
-    // Partition {10}: alice(10), bob(10), dave(10) ordered alice,bob,dave by PK;
-    // lag(1): bob=10, dave=10; alice dropped.
-    assert_eq!(
-        rows,
-        vec![("bob".to_string(), 10), ("dave".to_string(), 10)]
+fn specialized_frame_runtime(
+    catalog: &VelorixRelationCatalogV1,
+    function: &str,
+) -> Box<dyn StandingProgramRuntime + Send> {
+    // Pin the specialization even if general admission prefers OrderedWindows.
+    let sql = format!(
+        "SELECT user_id, {function} OVER (PARTITION BY user_id_adjustment ORDER BY score \
+         ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prev_score FROM scores"
     );
+    let output = frame_output_schema();
+    let plan = velorix_core::view_plan::lower_supported_analytic_window_frame_sql_to_logical_plan(
+        &sql, catalog, &output,
+    )
+    .unwrap();
+    assert!(matches!(
+        &plan.execution,
+        VelorixLogicalViewExecutionV1::AnalyticWindowFrames { .. }
+    ));
+    create_standing_runtime_with_logical_plan_and_catalogs(
+        &standing_identity_with_view(&sql, "frame_view"),
+        std::slice::from_ref(catalog),
+        plan,
+        &[catalog_input_relation_schema(catalog).unwrap()],
+        &[output],
+    )
+    .unwrap()
+}
+
+#[test]
+fn specialized_frame_charges_repeated_strings_before_copy_and_on_restore() {
+    use velorix_runtime::materialized_view_runtime::{
+        create_standing_runtime_with_logical_plan_and_catalogs_with_limits,
+        restore_standing_runtime_with_limits, RuntimeResourceLimits,
+    };
+
+    let catalog = generic_adapter_catalog(scores_with_adjustment_catalog());
+    let sql = "SELECT user_id, FIRST_VALUE(user_id) OVER (PARTITION BY user_id_adjustment \
+               ORDER BY score ROWS 1 PRECEDING) AS prev_score FROM scores";
+    let mut output = frame_output_schema();
+    output.columns[1].data_type = SqlDataType::Utf8;
+    let plan = velorix_core::view_plan::lower_supported_analytic_window_frame_sql_to_logical_plan(
+        sql, &catalog, &output,
+    )
+    .unwrap();
+    let limits = RuntimeResourceLimits {
+        max_expansion_bytes: 10 * 1024,
+        ..RuntimeResourceLimits::default()
+    };
+    let mut runtime = create_standing_runtime_with_logical_plan_and_catalogs_with_limits(
+        &standing_identity_with_view(sql, "frame_view"),
+        std::slice::from_ref(&catalog),
+        plan,
+        &[catalog_input_relation_schema(&catalog).unwrap()],
+        &[output],
+        limits,
+    )
+    .unwrap();
+
+    // One 4 KiB key plus one copy fits; a second copy of the first value does not.
+    let wide = "x".repeat(4096);
+    let first = (wide.as_str(), 10, 1, 1);
+    let inputs = |rows: &[(&str, i64, i64, i64)]| {
+        vec![relation_input(
+            &catalog,
+            "scores-stream",
+            0,
+            rows.len() as u64,
+            scores_with_adjustment_rows_batch(rows),
+        )]
+    };
+    assert_direct_epoch_retry(
+        runtime.as_mut(),
+        [(inputs(&[first, ("b", 20, 1, 1)]), "runtime_expansion_bytes")],
+        inputs(&[first]),
+    );
+    let checkpoint = runtime.checkpoint().unwrap();
+    restore_standing_runtime_with_limits(checkpoint.clone(), limits).unwrap();
+    let tighter = RuntimeResourceLimits {
+        max_expansion_bytes: 7 * 1024,
+        ..limits
+    };
+    assert!(matches!(
+        restore_standing_runtime_with_limits(checkpoint, tighter),
+        Err(error) if error.contains("runtime_expansion_bytes")
+    ));
+}
+
+#[test]
+fn specialized_frame_shares_row_limit_across_partitions_and_retries() {
+    use velorix_runtime::materialized_view_runtime::{
+        restore_standing_runtime_with_limits, RuntimeResourceLimits,
+    };
+
+    let catalog = generic_adapter_catalog(scores_with_adjustment_catalog());
+    let mut seed = specialized_frame_runtime(&catalog, "LAG(score, 1)");
+    apply_frame_batch(
+        seed.as_mut(),
+        &catalog,
+        1,
+        0,
+        scores_with_adjustment_rows_batch(&[("a", 10, 1, 1)]),
+    );
+    let limits = RuntimeResourceLimits {
+        max_expansion_rows: 2,
+        ..RuntimeResourceLimits::default()
+    };
+    let mut runtime =
+        restore_standing_runtime_with_limits(seed.checkpoint().unwrap(), limits).unwrap();
+    let inputs = |rows: &[(&str, i64, i64, i64)]| {
+        vec![relation_input(
+            &catalog,
+            "scores-stream",
+            1,
+            1 + rows.len() as u64,
+            scores_with_adjustment_rows_batch(rows),
+        )]
+    };
+    // Two new rows, but three positions recomputed across the two partitions.
+    assert_direct_epoch_retry(
+        runtime.as_mut(),
+        [(
+            inputs(&[("b", 20, 1, 1), ("c", 30, 2, 1)]),
+            "runtime_expansion_rows",
+        )],
+        inputs(&[("c", 30, 2, 1)]),
+    );
+    assert_frame_page(runtime.as_ref(), 2, &[("a", None), ("c", None)]);
+    let tighter = RuntimeResourceLimits {
+        max_expansion_rows: 1,
+        ..limits
+    };
+    assert!(matches!(
+        restore_standing_runtime_with_limits(runtime.checkpoint().unwrap(), tighter),
+        Err(error) if error.contains("runtime_expansion_rows")
+    ));
+}
+
+#[test]
+fn analytic_frame_offsets_and_short_frames_preserve_nullable_rows() {
+    let catalog = generic_adapter_catalog(scores_with_adjustment_catalog());
+    // Partition 1 has scores 0, 20, 30. Partition 2 is a singleton.
+    // LAG/LEAD see the partition; NTH_VALUE sees at most two rows.
+    for (function, values) in [
+        ("LAG(score, 1)", [None, Some(0), Some(20), None]),
+        ("LEAD(score, 1)", [Some(20), Some(30), None, None]),
+        ("LAG(score, 2)", [None, None, Some(0), None]),
+        ("LEAD(score, 2)", [Some(30), None, None, None]),
+        ("LAG(score, 18446744073709551615)", [None; 4]),
+        ("LEAD(score, 18446744073709551615)", [None; 4]),
+        ("NTH_VALUE(score, 2)", [None, Some(20), Some(30), None]),
+        ("NTH_VALUE(score, 3)", [None; 4]),
+        ("FIRST_VALUE(score)", [Some(0), Some(0), Some(20), Some(-1)]),
+        ("LAST_VALUE(score)", [Some(0), Some(20), Some(30), Some(-1)]),
+    ] {
+        let mut runtime = specialized_frame_runtime(&catalog, function);
+        let commit = apply_frame_batch(
+            runtime.as_mut(),
+            &catalog,
+            1,
+            0,
+            scores_with_adjustment_rows_batch(&[
+                ("c", 30, 1, 1),
+                ("z", -1, 2, 1),
+                ("a", 0, 1, 1),
+                ("b", 20, 1, 1),
+            ]),
+        );
+        let expected = [
+            ("a", values[0]),
+            ("b", values[1]),
+            ("c", values[2]),
+            ("z", values[3]),
+        ];
+        assert_frame_batch(&commit.output_batches[0].batches[0], &expected);
+        let restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+        assert_frame_page(restored.as_ref(), 1, &expected);
+    }
+}
+
+#[test]
+fn analytic_frame_late_insert_and_retraction_correct_nulls_across_restore() {
+    let catalog = generic_adapter_catalog(scores_with_adjustment_catalog());
+    let mut runtime = specialized_frame_runtime(&catalog, "LEAD(score, 2)");
+    apply_frame_batch(
+        runtime.as_mut(),
+        &catalog,
+        1,
+        0,
+        scores_with_adjustment_rows_batch(&[("a", 0, 1, 1), ("c", 30, 1, 1), ("z", -1, 2, 1)]),
+    );
+    let initial = [("a", None), ("c", None), ("z", None)];
+    let corrected = [("a", Some(30)), ("b", None), ("c", None), ("z", None)];
+    assert_frame_page(runtime.as_ref(), 1, &initial);
+    let checkpoint = runtime.checkpoint().unwrap();
+    let mut restored = restore_standing_runtime(checkpoint.clone()).unwrap();
+    assert_frame_page(restored.as_ref(), 1, &initial);
+
+    // An old row-dropping snapshot must not seed reads while corrections
+    // retract a different, recomputed baseline.
+    let mut torn = checkpoint;
+    let state = torn.state_payload.as_mut().unwrap();
+    let mut payload: Value = velorix_core::arrow_state::from_state(&state.payload).unwrap();
+    payload["published_output"] = json!({"records": []});
+    state.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
+    torn.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
+    assert!(restore_standing_runtime(torn).is_err());
+
+    for (epoch, weight, expected) in [(2, 1, &corrected[..]), (3, -1, &initial[..])] {
+        let commit = apply_frame_batch(
+            restored.as_mut(),
+            &catalog,
+            epoch,
+            epoch + 1,
+            scores_with_adjustment_rows_batch(&[("b", 20, 1, weight)]),
+        );
+        let change = |key: &str, value: Option<i64>, sign| {
+            DeltaRecord::new(
+                DeltaKey::from_json(json!(key)),
+                DeltaValue::from_json(json!({"prev_score": value})),
+                sign,
+            )
+        };
+        let changes = DeltaBatch::from_records([
+            change("a", None, -weight),
+            change("a", Some(30), weight),
+            change("b", None, weight),
+        ]);
+        assert_eq!(commit.output_deltas.len(), 1);
+        assert_eq!(
+            commit.output_deltas[0].delta.net_rows().unwrap(),
+            changes.net_rows().unwrap()
+        );
+        assert_frame_batch(&commit.output_batches[0].batches[0], expected);
+        restored = restore_standing_runtime(restored.checkpoint().unwrap()).unwrap();
+        assert_frame_page(restored.as_ref(), epoch, expected);
+    }
 }
 
 fn frame_output_schema() -> RelationSchema {
@@ -26982,7 +28134,8 @@ fn temporal_join_materializes_asof_match_and_retracts() {
         .unwrap()
         .contains("temporal_join_plan"));
 
-    let restored = restore_standing_runtime(checkpoint).unwrap();
+    let restored = restore_standing_runtime(checkpoint.clone()).unwrap();
+    assert_eq!(restored.checkpoint().unwrap(), checkpoint);
     let page = restored
         .materialized_view_page(
             ScopedViewId {
@@ -27008,6 +28161,64 @@ fn temporal_join_materializes_asof_match_and_retracts() {
             .value(0),
         1000
     );
+}
+
+#[test]
+fn temporal_join_rejects_rehashed_logical_plan_drift() {
+    let catalogs = [
+        temporal_join_rides_catalog(),
+        temporal_join_prices_catalog(),
+    ];
+    let inputs = catalogs
+        .each_ref()
+        .map(|c| catalog_input_relation_schema(c).unwrap());
+    let output = temporal_join_output_schema();
+    let sql = "select l.ride_id, l.booking_start, l.event_time, p.price, \
+               p.event_time as price_event_time from rides l asof join prices p \
+               match_condition (p.event_time <= l.event_time) on l.ride_id = p.vehicle_id \
+               where p.vehicle_id is not null";
+    let identity = standing_identity_with_view(sql, "enriched");
+    let create = |plan| {
+        create_standing_runtime_with_logical_plan_and_catalogs(
+            &identity,
+            &catalogs,
+            plan,
+            &inputs,
+            std::slice::from_ref(&output),
+        )
+    };
+    let plan = lower_supported_sql_to_logical_plan(sql, &catalogs, &output).unwrap();
+    let checkpoint = create(plan.clone()).unwrap().checkpoint().unwrap();
+    let restored = restore_standing_runtime(checkpoint.clone()).unwrap();
+    assert_eq!(restored.checkpoint().unwrap(), checkpoint);
+
+    // This change passes standalone DAG and hash validation. Only the
+    // independent binding to the admitted output schema distinguishes it.
+    let mut wrong_output = plan.clone();
+    wrong_output
+        .output_relation
+        .relation_version
+        .push_str("-other");
+    wrong_output.plan_hash = Some(logical_view_plan_hash(&wrong_output).unwrap());
+    velorix_core::view_plan::validate_logical_view_plan(&wrong_output).unwrap();
+    assert!(create(wrong_output.clone())
+        .err()
+        .unwrap()
+        .contains("logical_temporal_join_plan"));
+
+    let mut missing_output_node = plan;
+    missing_output_node.nodes.pop().unwrap();
+    missing_output_node.plan_hash = Some(logical_view_plan_hash(&missing_output_node).unwrap());
+    for changed in [wrong_output, missing_output_node] {
+        let mut tampered = checkpoint.clone();
+        let state = tampered.state_payload.as_mut().unwrap();
+        let mut payload: Value = velorix_core::arrow_state::from_state(&state.payload).unwrap();
+        payload["logical_plan"] = serde_json::to_value(changed).unwrap();
+        state.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
+        tampered.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
+        let err = restore_standing_runtime(tampered).err().unwrap();
+        assert!(err.contains("logical_temporal_join_plan"), "{err}");
+    }
 }
 
 #[test]

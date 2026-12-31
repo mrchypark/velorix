@@ -5,11 +5,29 @@ use std::ops::ControlFlow;
 
 /// Collect physical source names in AST/SQL order, resolving CTE names by lexical scope.
 pub(super) fn source_dependencies(query: &Query) -> Result<Vec<String>, &'static str> {
-    #[derive(Default)]
+    let deps = source_dependencies_with_local_factors(query, |_| false)?;
+    debug_assert!(!deps.has_local_factors);
+    Ok(deps.names)
+}
+
+pub(super) struct SourceDependencies {
+    pub(super) names: Vec<String>,
+    pub(super) has_local_factors: bool,
+}
+
+/// The EXPLAIN harness can recognize a local operator, never a catalog grant.
+/// All ordinary reads and setup statements use the strict entry point above.
+pub(super) fn source_dependencies_with_local_factors(
+    query: &Query,
+    local_factor: fn(&TableFactor) -> bool,
+) -> Result<SourceDependencies, &'static str> {
     struct Sources {
         names: Vec<String>,
         scopes: Vec<QueryScope>,
         root_body_has_source: bool,
+        local_factor: fn(&TableFactor) -> bool,
+        has_local_factors: bool,
+        local_call_name: Option<*const ObjectName>,
     }
 
     #[derive(Default)]
@@ -114,11 +132,30 @@ pub(super) fn source_dependencies(query: &Query) -> Result<Vec<String>, &'static
                 TableFactor::Table { args: None, .. } | TableFactor::Derived { .. } => {
                     ControlFlow::Continue(())
                 }
+                TableFactor::Table {
+                    name,
+                    args: Some(_),
+                    ..
+                } if (self.local_factor)(factor) => {
+                    // sqlparser visits the function's ObjectName as a relation.
+                    // Skip just this node, not a table of the same name elsewhere.
+                    self.has_local_factors = true;
+                    self.local_call_name = Some(std::ptr::from_ref(name));
+                    ControlFlow::Continue(())
+                }
+                TableFactor::UNNEST { .. } if (self.local_factor)(factor) => {
+                    self.has_local_factors = true;
+                    ControlFlow::Continue(())
+                }
                 _ => ControlFlow::Break("adapter_preparation_plain_table_required"),
             }
         }
 
         fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<Self::Break> {
+            if self.local_call_name == Some(std::ptr::from_ref(name)) {
+                self.local_call_name = None;
+                return ControlFlow::Continue(());
+            }
             if name.0.len() != 1 {
                 return ControlFlow::Break("qualified_relation_unsupported");
             }
@@ -158,12 +195,22 @@ pub(super) fn source_dependencies(query: &Query) -> Result<Vec<String>, &'static
         }
     }
 
-    let mut sources = Sources::default();
+    let mut sources = Sources {
+        names: Vec::new(),
+        scopes: Vec::new(),
+        root_body_has_source: false,
+        local_factor,
+        has_local_factors: false,
+        local_call_name: None,
+    };
     match query.visit(&mut sources) {
         ControlFlow::Break(reason) => Err(reason),
         ControlFlow::Continue(()) if !sources.names.is_empty() && !sources.root_body_has_source => {
             Err("adapter_preparation_requires_from")
         }
-        ControlFlow::Continue(()) => Ok(sources.names),
+        ControlFlow::Continue(()) => Ok(SourceDependencies {
+            names: sources.names,
+            has_local_factors: sources.has_local_factors,
+        }),
     }
 }

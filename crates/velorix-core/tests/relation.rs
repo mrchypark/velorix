@@ -6,7 +6,10 @@ use arrow::{
         Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, ListArray, StringArray,
         StringDictionaryBuilder, Time64NanosecondArray, TimestampNanosecondArray, UInt64Array,
     },
-    datatypes::{DataType, Field, Int16Type, Int32Type, Int64Type, Int8Type, Schema, TimeUnit},
+    datatypes::{
+        DataType, Field, Int16Type, Int32Type, Int64Type, Int8Type, Schema, TimeUnit, UInt16Type,
+        UInt32Type, UInt64Type, UInt8Type,
+    },
     record_batch::RecordBatch,
 };
 use velorix_core::delta::{DeltaKey, DeltaRecord, DeltaValue};
@@ -190,6 +193,190 @@ fn relation_schema_validation_rejects_decimal128_precision_outside_arrow_bound()
     ));
 }
 
+fn fixed_binary_schema(length: u32) -> VelorixRelationSchemaV1 {
+    let mut schema = account_balance_relation_catalog().relation_schema;
+    for column in &mut schema.columns[..2] {
+        column.logical_type = VelorixLogicalTypeV1::Binary { length };
+        column.physical_arrow_type = ArrowPhysicalTypeV1::FixedSizeBinary { length };
+    }
+    schema.columns[1].nullable = true;
+    schema
+}
+
+#[test]
+fn fixed_size_binary_requires_matching_positive_arrow_widths() {
+    for length in [0, i32::MAX as u32 + 1, u32::MAX] {
+        let mut schema = fixed_binary_schema(3);
+        schema.columns[0].physical_arrow_type = ArrowPhysicalTypeV1::FixedSizeBinary { length };
+        assert!(matches!(
+            schema.validate(),
+            Err(RelationSchemaError::InvalidRelationSchema {
+                field: "binary_length"
+            })
+        ));
+        assert!(SchemaFingerprintV1::for_relation_schema(&fixed_binary_schema(length)).is_err());
+    }
+    for logical in [
+        VelorixLogicalTypeV1::Binary { length: 2 },
+        VelorixLogicalTypeV1::Varbinary,
+        VelorixLogicalTypeV1::Utf8,
+    ] {
+        let mut schema = fixed_binary_schema(3);
+        schema.columns[0].logical_type = logical;
+        assert!(matches!(
+            schema.validate(),
+            Err(RelationSchemaError::InvalidRelationSchema {
+                field: "logical_physical_type"
+            })
+        ));
+    }
+    let catalog = VelorixRelationCatalogV1::from_relation_schema(
+        fixed_binary_schema(i32::MAX as u32),
+        CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+    )
+    .unwrap();
+    assert_eq!(
+        datafusion_schema_from_catalog(&catalog)
+            .unwrap()
+            .field(0)
+            .data_type(),
+        &DataType::FixedSizeBinary(i32::MAX)
+    );
+}
+
+#[test]
+fn fixed_size_binary_fences_width_and_physical_encoding_in_catalog_and_batches() {
+    let catalog = |schema| {
+        VelorixRelationCatalogV1::from_relation_schema(
+            schema,
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap()
+    };
+    let fixed = catalog(fixed_binary_schema(3));
+    let encoded = serde_json::to_value(&fixed).unwrap();
+    assert_eq!(
+        encoded["relation_schema"]["columns"][0]["physical_arrow_type"],
+        serde_json::json!({"kind": "fixed_size_binary", "length": 3})
+    );
+    assert_eq!(
+        serde_json::from_value::<VelorixRelationCatalogV1>(encoded).unwrap(),
+        fixed
+    );
+    let mut variable = fixed_binary_schema(3);
+    variable.columns[0].physical_arrow_type = ArrowPhysicalTypeV1::Binary;
+    variable.columns[1].logical_type = VelorixLogicalTypeV1::Varbinary;
+    variable.columns[1].physical_arrow_type = ArrowPhysicalTypeV1::Binary;
+    let variable = catalog(variable);
+    let variable_schema = datafusion_schema_from_catalog(&variable).unwrap();
+    assert_eq!(variable_schema.field(0).data_type(), &DataType::Binary);
+    assert_eq!(variable_schema.field(1).data_type(), &DataType::Binary);
+    let mut same_length = fixed_binary_schema(3);
+    same_length.columns[0].physical_arrow_type = ArrowPhysicalTypeV1::Binary;
+    for other in [catalog(fixed_binary_schema(2)), catalog(same_length)] {
+        assert_ne!(other.schema_fingerprint, fixed.schema_fingerprint);
+        let batch = RecordBatch::new_empty(datafusion_schema_from_catalog(&other).unwrap());
+        assert!(validate_record_batch_matches_catalog(&fixed, &batch).is_err());
+        let mut stale = fixed.clone();
+        stale.relation_schema = other.relation_schema;
+        assert!(matches!(
+            stale.validate(),
+            Err(RelationSchemaError::SchemaFingerprintMismatch { field: "catalog" })
+        ));
+    }
+}
+
+#[test]
+fn fixed_size_binary_incremental_keys_and_nullable_values_preserve_bytes() {
+    use arrow::array::FixedSizeBinaryBuilder;
+    use velorix_core::relation::arrow_record_batches_to_key_nullable_value_delta_batch;
+
+    let catalog = VelorixRelationCatalogV1::from_relation_schema(
+        fixed_binary_schema(3),
+        CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+    )
+    .unwrap();
+    let mut keys = FixedSizeBinaryBuilder::with_capacity(2, 3);
+    keys.append_value([0, 0xff, 0].as_slice()).unwrap();
+    keys.append_value([0, 0xff, 1].as_slice()).unwrap();
+    let mut values = FixedSizeBinaryBuilder::with_capacity(2, 3);
+    values.append_value([0x80, 0, 0].as_slice()).unwrap();
+    values.append_null();
+    let batch = RecordBatch::try_new(
+        datafusion_schema_from_catalog(&catalog).unwrap(),
+        vec![
+            Arc::new(keys.finish()),
+            Arc::new(values.finish()),
+            Arc::new(Int64Array::from(vec![1, -1])),
+        ],
+    )
+    .unwrap();
+    let schema = &catalog.relation_schema;
+    let delta = arrow_record_batches_to_key_nullable_value_delta_batch(
+        &catalog,
+        &schema.relation_id,
+        &schema.relation_version,
+        catalog.schema_fingerprint.as_str(),
+        &schema.primary_key_column_ids,
+        "balance_cents",
+        &[batch],
+    )
+    .unwrap();
+    assert_eq!(
+        delta.records(),
+        &[
+            DeltaRecord::new(
+                DeltaKey::from_json(serde_json::json!("0x00ff00")),
+                DeltaValue::from_json(serde_json::json!("0x800000")),
+                1
+            ),
+            DeltaRecord::new(
+                DeltaKey::from_json(serde_json::json!("0x00ff01")),
+                DeltaValue::from_json(serde_json::Value::Null),
+                -1
+            ),
+        ]
+    );
+}
+
+#[test]
+fn fixed_size_binary_publication_preserves_width_and_rejects_tampering() {
+    use velorix_core::view_contract::{
+        catalog_from_published_relation_binding, catalog_input_relation_schema,
+        published_relation_binding_v1, SqlDataType,
+    };
+
+    let mut schema = fixed_binary_schema(3);
+    schema.columns[1].logical_type = VelorixLogicalTypeV1::Varbinary;
+    schema.columns[1].physical_arrow_type = ArrowPhysicalTypeV1::Binary;
+    let source = VelorixRelationCatalogV1::from_relation_schema(
+        schema,
+        CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+    )
+    .unwrap();
+    let mut output = catalog_input_relation_schema(&source).unwrap();
+    let binding = published_relation_binding_v1("producer", 1, "plan", &output).unwrap();
+    let published = catalog_from_published_relation_binding(&binding).unwrap();
+    assert_eq!(
+        published.schema_fingerprint.as_str(),
+        output.schema_fingerprint
+    );
+    assert_eq!(catalog_input_relation_schema(&published).unwrap(), output);
+    let arrow = datafusion_schema_from_catalog(&published).unwrap();
+    assert_eq!(arrow.field(0).data_type(), &DataType::FixedSizeBinary(3));
+    assert_eq!(arrow.field(1).data_type(), &DataType::Binary);
+    assert!(arrow.field(1).is_nullable());
+    let mut changed = binding.clone();
+    changed.relation.columns[0].data_type = SqlDataType::Binary { length: 2 };
+    assert!(catalog_from_published_relation_binding(&changed).is_err());
+    let rebound = published_relation_binding_v1("producer", 1, "plan", &changed.relation).unwrap();
+    assert_ne!(binding.output_schema_hash, rebound.output_schema_hash);
+    for length in [0, i32::MAX as u32 + 1] {
+        output.columns[0].data_type = SqlDataType::Binary { length };
+        assert!(published_relation_binding_v1("producer", 1, "plan", &output).is_err());
+    }
+}
+
 #[test]
 fn relation_catalog_validation_requires_cataloged_schema_fingerprint() {
     let schema = orders_relation_schema();
@@ -259,6 +446,10 @@ fn datafusion_schema_from_catalog_accepts_dictionary_utf8_primary_key_types() {
         (DictionaryKeyTypeV1::Int16, DataType::Int16),
         (DictionaryKeyTypeV1::Int32, DataType::Int32),
         (DictionaryKeyTypeV1::Int64, DataType::Int64),
+        (DictionaryKeyTypeV1::UInt8, DataType::UInt8),
+        (DictionaryKeyTypeV1::UInt16, DataType::UInt16),
+        (DictionaryKeyTypeV1::UInt32, DataType::UInt32),
+        (DictionaryKeyTypeV1::UInt64, DataType::UInt64),
     ] {
         let catalog = dictionary_customer_balance_relation_catalog(key_type);
 
@@ -675,6 +866,10 @@ fn generic_catalog_incremental_input_accepts_dictionary_utf8_primary_key() {
         DictionaryKeyTypeV1::Int16,
         DictionaryKeyTypeV1::Int32,
         DictionaryKeyTypeV1::Int64,
+        DictionaryKeyTypeV1::UInt8,
+        DictionaryKeyTypeV1::UInt16,
+        DictionaryKeyTypeV1::UInt32,
+        DictionaryKeyTypeV1::UInt64,
     ] {
         let catalog = dictionary_customer_balance_relation_catalog(key_type.clone());
         let batch = dictionary_customer_balance_input_batch(
@@ -709,6 +904,37 @@ fn generic_catalog_incremental_input_accepts_dictionary_utf8_primary_key() {
             ]
         );
     }
+}
+
+#[test]
+fn dictionary_ingest_preserves_unsigned_indices_and_batch_local_keys() {
+    let key = DictionaryKeyTypeV1::UInt8;
+    let catalog = dictionary_customer_balance_relation_catalog(key.clone());
+    let names = (0..256)
+        .map(|i| format!("customer-{i}"))
+        .collect::<Vec<_>>();
+    let keys = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let first = dictionary_customer_balance_input_batch(&key, &keys, &[1; 256], &[1; 256]);
+    let second = dictionary_customer_balance_input_batch(&key, &["customer-255"], &[1], &[-1]);
+    let signed = dictionary_customer_balance_relation_catalog(DictionaryKeyTypeV1::Int8);
+    assert_ne!(catalog.schema_fingerprint, signed.schema_fingerprint);
+    assert!(validate_record_batch_matches_catalog(&signed, &first).is_err());
+    let delta = arrow_record_batches_to_single_key_sum_count_delta_batch(
+        &catalog,
+        &catalog.relation_schema.relation_id,
+        &catalog.relation_schema.relation_version,
+        catalog.schema_fingerprint.as_str(),
+        &[first, second],
+    )
+    .unwrap();
+    let records = delta.records();
+    assert_eq!(records.len(), 257);
+    assert_eq!(
+        records[255].key,
+        DeltaKey::from_json(serde_json::json!("customer-255"))
+    );
+    assert_eq!(records[255].key, records[256].key);
+    assert_eq!(records[256].weight, -1);
 }
 
 #[test]
@@ -2365,6 +2591,10 @@ fn dictionary_customer_balance_input_batch(
         DictionaryKeyTypeV1::Int16 => (DataType::Int16, dictionary_array!(Int16Type)),
         DictionaryKeyTypeV1::Int32 => (DataType::Int32, dictionary_array!(Int32Type)),
         DictionaryKeyTypeV1::Int64 => (DataType::Int64, dictionary_array!(Int64Type)),
+        DictionaryKeyTypeV1::UInt8 => (DataType::UInt8, dictionary_array!(UInt8Type)),
+        DictionaryKeyTypeV1::UInt16 => (DataType::UInt16, dictionary_array!(UInt16Type)),
+        DictionaryKeyTypeV1::UInt32 => (DataType::UInt32, dictionary_array!(UInt32Type)),
+        DictionaryKeyTypeV1::UInt64 => (DataType::UInt64, dictionary_array!(UInt64Type)),
     };
 
     RecordBatch::try_new(

@@ -4073,8 +4073,11 @@ async fn validate_standing_runtime_checkpoint_output_manifest_records_with_delta
                 materialized_output_pages::decode_page(&bytes, &page.output_encoding)?;
             validate(&bytes)?;
             if generic {
-                let rows =
-                    materialized_output_pages::validate_page_binding(&manifest, &page_record)?;
+                let rows = materialized_output_pages::validate_page_binding_with_limit(
+                    &manifest,
+                    &page_record,
+                    state.max_standing_runtime_expansion_bytes,
+                )?;
                 for row in rows.records() {
                     let pair = velorix_core::delta::encode_kv_ordered(
                         row.key.as_json(),

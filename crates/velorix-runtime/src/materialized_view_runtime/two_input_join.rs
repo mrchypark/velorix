@@ -3619,13 +3619,21 @@ impl TwoInputJoinRuntime {
         &self,
         page: SnapshotPageRequest,
     ) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
-        let published_output = self.published_output_batch();
-        materialized_delta_page_batch(
+        super::output::keyed_read_page(
+            &self.logical_plan,
             &self.output_schema,
-            &published_output,
             self.engine.logical_epoch(),
             page,
-            Some(&supported_join_view_plan_aggregate_outputs(&self.plan)),
+            |page| {
+                let published_output = self.published_output_batch();
+                materialized_delta_page_batch(
+                    &self.output_schema,
+                    &published_output,
+                    self.engine.logical_epoch(),
+                    page,
+                    Some(&supported_join_view_plan_aggregate_outputs(&self.plan)),
+                )
+            },
         )
     }
 
@@ -3970,6 +3978,7 @@ impl TwoInputJoinRuntime {
                 expected_visible,
                 payload.plan.top_k.as_ref(),
                 &outputs,
+                &payload.output_schema,
             )?;
             if &expected_visible != visible {
                 return Err(invalid_checkpoint());
@@ -4362,6 +4371,7 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
                             filtered,
                             self.plan.top_k.as_ref(),
                             &aggregate_outputs,
+                            &self.output_schema,
                         )
                     });
                 let visible_output = match visible_output {
@@ -4536,6 +4546,7 @@ impl StandingProgramRuntime for TwoInputJoinRuntime {
                 full_output,
                 self.plan.top_k.as_ref(),
                 &aggregate_outputs,
+                &self.output_schema,
             )?;
             // Validate output before commit
             let output_batches = vec![ViewOutputBatch {
@@ -4784,7 +4795,7 @@ fn typed_join_scalar(
             .and_then(|value| i32::try_from(value).ok())
             .map(Scalar::Date32),
         Type::TimestampNanosecond => value.as_i64().map(Scalar::TimestampNanosecond),
-        Type::Decimal128 { .. } => None,
+        Type::Null | Type::Decimal128 { .. } => None,
     }
     .unwrap_or(Scalar::Null(ty))
 }
@@ -5927,6 +5938,176 @@ impl TypedJoinProjectRuntime {
     }
 }
 
+#[cfg(test)]
+mod dictionary_input_tests {
+    use super::*;
+    use arrow::{
+        array::{ArrayRef, DictionaryArray, LargeStringArray, PrimitiveArray},
+        datatypes::{
+            Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type, UInt64Type,
+            UInt8Type,
+        },
+    };
+    use std::sync::Arc;
+    use velorix_core::relation::{DictionaryKeyTypeV1, VelorixLogicalTypeV1};
+
+    fn column(key_type: DictionaryKeyTypeV1) -> RelationColumnV1 {
+        RelationColumnV1 {
+            column_id: "label".into(),
+            name: "label".into(),
+            ordinal: 0,
+            logical_type: VelorixLogicalTypeV1::Utf8,
+            physical_arrow_type: ArrowPhysicalTypeV1::DictionaryUtf8 {
+                key_type,
+                ordered: false,
+            },
+            nullable: true,
+            semantic_role: RelationSemanticRoleV1::Value,
+        }
+    }
+
+    macro_rules! batch {
+        ($key:ty, $values:expr) => {{
+            let keys = PrimitiveArray::<$key>::from(vec![Some(2), Some(0), None, Some(1), Some(2)]);
+            let dictionary = DictionaryArray::try_new(keys, Arc::new($values)).unwrap();
+            let array: ArrayRef = Arc::new(dictionary);
+            RecordBatch::try_from_iter([("label", array)]).unwrap()
+        }};
+    }
+
+    #[test]
+    fn typed_input_resolves_signed_and_unsigned_dictionary_keys_and_both_kinds_of_null() {
+        let values = StringArray::from(vec![Some("b"), None, Some("a")]);
+        for (key_type, batch) in [
+            (DictionaryKeyTypeV1::Int8, batch!(Int8Type, values.clone())),
+            (
+                DictionaryKeyTypeV1::Int16,
+                batch!(Int16Type, values.clone()),
+            ),
+            (
+                DictionaryKeyTypeV1::Int32,
+                batch!(Int32Type, values.clone()),
+            ),
+            (
+                DictionaryKeyTypeV1::Int64,
+                batch!(Int64Type, values.clone()),
+            ),
+            (
+                DictionaryKeyTypeV1::UInt8,
+                batch!(UInt8Type, values.clone()),
+            ),
+            (
+                DictionaryKeyTypeV1::UInt16,
+                batch!(UInt16Type, values.clone()),
+            ),
+            (
+                DictionaryKeyTypeV1::UInt32,
+                batch!(UInt32Type, values.clone()),
+            ),
+            (DictionaryKeyTypeV1::UInt64, batch!(UInt64Type, values)),
+        ] {
+            let mut column = column(key_type);
+            let rows = (0..batch.num_rows())
+                .map(|row| typed_join_arrow_value(&batch, &column, row).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                Value::Array(rows),
+                serde_json::json!(["a", "b", null, null, "a"])
+            );
+            column.nullable = false;
+            for row in [2, 3] {
+                assert!(typed_join_arrow_value(&batch, &column, row).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn typed_input_preserves_the_high_bit_of_unsigned_dictionary_keys() {
+        let mut values = vec!["low"; 256];
+        values[255] = "high";
+        let keys = PrimitiveArray::<UInt8Type>::from(vec![u8::MAX]);
+        let values = Arc::new(StringArray::from(values));
+        let dictionary = DictionaryArray::try_new(keys, values).unwrap();
+        let array: ArrayRef = Arc::new(dictionary);
+        let batch = RecordBatch::try_from_iter([("label", array)]).unwrap();
+        assert_eq!(
+            typed_join_arrow_value(&batch, &column(DictionaryKeyTypeV1::UInt8), 0).unwrap(),
+            Value::String("high".into())
+        );
+    }
+
+    #[test]
+    fn typed_input_rejects_dictionary_layout_mismatches_even_for_null_keys() {
+        let values = StringArray::from(vec!["a", "b", "c"]);
+        for (key_type, batch) in [
+            (DictionaryKeyTypeV1::Int8, batch!(UInt8Type, values.clone())),
+            (
+                DictionaryKeyTypeV1::Int16,
+                batch!(UInt16Type, values.clone()),
+            ),
+            (
+                DictionaryKeyTypeV1::Int32,
+                batch!(UInt32Type, values.clone()),
+            ),
+            (
+                DictionaryKeyTypeV1::Int64,
+                batch!(UInt64Type, values.clone()),
+            ),
+            (DictionaryKeyTypeV1::UInt8, batch!(Int8Type, values.clone())),
+            (
+                DictionaryKeyTypeV1::UInt16,
+                batch!(Int16Type, values.clone()),
+            ),
+            (
+                DictionaryKeyTypeV1::UInt32,
+                batch!(Int32Type, values.clone()),
+            ),
+            (
+                DictionaryKeyTypeV1::UInt64,
+                batch!(Int64Type, values.clone()),
+            ),
+            (
+                DictionaryKeyTypeV1::UInt32,
+                batch!(UInt16Type, values.clone()),
+            ),
+            (DictionaryKeyTypeV1::Int32, batch!(Int16Type, values)),
+            (
+                DictionaryKeyTypeV1::Int32,
+                batch!(Int32Type, LargeStringArray::from(vec!["a", "b", "c"])),
+            ),
+        ] {
+            let column = column(key_type);
+            for row in [0, 2] {
+                assert!(typed_join_arrow_value(&batch, &column, row).is_err());
+            }
+        }
+    }
+}
+
+// Dictionary indices are batch-local. Group keys, DISTINCT and retained rows
+// must use the referenced text, including NULLs in the dictionary itself.
+fn dictionary_utf8_value<K: arrow::array::types::ArrowDictionaryKeyType>(
+    array: &dyn Array,
+    row: usize,
+) -> Result<Option<&str>, StandingProgramRuntimeError> {
+    let dictionary = array
+        .as_any()
+        .downcast_ref::<arrow::array::DictionaryArray<K>>()
+        .ok_or_else(invalid_runtime_state)?;
+    let values = dictionary
+        .values()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or_else(invalid_runtime_state)?;
+    let Some(key) = dictionary.key(row) else {
+        return Ok(None);
+    };
+    if key >= values.len() {
+        return Err(invalid_runtime_state());
+    }
+    Ok((!values.is_null(key)).then(|| values.value(key)))
+}
+
 pub(super) fn typed_join_arrow_value(
     batch: &RecordBatch,
     column: &RelationColumnV1,
@@ -5935,6 +6116,29 @@ pub(super) fn typed_join_arrow_value(
     let array = batch
         .column_by_name(&column.name)
         .ok_or_else(invalid_runtime_state)?;
+    if let ArrowPhysicalTypeV1::DictionaryUtf8 { key_type, .. } = &column.physical_arrow_type {
+        use arrow::datatypes::{
+            Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type, UInt64Type,
+            UInt8Type,
+        };
+        use velorix_core::relation::DictionaryKeyTypeV1;
+
+        let text = match key_type {
+            DictionaryKeyTypeV1::Int8 => dictionary_utf8_value::<Int8Type>(array.as_ref(), row),
+            DictionaryKeyTypeV1::Int16 => dictionary_utf8_value::<Int16Type>(array.as_ref(), row),
+            DictionaryKeyTypeV1::Int32 => dictionary_utf8_value::<Int32Type>(array.as_ref(), row),
+            DictionaryKeyTypeV1::Int64 => dictionary_utf8_value::<Int64Type>(array.as_ref(), row),
+            DictionaryKeyTypeV1::UInt8 => dictionary_utf8_value::<UInt8Type>(array.as_ref(), row),
+            DictionaryKeyTypeV1::UInt16 => dictionary_utf8_value::<UInt16Type>(array.as_ref(), row),
+            DictionaryKeyTypeV1::UInt32 => dictionary_utf8_value::<UInt32Type>(array.as_ref(), row),
+            DictionaryKeyTypeV1::UInt64 => dictionary_utf8_value::<UInt64Type>(array.as_ref(), row),
+        }?;
+        return match text {
+            Some(text) => Ok(Value::String(text.to_owned())),
+            None if column.nullable => Ok(Value::Null),
+            None => Err(invalid_runtime_state()),
+        };
+    }
     if array.is_null(row) {
         return if column.nullable {
             Ok(Value::Null)

@@ -40,7 +40,7 @@ use super::*;
 use crate::materialized_view_runtime::semi_anti_join::catalog_for_relation_id;
 use velorix_core::relation::{ArrowPhysicalTypeV1, RelationColumnV1};
 use velorix_core::view_plan::{
-    validate_supported_temporal_join_sql_with_options, SupportedTemporalJoinPlanV1,
+    lower_supported_temporal_join_sql_to_logical_plan_with_options, SupportedTemporalJoinPlanV1,
     TemporalJoinSideV1,
 };
 
@@ -388,27 +388,14 @@ impl TemporalJoinRuntime {
         identity.validate()?;
         validate_builtin_runtime_identity(&identity)?;
         validate_view_sql_hash(&identity, view_sql.as_str())?;
-        validate_logical_view_plan(&logical_plan).map_err(|_| {
-            StandingProgramRuntimeError::InvalidProgramIdentity {
-                field: "logical_temporal_join_plan",
-            }
-        })?;
-        validate_temporal_join_contract(&catalogs, &input_schemas, &output_schema, &plan)?;
-        let compiled = validate_supported_temporal_join_sql_with_options(
-            view_sql.as_str(),
+        validate_temporal_join_contract(
             &catalogs,
-            plan.correction_horizon_ns,
-            plan.resource_contract.max_rows_per_side,
-            plan.resource_contract.max_output_rows_per_epoch,
-        )
-        .map_err(|_| StandingProgramRuntimeError::InvalidProgramIdentity {
-            field: "temporal_join_plan",
-        })?;
-        if compiled != plan {
-            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                field: "temporal_join_plan",
-            });
-        }
+            &input_schemas,
+            &output_schema,
+            &plan,
+            &view_sql,
+            &logical_plan,
+        )?;
         let (left_catalog, right_catalog) = match catalogs.as_slice() {
             [left, right] => (left.clone(), right.clone()),
             _ => {
@@ -1184,24 +1171,9 @@ impl StandingProgramRuntime for TemporalJoinRuntime {
                     ],
                     &payload.output_schema,
                     &payload.plan,
+                    &payload.view_sql,
+                    &payload.logical_plan,
                 )?;
-                let compiled = validate_supported_temporal_join_sql_with_options(
-                    payload.view_sql.as_str(),
-                    &[payload.left_catalog.clone(), payload.right_catalog.clone()],
-                    payload.plan.correction_horizon_ns,
-                    payload.plan.resource_contract.max_rows_per_side,
-                    payload.plan.resource_contract.max_output_rows_per_epoch,
-                )
-                .map_err(|_| {
-                    StandingProgramRuntimeError::InvalidProgramIdentity {
-                        field: "temporal_join_plan",
-                    }
-                })?;
-                if compiled != payload.plan {
-                    return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                        field: "temporal_join_plan",
-                    });
-                }
                 if payload.logical_epoch != checkpoint.logical_epoch
                     || payload.input_frontiers != checkpoint.input_frontiers
                     || payload.input_event_time_frontiers != checkpoint.input_event_time_frontiers
@@ -1278,24 +1250,9 @@ impl StandingProgramRuntime for TemporalJoinRuntime {
                     ],
                     &payload.output_schema,
                     &payload.plan,
+                    &payload.view_sql,
+                    &payload.logical_plan,
                 )?;
-                let compiled = validate_supported_temporal_join_sql_with_options(
-                    payload.view_sql.as_str(),
-                    &[payload.left_catalog.clone(), payload.right_catalog.clone()],
-                    payload.plan.correction_horizon_ns,
-                    payload.plan.resource_contract.max_rows_per_side,
-                    payload.plan.resource_contract.max_output_rows_per_epoch,
-                )
-                .map_err(|_| {
-                    StandingProgramRuntimeError::InvalidProgramIdentity {
-                        field: "temporal_join_plan",
-                    }
-                })?;
-                if compiled != payload.plan {
-                    return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                        field: "temporal_join_plan",
-                    });
-                }
                 if payload.logical_epoch != checkpoint.logical_epoch
                     || payload.input_frontiers != checkpoint.input_frontiers
                     || payload.input_event_time_frontiers != checkpoint.input_event_time_frontiers
@@ -2294,6 +2251,8 @@ fn validate_temporal_join_contract(
     input_schemas: &[RelationSchema],
     output_schema: &RelationSchema,
     plan: &SupportedTemporalJoinPlanV1,
+    view_sql: &str,
+    logical_plan: &VelorixLogicalViewPlanV1,
 ) -> Result<(), StandingProgramRuntimeError> {
     if plan.schema_version != 1
         || catalogs.len() != 2
@@ -2413,6 +2372,33 @@ fn validate_temporal_join_contract(
                 field: "temporal_join_output_schema.columns",
             });
         }
+    }
+
+    // Lowering revalidates the SQL. Bind both the executable plan and the
+    // complete admission metadata; a self-consistent plan hash is not enough.
+    let expected = lower_supported_temporal_join_sql_to_logical_plan_with_options(
+        view_sql,
+        catalogs,
+        output_schema,
+        plan.correction_horizon_ns,
+        plan.resource_contract.max_rows_per_side,
+        plan.resource_contract.max_output_rows_per_epoch,
+    )
+    .map_err(|_| StandingProgramRuntimeError::InvalidProgramIdentity {
+        field: "temporal_join_plan",
+    })?;
+    if !matches!(
+        &expected.execution,
+        VelorixLogicalViewExecutionV1::TemporalJoin { plan: compiled } if compiled.as_ref() == plan
+    ) {
+        return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+            field: "temporal_join_plan",
+        });
+    }
+    if validate_logical_view_plan(logical_plan).is_err() || logical_plan != &expected {
+        return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+            field: "logical_temporal_join_plan",
+        });
     }
     Ok(())
 }

@@ -12,6 +12,7 @@ use super::*;
 use velorix_core::delta::encode_kv_ordered;
 
 pub struct AnalyticWindowFrameRuntime {
+    limits: RuntimeResourceLimits,
     identity: StandingProgramIdentity,
     catalog: VelorixRelationCatalogV1,
     input_schema: RelationSchema,
@@ -40,15 +41,17 @@ struct AnalyticFrameRow {
 }
 
 impl AnalyticWindowFrameRuntime {
-    pub fn new_with_logical_plan(
+    pub fn new_with_logical_plan_and_limits(
         identity: StandingProgramIdentity,
         catalog: VelorixRelationCatalogV1,
         input_schema: RelationSchema,
         output_schema: RelationSchema,
-        view_sql: String,
         plan: SupportedAnalyticWindowFramePlanV1,
         logical_plan: VelorixLogicalViewPlanV1,
+        limits: RuntimeResourceLimits,
     ) -> Result<Self, StandingProgramRuntimeError> {
+        limits.validate()?;
+        let view_sql = logical_plan.view_sql.clone();
         identity.validate()?;
         validate_builtin_runtime_identity(&identity)?;
         validate_view_sql_hash(&identity, view_sql.as_str())?;
@@ -68,6 +71,7 @@ impl AnalyticWindowFrameRuntime {
             });
         }
         Ok(Self {
+            limits,
             identity,
             catalog,
             input_schema,
@@ -124,10 +128,25 @@ impl AnalyticWindowFrameRuntime {
     fn recompute_partition(
         &self,
         partition_rows: &BTreeMap<String, AnalyticFrameRow>,
+        expansion: &mut (usize, usize),
     ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
         if partition_rows.is_empty() {
             return Ok(DeltaBatch::default());
         }
+        // Reserve the fixed cost before allocating either partition vector.
+        let width = self
+            .plan
+            .output_column_id
+            .len()
+            .checked_add(std::mem::size_of::<DeltaRecord>())
+            .and_then(|n| n.checked_add(std::mem::size_of::<(String, Value)>()))
+            .ok_or_else(invalid_runtime_state)?;
+        self.limits.charge_expansion(
+            &mut expansion.0,
+            &mut expansion.1,
+            width,
+            partition_rows.len(),
+        )?;
         let key_column = self.key_column()?;
         let order_column = self.order_column()?;
         let mut rows: Vec<&AnalyticFrameRow> = partition_rows.values().collect();
@@ -141,29 +160,34 @@ impl AnalyticWindowFrameRuntime {
             };
             ordering.then_with(|| compare_row_number_values(key_column, &left.key, &right.key))
         });
+        let preceding = usize::try_from(self.plan.frame_preceding).unwrap_or(usize::MAX);
+        let following = usize::try_from(self.plan.frame_following).unwrap_or(usize::MAX);
         let mut records = Vec::with_capacity(rows.len());
+        let mut payload_rows = 0;
         for (index, row) in rows.iter().enumerate() {
-            let frame_start = index.saturating_sub(self.plan.frame_preceding as usize);
-            let frame_end = (index + self.plan.frame_following as usize + 1).min(rows.len());
-            let frame_slice = &rows[frame_start..frame_end];
-            let Some(value) =
-                self.navigation_value_with_sorted_partition(row, &rows, index, frame_slice)
-            else {
-                continue;
-            };
-            let mut output = Map::new();
-            output.insert(self.plan.output_column_id.clone(), value);
+            let start = index.saturating_sub(preceding);
+            let end = (index + 1).saturating_add(following).min(rows.len());
+            let value =
+                self.navigation_value_with_sorted_partition(&rows, index, &rows[start..end])?;
             let output_key =
                 if let Some(output_key_input_column_id) = &self.plan.output_key_input_column_id {
                     row.values
                         .get(output_key_input_column_id)
-                        .cloned()
                         .ok_or_else(invalid_runtime_state)?
                 } else {
-                    row.key.clone()
+                    &row.key
                 };
+            // Rows were counted above. Charge both borrowed scalars before
+            // cloning: one large frame value can recur at every position.
+            let bytes = frame_scalar_bytes(output_key)?
+                .checked_add(frame_scalar_bytes(value)?)
+                .ok_or_else(invalid_runtime_state)?;
+            self.limits
+                .charge_expansion(&mut expansion.0, &mut payload_rows, bytes, 1)?;
+            let mut output = Map::new();
+            output.insert(self.plan.output_column_id.clone(), value.clone());
             records.push(DeltaRecord::new(
-                DeltaKey::from_json(output_key),
+                DeltaKey::from_json(output_key.clone()),
                 DeltaValue::from_json(Value::Object(output)),
                 1,
             ));
@@ -174,7 +198,7 @@ impl AnalyticWindowFrameRuntime {
     fn rollback_dirty(
         partitions: &mut BTreeMap<String, BTreeMap<String, AnalyticFrameRow>>,
         key_partitions: &mut BTreeMap<String, String>,
-        rollback_rows: Vec<(String, Option<(String, AnalyticFrameRow)>)>,
+        rollback_rows: BTreeMap<String, Option<(String, AnalyticFrameRow)>>,
     ) {
         for (key, old) in rollback_rows {
             if let Some(cur_p) = key_partitions.remove(&key) {
@@ -196,37 +220,45 @@ impl AnalyticWindowFrameRuntime {
     /// already-sorted partition. LAG/LEAD use the full partition for global
     /// position lookup. FIRST_VALUE/LAST_VALUE/NTH_VALUE use the bounded
     /// frame slice to respect ROWS BETWEEN semantics.
-    fn navigation_value_with_sorted_partition(
+    fn navigation_value_with_sorted_partition<'a>(
         &self,
-        _current: &AnalyticFrameRow,
-        sorted_partition: &[&AnalyticFrameRow],
+        sorted_partition: &[&'a AnalyticFrameRow],
         index: usize,
-        frame: &[&AnalyticFrameRow],
-    ) -> Option<Value> {
-        let value_of =
-            |row: &AnalyticFrameRow| row.values.get(frame_value_column_id(&self.plan)).cloned();
-        match &self.plan.function {
-            WindowNavigationFunctionV1::Lag { offset, .. } => {
-                if index < *offset as usize {
-                    return None;
-                }
-                let target = index - *offset as usize;
-                value_of(sorted_partition.get(target)?)
-            }
-            WindowNavigationFunctionV1::Lead { offset, .. } => {
-                let target = index + *offset as usize;
-                value_of(sorted_partition.get(target)?)
-            }
-            // FIRST_VALUE/LAST_VALUE/NTH_VALUE operate within the bounded frame
-            WindowNavigationFunctionV1::FirstValue { .. } => value_of(frame.first()?),
-            WindowNavigationFunctionV1::LastValue { .. } => value_of(frame.last()?),
-            WindowNavigationFunctionV1::NthValue { n, .. } => {
-                if *n == 0 || *n > frame.len() as u64 {
-                    return None;
-                }
-                value_of(frame.get(*n as usize - 1)?)
-            }
-        }
+        frame: &[&'a AnalyticFrameRow],
+    ) -> Result<&'a Value, StandingProgramRuntimeError> {
+        let target = match &self.plan.function {
+            WindowNavigationFunctionV1::Lag { offset, .. } => usize::try_from(*offset)
+                .ok()
+                .and_then(|offset| index.checked_sub(offset))
+                .and_then(|i| sorted_partition.get(i)),
+            WindowNavigationFunctionV1::Lead { offset, .. } => usize::try_from(*offset)
+                .ok()
+                .and_then(|offset| index.checked_add(offset))
+                .and_then(|i| sorted_partition.get(i)),
+            WindowNavigationFunctionV1::FirstValue { .. } => frame.first(),
+            WindowNavigationFunctionV1::LastValue { .. } => frame.last(),
+            WindowNavigationFunctionV1::NthValue { n, .. } => usize::try_from(*n)
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| frame.get(i)),
+        };
+        // A missing position is SQL NULL, not a missing output row. A missing
+        // column on an actual target row, however, is malformed runtime state.
+        let Some(&target) = target else {
+            return Ok(&Value::Null);
+        };
+        target
+            .values
+            .get(frame_value_column_id(&self.plan))
+            .ok_or_else(invalid_runtime_state)
+    }
+}
+
+fn frame_scalar_bytes(value: &Value) -> Result<usize, StandingProgramRuntimeError> {
+    match value {
+        Value::String(text) => Ok(text.len()),
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(0),
+        _ => Err(invalid_runtime_state()),
     }
 }
 
@@ -286,197 +318,145 @@ impl StandingProgramRuntime for AnalyticWindowFrameRuntime {
         let mut next_event_time_frontiers = self.input_event_time_frontiers.clone();
         let mut rollback_rows: BTreeMap<String, Option<(String, AnalyticFrameRow)>> =
             BTreeMap::new();
-        let mut dirty_partitions = BTreeSet::new();
-        for input in &input_changes {
-            validate_input_matches_schema(input, &self.input_schema, "analytic_frame_input")?;
-            let delta =
-                if let Some(empty_delta) = published_input_empty_delta(input, &self.catalog)? {
-                    empty_delta
-                } else {
-                    let columns = analytic_frame_input_column_ids(&self.plan, &self.catalog);
-                    arrow_record_batches_to_key_multi_value_delta_batch(
-                        &self.catalog,
-                        &input.relation_id,
-                        &input.relation_version,
-                        &input.schema_fingerprint,
-                        std::slice::from_ref(&self.plan.key_column_id),
-                        &columns,
-                        &input.batches,
-                    )
-                    .map_err(|_| {
-                        StandingProgramRuntimeError::InvalidProgramIdentity {
-                            field: "analytic_frame_input_batch",
-                        }
-                    })?
-                };
-            for record in delta.net_rows().map_err(|_| invalid_runtime_state())? {
-                let key = canonical_json(record.key.as_json());
-                if !rollback_rows.contains_key(&key) {
-                    let old = self.key_partitions.get(&key).and_then(|p| {
-                        self.partitions
-                            .get(p)
-                            .and_then(|m| m.get(&key))
-                            .map(|r| (p.clone(), r.clone()))
+        // Journal the first image of each key across the entire epoch. No
+        // frontier, cached partition output or epoch is committed in this scope.
+        let mut output_rollback = Vec::new();
+        let staged = (|| -> Result<_, StandingProgramRuntimeError> {
+            let mut dirty_partitions = BTreeSet::new();
+            for input in &input_changes {
+                validate_input_matches_schema(input, &self.input_schema, "analytic_frame_input")?;
+                let delta =
+                    if let Some(empty_delta) = published_input_empty_delta(input, &self.catalog)? {
+                        empty_delta
+                    } else {
+                        let columns = analytic_frame_input_column_ids(&self.plan, &self.catalog);
+                        arrow_record_batches_to_key_multi_value_delta_batch(
+                            &self.catalog,
+                            &input.relation_id,
+                            &input.relation_version,
+                            &input.schema_fingerprint,
+                            std::slice::from_ref(&self.plan.key_column_id),
+                            &columns,
+                            &input.batches,
+                        )
+                        .map_err(|_| {
+                            StandingProgramRuntimeError::InvalidProgramIdentity {
+                                field: "analytic_frame_input_batch",
+                            }
+                        })?
+                    };
+                for record in delta.net_rows().map_err(|_| invalid_runtime_state())? {
+                    let key = canonical_json(record.key.as_json());
+                    let old_partition = self.key_partitions.get(&key).cloned();
+                    let current = old_partition
+                        .as_ref()
+                        .and_then(|p| self.partitions.get(p))
+                        .and_then(|rows| rows.get(&key));
+                    rollback_rows.entry(key.clone()).or_insert_with(|| {
+                        old_partition
+                            .as_ref()
+                            .zip(current)
+                            .map(|(p, row)| (p.clone(), row.clone()))
                     });
-                    rollback_rows.insert(key.clone(), old);
-                }
-                let old_partition = self.key_partitions.get(&key).cloned();
-                let mut entry = if let Some(ref p) = old_partition {
-                    self.partitions
-                        .get(p)
-                        .and_then(|m| m.get(&key))
-                        .cloned()
-                        .unwrap_or(AnalyticFrameRow {
-                            key: record.key.as_json().clone(),
-                            partition_value: Value::Null,
-                            order_value: Value::Null,
-                            values: BTreeMap::new(),
-                            weight: 0,
-                        })
-                } else {
-                    AnalyticFrameRow {
+                    let mut entry = current.cloned().unwrap_or_else(|| AnalyticFrameRow {
                         key: record.key.as_json().clone(),
                         partition_value: Value::Null,
                         order_value: Value::Null,
                         values: BTreeMap::new(),
                         weight: 0,
-                    }
-                };
-                entry.weight = match entry.weight.checked_add(record.weight) {
-                    Some(w) if w >= 0 => w,
-                    _ => {
-                        Self::rollback_dirty(
-                            &mut self.partitions,
-                            &mut self.key_partitions,
-                            rollback_rows.into_iter().collect(),
-                        );
-                        return Err(invalid_runtime_state());
-                    }
-                };
-                if entry.weight == 0 {
-                    if let Some(p) = self.key_partitions.remove(&key) {
-                        if let Some(m) = self.partitions.get_mut(&p) {
-                            m.remove(&key);
-                            if m.is_empty() {
-                                self.partitions.remove(&p);
-                            }
-                        }
-                        dirty_partitions.insert(p);
-                    }
-                    continue;
-                }
-                let parse_res =
-                    (|| -> Result<(String, AnalyticFrameRow), StandingProgramRuntimeError> {
-                        let value = record
-                            .value
-                            .as_json()
-                            .as_object()
-                            .ok_or_else(invalid_runtime_state)?;
-                        entry.partition_value = value
-                            .get(&self.plan.partition_column_id)
-                            .cloned()
-                            .ok_or_else(invalid_runtime_state)?;
-                        entry.order_value = value
-                            .get(&self.plan.order_column_id)
-                            .cloned()
-                            .ok_or_else(invalid_runtime_state)?;
-                        entry.values = value.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                        let new_partition = sql_equality_key(&entry.partition_value);
-                        Ok((new_partition, entry))
-                    })();
-                match parse_res {
-                    Ok((new_partition, updated)) => {
-                        if let Some(old_p) = old_partition {
-                            if old_p != new_partition {
-                                if let Some(m) = self.partitions.get_mut(&old_p) {
-                                    m.remove(&key);
-                                    if m.is_empty() {
-                                        self.partitions.remove(&old_p);
-                                    }
+                    });
+                    entry.weight = entry
+                        .weight
+                        .checked_add(record.weight)
+                        .filter(|weight| *weight >= 0)
+                        .ok_or_else(invalid_runtime_state)?;
+                    if entry.weight == 0 {
+                        if let Some(p) = self.key_partitions.remove(&key) {
+                            if let Some(m) = self.partitions.get_mut(&p) {
+                                m.remove(&key);
+                                if m.is_empty() {
+                                    self.partitions.remove(&p);
                                 }
-                                dirty_partitions.insert(old_p);
                             }
+                            dirty_partitions.insert(p);
                         }
-                        self.key_partitions
-                            .insert(key.clone(), new_partition.clone());
-                        self.partitions
-                            .entry(new_partition.clone())
-                            .or_default()
-                            .insert(key, updated);
-                        dirty_partitions.insert(new_partition);
+                        continue;
                     }
-                    Err(err) => {
-                        Self::rollback_dirty(
-                            &mut self.partitions,
-                            &mut self.key_partitions,
-                            rollback_rows.into_iter().collect(),
-                        );
-                        return Err(err);
+                    let value = record
+                        .value
+                        .as_json()
+                        .as_object()
+                        .ok_or_else(invalid_runtime_state)?;
+                    entry.partition_value = value
+                        .get(&self.plan.partition_column_id)
+                        .cloned()
+                        .ok_or_else(invalid_runtime_state)?;
+                    entry.order_value = value
+                        .get(&self.plan.order_column_id)
+                        .cloned()
+                        .ok_or_else(invalid_runtime_state)?;
+                    entry.values = value.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    let new_partition = sql_equality_key(&entry.partition_value);
+                    if let Some(old_p) = old_partition {
+                        if old_p != new_partition {
+                            if let Some(m) = self.partitions.get_mut(&old_p) {
+                                m.remove(&key);
+                                if m.is_empty() {
+                                    self.partitions.remove(&old_p);
+                                }
+                            }
+                            dirty_partitions.insert(old_p);
+                        }
                     }
+                    self.key_partitions
+                        .insert(key.clone(), new_partition.clone());
+                    self.partitions
+                        .entry(new_partition.clone())
+                        .or_default()
+                        .insert(key, entry);
+                    dirty_partitions.insert(new_partition);
                 }
+                advance_input_frontier(&mut next_frontiers, input)?;
+                advance_input_event_time_frontier(&mut next_event_time_frontiers, input)?;
             }
-            advance_input_frontier(&mut next_frontiers, input)?;
-            advance_input_event_time_frontier(&mut next_event_time_frontiers, input)?;
-        }
-        let rollback_vec: Vec<_> = rollback_rows.into_iter().collect();
-        let mut delta_records = Vec::new();
-        let mut next_partition_outputs = Vec::new();
-        for p in &dirty_partitions {
-            let new_batch = match self.partitions.get(p) {
-                Some(p_rows) => match self.recompute_partition(p_rows) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        Self::rollback_dirty(
-                            &mut self.partitions,
-                            &mut self.key_partitions,
-                            rollback_vec,
-                        );
-                        return Err(e);
-                    }
-                },
-                None => DeltaBatch::default(),
-            };
-            let old_batch = self.partition_outputs.get(p).cloned().unwrap_or_default();
-            let diff = match old_batch.diff(&new_batch) {
-                Ok(d) => d,
-                Err(_) => {
-                    Self::rollback_dirty(
-                        &mut self.partitions,
-                        &mut self.key_partitions,
-                        rollback_vec,
-                    );
-                    return Err(invalid_runtime_state());
-                }
-            };
-            delta_records.extend(diff.records().iter().cloned());
-            next_partition_outputs.push((p.clone(), new_batch));
-        }
-        let output_delta = DeltaBatch::from_records(delta_records);
-        let output_rollback =
-            match apply_delta_to_keyed_map(&mut self.published_output_map, &output_delta) {
-                Ok(rb) => rb,
-                Err(e) => {
-                    Self::rollback_dirty(
-                        &mut self.partitions,
-                        &mut self.key_partitions,
-                        rollback_vec,
-                    );
-                    return Err(e);
-                }
-            };
-        // Validate output before commit
-        let output_batches = match self.materialized_batch() {
-            Ok(batch) => vec![ViewOutputBatch {
-                view_id: self.identity.view_ids[0].clone(),
-                schema_fingerprint: self.output_schema_fingerprint(),
-                batches: vec![batch],
-            }],
-            Err(e) => {
+            let mut delta_records = Vec::new();
+            let mut next_partition_outputs = Vec::new();
+            let mut expansion = (0, 0);
+            for p in &dirty_partitions {
+                let new_batch = match self.partitions.get(p) {
+                    Some(rows) => self.recompute_partition(rows, &mut expansion)?,
+                    None => DeltaBatch::default(),
+                };
+                let old_batch = self.partition_outputs.get(p).cloned().unwrap_or_default();
+                let diff = old_batch
+                    .diff(&new_batch)
+                    .map_err(|_| invalid_runtime_state())?;
+                delta_records.extend(diff.records().iter().cloned());
+                next_partition_outputs.push((p.clone(), new_batch));
+            }
+            let output_delta = DeltaBatch::from_records(delta_records);
+            output_rollback =
+                apply_delta_to_keyed_map(&mut self.published_output_map, &output_delta)?;
+            let batch = self.materialized_batch()?;
+            Ok((next_partition_outputs, output_delta, batch))
+        })();
+        let (next_partition_outputs, output_delta, batch) = match staged {
+            Ok(staged) => staged,
+            Err(error) => {
                 rollback_keyed_map(&mut self.published_output_map, output_rollback);
-                Self::rollback_dirty(&mut self.partitions, &mut self.key_partitions, rollback_vec);
-                return Err(e);
+                Self::rollback_dirty(
+                    &mut self.partitions,
+                    &mut self.key_partitions,
+                    rollback_rows,
+                );
+                return Err(error);
             }
         };
+        let output_batches = vec![ViewOutputBatch {
+            view_id: self.identity.view_ids[0].clone(),
+            schema_fingerprint: self.output_schema_fingerprint(),
+            batches: vec![batch],
+        }];
         // Commit staged state
         for (p, batch) in next_partition_outputs {
             if batch.records().is_empty() {
@@ -599,6 +579,16 @@ impl StandingProgramRuntime for AnalyticWindowFrameRuntime {
     }
 
     fn restore(checkpoint: RuntimeCheckpoint) -> Result<Self, StandingProgramRuntimeError> {
+        Self::restore_with_limits(checkpoint, RuntimeResourceLimits::default())
+    }
+}
+
+impl AnalyticWindowFrameRuntime {
+    pub(super) fn restore_with_limits(
+        checkpoint: RuntimeCheckpoint,
+        limits: RuntimeResourceLimits,
+    ) -> Result<Self, StandingProgramRuntimeError> {
+        limits.validate()?;
         validate_nonconstant_checkpoint_identity(&checkpoint)?;
         let Some(state_payload) = &checkpoint.state_payload else {
             return Err(invalid_checkpoint());
@@ -654,6 +644,7 @@ impl StandingProgramRuntime for AnalyticWindowFrameRuntime {
         }
         let published_output_map = delta_batch_to_keyed_map(&payload.published_output)?;
         let mut runtime = Self {
+            limits,
             identity: checkpoint.identity,
             catalog: payload.catalog,
             input_schema: payload.input_schema,
@@ -670,8 +661,27 @@ impl StandingProgramRuntime for AnalyticWindowFrameRuntime {
             applied_epochs,
             logical_epoch: checkpoint.logical_epoch,
         };
+        // Page reads use published_output_map, but the next correction diffs
+        // partition_outputs. Never resume with different baselines.
+        if runtime.published_output_map.len() != runtime.key_partitions.len() {
+            return Err(invalid_checkpoint());
+        }
+        let mut expansion = (0, 0);
         for (p, p_rows) in &runtime.partitions {
-            let batch = runtime.recompute_partition(p_rows)?;
+            let batch = runtime
+                .recompute_partition(p_rows, &mut expansion)
+                .map_err(|error| match error {
+                    StandingProgramRuntimeError::InvalidProgramIdentity {
+                        field: "runtime_expansion_rows" | "runtime_expansion_bytes",
+                    } => error,
+                    _ => invalid_checkpoint(),
+                })?;
+            for row in batch.records() {
+                let key = sql_equality_key(row.key.as_json());
+                if runtime.published_output_map.get(&key) != Some(row) {
+                    return Err(invalid_checkpoint());
+                }
+            }
             if !batch.records().is_empty() {
                 runtime.partition_outputs.insert(p.clone(), batch);
             }
@@ -824,6 +834,37 @@ fn ordered_is_single_occurrence(count: &i64) -> bool {
 }
 
 type OrderedPartition = BTreeMap<String, OrderedWindowRow>;
+
+/// Prefix counts map sorted row boundaries to a borrowed, null-free slice.
+/// Built for one IGNORE NULLS output at a time; never copy the payload here.
+struct NonNullFrameIndex<'a> {
+    offsets: Vec<usize>,
+    values: Vec<&'a Value>,
+}
+
+impl<'a> NonNullFrameIndex<'a> {
+    fn build(
+        column: impl ExactSizeIterator<Item = Option<&'a Value>>,
+    ) -> Result<Self, StandingProgramRuntimeError> {
+        let mut offsets = Vec::with_capacity(column.len() + 1);
+        let mut values = Vec::new();
+        offsets.push(0);
+        for value in column {
+            let value = value.ok_or_else(invalid_runtime_state)?;
+            if !value.is_null() {
+                values.push(value);
+            }
+            offsets.push(values.len());
+        }
+        Ok(Self { offsets, values })
+    }
+
+    fn frame(&self, start: usize, end: usize) -> &[&'a Value] {
+        self.values
+            .get(self.offsets[start]..self.offsets[end])
+            .unwrap_or_default()
+    }
+}
 
 /// Native ordered state: all ages remain mutable. Only partitions touched by an
 /// epoch are sorted/evaluated; queries read the committed materialized output.
@@ -1284,6 +1325,11 @@ impl OrderedWindowRuntime {
 
         let sorted_rows: Vec<&OrderedWindowRow> = perm.iter().map(|&i| rows_in[i]).collect();
         let n = sorted_rows.len();
+        let index_non_nulls = |column: &str, ignore: bool| {
+            ignore
+                .then(|| NonNullFrameIndex::build(sorted_rows.iter().map(|r| r.values.get(column))))
+                .transpose()
+        };
 
         // Precompute peer group boundaries [peer_start, peer_end)
         let mut peer_starts = vec![0usize; n];
@@ -1791,14 +1837,11 @@ impl OrderedWindowRuntime {
                     frame,
                     ignore_nulls,
                 } => {
+                    let non_nulls = index_non_nulls(value_column_id, *ignore_nulls)?;
                     for index in 0..n {
                         let (s, e) = frame_bounds(frame, index);
-                        let v = if *ignore_nulls {
-                            sorted_rows[s..e]
-                                .iter()
-                                .map(|r| &r.values[value_column_id])
-                                .find(|v| !v.is_null())
-                                .unwrap_or(&Value::Null)
+                        let v = if let Some(values) = &non_nulls {
+                            values.frame(s, e).first().copied().unwrap_or(&Value::Null)
                         } else {
                             sorted_rows[s..e]
                                 .first()
@@ -1817,15 +1860,11 @@ impl OrderedWindowRuntime {
                     frame,
                     ignore_nulls,
                 } => {
+                    let non_nulls = index_non_nulls(value_column_id, *ignore_nulls)?;
                     for index in 0..n {
                         let (s, e) = frame_bounds(frame, index);
-                        let v = if *ignore_nulls {
-                            sorted_rows[s..e]
-                                .iter()
-                                .rev()
-                                .map(|r| &r.values[value_column_id])
-                                .find(|v| !v.is_null())
-                                .unwrap_or(&Value::Null)
+                        let v = if let Some(values) = &non_nulls {
+                            values.frame(s, e).last().copied().unwrap_or(&Value::Null)
                         } else {
                             sorted_rows[s..e]
                                 .last()
@@ -1846,16 +1885,16 @@ impl OrderedWindowRuntime {
                     ignore_nulls,
                 } => {
                     let target = usize::try_from(*nth).unwrap_or(usize::MAX);
+                    let non_nulls = index_non_nulls(value_column_id, *ignore_nulls)?;
                     for index in 0..n {
                         let (s, e) = frame_bounds(frame, index);
                         let v = if target == 0 {
                             &Value::Null
-                        } else if *ignore_nulls {
-                            sorted_rows[s..e]
-                                .iter()
-                                .map(|r| &r.values[value_column_id])
-                                .filter(|v| !v.is_null())
-                                .nth(target - 1)
+                        } else if let Some(values) = &non_nulls {
+                            values
+                                .frame(s, e)
+                                .get(target - 1)
+                                .copied()
                                 .unwrap_or(&Value::Null)
                         } else {
                             sorted_rows[s..e]
@@ -2896,4 +2935,15 @@ fn validate_ordered_window_contract(
         }
     }
     Ok(())
+}
+
+#[test]
+fn growing_all_null_frames_visit_the_input_once() {
+    let column = vec![Value::Null; 256];
+    let mut visits = 0;
+    let index = NonNullFrameIndex::build(column.iter().inspect(|_| visits += 1).map(Some)).unwrap();
+    for end in 1..=column.len() {
+        assert!(index.frame(0, end).is_empty());
+    }
+    assert_eq!(visits, column.len());
 }

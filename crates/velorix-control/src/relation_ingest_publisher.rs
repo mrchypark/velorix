@@ -87,13 +87,14 @@ impl RelationIngestScope {
     }
 }
 
-/// The authority session owned by a publisher. The mutex makes acquire,
-/// renewal, and publication operations bounded and serialized per scope.
+/// The authority session owned by a publisher. Publications are ordered
+/// separately so renewal can proceed during immutable object-store I/O.
 #[derive(Clone, Debug)]
 pub struct RelationIngestPublisherSession {
     scope: RelationIngestScope,
     owner_id: String,
     authority_ttl_ms: u64,
+    publish_lock: Arc<Mutex<()>>,
     token: Arc<Mutex<Option<RelationPartitionAuthorityToken>>>,
     restart_reacquire_attempted: Arc<AtomicBool>,
 }
@@ -104,6 +105,7 @@ impl RelationIngestPublisherSession {
             scope: RelationIngestScope::from_config(config),
             owner_id: config.owner_id.clone(),
             authority_ttl_ms: config.authority_ttl_ms,
+            publish_lock: Arc::new(Mutex::new(())),
             token: Arc::new(Mutex::new(None)),
             restart_reacquire_attempted: Arc::new(AtomicBool::new(false)),
         }
@@ -214,6 +216,24 @@ impl RelationIngestPublisherSession {
     fn clear(&self, token: &mut Option<RelationPartitionAuthorityToken>) {
         *token = None;
     }
+}
+
+// A renewal may change expiry, but an in-flight publication must never
+// borrow a successor's authority or clear its token on a stale completion.
+fn publication_authority(
+    pinned: &RelationPartitionAuthorityToken,
+    current: Option<&RelationPartitionAuthorityToken>,
+) -> Result<RelationPartitionAuthorityToken, RelationIngestPublisherError> {
+    current
+        .filter(|token| {
+            token.key == pinned.key
+                && token.owner_id == pinned.owner_id
+                && token.owner_epoch == pinned.owner_epoch
+        })
+        .cloned()
+        .ok_or_else(|| RelationIngestPublisherError::AuthorityLost {
+            source: Box::new(MetaStoreError::PartitionAuthorityInvalidToken),
+        })
 }
 
 fn reacquire_not_fenced() -> RelationIngestPublisherError {
@@ -349,7 +369,8 @@ impl RelationIngestPublisher {
     }
 
     /// Publishes one immutable payload. The operation is idempotent for the
-    /// same scope, range, and payload digest and is serialized with renewal.
+    /// same scope, range, and payload digest. Callers may renew during
+    /// staging; Meta operations still use the exact serialized token.
     pub async fn publish(
         &self,
         start_offset_inclusive: u64,
@@ -359,9 +380,11 @@ impl RelationIngestPublisher {
         if !self.capability_validated.load(Ordering::Acquire) {
             return Err(RelationIngestPublisherError::CapabilityNotValidated);
         }
-        let mut token = self.session.token.lock().await;
-        let authority = token
-            .clone()
+        let _publication = self.session.publish_lock.lock().await;
+        let pinned = self
+            .session
+            .token()
+            .await
             .ok_or(RelationIngestPublisherError::NotStarted)?;
         let payload_digest = digest_bytes(&payload);
         let request_id = deterministic_request_id(
@@ -399,9 +422,11 @@ impl RelationIngestPublisher {
             relation_id: self.config.relation_id.clone(),
             relation_version: self.config.relation_version.clone(),
             schema_fingerprint: self.config.schema_fingerprint.clone(),
-            writer_epoch: authority.owner_epoch,
+            writer_epoch: pinned.owner_epoch,
         };
 
+        let mut token = self.session.token.lock().await;
+        let authority = publication_authority(&pinned, token.as_ref())?;
         match self
             .meta
             .reserve_relation_authoritative_ingest_range(
@@ -447,6 +472,7 @@ impl RelationIngestPublisher {
                         && publication.object_key == staging_key.as_str()
                         && publication.object_digest == payload_digest
                     {
+                        drop(token);
                         let committed = self
                             .ingest_log
                             .read_staging(&publication.object_key, &publication.object_digest)
@@ -456,6 +482,8 @@ impl RelationIngestPublisher {
                                 request_id,
                             });
                         }
+                        let mut token = self.session.token.lock().await;
+                        let authority = publication_authority(&pinned, token.as_ref())?;
                         if self
                             .meta
                             .read_relation_partition_authority(&authority.key)
@@ -487,6 +515,8 @@ impl RelationIngestPublisher {
             Err(source) => return Err(RelationIngestPublisherError::Meta(Box::new(source))),
         }
 
+        // Staged bytes are create-only and invisible until Meta commits.
+        drop(token);
         match self
             .ingest_log
             .stage_write(staging_key.as_str(), payload, payload_digest.clone())
@@ -506,9 +536,12 @@ impl RelationIngestPublisher {
             }
         }
 
+        // Keep the refreshed token stable through publish and bounded retry.
+        let mut token = self.session.token.lock().await;
+        let authority = publication_authority(&pinned, token.as_ref())?;
         let request = PublishRelationIngestReservationRequest {
             reservation: reservation.clone(),
-            authority: authority.clone(),
+            authority,
             request_id: request_id.clone(),
             request_digest: request_digest.clone(),
             object_key: staging_key.to_string(),

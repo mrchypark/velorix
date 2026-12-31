@@ -16,7 +16,12 @@ mod baseline {
         enum Expected {
             Supported,
             Rejected,
-            Probe,
+        }
+
+        enum CasePlan {
+            Single,
+            TwoStage { flat_total: &'static str },
+            Explicit(DagSpec),
         }
 
         struct Case {
@@ -24,7 +29,7 @@ mod baseline {
             label: String,
             sql: Vec<String>,
             expected: Expected,
-            dag: Option<DagSpec>,
+            plan: CasePlan,
         }
 
         #[tokio::test]
@@ -47,15 +52,15 @@ mod baseline {
             let mut passed = 0;
             let mut rejected = 0;
             let mut errors = 0;
-            let mut probes = 0;
+            let mut two_stage_passes = 0;
             let mut unexpected = Vec::new();
+            let mut observations = Vec::with_capacity(cases.len());
+            assert!(corpus.phases.iter().any(|p| p.name == "checkpoint_restart"));
             for (index, case) in cases.iter().enumerate() {
                 let expected_final = match case.expected {
-                    Expected::Supported | Expected::Probe => {
-                        oracle_final_rows(case, &catalogs, &source, &corpus)
-                            .await
-                            .unwrap()
-                    }
+                    Expected::Supported => oracle_final_rows(case, &catalogs, &source, &corpus)
+                        .await
+                        .unwrap_or_else(|error| panic!("{} oracle: {error}", case.label)),
                     Expected::Rejected => Vec::new(),
                 };
                 let workload = Workload {
@@ -63,7 +68,7 @@ mod baseline {
                     sql: case.sql.clone(),
                     expected_final,
                 };
-                let result = if let Some(dag) = &case.dag {
+                let result = if let CasePlan::Explicit(dag) = &case.plan {
                     run_explicit_dag(
                         &dag.stages,
                         &dag.final_stage,
@@ -72,6 +77,10 @@ mod baseline {
                         &workload.expected_final,
                     )
                     .await
+                } else if matches!(case.plan, CasePlan::TwoStage { .. }) {
+                    // This runner extracts both original SELECTs and admits each stage
+                    // against its real inputs, including the published upstream delta.
+                    run_chained_workload(&workload, &corpus.phases, &catalogs).await
                 } else if case.family == "fixed_window" && case.label.contains("_window_first_") {
                     let mut schema = output_schema("fixed_window").unwrap();
                     schema.columns.swap(0, 1);
@@ -95,54 +104,45 @@ mod baseline {
                 } else {
                     run_workload(&workload, &corpus.phases, &catalogs).await
                 };
-                let actual = match result {
-                    Ok(CorrectnessStatusV2::Passed { .. }) => {
-                        if case.expected == Expected::Probe {
-                            probes += 1;
-                            "PROBE: runtime passed; support unqualified".to_string()
-                        } else {
-                            passed += 1;
-                            "SUPPORTED".to_string()
+                let (observed, actual) = match result {
+                    Ok(CorrectnessStatusV2::Passed {
+                        verified_phases, ..
+                    }) => {
+                        if matches!(case.plan, CasePlan::TwoStage { .. }) {
+                            assert!(
+                                verified_phases
+                                    .iter()
+                                    .eq(corpus.phases.iter().map(|p| &p.name)),
+                                "{} skipped a DAG frontier: {verified_phases:?}",
+                                case.label
+                            );
+                            two_stage_passes += 1;
                         }
+                        passed += 1;
+                        ("passed", "SUPPORTED".to_string())
                     }
                     Ok(CorrectnessStatusV2::Unsupported { reason }) => {
-                        if case.expected == Expected::Probe {
-                            probes += 1;
-                            format!("PROBE: rejected; support unqualified: {reason}")
-                        } else {
-                            rejected += 1;
-                            format!("REJECTED: {reason}")
-                        }
+                        rejected += 1;
+                        ("rejected", format!("REJECTED: {reason}"))
                     }
                     Ok(CorrectnessStatusV2::Failed { reason }) => {
                         errors += 1;
-                        format!("MISMATCH: {reason}")
+                        ("failed", format!("MISMATCH: {reason}"))
                     }
                     Ok(other) => {
                         errors += 1;
-                        format!("ERROR: unexpected status {other:?}")
+                        ("error", format!("ERROR: unexpected status {other:?}"))
                     }
                     Err(error) => {
                         errors += 1;
-                        format!("ERROR: {error}")
+                        ("error", format!("ERROR: {error}"))
                     }
                 };
-                let matches_expectation = match case.expected {
-                    Expected::Supported => actual == "SUPPORTED",
-                    Expected::Rejected => actual.starts_with("REJECTED:"),
-                    Expected::Probe => actual.starts_with("PROBE:"),
+                let (expected, support_status) = match case.expected {
+                    Expected::Supported => ("passed", "supported_bounded"),
+                    Expected::Rejected => ("rejected", "unclassified"),
                 };
-                let (registry_observed, support_status) = match case.expected {
-                    Expected::Supported if matches_expectation => ("passed", "supported_bounded"),
-                    Expected::Rejected if matches_expectation => ("rejected", "unclassified"),
-                    Expected::Probe if matches_expectation => ("probe", "unverified"),
-                    _ => ("unexpected", "unclassified"),
-                };
-                let expected_outcome = match case.expected {
-                    Expected::Supported => "passed",
-                    Expected::Rejected => "rejected",
-                    Expected::Probe => "probe",
-                };
+                observations.push((expected, observed, support_status));
                 println!(
                     "CASE {index:03} {} {} {:?} :: {}",
                     case.family,
@@ -151,17 +151,7 @@ mod baseline {
                     case.sql.join(" ; ")
                 );
                 println!("CLASS {index:03} {actual}");
-                assert_sql_support_registry_case(
-                    &mut registry_cases,
-                    &format!("sql_window.{index:03}"),
-                    case.family,
-                    &case.sql.join(" ; "),
-                    expected_outcome,
-                    registry_observed,
-                    support_status,
-                    Some(&case.label),
-                );
-                if !matches_expectation {
+                if observed != expected {
                     unexpected.push(format!(
                         "case {index:03} {} expected {:?}, got {actual}; SQL={:?}",
                         case.label, case.expected, case.sql
@@ -170,7 +160,7 @@ mod baseline {
             }
 
             println!(
-                "TOTAL {} SUPPORTED {passed} REJECTED {rejected} PROBES {probes} ERRORS {errors} UNEXPECTED {}",
+                "TOTAL {} SUPPORTED {passed} REJECTED {rejected} TWO_STAGE_PASSED {two_stage_passes} ERRORS {errors} UNEXPECTED {}",
                 cases.len(),
                 unexpected.len()
             );
@@ -183,12 +173,26 @@ mod baseline {
                 "{} unexpected outcomes",
                 unexpected.len()
             );
+            assert_eq!((passed, rejected, two_stage_passes), (34, 1, 12));
+            // Validate the registry only after every observed outcome matched.
+            for (index, case) in cases.iter().enumerate() {
+                let (expected, observed, support_status) = observations[index];
+                assert_sql_support_registry_case(
+                    &mut registry_cases,
+                    &format!("sql_window.{index:03}"),
+                    case.family,
+                    &case.sql.join(" ; "),
+                    expected,
+                    observed,
+                    support_status,
+                    Some(&case.label),
+                );
+            }
             assert!(
                 registry_cases.is_empty(),
                 "{} window registry cases were not observed",
                 registry_cases.len()
             );
-            assert!(passed > 0 && rejected > 0);
         }
 
         #[test]
@@ -909,7 +913,7 @@ mod baseline {
                     ] {
                         cases.push(Case {
                             family: "fixed_window",
-                            dag: None,
+                            plan: CasePlan::Single,
                             label: format!("{event_label}_{projection_label}_{grouping_label}"),
                             sql: vec![format!(
                                 "SELECT {projection}, SUM(amount) AS total FROM TUMBLE(orders, {event_arg}, INTERVAL '2' MINUTE) GROUP BY {grouping}"
@@ -932,7 +936,7 @@ mod baseline {
                     ] {
                         cases.push(Case {
                             family: "ranking",
-                            dag: None,
+                            plan: CasePlan::Single,
                             label: format!("{partition_label}_{direction_label}_{predicate_label}"),
                             sql: vec![format!(
                                 "SELECT customer_id, order_id, ROW_NUMBER() OVER ({partition} ORDER BY amount {direction}, order_id ASC) AS rank FROM orders WHERE {predicate}"
@@ -943,10 +947,10 @@ mod baseline {
                 }
             }
 
-            for (expression, expression_label) in [
-                ("amount", "plain_sum"),
-                ("amount + 10", "offset_sum"),
-                ("amount * 2", "scaled_sum"),
+            for (expression, expression_label, flat_total) in [
+                ("amount", "plain_sum", "SUM(o.amount)"),
+                ("amount + 10", "offset_sum", "SUM(o.amount) + 10 * COUNT(*)"),
+                ("amount * 2", "scaled_sum", "2 * SUM(o.amount)"),
             ] {
                 for (orders_from, key, value, grouping, order_alias) in [
                     (
@@ -975,13 +979,13 @@ mod baseline {
                         let aggregate_expression = expression.replace("amount", value);
                         cases.push(Case {
                             family: "chained_view",
-                            dag: None,
+                            plan: CasePlan::TwoStage { flat_total },
                             label: format!("{expression_label}_{order_alias}_{alias_label}"),
                             sql: vec![
                                 format!("CREATE MATERIALIZED VIEW customer_totals AS SELECT {key} AS customer_id, SUM({aggregate_expression}) AS total {orders_from} GROUP BY {grouping}"),
                                 format!("CREATE MATERIALIZED VIEW region_totals AS SELECT {region} AS region, SUM({total}) AS total FROM customers AS {customer_alias} JOIN customer_totals AS {totals_alias} ON {customer_key} = {totals_key} GROUP BY {region}"),
                             ],
-                            expected: Expected::Probe,
+                            expected: Expected::Supported,
                         });
                     }
                 }
@@ -989,14 +993,14 @@ mod baseline {
 
             cases.push(Case {
                 family: "fixed_window",
-                dag: None,
+                plan: CasePlan::Single,
                 label: "zero_window_interval".to_string(),
                 sql: vec!["SELECT customer_id, window_start, SUM(amount) AS total FROM TUMBLE(orders, DESCRIPTOR(event_time), INTERVAL '0' MINUTE) GROUP BY customer_id, window_start".to_string()],
                 expected: Expected::Rejected,
             });
             cases.push(Case {
                 family: "ranking",
-                dag: None,
+                plan: CasePlan::Single,
                 label: "named_window_frame".to_string(),
                 sql: vec!["SELECT customer_id, order_id, ROW_NUMBER() OVER ranked AS rank FROM orders WINDOW ranked AS (PARTITION BY customer_id ORDER BY amount DESC, order_id ASC)".to_string()],
                 expected: Expected::Supported,
@@ -1010,7 +1014,7 @@ mod baseline {
                     "CREATE MATERIALIZED VIEW region_count AS SELECT region, COUNT(*) AS count FROM region_totals GROUP BY region".to_string(),
                 ],
                 expected: Expected::Supported,
-                dag: Some(DagSpec {
+                plan: CasePlan::Explicit(DagSpec {
                     final_stage: "region_count".into(),
                     stages: vec![
                         DagStage {
@@ -1074,7 +1078,7 @@ mod baseline {
                     oracle_snapshot(&case.sql[0], &inputs, source).await?
                 }
                 "chained_view" => {
-                    if let Some(dag) = &case.dag {
+                    if let CasePlan::Explicit(dag) = &case.plan {
                         let context = SessionContext::new();
                         for catalog in catalogs {
                             let rows = source[&catalog.relation_schema.relation_id]
@@ -1111,6 +1115,9 @@ mod baseline {
                             .map(|row| serde_json::from_str(&row).map_err(Into::into))
                             .collect();
                     }
+                    let CasePlan::TwoStage { flat_total } = &case.plan else {
+                        return Err("chained view requires a DAG".into());
+                    };
                     let statements = case
                         .sql
                         .iter()
@@ -1121,7 +1128,22 @@ mod baseline {
                         })
                         .collect::<Option<Vec<_>>>()
                         .ok_or("invalid generated materialized-view statement")?;
-                    oracle_chained_snapshot(&statements, catalogs, source).await?
+                    if statements.len() != 2 {
+                        return Err("expected exactly two generated views".into());
+                    }
+                    let original = oracle_chained_snapshot(&statements, catalogs, source).await?;
+                    // Cross-check the original staged SQL against a direct base-table
+                    // join. No materialized output or intermediate oracle table is reused.
+                    let flat_sql = format!(
+                        "SELECT c.region AS region, {flat_total} AS total \
+                         FROM customers c JOIN orders o ON c.customer_id = o.customer_id \
+                         GROUP BY c.region"
+                    );
+                    let flat = oracle_snapshot(&flat_sql, catalogs, source).await?;
+                    if bag_digest(&original)? != bag_digest(&flat)? {
+                        return Err(format!("staged SQL disagrees with {flat_sql}").into());
+                    }
+                    original
                 }
                 family => return Err(format!("unknown generated family {family}").into()),
             };

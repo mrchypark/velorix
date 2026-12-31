@@ -8,14 +8,20 @@ permissions:
   contents: read
 
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
   CARGO_BUILD_JOBS: '1'
+  CARGO_TARGET_DIR: target
+  # The full runner needs more than the upstream minimum of 30485760.
+  RUST_MIN_STACK: '67108864'
 
 jobs:
   official-inventory:
     name: Official corpus inventory (not certification)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: sh
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -26,82 +32,219 @@ jobs:
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Download and verify pinned DataFusion source
-        shell: bash
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/datafusion-7d3835c71f30cbd3c3ae4041732267f1f453097a.tar.gz"
-          source_dir="$GITHUB_WORKSPACE/target/datafusion-slt-55.1.0/pinned"
-          mkdir -p "$GITHUB_WORKSPACE/target/datafusion-slt-55.1.0"
-          curl -fL --retry 3 \
-            https://codeload.github.com/apache/datafusion/tar.gz/7d3835c71f30cbd3c3ae4041732267f1f453097a \
-            -o "$archive"
-          echo '834617ffbc71fe94e6e8a19df377ec11afffc5f8457b31b6918ea554b34d2c3a  '"$archive" | sha256sum --check --status
-          rm -rf "$source_dir"
-          mkdir -p "$source_dir"
-          tar -xzf "$archive" -C "$source_dir" --strip-components=1
-
       - name: Fetch and verify pinned SLT fixtures
-        shell: bash
-        env:
-          VELORIX_SLT_FIXTURE_ROOT: ${{ runner.temp }}/velorix-datafusion-slt-fixtures-${{ github.run_id }}-${{ github.run_attempt }}
-        run: sh scripts/fetch-datafusion-slt-fixtures.sh "$VELORIX_SLT_FIXTURE_ROOT"
+        id: fixtures
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          evidence="$RUNNER_TEMP/sql-inventory-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          fixtures="$RUNNER_TEMP/velorix-datafusion-slt-fixtures-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir "$evidence"
+          printf 'EVIDENCE=%s\nVELORIX_SLT_FIXTURE_ROOT=%s\n' "$evidence" "$fixtures" >> "$GITHUB_ENV"
+          rustc --version --verbose > "$evidence/rustc-version.txt"
+          cargo --version --verbose > "$evidence/cargo-version.txt"
+          cp crates/velorix-runtime/tests/fixtures/datafusion-*.files.sha256 \
+            crates/velorix-runtime/tests/fixtures/datafusion-56.0.0-explain-csv.tsv \
+            crates/velorix-runtime/tests/fixtures/datafusion-local-files.tsv "$evidence/"
+          sh scripts/fetch-datafusion-slt-fixtures.sh "$fixtures"
 
       - name: Strict native CSV runtime conformance
-        shell: bash
-        env:
-          CARGO_TARGET_DIR: target
-          CARGO_TERM_COLOR: never
-          VELORIX_SLT_FIXTURE_ROOT: ${{ runner.temp }}/velorix-datafusion-slt-fixtures-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          test -f "$VELORIX_SLT_FIXTURE_ROOT/testing/data/csv/aggregate_test_100.csv"
+          test -f "$VELORIX_SLT_FIXTURE_ROOT/datafusion/core/tests/data/aggregate_simple.csv"
           for probe in \
             runner::pinned_csv_preserves_types_and_matches_native_projection \
             runner::pinned_core_csv_preserves_types_and_matches_native_projection \
             runner::inventory_runner::scoped_pinned_external_and_mixed_inputs_use_verified_batches; do
-            probe_log="$RUNNER_TEMP/strict-csv-probe-${probe//::/-}-${{ github.run_id }}-${{ github.run_attempt }}.log"
+            log="$EVIDENCE/strict-csv-${probe##*:}.log"
+            status=0
             cargo test --locked -p velorix-runtime --test datafusion_slt_inventory \
-              "$probe" -- --ignored --exact --nocapture 2>&1 | tee "$probe_log"
-            awk '/^test result:/ { summary = $0 } END { exit (summary !~ /^test result: ok[.] 1 passed; 0 failed; 0 ignored; /) }' "$probe_log"
+              "$probe" -- --ignored --exact --nocapture > "$log" 2>&1 || status=$?
+            cat "$log"
+            [ "$status" -eq 0 ] || exit "$status"
+            jq -Rne '[inputs | select(startswith("test result:"))] | length == 1 and
+              (.[0] | startswith("test result: ok. 1 passed; 0 failed; 0 ignored; "))' "$log"
           done
 
-      - name: Run the exact official corpus inventory
-        id: inventory
-        shell: bash
-        env:
-          # Upstream DataFusion SLT requires RUST_MIN_STACK=30485760 bytes.
-          RUST_MIN_STACK: '30485760'
-          VELORIX_SLT_REPORT: ${{ runner.temp }}/official-corpus-${{ github.run_id }}-${{ github.run_attempt }}.jsonl
-          CARGO_TARGET_DIR: target
-          VELORIX_SLT_FIXTURE_ROOT: ${{ runner.temp }}/velorix-datafusion-slt-fixtures-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: DataFusion 56.0.0 default product gate (complete raw inventory)
+        if: ${{ !cancelled() && steps.fixtures.outcome == 'success' }}
         run: |
-          set +e
+          cd "$GITHUB_WORKSPACE"
+          sh scripts/fetch-datafusion-56-slt.sh
+          sh scripts/prepare-slt-explain-csv-56.sh "$VELORIX_SLT_FIXTURE_ROOT"
+          test -d target/datafusion-slt-56.0.0/pinned/datafusion/sqllogictest/test_files
+          export VELORIX_SLT_REPORT="$EVIDENCE/official56.jsonl"
+          export VELORIX_SLT_EXPLAIN_REPORT="$EVIDENCE/explain56.jsonl"
+          log="$EVIDENCE/official56.log"
+          status=0
           cargo test --locked -p velorix-runtime --test datafusion_slt_inventory \
-            runner::inventory_runner::official_suite_inventory -- --ignored --exact --nocapture
-          cargo_status=$?
-          set -e
+            runner::inventory_runner::official_suite_inventory_56 -- --ignored --exact --nocapture \
+            > "$log" 2>&1 || status=$?
+          cat "$log"
+          echo "$status" > "$EVIDENCE/official56.exit"
+          validation=0
+          sh scripts/validate-slt-inventory.sh --product-56 "$VELORIX_SLT_REPORT" \
+            > "$EVIDENCE/summary56.json" 2> "$EVIDENCE/validation56.log" || validation=$?
+          echo "$validation" > "$EVIDENCE/validation56.exit"
+          cat "$EVIDENCE/summary56.json" "$EVIDENCE/validation56.log"
+          raw=0
+          sh scripts/check-slt-run-log.sh 56 "$status" "$log" "$EVIDENCE/summary56.json" || raw=$?
+          [ "$validation" -eq 0 ] || exit "$validation"
+          exit "$raw"
 
-          report="$VELORIX_SLT_REPORT"
-          report_status=0
-          if [[ ! -s "$report" ]]; then
-            echo "Missing or empty inventory report: $report" >&2
-            report_status=1
-          elif ! sh scripts/validate-slt-inventory.sh "$report"; then
-            echo "Inventory report summary or outcomes failed validation: $report" >&2
-            report_status=1
+      - name: Exact default DF56 plan strings (separate from native admission)
+        if: ${{ !cancelled() && steps.fixtures.outcome == 'success' }}
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          status=0
+          sh scripts/verify-slt-explain.sh "$EVIDENCE/official56.jsonl" "$EVIDENCE/explain56.jsonl" \
+            > "$EVIDENCE/explain56-summary.json" || status=$?
+          echo "$status" > "$EVIDENCE/explain56.exit"
+          cat "$EVIDENCE/explain56-summary.json"
+          # Keep literal whitespace differences visible even when the exact gate fails.
+          output="$EVIDENCE/explain56-differences.json"
+          if sh scripts/report-slt-plan-differences.sh "$EVIDENCE/explain56.jsonl" > "$output.partial" &&
+             mv "$output.partial" "$output"; then
+            echo "Collected explain56-differences.json"
+          else
+            echo "::warning::EXPLAIN diagnostics failed; the exact gate result is unchanged."
           fi
+          exit "$status"
 
-          if (( cargo_status != 0 )); then
-            exit "$cargo_status"
-          fi
-          exit "$report_status"
+      - name: DataFusion 55.1.0 default differential (not the product dialect)
+        if: ${{ !cancelled() && steps.fixtures.outcome == 'success' }}
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          revision=7d3835c71f30cbd3c3ae4041732267f1f453097a
+          archive="$RUNNER_TEMP/datafusion-$revision.tar.gz"
+          source_dir="$GITHUB_WORKSPACE/target/datafusion-slt-55.1.0/pinned"
+          curl -fL --retry 3 "https://codeload.github.com/apache/datafusion/tar.gz/$revision" -o "$archive"
+          echo "834617ffbc71fe94e6e8a19df377ec11afffc5f8457b31b6918ea554b34d2c3a  $archive" | sha256sum -c
+          mkdir -p "$source_dir"
+          tar -xzf "$archive" -C "$source_dir" --strip-components=1
+          test -d target/datafusion-slt-55.1.0/pinned/datafusion/sqllogictest/test_files
 
-      - name: Retain raw inventory JSONL
+          export VELORIX_SLT_REPORT="$EVIDENCE/official55.jsonl"
+          log="$EVIDENCE/official55.log"
+          status=0
+          cargo test --locked -p velorix-runtime --test datafusion_slt_inventory \
+            runner::inventory_runner::official_suite_inventory -- --ignored --exact --nocapture \
+            > "$log" 2>&1 || status=$?
+          cat "$log"
+          echo "$status" > "$EVIDENCE/official55.exit"
+          validation=0
+          sh scripts/validate-slt-inventory.sh --differential-55 "$VELORIX_SLT_REPORT" \
+            > "$EVIDENCE/summary55.json" 2> "$EVIDENCE/validation55.log" || validation=$?
+          echo "$validation" > "$EVIDENCE/validation55.exit"
+          cat "$EVIDENCE/summary55.json" "$EVIDENCE/validation55.log"
+          raw=0
+          sh scripts/check-slt-run-log.sh 55 "$status" "$log" "$EVIDENCE/summary55.json" || raw=$?
+          [ "$validation" -eq 0 ] || exit "$validation"
+          exit "$raw"
+
+      - name: Report default coverage and unsupported Spark failures (not certification)
+        if: ${{ !cancelled() && steps.fixtures.outcome == 'success' }}
+        run: |
+          cd "$EVIDENCE"
+          # Never treat the raw panic as a scope decision. Both validators and
+          # both exact-test log checks above remain independently mandatory.
+          status=0
+          for version in 56 55; do
+            jq -er --arg v "$version" '
+              def counts:
+                "\(.queries) queries, \(.strict_full) full, \(.isolated) isolated, " +
+                "\(.outcomes.adapter_blocked // 0) adapter blocked, \(.outcomes.admission_rejected // 0) admission rejected, " +
+                "\(.outcomes.failed // 0) failed";
+              .profiles.default as $d | .profiles.spark as $s |
+              ($d.outcomes.failed // 0) as $failed |
+              if $s.scope != "unsupported" or
+                 $d.scope != (if $v == "56" then "product" else "differential" end)
+              then error("missing or incorrect profile scope") else . end |
+              "::notice::DF\(.version) default \($d.scope): \($d | counts). Inventory only, not certification.",
+              "::warning::DF\(.version) Spark unsupported: \($s | counts). All retained in \(.queries) raw queries (\(.outcomes.failed // 0) failed); no Spark credit.",
+              if $failed == 0 then empty
+              elif $v == "55" and $d.failures.other == 0 and
+                   $failed == ($d.failures.official_result_mismatch + $d.failures.official_type_mismatch)
+              then "::warning::55.1.0 default differential only: \($d.failures.official_result_mismatch) official result mismatches, \($d.failures.official_type_mismatch) official type mismatches. Not a pass; see oracle-differences.md"
+              else error("DF\(.version) default \($d.scope): \($failed) disallowed failures")
+              end' "summary$version.json" || status=$?
+          done
+          exit "$status"
+
+      - name: Compare complete reports even on product failure
+        id: comparison
+        if: ${{ !cancelled() && steps.fixtures.outcome == 'success' }}
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          set -- "$EVIDENCE/official55.jsonl" "$EVIDENCE/official56.jsonl"
+          sh scripts/compare-slt-versions.sh "$@" > "$EVIDENCE/comparison.json"
+          echo "complete=true" >> "$GITHUB_OUTPUT"
+          sh scripts/report-slt-oracle-differences.sh "$@" > "$EVIDENCE/oracle-differences.md"
+          jq '{before,after,counts}' "$EVIDENCE/comparison.json"
+
+      - name: Collect blocker diagnostics for complete reports (evidence only)
+        if: ${{ !cancelled() && steps.comparison.outputs.complete == 'true' }}
+        run: |
+          cd "$GITHUB_WORKSPACE" || exit 1
+          for version in 55 56; do
+            report="$EVIDENCE/official$version.jsonl"
+            output="$EVIDENCE/blockers$version.json"
+            log="$EVIDENCE/blockers$version.log"
+            if sh scripts/report-slt-blockers.sh "$report" > "$output.partial" 2> "$log" &&
+               mv "$output.partial" "$output" 2>> "$log"; then
+              echo "Collected blockers$version.json"
+            else
+              echo "::warning::DF$version blocker diagnostics failed (exit $?). See blockers$version.log; inventory gates are unchanged."
+            fi
+          done
+
+      - name: Self-test inventory validators on complete reports
+        if: ${{ !cancelled() && steps.comparison.outputs.complete == 'true' }}
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          status=0
+          sh scripts/test-slt-inventory.sh "$EVIDENCE/official55.jsonl" "$EVIDENCE/official56.jsonl" \
+            > "$EVIDENCE/selftest.log" 2>&1 || status=$?
+          sh scripts/test-slt-profile-scope.sh "$EVIDENCE/official55.jsonl" "$EVIDENCE/official56.jsonl" \
+            >> "$EVIDENCE/selftest.log" 2>&1 || status=$?
+          sh scripts/test-slt-explain.sh "$EVIDENCE/official56.jsonl" "$EVIDENCE/explain56.jsonl" \
+            >> "$EVIDENCE/selftest.log" 2>&1 || status=$?
+          sh scripts/test-slt-run-log.sh >> "$EVIDENCE/selftest.log" 2>&1 || status=$?
+          cat "$EVIDENCE/selftest.log"
+          exit "$status"
+
+      - name: Check required inventory evidence before upload
+        if: ${{ !cancelled() && steps.fixtures.outcome == 'success' }}
+        run: |
+          cd "$EVIDENCE"
+          missing=0
+          for file in rustc-version.txt cargo-version.txt comparison.json oracle-differences.md \
+            official56.jsonl official56.log official56.exit summary56.json validation56.exit \
+            explain56.jsonl explain56-summary.json explain56.exit \
+            official55.jsonl official55.log official55.exit summary55.json validation55.exit \
+            strict-csv-pinned_csv_preserves_types_and_matches_native_projection.log \
+            strict-csv-pinned_core_csv_preserves_types_and_matches_native_projection.log \
+            strict-csv-scoped_pinned_external_and_mixed_inputs_use_verified_batches.log \
+            datafusion-56.0.0-explain-csv.tsv datafusion-56.0.0.files.sha256 \
+            datafusion-55.1.0.files.sha256 datafusion-local-files.tsv; do
+            if [ ! -s "$file" ]; then
+              echo "::error::Missing or empty inventory evidence: $file"
+              missing=1
+            fi
+          done
+          # Successful validators can have empty stderr. Blocker reports are optional.
+          for file in validation56.log validation55.log selftest.log; do
+            if [ ! -f "$file" ]; then
+              echo "::error::Missing inventory log: $file"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Retain both inventories, pinned manifests, comparisons and logs
         if: always()
         uses: actions/upload-artifact@v6
         with:
           name: sql-corpus-inventory-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/official-corpus-${{ github.run_id }}-${{ github.run_attempt }}.jsonl
-            ${{ runner.temp }}/strict-csv-probe-*-${{ github.run_id }}-${{ github.run_attempt }}.log
-          if-no-files-found: warn
+          path: ${{ runner.temp }}/sql-inventory-${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: error

@@ -5,6 +5,20 @@ use crate::demand_published::{
     load_demand_published_artifact, PositiveBaselinePageGroup,
 };
 
+// Producer cursors alone do not change when a direct relation advances.
+fn consumer_cut_hash(
+    heads: &BTreeMap<String, CausalViewCursorV1>,
+    cuts: &[RelationIngestSourceIdentityCutV1],
+) -> Result<String, ApiError> {
+    let bytes = if cuts.is_empty() {
+        serde_json::to_vec(heads)
+    } else {
+        serde_json::to_vec(&(heads, cuts))
+    }
+    .map_err(ApiError::internal)?;
+    Ok(stable_bytes_hash(&bytes))
+}
+
 struct PositiveBaselineCommitContext<'a> {
     state: &'a ApiState,
     active: &'a ActiveMaterializedView,
@@ -124,9 +138,13 @@ pub(crate) async fn completed_published_preflight(
     let Some(progress) = previous.demand_materialization.as_ref() else {
         return Ok(None);
     };
-    if source_free && !progress.full_complete {
+    if !progress.full_complete {
         return Ok(None);
     }
+    let Some(sealed_roots) = progress.root_cuts.as_ref() else {
+        return Ok(None);
+    };
+    let mut observed = BTreeSet::new();
     let checkpoint_validation_stage =
         DemandQueryStageTimer::new("demand_checkpoint_state_validation");
     progress.validate_checkpoint(&previous.checkpoint)?;
@@ -232,15 +250,16 @@ pub(crate) async fn completed_published_preflight(
         }
         let mut producer_checkpoint_stage =
             DemandQueryStageTimer::new("checkpoint_foyer_lookup_decode_validate");
-        let mut producer =
+        let mut producer = Box::pin(
             checkpoint_publication::read_standing_runtime_checkpoint_header_from_pointer_shared(
                 state,
                 &producer_identity.tenant_id,
                 &producer_identity.program_id,
                 &input.binding.producer_view_id,
                 &pointer,
-            )
-            .await?;
+            ),
+        )
+        .await?;
         drop(producer_checkpoint_stage);
         let mut hops = 0usize;
         const MAX_PREFLIGHT_LINEAGE_HOPS: usize = 4_096;
@@ -272,16 +291,31 @@ pub(crate) async fn completed_published_preflight(
             }
             producer_checkpoint_stage =
                 DemandQueryStageTimer::new("checkpoint_foyer_lookup_decode_validate");
-            producer =
+            producer = Box::pin(
                 checkpoint_publication::read_standing_runtime_checkpoint_header_from_pointer_shared(
                     state,
                     &producer_identity.tenant_id,
                     &producer_identity.program_id,
                     &input.binding.producer_view_id,
                     &previous,
-                )
-                .await?;
+                ),
+            )
+            .await?;
             drop(producer_checkpoint_stage);
+        }
+        let Some(roots) = producer
+            .demand_materialization
+            .as_ref()
+            .filter(|p| p.full_complete)
+            .and_then(|p| p.root_cuts.as_ref())
+        else {
+            return Ok(None);
+        };
+        for (relation, digest) in roots {
+            if sealed_roots.get(relation) != Some(digest) {
+                return Ok(None);
+            }
+            observed.insert(relation.clone());
         }
         let mut head_cursor = input.bootstrap_cursor.clone();
         head_cursor.output_epoch = producer.checkpoint.logical_epoch;
@@ -300,7 +334,22 @@ pub(crate) async fn completed_published_preflight(
     }
     drop(_lineage_stage);
     let _coverage_stage = DemandQueryStageTimer::new("demand_coverage_scope_validation");
-    let cut_hash = stable_bytes_hash(&serde_json::to_vec(&heads).map_err(ApiError::internal)?);
+    let (cuts, _) = Box::pin(demand_source::capture_demand_source_artifacts(
+        state, active,
+    ))
+    .await?;
+    for (relation, digest) in physical_root_cuts(&cuts)? {
+        if sealed_roots.get(&relation) != Some(&digest) {
+            return Ok(None);
+        }
+        observed.insert(relation);
+    }
+    // Historical pagination pins the already authenticated consumer instead
+    // of resolving the current producer heads.
+    if fresh_heads && sealed_roots.len() != observed.len() {
+        return Ok(None);
+    }
+    let cut_hash = consumer_cut_hash(&heads, &cuts)?;
     let requested_scope = demand_materialization::scope_hash(scope_sql)?;
     let full_scope = demand_materialization::scope_hash(None)?;
     if !progress.certificates.iter().any(|certificate| {
@@ -587,7 +636,7 @@ async fn flush_positive_baseline_group(
     if inputs.is_empty() {
         return Ok(guard);
     }
-    let guard = commit_demand_unit_locked(
+    let guard = Box::pin(commit_demand_unit_locked(
         context.state,
         context.active,
         previous.take(),
@@ -600,7 +649,7 @@ async fn flush_positive_baseline_group(
         },
         Arc::clone(&context.lease),
         guard,
-    )
+    ))
     .await?;
     *previous = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
         context.state,
@@ -699,6 +748,7 @@ pub(super) async fn materialize_published_demand(
             artifacts: BTreeMap::new(),
             certificates: Vec::new(),
             full_complete: false,
+            root_cuts: None,
             event_time_replay_id: None,
             event_time_output_readiness: Vec::new(),
         });
@@ -731,11 +781,53 @@ pub(super) async fn materialize_published_demand(
             "published inventory is missing an input edge",
         ));
     }
-    let cut_hash = stable_bytes_hash(&serde_json::to_vec(&heads).map_err(ApiError::internal)?);
+    let (cuts, source_artifacts) = lease
+        .while_owned(demand_source::capture_demand_source_artifacts(
+            state, active,
+        ))
+        .await?;
+    // A dependency may have finished just before concurrent ingest. Check
+    // every shared root, including diamonds, before touching consumer state.
+    // The inventory already authenticated these headers. Read each selected
+    // commit once, independent of the number of pages and prior epochs.
+    let mut root_cuts = physical_root_cuts(&cuts)?;
+    let mut checked = BTreeSet::new();
+    for artifact in artifacts.iter().rev() {
+        if !checked.insert(&artifact.edge.edge_id) {
+            continue;
+        }
+        for (relation, digest) in artifact.completed_root_cuts()? {
+            if let Some(existing) = root_cuts.get(relation) {
+                if existing != digest {
+                    return Ok(DemandOutcome {
+                        checkpoint_epoch: None,
+                        work_units: 0,
+                        status: "dependency_pending".into(),
+                        complete: false,
+                        processed_rows: 0,
+                        read_bytes,
+                        remaining_rows: 1,
+                        dependency_mode: "full_closure".into(),
+                        checkpoint_record: None,
+                    });
+                }
+            } else {
+                root_cuts.insert(relation.clone(), digest.clone());
+            }
+        }
+    }
+    let cut_hash = consumer_cut_hash(&heads, &cuts)?;
+    let sources = reconcile_source_artifacts(
+        state,
+        &source_artifacts,
+        previous.as_ref(),
+        &mut progress,
+        full_scope_hash(),
+    )?;
     let scope_sql = request.scope.as_ref().map(|scope| scope.predicate.as_str());
     let requested_scope = scope_hash(scope_sql)?;
     let source_free = view_dependencies::is_source_free_published_closure(state, active).await?;
-    let sealed_baseline = if source_free {
+    let sealed_baseline = {
         if let Some(record) = previous.as_ref().filter(|record| {
             progress.full_complete
                 && record
@@ -751,10 +843,12 @@ pub(super) async fn materialize_published_demand(
         } else {
             false
         }
-    } else {
-        true
     };
     if sealed_baseline
+        && progress.root_cuts.as_ref() == Some(&root_cuts)
+        && sources
+            .iter()
+            .all(|(key, _)| progress.artifacts[key].applied.is_complete())
         && progress.certificates.iter().any(|certificate| {
             certificate.scope_hash == requested_scope && certificate.captured_cut_hash == cut_hash
         })
@@ -998,13 +1092,14 @@ pub(super) async fn materialize_published_demand(
         selected.end_offset_exclusive = frontier;
         selected.event_time_watermark = None;
         progress.full_complete = false;
+        progress.root_cuts = None;
         units += 1;
         processed_rows += count;
         if let Some(group) = artifact_group {
             pending_group = Some(group);
             pending_inputs.push(selected);
         } else {
-            guard = commit_demand_unit_locked(
+            guard = Box::pin(commit_demand_unit_locked(
                 state,
                 active,
                 previous.take(),
@@ -1017,7 +1112,7 @@ pub(super) async fn materialize_published_demand(
                 },
                 Arc::clone(&lease),
                 guard,
-            )
+            ))
             .await?;
             previous = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
                 state,
@@ -1042,7 +1137,132 @@ pub(super) async fn materialize_published_demand(
         sum.checked_add(remaining)
             .ok_or_else(|| ApiError::bad_request("published remaining work overflow"))
     })?;
+    // Replay producer deltas in causal order first, then direct immutable
+    // publications within the same budget. Do not advance either frontier
+    // until the complete combined cut has been applied.
+    let mut source_proofs = Vec::new();
+    let mut selected_sources = Vec::new();
+    if remaining_rows == 0 {
+        for (key, artifact) in &sources {
+            lease.ensure_owned()?;
+            if (!query_priority && state.demand_scheduler.foreground.load(Ordering::Acquire) != 0)
+                || units >= request.budget.batch_limit
+                || processed_rows >= request.budget.max_rows as u64
+                || (units > 0
+                    && started.elapsed().as_millis() >= u128::from(request.budget.max_duration_ms))
+            {
+                break;
+            }
+            let Some(interval) = progress.artifacts[key].next_inspection(
+                &scan_scope,
+                DemandOrder::Forward,
+                request.budget.max_rows - processed_rows as usize,
+            ) else {
+                continue;
+            };
+            if read_bytes >= request.budget.max_bytes {
+                if units > 0 {
+                    break;
+                }
+                // Authentication alone will consume this same budget on retry.
+                // The source object's exact size is not known without a read.
+                return Err(ApiError {
+                    status: StatusCode::PAYLOAD_TOO_LARGE,
+                    message: "mixed demand inventory exhausted the source read budget".into(),
+                    details: Some(json!({
+                        "code": "DEMAND_SOURCE_BUDGET_REQUIRED",
+                        "budget_phase": "mixed_inventory",
+                        "supplied_max_bytes": request.budget.max_bytes,
+                        "required_min_bytes": read_bytes.saturating_add(1),
+                        "required_min_bytes_is_lower_bound": true
+                    })),
+                    retryable_materialization: false,
+                });
+            }
+            if !source_prep_traced {
+                demand_materialization::source_prep_diagnostic(&lease)?;
+                source_prep_traced = true;
+            }
+            let (input, bytes, proof) = match lease
+                .while_owned(demand_source::load_demand_source_artifact(
+                    state,
+                    artifact,
+                    request.budget.max_bytes - read_bytes,
+                ))
+                .await
+            {
+                Err(e) if units > 0 && e.status == StatusCode::PAYLOAD_TOO_LARGE => break,
+                result => result?,
+            };
+            read_bytes = read_bytes
+                .checked_add(bytes)
+                .ok_or_else(|| ApiError::bad_request("demand read byte overflow"))?;
+            source_proofs.push(proof);
+            let count = interval[1] - interval[0];
+            let (mut staged, mut selected) = progress.artifacts[key].stage_inspection_with_lease(
+                &input,
+                &scan_scope,
+                interval,
+                &vec![true; count as usize],
+                &lease,
+            )?;
+            staged.source_watermark = Some(DemandSourceWatermark {
+                watermark: input.event_time_watermark.clone(),
+            });
+            let frontier = previous
+                .as_ref()
+                .and_then(|record| {
+                    record.checkpoint.input_frontiers.iter().find(|f| {
+                        f.relation_id == input.relation_id
+                            && f.relation_version == input.relation_version
+                            && f.stream_id == input.stream_id
+                            && f.partition_id == input.partition_id
+                    })
+                })
+                .map_or(0, |f| f.committed_offset_exclusive);
+            selected.start_offset_inclusive = frontier;
+            selected.end_offset_exclusive = frontier;
+            selected.event_time_watermark = None;
+            selected_sources.push(selected);
+            progress.artifacts.insert(key.clone(), staged);
+            progress.full_complete = false;
+            progress.root_cuts = None;
+            processed_rows += count;
+            units += 1;
+        }
+    }
+    let remaining_rows = sources.iter().try_fold(remaining_rows, |sum, (key, _)| {
+        let applied = &progress.artifacts[key].applied;
+        sum.checked_add(applied.rows_total() - applied.processed_len())
+            .ok_or_else(|| ApiError::bad_request("source remaining work overflow"))
+    })?;
     let complete = remaining_rows == 0;
+    if !complete && !selected_sources.is_empty() {
+        pending_inputs.append(&mut selected_sources);
+        guard = Box::pin(commit_demand_unit_locked(
+            state,
+            active,
+            previous.take(),
+            progress.clone(),
+            std::mem::take(&mut pending_inputs),
+            DemandPublication {
+                bootstrap: Some(bootstrap.clone()),
+                compute_slot: compute_slot.clone(),
+                source_cuts: Some(cuts.clone()),
+                validated_source_publications: std::mem::take(&mut source_proofs),
+                ..DemandPublication::default()
+            },
+            Arc::clone(&lease),
+            guard,
+        ))
+        .await?;
+        previous = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+            state,
+            identity,
+            &active.spec.view_id,
+        )
+        .await?;
+    }
     let can_coalesce = complete && !pending_inputs.is_empty();
     if !can_coalesce {
         guard = flush_positive_baseline_group(
@@ -1062,6 +1282,7 @@ pub(super) async fn materialize_published_demand(
         }
         bootstrap.validate().map_err(meta_error_to_api)?;
         progress.full_complete = true;
+        progress.root_cuts = Some(root_cuts);
         progress
             .certificates
             .retain(|certificate| certificate.scope_hash != requested_scope);
@@ -1076,6 +1297,24 @@ pub(super) async fn materialize_published_demand(
             Vec::new()
         };
         let mut relation_inputs = Vec::with_capacity(inputs.len());
+        if !cuts.is_empty() {
+            let binding = active
+                .runtime
+                .as_ref()
+                .ok_or_else(|| ApiError::bad_request("mixed demand runtime missing"))?;
+            let catalogs = lease
+                .while_owned(view_admission::catalogs_for_input_bindings(state, binding))
+                .await?;
+            relation_inputs.extend(source_frontier_batches(
+                active,
+                &catalogs,
+                &cuts,
+                &sources,
+                previous.as_ref(),
+                &progress,
+                selected_sources,
+            )?);
+        }
         let mut direct_inputs = Vec::new();
         let mut proofs = Vec::new();
         for input in &inputs {
@@ -1161,7 +1400,7 @@ pub(super) async fn materialize_published_demand(
             });
         }
         relation_inputs.extend(pending_to_merge);
-        guard = commit_demand_unit_locked(
+        guard = Box::pin(commit_demand_unit_locked(
             state,
             active,
             previous,
@@ -1171,13 +1410,13 @@ pub(super) async fn materialize_published_demand(
                 bootstrap: Some(bootstrap),
                 direct_inputs,
                 cursor_proofs: proofs,
-                source_cuts: None,
-                validated_source_publications: Vec::new(),
+                source_cuts: (!cuts.is_empty()).then_some(cuts),
+                validated_source_publications: source_proofs,
                 compute_slot: compute_slot.clone(),
             },
             Arc::clone(&lease),
             guard,
-        )
+        ))
         .await?;
         checkpoint_epoch = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
             state,

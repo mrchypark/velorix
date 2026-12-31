@@ -145,6 +145,7 @@ const WARM_RESPONSE_CODEC: &str = "warm-http-response-v1";
 pub(crate) struct WarmResponseKey {
     pub(crate) view_id: String,
     pub(crate) output_id: Option<String>,
+    pub(crate) query_policy_id: Option<String>,
     pub(crate) page_token: Option<String>,
     pub(crate) max_rows: Option<usize>,
     pub(crate) format: &'static str,
@@ -195,6 +196,7 @@ pub(crate) struct EpochWarmResponseKey {
     pub(crate) checkpoint_manifest_hash: String,
     pub(crate) query_policy_hash: String,
     pub(crate) sql: Option<String>,
+    pub(crate) scope_sql: Option<String>,
     pub(crate) parameters_json: String,
     pub(crate) page_token: Option<String>,
     pub(crate) max_rows: Option<usize>,
@@ -210,6 +212,7 @@ impl EpochWarmResponseKey {
             .saturating_add(self.checkpoint_manifest_hash.capacity())
             .saturating_add(self.query_policy_hash.capacity())
             .saturating_add(self.sql.as_ref().map_or(0, String::capacity))
+            .saturating_add(self.scope_sql.as_ref().map_or(0, String::capacity))
             .saturating_add(self.parameters_json.capacity())
             .saturating_add(self.page_token.as_ref().map_or(0, String::capacity))
     }
@@ -306,6 +309,10 @@ pub struct MaterializedReadCache {
     watch_generation: AtomicU64,
     watch_active: AtomicBool,
     warm_meta: Mutex<HashMap<WarmResponseKey, WarmResponseMeta>>,
+    #[cfg(test)]
+    pub(crate) next_warm_lookup_delay_ms: AtomicU64,
+    #[cfg(test)]
+    pub(crate) epoch_warm_hits: AtomicU64,
     // Foyer owns a directory of writable blocks; concurrent processes cannot share it.
     _directory_lock: File,
 }
@@ -440,6 +447,10 @@ impl MaterializedReadCache {
             watch_generation: AtomicU64::new(1),
             watch_active: AtomicBool::new(false),
             warm_meta: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            next_warm_lookup_delay_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            epoch_warm_hits: AtomicU64::new(0),
             _directory_lock: directory_lock,
         })
     }
@@ -676,9 +687,10 @@ impl MaterializedReadCache {
         &self,
         key: &EpochWarmResponseKey,
     ) -> Option<CachedHttpResponse> {
-        self.epoch_warm_responses
-            .get(key)
-            .map(|entry| entry.value().clone())
+        let entry = self.epoch_warm_responses.get(key)?;
+        #[cfg(test)]
+        self.epoch_warm_hits.fetch_add(1, Ordering::Relaxed);
+        Some(entry.value().clone())
     }
 
     pub(crate) fn put_epoch_warm_response(
@@ -723,6 +735,13 @@ impl MaterializedReadCache {
         key: &WarmResponseKey,
     ) -> Option<(WarmResponseMeta, bytes::Bytes)> {
         let current = self.current_watch_generation()?;
+        #[cfg(test)]
+        {
+            let delay = self.next_warm_lookup_delay_ms.swap(0, Ordering::Relaxed);
+            if delay != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+        }
         let meta = self.warm_meta.lock().ok()?.get(key).cloned()?;
         if meta.watch_generation != current {
             return None;
@@ -1180,6 +1199,7 @@ mod tests {
         let warm_key = WarmResponseKey {
             view_id: "v_real_5m".into(),
             output_id: None,
+            query_policy_id: None,
             page_token: None,
             max_rows: Some(100),
             format: "json",

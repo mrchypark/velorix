@@ -5,6 +5,195 @@ use tower::ServiceExt;
 use velorix_control::meta_admin::InMemoryMetaStore;
 use velorix_core::relation::*;
 
+#[test]
+fn published_native_timestamps_bind_bootstrap_and_signed_commits_as_nanoseconds() {
+    use arrow::array::{
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray,
+    };
+    use velorix_runtime::materialized_view_runtime::native_dag_output_slice_to_delta;
+
+    let columns = ["s", "ms", "us", "ns"]
+        .into_iter()
+        .map(|name| ColumnSchema {
+            name: name.into(),
+            data_type: SqlDataType::Timestamp { timezone: None },
+            nullable: true,
+        })
+        .collect();
+    let schema = bag_stage_output_schema("clock", columns).unwrap();
+    let binding =
+        published_relation_binding_v1("clock", 1, &stable_bytes_hash(b"clock"), &schema).unwrap();
+    let units = [
+        TimeUnit::Second,
+        TimeUnit::Millisecond,
+        TimeUnit::Microsecond,
+        TimeUnit::Nanosecond,
+    ];
+    let exact = 9_007_199_254_740_993_i64;
+    let native = RecordBatch::try_new(
+        arrow_schema_with_timestamp_units(&schema, &units).unwrap(),
+        vec![
+            Arc::new(TimestampSecondArray::from(vec![Some(-2), None])),
+            Arc::new(TimestampMillisecondArray::from(vec![Some(3), None])),
+            Arc::new(TimestampMicrosecondArray::from(vec![Some(-4), None])),
+            Arc::new(TimestampNanosecondArray::from(vec![Some(exact), None])),
+        ],
+    )
+    .unwrap();
+    let rows =
+        native_dag_output_slice_to_delta(&schema, &native, &Int64Array::from(vec![2, 1]), 0, 2)
+            .unwrap();
+    let check = |batch: &RecordBatch, sign: i64| {
+        assert_eq!(batch.num_rows(), 2);
+        assert_eq!(batch.num_columns(), 5);
+        assert_eq!(
+            batch.schema().field(4).name(),
+            PUBLISHED_DELTA_WEIGHT_FIELD_V1
+        );
+        for row in 0..2 {
+            let missing = batch.column(0).is_null(row);
+            let weight = if missing { sign } else { 2 * sign };
+            assert_eq!(
+                arrow_value_to_json(batch.column(4), row).unwrap(),
+                json!(weight)
+            );
+            for (index, ns) in [-2_000_000_000, 3_000_000, -4_000, exact]
+                .into_iter()
+                .enumerate()
+            {
+                let column = batch.column(index);
+                assert_eq!(
+                    column.data_type(),
+                    &DataType::Timestamp(TimeUnit::Nanosecond, None)
+                );
+                let expected = if missing { Value::Null } else { json!(ns) };
+                assert_eq!(arrow_value_to_json(column, row).unwrap(), expected);
+            }
+        }
+        assert_eq!(batch.column(0).null_count(), 1);
+    };
+    let limit = DEFAULT_MAX_STANDING_RUNTIME_EXPANSION_BYTES;
+    check(
+        &published_rows_to_record_batch(&binding, &rows, limit).unwrap(),
+        1,
+    );
+
+    let overflow = RecordBatch::try_new(
+        native.schema(),
+        vec![
+            Arc::new(TimestampSecondArray::from(vec![9_223_372_037_i64])),
+            native.column(1).slice(0, 1),
+            native.column(2).slice(0, 1),
+            native.column(3).slice(0, 1),
+        ],
+    )
+    .unwrap();
+    let bad =
+        native_dag_output_slice_to_delta(&schema, &overflow, &Int64Array::from(vec![1]), 0, 1)
+            .unwrap();
+    assert!(published_rows_to_record_batch(&binding, &bad, limit).is_err());
+
+    let cursor = CausalViewCursorV1 {
+        input_edge: "edge".into(),
+        producer_tenant_id: "tenant".into(),
+        producer_program_id: "clock".into(),
+        producer_view_id: "clock".into(),
+        producer_generation: 1,
+        output_stream: binding.output_stream_id.clone(),
+        output_epoch: 1,
+        commit_digest: stable_bytes_hash(b"first"),
+    };
+    let commit = ValidatedProducerCommitV1 {
+        previous_epoch: 1,
+        logical_epoch: 2,
+        commit_digest: stable_bytes_hash(b"second"),
+        output_delta: DeltaBatch::from_records(rows).inverse().unwrap(),
+        output_event_time_watermarks: vec![],
+    };
+    let (input, next) =
+        relation_input_from_validated_producer_commit(&binding, "edge", &cursor, &commit, limit)
+            .unwrap();
+    assert_eq!(next.output_epoch, 2);
+    assert_eq!(input.batches.len(), 1);
+    check(&input.batches[0], -1);
+    let invalid = ValidatedProducerCommitV1 {
+        output_delta: DeltaBatch::from_records(bad),
+        ..commit
+    };
+    assert!(relation_input_from_validated_producer_commit(
+        &binding, "edge", &cursor, &invalid, limit,
+    )
+    .is_err());
+}
+
+#[test]
+fn published_timestamp_keys_and_bags_reject_invalid_units_and_overflow() {
+    use velorix_core::delta::{DeltaKey, DeltaRecord, DeltaValue};
+
+    let mut schema = bag_stage_output_schema(
+        "clock",
+        vec![ColumnSchema {
+            name: "ts".into(),
+            data_type: SqlDataType::Timestamp { timezone: None },
+            nullable: false,
+        }],
+    )
+    .unwrap();
+    let convert = |schema: &RelationSchema, keys: Vec<Value>| {
+        let binding =
+            published_relation_binding_v1("clock", 1, &stable_bytes_hash(b"clock"), schema)
+                .unwrap();
+        let rows = keys
+            .into_iter()
+            .map(|key| {
+                DeltaRecord::new(
+                    DeltaKey::from_json(key),
+                    DeltaValue::from_json(Value::Null),
+                    1,
+                )
+            })
+            .collect::<Vec<_>>();
+        published_rows_to_record_batch(
+            &binding,
+            &rows,
+            DEFAULT_MAX_STANDING_RUNTIME_EXPANSION_BYTES,
+        )
+    };
+    let bag = json!({"ts":{"timestamp_seconds":7}});
+    let batch = convert(&schema, vec![bag.clone()]).unwrap();
+    assert_eq!(
+        arrow_value_to_json(batch.column(0), 0).unwrap(),
+        json!(7_000_000_000_i64)
+    );
+    for bad in [
+        json!(null),
+        json!(1),
+        json!({"timestamp_millis":1}),
+        json!({"timestamp_nanos":1}),
+        json!({"timestamp_millis":1.5}),
+        json!({"timestamp_millis":1,"timestamp_seconds":2}),
+    ] {
+        assert!(convert(&schema, vec![bag.clone(), json!({"ts":bad})]).is_err());
+    }
+    schema.primary_key = vec!["ts".into()];
+    schema.schema_fingerprint = materialized_output_schema_fingerprint(
+        &schema.relation_id,
+        &schema.relation_version,
+        &schema.columns,
+        &schema.primary_key,
+    )
+    .unwrap();
+    let keyed = convert(&schema, vec![json!({"timestamp_seconds":7})]).unwrap();
+    assert_eq!(keyed, batch);
+    for bad in [
+        json!({"timestamp_seconds":9_223_372_037_i64}),
+        json!({"timestamp_millis":i64::MIN}),
+        json!({"timestamp_micros":i64::MAX}),
+    ] {
+        assert!(convert(&schema, vec![bad]).is_err());
+    }
+}
+
 async fn post(router: &Router, path: &str, body: Value, expected: StatusCode) -> Value {
     let (status, value) = post_unchecked(router, path, body).await;
     assert_eq!(status, expected, "{path}: {value}");

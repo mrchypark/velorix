@@ -3,11 +3,12 @@ use std::sync::Arc;
 
 use arrow::{
     array::{
-        ArrayRef, BinaryBuilder, BooleanBuilder, Date32Builder, Decimal128Builder, Float32Builder,
-        Float64Builder, Int16Builder, Int32Builder, Int64Builder, Int8Builder, StringArray,
-        StringBuilder, Time64NanosecondBuilder, TimestampNanosecondBuilder, UInt16Builder,
-        UInt32Builder, UInt64Builder, UInt8Builder,
+        ArrayRef, BinaryBuilder, BooleanBuilder, Date32Builder, Decimal128Builder,
+        FixedSizeBinaryBuilder, Float32Builder, Float64Builder, Int16Builder, Int32Builder,
+        Int64Builder, Int8Builder, ListArray, StringArray, StringBuilder, Time64NanosecondBuilder,
+        TimestampNanosecondBuilder, UInt16Builder, UInt32Builder, UInt64Builder, UInt8Builder,
     },
+    buffer::{NullBuffer, OffsetBuffer},
     datatypes::{DataType, Field, Schema, TimeUnit},
     record_batch::RecordBatch,
 };
@@ -15,8 +16,11 @@ use serde_json::Value;
 use velorix_core::{
     delta::DeltaBatch,
     standing_program::{SnapshotPageRequest, StandingProgramRuntimeError},
-    view_contract::{ColumnSchema, RelationSchema, SqlDataType},
-    view_plan::SupportedAggregateOutput,
+    view_contract::{ColumnSchema, RelationSchema, SqlDataType, MAX_SQL_TYPE_NESTING_DEPTH},
+    view_plan::{
+        keyed_output_order, OutputSortKey, SupportedAggregateOutput, VelorixLogicalViewExecutionV1,
+        VelorixLogicalViewPlanNodeV1, VelorixLogicalViewPlanV1,
+    },
 };
 
 use velorix_core::delta::DeltaRecord;
@@ -524,6 +528,15 @@ fn output_value_array(
 /// Single-pass typed Arrow column builder that encodes `&serde_json::Value`
 /// directly into Arrow buffers without intermediate `Vec<Vec<Value>>` clones.
 pub(super) enum OutputColumnBuilder {
+    List {
+        child: Box<Self>,
+        offsets: Vec<i32>,
+        valid: Vec<bool>,
+        nullable: bool,
+    },
+    Null {
+        len: usize,
+    },
     Int8 {
         b: Int8Builder,
         nullable: bool,
@@ -598,8 +611,27 @@ pub(super) enum OutputColumnBuilder {
     Binary {
         b: BinaryBuilder,
         nullable: bool,
-        fixed_len: Option<usize>,
     },
+    FixedSizeBinary {
+        b: FixedSizeBinaryBuilder,
+        nullable: bool,
+    },
+}
+
+pub(super) fn fixed_binary_width(length: u32) -> Result<i32, StandingProgramRuntimeError> {
+    i32::try_from(length)
+        .ok()
+        .filter(|width| *width > 0)
+        .ok_or_else(invalid_runtime_state)
+}
+
+fn binary_bytes(value: &Value) -> Result<Vec<u8>, StandingProgramRuntimeError> {
+    let raw = value.as_str().ok_or_else(invalid_runtime_state)?.trim();
+    let raw = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    hex::decode(raw).map_err(|_| invalid_runtime_state())
 }
 
 impl OutputColumnBuilder {
@@ -609,6 +641,27 @@ impl OutputColumnBuilder {
     ) -> Result<Self, StandingProgramRuntimeError> {
         let nullable = column.nullable;
         Ok(match &column.data_type {
+            SqlDataType::Array { .. } => {
+                let (depth, leaf) = list_shape(&column.data_type)?;
+                let mut builder = Self::new(
+                    &ColumnSchema {
+                        name: "item".into(),
+                        data_type: leaf.clone(),
+                        nullable: true,
+                    },
+                    0,
+                )?;
+                for level in 1..=depth {
+                    builder = Self::List {
+                        child: Box::new(builder),
+                        offsets: vec![0],
+                        valid: Vec::with_capacity(if level == depth { capacity } else { 0 }),
+                        nullable: level != depth || nullable,
+                    };
+                }
+                builder
+            }
+            SqlDataType::Null if nullable => Self::Null { len: 0 },
             SqlDataType::Int8 => Self::Int8 {
                 b: Int8Builder::with_capacity(capacity),
                 nullable,
@@ -680,18 +733,14 @@ impl OutputColumnBuilder {
                 precision: *precision,
                 scale: *scale,
             },
-            SqlDataType::Binary { length } => Self::Binary {
-                b: BinaryBuilder::with_capacity(
-                    capacity,
-                    capacity.saturating_mul(*length as usize),
-                ),
+            SqlDataType::Binary { length } => Self::FixedSizeBinary {
+                // Do not allocate capacity * width from untrusted schema metadata.
+                b: FixedSizeBinaryBuilder::with_capacity(0, fixed_binary_width(*length)?),
                 nullable,
-                fixed_len: Some(*length as usize),
             },
             SqlDataType::Varbinary => Self::Binary {
                 b: BinaryBuilder::with_capacity(capacity, capacity.saturating_mul(16)),
                 nullable,
-                fixed_len: None,
             },
             _ => {
                 return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
@@ -704,6 +753,35 @@ impl OutputColumnBuilder {
     pub(super) fn push(&mut self, value: &Value) -> Result<(), StandingProgramRuntimeError> {
         let is_null = value.is_null();
         match self {
+            Self::List {
+                child,
+                offsets,
+                valid,
+                nullable,
+            } => {
+                let start = *offsets.last().ok_or_else(invalid_runtime_state)?;
+                let end = match value {
+                    Value::Null if *nullable => start,
+                    Value::Array(items) => {
+                        let len =
+                            i32::try_from(items.len()).map_err(|_| invalid_runtime_state())?;
+                        let end = start.checked_add(len).ok_or_else(invalid_runtime_state)?;
+                        for item in items {
+                            child.push(item)?;
+                        }
+                        end
+                    }
+                    _ => return Err(invalid_runtime_state()),
+                };
+                offsets.push(end);
+                valid.push(!is_null);
+            }
+            Self::Null { len } => {
+                if !is_null {
+                    return Err(invalid_runtime_state());
+                }
+                *len = len.checked_add(1).ok_or_else(invalid_runtime_state)?;
+            }
             Self::Int8 { b, nullable } => {
                 if is_null {
                     if !*nullable {
@@ -918,29 +996,25 @@ impl OutputColumnBuilder {
                     );
                 }
             }
-            Self::Binary {
-                b,
-                nullable,
-                fixed_len,
-            } => {
+            Self::Binary { b, nullable } => {
                 if is_null {
                     if !*nullable {
                         return Err(invalid_runtime_state());
                     }
                     b.append_null();
                 } else {
-                    let raw = value.as_str().ok_or_else(invalid_runtime_state)?.trim();
-                    let raw = raw
-                        .strip_prefix("0x")
-                        .or_else(|| raw.strip_prefix("0X"))
-                        .unwrap_or(raw);
-                    let bytes = hex::decode(raw).map_err(|_| invalid_runtime_state())?;
-                    if let Some(len) = fixed_len {
-                        if bytes.len() != *len {
-                            return Err(invalid_runtime_state());
-                        }
+                    b.append_value(binary_bytes(value)?);
+                }
+            }
+            Self::FixedSizeBinary { b, nullable } => {
+                if is_null {
+                    if !*nullable {
+                        return Err(invalid_runtime_state());
                     }
-                    b.append_value(bytes);
+                    b.append_null();
+                } else {
+                    b.append_value(binary_bytes(value)?)
+                        .map_err(|_| invalid_runtime_state())?;
                 }
             }
         }
@@ -949,6 +1023,25 @@ impl OutputColumnBuilder {
 
     pub(super) fn finish(self) -> Result<ArrayRef, StandingProgramRuntimeError> {
         Ok(match self {
+            Self::List {
+                child,
+                offsets,
+                valid,
+                ..
+            } => {
+                let values = child.finish()?;
+                let nulls = valid.contains(&false).then(|| NullBuffer::from(valid));
+                Arc::new(
+                    ListArray::try_new(
+                        list_field(values.data_type().clone()),
+                        OffsetBuffer::new(offsets.into()),
+                        values,
+                        nulls,
+                    )
+                    .map_err(|_| invalid_runtime_state())?,
+                )
+            }
+            Self::Null { len } => Arc::new(arrow::array::NullArray::new(len)),
             Self::Int8 { mut b, .. } => Arc::new(b.finish()),
             Self::Int16 { mut b, .. } => Arc::new(b.finish()),
             Self::Int32 { mut b, .. } => Arc::new(b.finish()),
@@ -980,6 +1073,7 @@ impl OutputColumnBuilder {
                     .map_err(|_| invalid_runtime_state())?,
             ),
             Self::Binary { mut b, .. } => Arc::new(b.finish()),
+            Self::FixedSizeBinary { mut b, .. } => Arc::new(b.finish()),
         })
     }
 }
@@ -1015,10 +1109,154 @@ fn output_float64_value(value: &Value) -> Option<f64> {
     }
 }
 
+fn list_field(data_type: DataType) -> Arc<Field> {
+    Arc::new(Field::new("item", data_type, true))
+}
+
+// A NullArray may have no backing buffers at all. Bound the actual JSON
+// allocations, not the Arrow buffer size or just the number of outer rows.
+pub(super) struct ListBudget {
+    remaining: usize,
+    pub(super) slot_bytes: usize,
+    field: &'static str,
+}
+
+impl ListBudget {
+    pub(super) fn new(remaining: usize, field: &'static str) -> Self {
+        Self {
+            remaining,
+            slot_bytes: 0,
+            field,
+        }
+    }
+
+    pub(super) fn reserve(&mut self, bytes: usize) -> Result<(), StandingProgramRuntimeError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or(StandingProgramRuntimeError::InvalidProgramIdentity { field: self.field })?;
+        Ok(())
+    }
+
+    pub(super) fn slots(&mut self, count: usize) -> Result<(), StandingProgramRuntimeError> {
+        let bytes = count
+            .checked_mul(std::mem::size_of::<Value>())
+            .ok_or(StandingProgramRuntimeError::InvalidProgramIdentity { field: self.field })?;
+        self.reserve(bytes)?;
+        self.slot_bytes += bytes;
+        Ok(())
+    }
+
+    fn stored_value(
+        &mut self,
+        value: &Value,
+        depth: usize,
+        copies: usize,
+    ) -> Result<(), StandingProgramRuntimeError> {
+        if value.is_null() {
+            return Ok(());
+        }
+        if depth == 0 {
+            if value.is_array() || value.is_object() {
+                return Err(invalid_runtime_state());
+            }
+            if let Some(text) = value.as_str() {
+                self.reserve(
+                    text.len()
+                        .checked_mul(copies)
+                        .ok_or_else(invalid_runtime_state)?,
+                )?;
+            }
+            return Ok(());
+        }
+        let items = value.as_array().ok_or_else(invalid_runtime_state)?;
+        self.slots(
+            items
+                .len()
+                .checked_mul(copies)
+                .ok_or_else(invalid_runtime_state)?,
+        )?;
+        for item in items {
+            self.stored_value(item, depth - 1, copies)?;
+        }
+        Ok(())
+    }
+
+    fn append_stored(
+        &mut self,
+        column: &ColumnSchema,
+        values: &mut Vec<Value>,
+        value: &Value,
+        copies: usize,
+    ) -> Result<(), StandingProgramRuntimeError> {
+        // Arrow reserves a full slot even for NULL, unlike the stored value.
+        if let SqlDataType::Binary { length } = column.data_type {
+            let width = fixed_binary_width(length)? as usize;
+            self.reserve(
+                width
+                    .checked_mul(copies)
+                    .ok_or_else(invalid_runtime_state)?,
+            )?;
+        }
+        if matches!(column.data_type, SqlDataType::Array { .. }) {
+            let (depth, _) = list_shape(&column.data_type)?;
+            self.slots(copies)?;
+            self.stored_value(value, depth, copies)?;
+        }
+        values.extend(std::iter::repeat_n(value.clone(), copies));
+        Ok(())
+    }
+}
+
+// Only allow leaves that round-trip through the NativeDag delta boundary.
+// In particular the generic Json builder would stringify nested values.
+fn list_shape(mut ty: &SqlDataType) -> Result<(usize, &SqlDataType), StandingProgramRuntimeError> {
+    let mut depth = 0;
+    while let SqlDataType::Array { element_type } = ty {
+        depth += 1;
+        if depth > MAX_SQL_TYPE_NESTING_DEPTH {
+            return Err(invalid_runtime_state());
+        }
+        ty = element_type;
+    }
+    match ty {
+        SqlDataType::Null
+        | SqlDataType::Bool
+        | SqlDataType::Utf8
+        | SqlDataType::Date
+        | SqlDataType::Timestamp { timezone: None }
+        | SqlDataType::Int8
+        | SqlDataType::Int16
+        | SqlDataType::Int32
+        | SqlDataType::Int64
+        | SqlDataType::UInt8
+        | SqlDataType::UInt16
+        | SqlDataType::UInt32
+        | SqlDataType::UInt64
+        | SqlDataType::Float32
+        | SqlDataType::Float64 => Ok((depth, ty)),
+        SqlDataType::Decimal { precision, scale }
+            if (1..=38).contains(precision) && scale <= precision =>
+        {
+            Ok((depth, ty))
+        }
+        _ => Err(invalid_runtime_state()),
+    }
+}
+
 pub(super) fn arrow_data_type(
     data_type: &SqlDataType,
 ) -> Result<DataType, StandingProgramRuntimeError> {
     match data_type {
+        SqlDataType::Array { .. } => {
+            let (depth, leaf) = list_shape(data_type)?;
+            let mut ty = arrow_data_type(leaf)?;
+            for _ in 0..depth {
+                ty = DataType::List(list_field(ty));
+            }
+            Ok(ty)
+        }
+        SqlDataType::Null => Ok(DataType::Null),
         SqlDataType::Utf8 | SqlDataType::Char { .. } | SqlDataType::Uuid => Ok(DataType::Utf8),
         SqlDataType::Int8 => Ok(DataType::Int8),
         SqlDataType::Int16 => Ok(DataType::Int16),
@@ -1030,7 +1268,10 @@ pub(super) fn arrow_data_type(
         SqlDataType::UInt64 => Ok(DataType::UInt64),
         SqlDataType::Float32 => Ok(DataType::Float32),
         SqlDataType::Float64 => Ok(DataType::Float64),
-        SqlDataType::Binary { .. } | SqlDataType::Varbinary => Ok(DataType::Binary),
+        SqlDataType::Binary { length } => {
+            Ok(DataType::FixedSizeBinary(fixed_binary_width(*length)?))
+        }
+        SqlDataType::Varbinary => Ok(DataType::Binary),
         SqlDataType::Time => Ok(DataType::Time64(TimeUnit::Nanosecond)),
         SqlDataType::Bool => Ok(DataType::Boolean),
         SqlDataType::Decimal { precision, scale } => Ok(DataType::Decimal128(
@@ -1089,7 +1330,125 @@ pub(super) fn materialized_bag_delta_page_batch(
     epoch: u64,
     page: SnapshotPageRequest,
 ) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
-    ordered_bag_page(schema, state, epoch, page, &[])
+    ordered_bag_page(schema, state, epoch, page, &[], &[])
+}
+
+fn keyed_read_order(
+    plan: &VelorixLogicalViewPlanV1,
+    schema: &RelationSchema,
+) -> Result<Vec<OutputSortKey>, StandingProgramRuntimeError> {
+    let mut ranks = plan.nodes.iter().filter_map(|node| match node {
+        VelorixLogicalViewPlanNodeV1::TopK {
+            order_by,
+            descending,
+            ..
+        } if order_by.relation_id == schema.relation_id => Some((&order_by.column_id, *descending)),
+        _ => None,
+    });
+    let Some((column, descending)) = ranks.next() else {
+        return keyed_output_order(&plan.view_sql, schema).map_err(|_| invalid_runtime_state());
+    };
+    if ranks.next().is_some() {
+        return Err(invalid_runtime_state());
+    }
+    // Publication strips hidden filter/project inputs. A projected alias
+    // with the same spelling is not the metric used for membership.
+    if matches!(
+        &plan.execution,
+        VelorixLogicalViewExecutionV1::FilterProject { plan }
+            if plan.top_k.as_ref().is_some_and(|k| k.order_input_column_id.is_some())
+    ) {
+        return Ok(Vec::new());
+    }
+    // LIMIT/OFFSET already selected the published rows. Only restore their
+    // presentation order, with the same NullsMax and PK ties as API reads.
+    let mut keys = vec![OutputSortKey {
+        column: column.clone(),
+        descending,
+        nulls_first: descending,
+    }];
+    keys.extend(
+        schema
+            .primary_key
+            .iter()
+            .filter(|id| *id != column)
+            .map(|id| OutputSortKey {
+                column: id.clone(),
+                descending: false,
+                nulls_first: false,
+            }),
+    );
+    Ok(keys)
+}
+
+/// Materialization and checkpoints are in canonical key order. Rank the
+/// entire visible batch before slicing, never just a canonical page.
+pub(super) fn keyed_read_page(
+    plan: &VelorixLogicalViewPlanV1,
+    schema: &RelationSchema,
+    epoch: u64,
+    page: SnapshotPageRequest,
+    render: impl FnOnce(
+        SnapshotPageRequest,
+    ) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError>,
+) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
+    let keys = keyed_read_order(plan, schema)?;
+    if keys.is_empty() {
+        return render(page);
+    }
+    let offset = ordered_page_offset(epoch, &page)?;
+    let (all, next) = render(SnapshotPageRequest {
+        committed_epoch: Some(epoch),
+        page_token: None,
+        max_rows: None,
+    })?;
+    if next.is_some() || offset > all.num_rows() {
+        return Err(invalid_runtime_state());
+    }
+    let total = all.num_rows();
+    let end = offset
+        .saturating_add(page.max_rows.unwrap_or(total))
+        .min(total);
+    let batch = velorix_core::view_plan::ordered_output_page(&[all], &keys, offset..end)
+        .map_err(|_| invalid_runtime_state())?;
+    Ok((batch, ordered_page_token(epoch, end, total)?))
+}
+
+fn ordered_page_offset(
+    epoch: u64,
+    page: &SnapshotPageRequest,
+) -> Result<usize, StandingProgramRuntimeError> {
+    if let Some(requested) = page.committed_epoch {
+        if requested != epoch {
+            return Err(StandingProgramRuntimeError::UnavailableCommittedEpoch {
+                requested,
+                current: epoch,
+            });
+        }
+    }
+    if page.max_rows == Some(0) {
+        return Err(invalid_runtime_state());
+    }
+    let Some(token) = &page.page_token else {
+        return Ok(0);
+    };
+    let (token_epoch, offset): (u64, usize) =
+        serde_json::from_str(token).map_err(|_| invalid_runtime_state())?;
+    if token_epoch != epoch {
+        return Err(invalid_runtime_state());
+    }
+    Ok(offset)
+}
+
+fn ordered_page_token(
+    epoch: u64,
+    end: usize,
+    total: usize,
+) -> Result<Option<String>, StandingProgramRuntimeError> {
+    (end < total)
+        .then(|| serde_json::to_string(&(epoch, end)))
+        .transpose()
+        .map_err(|_| invalid_runtime_state())
 }
 
 pub(super) fn ordered_bag_page(
@@ -1098,30 +1457,9 @@ pub(super) fn ordered_bag_page(
     epoch: u64,
     page: SnapshotPageRequest,
     keys: &[velorix_core::view_plan::OutputSortKey],
+    timestamp_units: &[TimeUnit],
 ) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
-    if page
-        .committed_epoch
-        .is_some_and(|requested| requested != epoch)
-    {
-        return Err(StandingProgramRuntimeError::UnavailableCommittedEpoch {
-            requested: page.committed_epoch.unwrap(),
-            current: epoch,
-        });
-    }
-    if page.max_rows == Some(0) {
-        return Err(invalid_runtime_state());
-    }
-    let offset = match page.page_token {
-        Some(token) => {
-            let (token_epoch, offset): (u64, usize) =
-                serde_json::from_str(&token).map_err(|_| invalid_runtime_state())?;
-            if token_epoch != epoch {
-                return Err(invalid_runtime_state());
-            }
-            offset
-        }
-        None => 0,
-    };
+    let offset = ordered_page_offset(epoch, &page)?;
     let rows = state.net_rows().map_err(|_| invalid_runtime_state())?;
     let total = rows.iter().try_fold(0usize, |total, row| {
         let copies = usize::try_from(row.weight)
@@ -1137,18 +1475,13 @@ pub(super) fn ordered_bag_page(
         .saturating_add(page.max_rows.unwrap_or(total))
         .min(total);
     let batch = if keys.is_empty() {
-        materialized_bag_canonical_rows_batch(schema, &rows, offset, end - offset)?
+        materialized_bag_canonical_rows_batch(schema, &rows, offset, end - offset, timestamp_units)?
     } else {
-        let full = materialized_bag_canonical_rows_batch(schema, &rows, 0, total)?;
+        let full = materialized_bag_canonical_rows_batch(schema, &rows, 0, total, timestamp_units)?;
         velorix_core::view_plan::ordered_output_page(&[full], keys, offset..end)
             .map_err(|_| invalid_runtime_state())?
     };
-    let token = if end < total {
-        Some(serde_json::to_string(&(epoch, end)).map_err(|_| invalid_runtime_state())?)
-    } else {
-        None
-    };
-    Ok((batch, token))
+    Ok((batch, ordered_page_token(epoch, end, total)?))
 }
 
 /// Converts only supplied canonical stored-page rows. Offsets are relative to
@@ -1158,11 +1491,16 @@ fn materialized_bag_canonical_rows_batch(
     rows: &[DeltaRecord],
     offset: usize,
     count: usize,
+    timestamp_units: &[TimeUnit],
 ) -> Result<RecordBatch, StandingProgramRuntimeError> {
     let end = offset
         .checked_add(count)
         .ok_or_else(invalid_runtime_state)?;
     let mut values = vec![Vec::new(); schema.columns.len()];
+    let mut budget = ListBudget::new(
+        super::RuntimeResourceLimits::default().max_snapshot_bytes,
+        "runtime_snapshot_bytes",
+    );
     let mut position = 0usize;
     for row in rows {
         let copies = usize::try_from(row.weight).map_err(|_| invalid_runtime_state())?;
@@ -1202,7 +1540,7 @@ fn materialized_bag_canonical_rows_batch(
                         })
                 }
                 .ok_or_else(invalid_runtime_state)?;
-                values[index].extend(std::iter::repeat_n(value.clone(), take));
+                budget.append_stored(column, &mut values[index], value, take)?;
             }
         }
         position = next;
@@ -1210,26 +1548,83 @@ fn materialized_bag_canonical_rows_batch(
             break;
         }
     }
-    let fields = schema
-        .columns
-        .iter()
-        .map(|column| {
-            Ok(Field::new(
-                &column.name,
-                arrow_data_type(&column.data_type)?,
-                column.nullable,
-            ))
-        })
-        .collect::<Result<Vec<_>, StandingProgramRuntimeError>>()?;
-    let arrays = schema
-        .columns
-        .iter()
-        .zip(values.iter())
-        .map(|(column, values)| output_column_value_array(column, values))
-        .collect::<Result<Vec<_>, _>>()?;
+    stored_rows_batch(schema, &values, timestamp_units)
+}
+
+// RelationSchema has no timestamp precision field. Keep the unit with coarse
+// ticks across the JSON delta boundary so detached pages cannot read them as ns.
+pub(super) fn timestamp_delta_value(unit: TimeUnit, ticks: i64) -> Value {
+    match unit {
+        TimeUnit::Second => serde_json::json!({"timestamp_seconds": ticks}),
+        TimeUnit::Millisecond => serde_json::json!({"timestamp_millis": ticks}),
+        TimeUnit::Microsecond => serde_json::json!({"timestamp_micros": ticks}),
+        TimeUnit::Nanosecond => Value::from(ticks),
+    }
+}
+
+fn timestamp_delta_ticks(value: &Value) -> Result<(TimeUnit, i64), StandingProgramRuntimeError> {
+    if let Some(ns) = value.as_i64() {
+        return Ok((TimeUnit::Nanosecond, ns));
+    }
+    let tagged = value
+        .as_object()
+        .filter(|map| map.len() == 1)
+        .ok_or_else(invalid_runtime_state)?;
+    let (name, ticks) = tagged.iter().next().ok_or_else(invalid_runtime_state)?;
+    let unit = match name.as_str() {
+        "timestamp_seconds" => TimeUnit::Second,
+        "timestamp_millis" => TimeUnit::Millisecond,
+        "timestamp_micros" => TimeUnit::Microsecond,
+        _ => return Err(invalid_runtime_state()),
+    };
+    Ok((unit, ticks.as_i64().ok_or_else(invalid_runtime_state)?))
+}
+
+fn stored_rows_batch(
+    schema: &RelationSchema,
+    values: &[Vec<Value>],
+    timestamp_units: &[TimeUnit],
+) -> Result<RecordBatch, StandingProgramRuntimeError> {
+    let mut fields = Vec::with_capacity(schema.columns.len());
+    let mut arrays = Vec::with_capacity(schema.columns.len());
+    for (index, (column, values)) in schema.columns.iter().zip(values).enumerate() {
+        let mut data_type = arrow_data_type(&column.data_type)?;
+        let array = if let DataType::Timestamp(physical, None) = &mut data_type {
+            let mut unit = timestamp_units.get(index).copied();
+            let ticks = values
+                .iter()
+                .map(|value| {
+                    if column.nullable && value.is_null() {
+                        return Ok(None);
+                    }
+                    let (actual, ticks) = timestamp_delta_ticks(value)?;
+                    if *unit.get_or_insert(actual) != actual {
+                        return Err(invalid_runtime_state());
+                    }
+                    Ok(Some(ticks))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            *physical = unit.unwrap_or(TimeUnit::Nanosecond);
+            timestamp_array(*physical, ticks)
+        } else {
+            output_column_value_array(column, values)?
+        };
+        fields.push(Field::new(&column.name, data_type, column.nullable));
+        arrays.push(array);
+    }
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
         .map_err(|_| invalid_runtime_state())?;
     Ok(batch)
+}
+
+fn timestamp_array(unit: TimeUnit, ticks: Vec<Option<i64>>) -> ArrayRef {
+    use arrow::array::*;
+    match unit {
+        TimeUnit::Second => Arc::new(TimestampSecondArray::from(ticks)),
+        TimeUnit::Millisecond => Arc::new(TimestampMillisecondArray::from(ticks)),
+        TimeUnit::Microsecond => Arc::new(TimestampMicrosecondArray::from(ticks)),
+        TimeUnit::Nanosecond => Arc::new(TimestampNanosecondArray::from(ticks)),
+    }
 }
 
 pub(super) fn materialized_bag_canonical_batch(
@@ -1261,7 +1656,7 @@ pub(super) fn materialized_bag_canonical_batch_with_limit(
         }
         previous = Some(order);
     }
-    materialized_bag_canonical_rows_batch(schema, rows.records(), 0, total)
+    materialized_bag_canonical_rows_batch(schema, rows.records(), 0, total, &[])
 }
 fn materialized_canonical_output_rows_batch(
     schema: &RelationSchema,
@@ -1273,6 +1668,10 @@ fn materialized_canonical_output_rows_batch(
         .checked_add(count)
         .ok_or_else(invalid_runtime_state)?;
     let mut values = vec![Vec::new(); schema.columns.len()];
+    let mut budget = ListBudget::new(
+        super::RuntimeResourceLimits::default().max_snapshot_bytes,
+        "runtime_snapshot_bytes",
+    );
     let mut position = 0usize;
     for row in rows {
         let copies = usize::try_from(row.weight).map_err(|_| invalid_runtime_state())?;
@@ -1301,7 +1700,7 @@ fn materialized_canonical_output_rows_batch(
                         }
                     })
                     .ok_or_else(invalid_runtime_state)?;
-                values[index].extend(std::iter::repeat_n(value.clone(), take));
+                budget.append_stored(column, &mut values[index], value, take)?;
             }
         }
         position = next;
@@ -1309,26 +1708,7 @@ fn materialized_canonical_output_rows_batch(
             break;
         }
     }
-    let fields = schema
-        .columns
-        .iter()
-        .map(|column| {
-            Ok(Field::new(
-                &column.name,
-                arrow_data_type(&column.data_type)?,
-                column.nullable,
-            ))
-        })
-        .collect::<Result<Vec<_>, StandingProgramRuntimeError>>()?;
-    let arrays = schema
-        .columns
-        .iter()
-        .zip(values.iter())
-        .map(|(column, values)| output_column_value_array(column, values))
-        .collect::<Result<Vec<_>, _>>()?;
-    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
-        .map_err(|_| invalid_runtime_state())?;
-    Ok(batch)
+    stored_rows_batch(schema, &values, &[])
 }
 
 pub(super) fn materialized_canonical_output_batch(
@@ -1388,6 +1768,154 @@ mod bag_page_tests {
             key: DeltaKey::from_json(json!({"date": 1_234_567_890_123_i64})),
             value: DeltaValue::from_json(json!({"power": power})),
             weight,
+        }
+    }
+
+    #[test]
+    fn stored_timestamps_reject_mixed_or_mislabeled_units() {
+        let schema = stored_page_schema();
+        let seconds = timestamp_delta_value(TimeUnit::Second, 10_000_000_000);
+        let mixed = [vec![seconds.clone(), json!(1)], vec![Value::Null; 2]];
+        assert!(stored_rows_batch(&schema, &mixed, &[]).is_err());
+        let rows = [vec![seconds], vec![Value::Null]];
+        assert!(stored_rows_batch(&schema, &rows, &[TimeUnit::Millisecond]).is_err());
+    }
+
+    #[test]
+    fn fixed_binary_materializes_exact_width_including_empty_and_null_batches() {
+        use arrow::array::{Array, FixedSizeBinaryArray};
+        let mut col = ColumnSchema {
+            name: "bytes".into(),
+            data_type: SqlDataType::Binary { length: 2 },
+            nullable: true,
+        };
+        let mut budget = ListBudget::new(5, "runtime_snapshot_bytes");
+        let mut stored = Vec::new();
+        budget
+            .append_stored(&col, &mut stored, &Value::Null, 2)
+            .unwrap();
+        assert!(budget
+            .append_stored(&col, &mut stored, &Value::Null, 1)
+            .is_err());
+        assert!(budget
+            .append_stored(&col, &mut stored, &Value::Null, usize::MAX)
+            .is_err());
+        assert_eq!(stored.len(), 2);
+        for values in [
+            vec![],
+            vec![Value::Null],
+            vec![json!("0x00fF"), Value::Null],
+        ] {
+            let array = output_column_value_array(&col, &values).unwrap();
+            assert_eq!(array.data_type(), &DataType::FixedSizeBinary(2));
+            assert_eq!(array.len(), values.len());
+            let bytes = array
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .unwrap();
+            for (index, value) in values.iter().enumerate() {
+                assert_eq!(bytes.is_null(index), value.is_null());
+                if !value.is_null() {
+                    assert_eq!(bytes.value(index), &[0, 255]);
+                }
+            }
+        }
+        col.nullable = false;
+        for value in [Value::Null, json!("ff"), json!("000102"), json!("gggg")] {
+            assert!(output_column_value_array(&col, &[value]).is_err());
+        }
+        for length in [0, u32::MAX] {
+            col.data_type = SqlDataType::Binary { length };
+            assert!(arrow_data_type(&col.data_type).is_err());
+            assert!(output_column_value_array(&col, &[]).is_err());
+        }
+        col.data_type = SqlDataType::Varbinary;
+        let array = output_column_value_array(&col, &[json!(""), json!("000102")]).unwrap();
+        assert_eq!(array.data_type(), &DataType::Binary);
+    }
+
+    #[test]
+    fn null_output_requires_nullable_schema_and_only_null_values() {
+        let mut column = ColumnSchema {
+            name: "n".into(),
+            data_type: SqlDataType::Null,
+            nullable: true,
+        };
+        let values = [Value::Null, Value::Null];
+        let array = output_column_value_array(&column, &values).unwrap();
+        assert_eq!(array.data_type(), &DataType::Null);
+        assert_eq!(array.logical_null_count(), 2);
+        assert!(output_column_value_array(&column, &[json!(0)]).is_err());
+        column.nullable = false;
+        assert!(output_column_value_array(&column, &values).is_err());
+    }
+
+    #[test]
+    fn terminal_list_builder_rejects_invalid_elements_and_overdeep_schemas() {
+        let list = |ty| SqlDataType::Array {
+            element_type: Box::new(ty),
+        };
+        let mut column = ColumnSchema {
+            name: "items".into(),
+            data_type: list(SqlDataType::Int8),
+            nullable: false,
+        };
+        for value in [
+            json!(null),
+            json!(1),
+            json!([128]),
+            json!([true]),
+            json!([[1]]),
+        ] {
+            assert!(output_column_value_array(&column, &[value]).is_err());
+        }
+        let array =
+            output_column_value_array(&column, &[json!([]), json!([null, -128, 127])]).unwrap();
+        assert_eq!(array.data_type(), &DataType::new_list(DataType::Int8, true));
+        column.data_type = list(SqlDataType::Null);
+        assert!(output_column_value_array(&column, &[json!([1])]).is_err());
+        for ty in [
+            SqlDataType::Json,
+            SqlDataType::Decimal {
+                precision: 2,
+                scale: 3,
+            },
+            SqlDataType::Timestamp {
+                timezone: Some("UTC".into()),
+            },
+        ] {
+            column.data_type = list(ty);
+            assert!(arrow_data_type(&column.data_type).is_err());
+            assert!(output_column_value_array(&column, &[]).is_err());
+        }
+        column.data_type =
+            (0..MAX_SQL_TYPE_NESTING_DEPTH).fold(SqlDataType::Bool, |ty, _| list(ty));
+        assert_eq!(
+            output_column_value_array(&column, &[]).unwrap().data_type(),
+            &arrow_data_type(&column.data_type).unwrap()
+        );
+        column.data_type = list(column.data_type);
+        assert!(arrow_data_type(&column.data_type).is_err());
+        assert!(output_column_value_array(&column, &[]).is_err());
+    }
+
+    #[test]
+    fn stored_list_rejects_weighted_expansion_before_cloning() {
+        let mut schema = stored_page_schema();
+        schema.columns[1].data_type = SqlDataType::Array {
+            element_type: Box::new(SqlDataType::Utf8),
+        };
+        let state = DeltaBatch::from_records([stored_row(json!(["x".repeat(32768)]), 512)]);
+        for result in [
+            materialized_bag_canonical_batch(&schema, &state),
+            materialized_canonical_output_batch(&schema, &state),
+        ] {
+            assert!(matches!(
+                result,
+                Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                    field: "runtime_snapshot_bytes"
+                })
+            ));
         }
     }
 

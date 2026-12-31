@@ -582,62 +582,42 @@ async fn replay_committed_ingest_into_standing_runtime_limited_locked_inner(
             }
             None => replay_plan.clone(),
         };
-    let batches =
-        read_replay_ingest_batches_with_coverage(state, active, &replay_plan, range, true).await?;
+    let window = replay_window(state, active, &replay_plan, range, true, batch_limit).await?;
+    // A SQL predicate is not decidable from publication metadata. The public
+    // eager path already rejects scopes; never scan a tail or invent its count.
+    if scope.is_some() && window.remaining != 0 {
+        return Err(ApiError::bad_request(
+            "bounded replay cannot count an unscanned predicate scope",
+        ));
+    }
+    // Authenticate the whole selected window before the first runtime mutation.
+    let mut batches = Vec::with_capacity(window.selected.len());
+    for artifact in window.selected {
+        let (batch, envelope) = read_replay_publication(state, &artifact).await?;
+        batches.push((
+            batch.descriptor(),
+            envelope,
+            ValidatedRelationPublication::new(&artifact),
+        ));
+    }
 
-    let mut outcome = StandingRuntimeBackfillReplayOutcome::default();
+    let mut outcome = StandingRuntimeBackfillReplayOutcome {
+        applied_batches: 0,
+        remaining_batches: window.remaining,
+    };
     let coalesce_replay = range.is_none() && scope.is_none();
     let mut coalesced_input_batches = Vec::new();
     let mut coalesced_replay_checkpoints = Vec::new();
     let mut coalesced_idempotency_parts = Vec::new();
     let mut coalesced_lower_bound_epoch = 0_u64;
-    for batch in batches {
-        let descriptor = batch.descriptor();
-        let envelope =
-            IngestEnvelope::decode(batch.payload().clone()).map_err(ApiError::bad_request)?;
-        let header = envelope.header();
-        if !active.spec.input_relations.iter().any(|input| {
-            header.relation_id == input.relation_id
-                && header.relation_version == input.relation_version
-                && header.schema_fingerprint == input.schema_fingerprint
-        }) {
-            continue;
-        }
-        if range.is_some_and(|range| {
-            !backfill_range_matches_batch(
-                range,
-                header,
-                descriptor.stream_id.as_str(),
-                descriptor.partition_id,
-                descriptor.start_offset_inclusive,
-                descriptor.end_offset_exclusive,
-            )
-        }) {
-            continue;
-        }
+    let mut coalesced_proofs = Vec::new();
+    for (descriptor, envelope, proof) in batches {
+        let header: &IngestEnvelopeHeader = envelope.header();
+        let records = envelope.record_batches().map_err(ApiError::bad_request)?;
         if let Some(scope) = scope {
-            if !backfill_scope_matches_batches(
-                scope,
-                &envelope.record_batches().map_err(ApiError::bad_request)?,
-            )
-            .await?
-            {
+            if !backfill_scope_matches_batches(scope, &records).await? {
                 continue;
             }
-        }
-        if replay_plan_covers_replayed_batch(
-            &replay_plan,
-            header.relation_id.as_str(),
-            header.relation_version.as_str(),
-            descriptor.stream_id.as_str(),
-            descriptor.partition_id,
-            descriptor.end_offset_exclusive,
-        ) {
-            continue;
-        }
-        if batch_limit.is_some_and(|limit| outcome.applied_batches >= limit) {
-            outcome.remaining_batches += 1;
-            continue;
         }
         let input_batch = RelationInputBatch {
             encoding: RelationInputEncodingV1::SourceRelationV1,
@@ -649,7 +629,7 @@ async fn replay_committed_ingest_into_standing_runtime_limited_locked_inner(
             start_offset_inclusive: descriptor.start_offset_inclusive,
             end_offset_exclusive: descriptor.end_offset_exclusive,
             event_time_watermark: header.event_time_watermark.clone(),
-            batches: envelope.record_batches().map_err(ApiError::bad_request)?,
+            batches: records,
         };
 
         // Restoring an already caught-up checkpoint is read-only. Acquire a
@@ -679,6 +659,7 @@ async fn replay_committed_ingest_into_standing_runtime_limited_locked_inner(
                 descriptor.partition_id,
                 descriptor.end_offset_exclusive,
             ));
+            coalesced_proofs.push(proof);
             coalesced_input_batches.push(input_batch);
         } else {
             lease.ensure_owned()?;
@@ -724,6 +705,7 @@ async fn replay_committed_ingest_into_standing_runtime_limited_locked_inner(
                     )],
                     owner,
                 )
+                .with_validated_relation_publications(vec![proof])
                 .with_owner_renewal(Arc::clone(&lease.failure))
                 .with_event_time_state(apply_result.staged_event_time_state.clone())
                 .with_published_relation(published_relation_binding_for_active_view(active)?)
@@ -776,6 +758,7 @@ async fn replay_committed_ingest_into_standing_runtime_limited_locked_inner(
             &apply_result.checkpoint,
             &apply_result.output_deltas,
             StandingRuntimeCheckpointPersistContext::new(None, coalesced_replay_checkpoints, owner)
+                .with_validated_relation_publications(coalesced_proofs)
                 .with_owner_renewal(Arc::clone(&lease.failure))
                 .with_event_time_state(apply_result.staged_event_time_state.clone())
                 .with_published_relation(published_relation_binding_for_active_view(active)?)
@@ -840,16 +823,17 @@ pub(super) async fn backfill_scope_matches_batches(
     Ok(filtered.iter().any(|batch| batch.num_rows() > 0))
 }
 
-pub(super) fn backfill_range_matches_batch(
+fn backfill_range_matches_publication(
     range: &BackfillRangeRequest,
-    header: &IngestEnvelopeHeader,
+    relation_id: &str,
+    relation_version: &str,
     stream_id: &str,
     partition_id: u32,
     batch_start_offset_inclusive: u64,
     batch_end_offset_exclusive: u64,
 ) -> bool {
-    header.relation_id == range.relation_id
-        && header.relation_version == range.relation_version
+    range.relation_id == relation_id
+        && range.relation_version == relation_version
         && range
             .stream_id
             .as_deref()
@@ -859,6 +843,48 @@ pub(super) fn backfill_range_matches_batch(
             .is_none_or(|requested| requested == partition_id)
         && batch_start_offset_inclusive < range.end_offset_exclusive
         && batch_end_offset_exclusive > range.start_offset_inclusive
+}
+
+// Count immutable source publications, not rows or per-scope inspections.
+// Partial checkpoints can have applied spans ahead of their sealed frontiers.
+async fn direct_source_batch_counts(
+    state: &ApiState,
+    active: &ActiveMaterializedView,
+    record: Option<&StandingRuntimeCheckpointRecord>,
+) -> Result<(usize, usize), ApiError> {
+    let (_, artifacts) = demand_source::capture_demand_source_artifacts(state, active).await?;
+    let progress = record.and_then(|saved| saved.demand_materialization.as_ref());
+    if let (Some(record), Some(progress)) = (record, progress) {
+        progress.validate_checkpoint(&record.checkpoint)?;
+        if progress.spec_hash != active.spec_hash {
+            return Err(ApiError::conflict("backfill demand specification mismatch"));
+        }
+    }
+    let mut remaining = 0;
+    for artifact in &artifacts {
+        let covered = record
+            .is_some_and(|saved| demand_materialization::source_frontier_covers(saved, artifact));
+        let key = demand_source::demand_source_artifact_key_validated(artifact)?;
+        let applied = match progress.and_then(|saved| saved.artifacts.get(&key)) {
+            Some(entry) => {
+                let publication = &artifact.publication;
+                if entry.artifact_hash != publication.object_digest
+                    || entry.applied.rows_total()
+                        != publication.end_offset_exclusive - publication.start_offset_inclusive
+                {
+                    return Err(ApiError::bad_request(
+                        "demand artifact differs from persisted identity",
+                    ));
+                }
+                entry.applied.is_complete() && entry.source_watermark.is_some()
+            }
+            None => covered,
+        };
+        if !applied || (!covered && progress.is_some_and(|saved| saved.full_complete)) {
+            remaining += 1;
+        }
+    }
+    Ok((artifacts.len(), remaining))
 }
 
 pub(super) async fn committed_backfill_progress(
@@ -874,44 +900,61 @@ pub(super) async fn committed_backfill_progress(
             .ok_or_else(|| ApiError::bad_request("consumer identity missing"))?;
         let record =
             read_latest_standing_runtime_checkpoint(state, identity, &active.spec.view_id).await?;
+        let (mut total, mut remaining) =
+            direct_source_batch_counts(state, active, record.as_ref()).await?;
         if let Some(progress) = record
             .as_ref()
             .and_then(|record| record.published_input_bootstrap.as_ref())
         {
             progress.validate().map_err(meta_error_to_api)?;
-            let mut total = 0usize;
-            let mut remaining = 0usize;
-            for input in &progress.inputs {
-                total = total
-                    .checked_add(usize::try_from(input.total_pages).map_err(ApiError::bad_request)?)
-                    .ok_or_else(|| ApiError::bad_request("bootstrap progress overflow"))?;
-                remaining = remaining
-                    .checked_add(
-                        usize::try_from(input.total_pages - input.next_page_index)
-                            .map_err(ApiError::bad_request)?,
-                    )
-                    .ok_or_else(|| ApiError::bad_request("bootstrap progress overflow"))?;
-            }
-            if remaining > 0 {
+            // Once sealed, baseline pages are not part of incremental work.
+            if !progress.is_complete() {
+                for input in &progress.inputs {
+                    let pages =
+                        usize::try_from(input.total_pages).map_err(ApiError::bad_request)?;
+                    let done =
+                        usize::try_from(input.next_page_index).map_err(ApiError::bad_request)?;
+                    total = total
+                        .checked_add(pages)
+                        .ok_or_else(|| ApiError::bad_request("bootstrap progress overflow"))?;
+                    remaining += pages - done;
+                }
                 return Ok(backfill_progress_response(total, remaining));
             }
         } else if record.is_none() {
             // Page totals are intentionally not loaded by declaration/status.
-            return Ok(backfill_progress_response(1, 1));
+            return Ok(backfill_progress_response(total + 1, remaining + 1));
         }
-        let mut total = 0usize;
         if let Some(record) = &record {
+            if record
+                .demand_materialization
+                .as_ref()
+                .is_some_and(|saved| !saved.full_complete)
+            {
+                // Partial replay has no authoritative cursor. If no physical
+                // batch remains, report one pending reconciliation as for a
+                // declaration, never a completed cut or an invented cursor.
+                let pending = usize::from(remaining == 0);
+                return Ok(backfill_progress_response(
+                    total.saturating_add(pending),
+                    remaining + pending,
+                ));
+            }
             for input in consumer_direct_view_inputs(active, record)? {
-                total += read_producer_deltas_after_bootstrap_cursor(
+                let commits = read_producer_deltas_after_bootstrap_cursor(
                     state,
                     &input.published_relation,
                     &input.cursor,
                 )
                 .await?
                 .len();
+                total = total
+                    .checked_add(commits)
+                    .ok_or_else(|| ApiError::bad_request("backfill progress overflow"))?;
+                remaining += commits;
             }
         }
-        return Ok(backfill_progress_response(total, total));
+        return Ok(backfill_progress_response(total, remaining));
     }
     if active.spec.input_relations.is_empty() {
         return Ok(backfill_progress_response(0, 0));
@@ -926,35 +969,9 @@ pub(super) async fn committed_backfill_progress(
         }
         None => StandingRuntimeReplayPlan::default(),
     };
-    let batches = read_replay_ingest_batches(state, active, &replay_plan, None).await?;
-    let mut total = 0usize;
-    let mut remaining = 0usize;
-    for batch in batches {
-        let descriptor = batch.descriptor();
-        let envelope =
-            IngestEnvelope::decode(batch.payload().clone()).map_err(ApiError::bad_request)?;
-        let header = envelope.header();
-        if !active.spec.input_relations.iter().any(|input| {
-            header.relation_id == input.relation_id
-                && header.relation_version == input.relation_version
-                && header.schema_fingerprint == input.schema_fingerprint
-        }) {
-            continue;
-        }
-        total += 1;
-        if replay_plan_covers_replayed_batch(
-            &replay_plan,
-            header.relation_id.as_str(),
-            header.relation_version.as_str(),
-            descriptor.stream_id.as_str(),
-            descriptor.partition_id,
-            descriptor.end_offset_exclusive,
-        ) {
-            continue;
-        }
-        remaining += 1;
-    }
-    Ok(backfill_progress_response(total, remaining))
+    // Progress is a metadata count, not a second full payload replay.
+    let counts = replay_window(state, active, &replay_plan, None, true, Some(0)).await?;
+    Ok(backfill_progress_response(counts.total, counts.remaining))
 }
 
 pub(super) fn backfill_progress_response(
@@ -1020,14 +1037,51 @@ pub(super) async fn read_replay_ingest_batches_with_coverage(
     range: Option<&BackfillRangeRequest>,
     skip_covered: bool,
 ) -> Result<Vec<IngestBatch>, ApiError> {
+    let window = replay_window(state, active, replay_plan, range, skip_covered, None).await?;
+    let mut batches = Vec::with_capacity(window.selected.len());
+    for artifact in window.selected {
+        batches.push(read_replay_publication(state, &artifact).await?.0);
+    }
+    Ok(batches)
+}
+
+struct ReplayWindow {
+    total: usize,
+    remaining: usize,
+    selected: Vec<demand_source::DemandSourceArtifact>,
+}
+
+async fn read_replay_publication(
+    state: &ApiState,
+    artifact: &demand_source::DemandSourceArtifact,
+) -> Result<(IngestBatch, IngestEnvelope), ApiError> {
+    read_validated_relation_publication(
+        state,
+        &artifact.relation.relation_id,
+        &artifact.relation.relation_version,
+        &artifact.relation.schema_fingerprint,
+        &artifact.stream_id,
+        artifact.partition_id,
+        &artifact.publication,
+    )
+    .await
+}
+
+async fn replay_window(
+    state: &ApiState,
+    active: &ActiveMaterializedView,
+    replay_plan: &StandingRuntimeReplayPlan,
+    range: Option<&BackfillRangeRequest>,
+    skip_covered: bool,
+    batch_limit: Option<usize>,
+) -> Result<ReplayWindow, ApiError> {
     let Some(meta_store) = state.meta_store.as_ref() else {
         return Err(ApiError::service_unavailable(
             "authoritative relation ingest recovery requires metadata service",
         ));
     };
     let mut keys = BTreeSet::new();
-    // A new view has no replay frontier yet. Discover committed partitions
-    // from metadata, never from object listings or fabricated stream names.
+    // Inventory every replay: a checkpoint for p0 does not describe a later p1.
     let source_relations = active
         .spec
         .input_relations
@@ -1145,7 +1199,9 @@ pub(super) async fn read_replay_ingest_batches_with_coverage(
             }
         }
     }
-    let mut batches = Vec::new();
+    let mut total = 0usize;
+    let mut eligible = 0usize;
+    let mut selected = BTreeMap::new();
     // Published-view offsets are producer commit epochs, not physical source
     // partitions. They are replayed only through validated DAG cursor commits.
     keys.retain(|(id, version, fingerprint, _, _)| {
@@ -1233,7 +1289,9 @@ pub(super) async fn read_replay_ingest_batches_with_coverage(
                 "authoritative source cut frontier is inconsistent",
             ));
         }
+        let mut skipped_prefix = false;
         for publication in &partition.publications {
+            total += 1;
             if skip_covered
                 && replay_plan_covers_replayed_batch(
                     replay_plan,
@@ -1246,28 +1304,67 @@ pub(super) async fn read_replay_ingest_batches_with_coverage(
             {
                 continue;
             }
-            let batch = validate_relation_publication_ref(
-                state,
-                &relation_id,
-                &input.relation_version,
-                &input.schema_fingerprint,
-                &stream_id,
+            if range.is_some_and(|range| {
+                !backfill_range_matches_publication(
+                    range,
+                    &relation_id,
+                    &relation_version,
+                    &stream_id,
+                    partition_id,
+                    publication.start_offset_inclusive,
+                    publication.end_offset_exclusive,
+                )
+            }) {
+                skipped_prefix = true;
+                continue;
+            }
+            if skip_covered && skipped_prefix {
+                return Err(ApiError::bad_request(
+                    "backfill range would skip an uncovered partition prefix",
+                ));
+            }
+            eligible += 1;
+            if batch_limit == Some(0) {
+                continue;
+            }
+            // Keys above are relation-first. Keep the globally earliest N by
+            // the old stable payload sort, using traversal order to break ties.
+            let key = (
+                stream_id.clone(),
                 partition_id,
-                publication,
-            )
-            .await?;
-            batches.push(batch);
+                publication.start_offset_inclusive,
+                total,
+            );
+            if batch_limit == Some(selected.len()) {
+                if selected
+                    .last_key_value()
+                    .is_some_and(|(last, _)| last <= &key)
+                {
+                    continue;
+                }
+                let _ = selected.pop_last();
+            }
+            selected.insert(
+                key,
+                demand_source::DemandSourceArtifact {
+                    relation: IngestSourceRelationIdentityV1 {
+                        relation_id: relation_id.clone(),
+                        relation_version: relation_version.clone(),
+                        relation_generation: INGEST_SOURCE_IDENTITY_GENERATION_V1,
+                        schema_fingerprint: schema_fingerprint.clone(),
+                    },
+                    stream_id: stream_id.clone(),
+                    partition_id,
+                    publication: publication.clone(),
+                },
+            );
         }
     }
-    batches.sort_by_key(|batch| {
-        let descriptor = batch.descriptor();
-        (
-            descriptor.stream_id,
-            descriptor.partition_id,
-            descriptor.start_offset_inclusive,
-        )
-    });
-    Ok(batches)
+    Ok(ReplayWindow {
+        total,
+        remaining: eligible - selected.len(),
+        selected: selected.into_values().collect(),
+    })
 }
 
 fn validate_replay_publication_metadata(
@@ -1318,6 +1415,28 @@ pub(super) async fn validate_relation_publication_ref(
     partition_id: u32,
     publication: &RelationIngestPublicationRefV1,
 ) -> Result<IngestBatch, ApiError> {
+    read_validated_relation_publication(
+        state,
+        relation_id,
+        relation_version,
+        schema_fingerprint,
+        stream_id,
+        partition_id,
+        publication,
+    )
+    .await
+    .map(|(batch, _)| batch)
+}
+
+async fn read_validated_relation_publication(
+    state: &ApiState,
+    relation_id: &str,
+    relation_version: &str,
+    schema_fingerprint: &str,
+    stream_id: &str,
+    partition_id: u32,
+    publication: &RelationIngestPublicationRefV1,
+) -> Result<(IngestBatch, IngestEnvelope), ApiError> {
     let (_, staging_parts) = ObjectKey::parse_ingest_staging(&publication.object_key)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     let expected_batch_key = ObjectKey::ingest_batch(
@@ -1361,7 +1480,7 @@ pub(super) async fn validate_relation_publication_ref(
             publication.request_id
         )));
     }
-    Ok(batch)
+    Ok((batch, envelope))
 }
 
 pub(super) async fn read_relation_catalogs_for_input_schemas(

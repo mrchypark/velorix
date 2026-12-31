@@ -184,6 +184,7 @@ mod tests {
                 .collect(),
             certificates: Vec::new(),
             full_complete: false,
+            root_cuts: None,
             event_time_replay_id: None,
             event_time_output_readiness: Vec::new(),
         };
