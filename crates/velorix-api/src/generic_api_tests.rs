@@ -758,8 +758,18 @@ async fn typed_map_chain_preserves_live_bags_and_aggregate_updates() {
     );
     assert_eq!(page_rows.net_rows().unwrap(), restored.net_rows().unwrap());
     assert_eq!(
-        published_delta_to_record_batch(&binding, &page_rows).unwrap(),
-        published_delta_to_record_batch(&binding, &restored).unwrap()
+        published_delta_to_record_batch(
+            &binding,
+            &page_rows,
+            state.max_standing_runtime_expansion_bytes
+        )
+        .unwrap(),
+        published_delta_to_record_batch(
+            &binding,
+            &restored,
+            state.max_standing_runtime_expansion_bytes
+        )
+        .unwrap()
     );
     let groups = post(
         &router,
@@ -1109,7 +1119,12 @@ fn published_stage_preserves_nullable_repeated_keys_and_signed_multiplicity() {
             3,
         ),
     ]);
-    let batch = published_delta_to_record_batch(&binding, &delta).unwrap();
+    let batch = published_delta_to_record_batch(
+        &binding,
+        &delta,
+        DEFAULT_MAX_STANDING_RUNTIME_EXPANSION_BYTES,
+    )
+    .unwrap();
     let keys = batch
         .column(0)
         .as_any()
@@ -2159,7 +2174,12 @@ fn public_integer_catalogs_bind_all_eight_arrow_widths() {
         let catalog = public.into_internal().unwrap();
         let column = &catalog.relation_schema.columns[1];
         assert_eq!(column.physical_arrow_type, physical);
-        let array = relation_json_column_to_arrow_array(column, &[json!({"score":7})]).unwrap();
+        let array = relation_json_column_to_arrow_array(
+            column,
+            &[json!({"score":7})],
+            DEFAULT_MAX_STANDING_RUNTIME_EXPANSION_BYTES,
+        )
+        .unwrap();
         assert_eq!(array.data_type(), &arrow);
     }
 }

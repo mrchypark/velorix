@@ -86,11 +86,19 @@ impl LatestByKeyRuntime {
         &self,
         page: SnapshotPageRequest,
     ) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
-        materialized_generic_delta_page_batch(
+        super::output::keyed_read_page(
+            &self.logical_plan,
             &self.output_schema,
-            &self.published_output,
             self.logical_epoch,
             page,
+            |page| {
+                materialized_generic_delta_page_batch(
+                    &self.output_schema,
+                    &self.published_output,
+                    self.logical_epoch,
+                    page,
+                )
+            },
         )
     }
 
@@ -225,6 +233,7 @@ impl StandingProgramRuntime for LatestByKeyRuntime {
                     self.latest_state.materialized_delta(&self.plan),
                     self.plan.top_k.as_ref(),
                     &self.plan,
+                    &self.output_schema,
                 )?;
                 let output_delta = self
                     .published_output

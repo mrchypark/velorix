@@ -1,4 +1,6 @@
+use super::expression_eval::TimestampProjection;
 use super::*;
+use arrow::datatypes::TimeUnit;
 use velorix_core::delta::{encode_kv_ordered, encode_sql_kv_ordered, TypedBinaryKey};
 
 type Bag = BTreeMap<TypedBinaryKey, DeltaRecord>;
@@ -68,6 +70,8 @@ pub(super) struct SetOpsRuntime {
     input_schemas: Vec<RelationSchema>,
     output_schema: RelationSchema,
     logical_plan: VelorixLogicalViewPlanV1,
+    // Derived from the attested expressions on creation and restore, never from row values.
+    timestamp_units: Vec<TimeUnit>,
     initialized: bool,
     epochs: EpochState,
     sources: Vec<Bag>,
@@ -274,15 +278,22 @@ impl SetOpsRuntime {
                 return Err(invalid_runtime_state());
             }
         }
+        let timestamp_units =
+            materialized_output_timestamp_units(&logical_plan.execution, &output_schema)?;
         let sources = vec![Bag::new(); input_schemas.len()];
         let group_counts = vec![GroupBag::new(); input_schemas.len()];
         let mut output = Bag::new();
         if let VelorixLogicalViewExecutionV1::TypedMap { plan } = &logical_plan.execution {
             if plan.global_group {
                 let get = |_column_id: &str| None;
-                let projected =
-                    typed_projection(&plan.projection, &plan.output_columns, None, &get)?
-                        .ok_or_else(invalid_runtime_state)?;
+                let projected = typed_projection_in_units(
+                    &plan.projection,
+                    &plan.output_columns,
+                    None,
+                    &get,
+                    &timestamp_units,
+                )?
+                .ok_or_else(invalid_runtime_state)?;
                 let record = DeltaRecord::new(
                     DeltaKey::from_json(Value::Null),
                     DeltaValue::from_json(Value::Object(projected)),
@@ -309,6 +320,7 @@ impl SetOpsRuntime {
             input_schemas,
             output_schema,
             logical_plan,
+            timestamp_units,
             initialized: false,
             epochs: EpochState::default(),
             sources,
@@ -337,11 +349,13 @@ impl SetOpsRuntime {
         let mut emitted_bytes = 0;
         let mut emitted_rows = 0;
         for row in &plan.rows {
-            if let Some(projected) =
-                typed_projection(row, &plan.output_columns, plan.predicate.as_ref(), &|_| {
-                    None
-                })?
-            {
+            if let Some(projected) = typed_projection_in_units(
+                row,
+                &plan.output_columns,
+                plan.predicate.as_ref(),
+                &|_| None,
+                &self.timestamp_units,
+            )? {
                 let record = DeltaRecord::new(
                     DeltaKey::from_json(Value::Null),
                     DeltaValue::from_json(Value::Object(projected)),
@@ -501,11 +515,12 @@ impl SetOpsRuntime {
                 }
                 typed_json_value_to_scalar(value, Some(&column.physical_arrow_type))
             };
-            let Some(projected) = typed_projection(
+            let Some(projected) = typed_projection_in_units(
                 &plan.projection,
                 &plan.output_columns,
                 plan.predicate.as_ref(),
                 &get,
+                &self.timestamp_units,
             )?
             else {
                 continue;
@@ -612,6 +627,18 @@ impl SetOpsRuntime {
             let get = |id: &str| {
                 let column = catalog_column(catalog, id).ok()?;
                 let value = row.value.as_json().get(id)?;
+                // decode() already resolved dictionary keys (including null
+                // values). Project the same logical scalar on replay, without
+                // treating a null dictionary entry as a null integer key.
+                if let ArrowPhysicalTypeV1::DictionaryUtf8 { .. } = column.physical_arrow_type {
+                    return match value {
+                        Value::String(text) => Some(RuntimeScalarValue::Utf8(text.clone())),
+                        Value::Null if column.nullable => {
+                            Some(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Utf8))
+                        }
+                        _ => None,
+                    };
+                }
                 if let ArrowPhysicalTypeV1::Decimal128 { precision, scale } =
                     column.physical_arrow_type
                 {
@@ -659,11 +686,12 @@ impl SetOpsRuntime {
             };
             match &self.logical_plan.execution {
                 VelorixLogicalViewExecutionV1::TypedMap { plan } => {
-                    if let Some(projected) = typed_projection(
+                    if let Some(projected) = typed_projection_in_units(
                         &plan.projection,
                         &plan.output_columns,
                         plan.predicate.as_ref(),
                         &get,
+                        &self.timestamp_units,
                     )? {
                         emit(projected)?;
                     }
@@ -745,11 +773,13 @@ impl SetOpsRuntime {
             weight: 1,
             ..row.clone()
         }));
-        let (batch, _) = output::materialized_bag_delta_page_batch(
+        let (batch, _) = output::ordered_bag_page(
             &self.output_schema,
             &units,
             self.epochs.logical_epoch,
             SnapshotPageRequest::default(),
+            &[],
+            &self.timestamp_units,
         )?;
         let mut fields = Vec::new();
         let mut columns = Vec::new();
@@ -854,6 +884,7 @@ impl SetOpsRuntime {
                 committed_epoch: None,
             },
             self.output_order(),
+            &self.timestamp_units,
         )
         .map(|(batch, _)| batch)
     }
@@ -1010,11 +1041,13 @@ impl SetOpsRuntime {
                 weight: 1,
                 ..row.clone()
             }));
-        output::materialized_bag_delta_page_batch(
+        output::ordered_bag_page(
             &self.output_schema,
             &units,
             self.epochs.logical_epoch,
             SnapshotPageRequest::default(),
+            &[],
+            &self.timestamp_units,
         )?;
         let output_batches = if snapshot {
             let mut rows = self
@@ -1091,11 +1124,20 @@ fn projection_error(
 ) -> StandingProgramRuntimeError {
     // Keep user values and internal bindings out of public error strings.
     match error {
+        expression_eval::ExpressionEvaluationError::IntegerArithmeticOverflow => {
+            StandingProgramRuntimeError::IntegerArithmeticOverflow
+        }
+        expression_eval::ExpressionEvaluationError::IntegerDivisionByZero => {
+            StandingProgramRuntimeError::IntegerDivisionByZero
+        }
         expression_eval::ExpressionEvaluationError::IntegerAbsOverflow { data_type } => {
             StandingProgramRuntimeError::IntegerAbsOverflow { data_type }
         }
         expression_eval::ExpressionEvaluationError::IntegerRoundOverflow { data_type } => {
             StandingProgramRuntimeError::IntegerRoundOverflow { data_type }
+        }
+        expression_eval::ExpressionEvaluationError::ZeroToNegativePower => {
+            StandingProgramRuntimeError::ZeroToNegativePower
         }
         expression_eval::ExpressionEvaluationError::Utf8OffsetOverflow { function, target } => {
             StandingProgramRuntimeError::ScalarUtf8OffsetOverflow { function, target }
@@ -1104,11 +1146,82 @@ fn projection_error(
     }
 }
 
+/// Physical units of unzoned timestamp outputs in the admitted projection.
+/// Other slots use nanoseconds; an empty vector means no unit overrides.
+/// Detached empty and all-null pages cannot supply this information.
+pub fn materialized_output_timestamp_units(
+    execution: &VelorixLogicalViewExecutionV1,
+    schema: &RelationSchema,
+) -> Result<Vec<TimeUnit>, StandingProgramRuntimeError> {
+    match execution {
+        VelorixLogicalViewExecutionV1::Constant { plan } => {
+            if plan.output_columns != schema.columns {
+                return Err(invalid_runtime_state());
+            }
+            projection_units(&plan.rows, &schema.columns)
+        }
+        VelorixLogicalViewExecutionV1::TypedMap { plan } => {
+            if plan.output_columns != schema.columns {
+                return Err(invalid_runtime_state());
+            }
+            projection_units(std::slice::from_ref(&plan.projection), &schema.columns)
+        }
+        VelorixLogicalViewExecutionV1::NativeDag { plan, .. } => {
+            if &plan.output_schema != schema {
+                return Err(invalid_runtime_state());
+            }
+            let (_, overrides) = super::native_dag_engine::terminal_timestamp_units(plan)
+                .map_err(|_| invalid_runtime_state())?;
+            let mut units = vec![TimeUnit::Nanosecond; schema.columns.len()];
+            for (index, unit) in overrides {
+                *units.get_mut(index).ok_or_else(invalid_runtime_state)? = unit;
+            }
+            Ok(units)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn projection_units(
+    rows: &[Vec<TypedExprProgramV1>],
+    columns: &[velorix_core::view_contract::ColumnSchema],
+) -> Result<Vec<TimeUnit>, StandingProgramRuntimeError> {
+    let mut units = vec![TimeUnit::Nanosecond; columns.len()];
+    for (index, column) in columns.iter().enumerate() {
+        if !matches!(column.data_type, SqlDataType::Timestamp { timezone: None }) {
+            continue;
+        }
+        for (row_index, row) in rows.iter().enumerate() {
+            let program = row.get(index).ok_or_else(invalid_runtime_state)?;
+            let unit = TimestampProjection::compile(program)
+                .map_err(projection_error)?
+                .map_or(TimeUnit::Nanosecond, |projection| projection.unit());
+            if row_index > 0 && units[index] != unit {
+                // Mixed-unit VALUES must use a single checked representation.
+                units[index] = TimeUnit::Nanosecond;
+                break;
+            }
+            units[index] = unit;
+        }
+    }
+    Ok(units)
+}
+
 fn typed_projection(
     projection: &[TypedExprProgramV1],
     columns: &[velorix_core::view_contract::ColumnSchema],
     predicate: Option<&TypedExprProgramV1>,
     get: &dyn Fn(&str) -> Option<RuntimeScalarValue>,
+) -> Result<Option<Map<String, Value>>, StandingProgramRuntimeError> {
+    typed_projection_in_units(projection, columns, predicate, get, &[])
+}
+
+fn typed_projection_in_units(
+    projection: &[TypedExprProgramV1],
+    columns: &[velorix_core::view_contract::ColumnSchema],
+    predicate: Option<&TypedExprProgramV1>,
+    get: &dyn Fn(&str) -> Option<RuntimeScalarValue>,
+    units: &[TimeUnit],
 ) -> Result<Option<Map<String, Value>>, StandingProgramRuntimeError> {
     if projection.len() != columns.len() {
         return Err(invalid_runtime_state());
@@ -1124,7 +1237,20 @@ fn typed_projection(
     projection
         .iter()
         .zip(columns)
-        .map(|(expr, column)| {
+        .enumerate()
+        .map(|(index, (expr, column))| {
+            if let Some(&unit) = units
+                .get(index)
+                .filter(|&&unit| unit != TimeUnit::Nanosecond)
+            {
+                let timestamp = TimestampProjection::compile(expr)
+                    .map_err(projection_error)?
+                    .filter(|projection| projection.unit() == unit)
+                    .ok_or_else(invalid_runtime_state)?;
+                let ticks = timestamp.evaluate(get).map_err(projection_error)?;
+                let value = ticks.map_or(Value::Null, |v| output::timestamp_delta_value(unit, v));
+                return Ok((column.name.clone(), value));
+            }
             let value = evaluate_typed_expr(expr, get).map_err(projection_error)?;
             Ok((column.name.clone(), scalar_json(value)?))
         })
@@ -1214,6 +1340,7 @@ impl StandingProgramRuntime for SetOpsRuntime {
             self.epochs.logical_epoch,
             page,
             order,
+            &self.timestamp_units,
         )?;
         Ok(MaterializedViewPage {
             view,
@@ -1499,11 +1626,13 @@ impl SetOpsRuntime {
             weight: 1,
             ..row.clone()
         }));
-        output::materialized_bag_delta_page_batch(
+        output::ordered_bag_page(
             &runtime.output_schema,
             &units,
             runtime.epochs.logical_epoch,
             SnapshotPageRequest::default(),
+            &[],
+            &runtime.timestamp_units,
         )?;
         runtime.epochs = payload.epochs;
         retain_recent_applied_epochs(&mut runtime.epochs.applied_epochs);
@@ -1872,6 +2001,47 @@ mod tests {
     }
 
     #[test]
+    fn date_trunc_constant_native_units_survive_checkpoint() {
+        let sql = "SELECT date_trunc('second', to_timestamp_seconds(10000000000)) AS s, \
+                   date_trunc('minute', to_timestamp_millis(10000000019999)) AS ms, \
+                   date_trunc('millisecond', to_timestamp_micros(10000000000123456)) AS us";
+        let columns = velorix_core::view_plan::validate_supported_constant_sql(sql)
+            .unwrap()
+            .output_columns;
+        let mut runtime = runtime_with_columns(sql, Vec::new(), columns);
+        let commit = runtime
+            .apply_changes(1, EpochIdempotencyKey::new("first").unwrap(), Vec::new())
+            .unwrap();
+        let restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+        let view = ScopedViewId {
+            tenant_id: runtime.identity.tenant_id.clone(),
+            program_id: runtime.identity.program_id.clone(),
+            view_id: "result".into(),
+        };
+        let page = restored
+            .materialized_view_page(view, SnapshotPageRequest::default())
+            .unwrap();
+        for batch in [&commit.output_batches[0].batches[0], &page.batches[0]] {
+            assert_eq!(batch.num_rows(), 1);
+            for (index, unit, expected) in [
+                (0, TimeUnit::Second, "2286-11-20T17:46:40"),
+                (1, TimeUnit::Millisecond, "2286-11-20T17:46:00"),
+                (2, TimeUnit::Microsecond, "2286-11-20T17:46:40.123"),
+            ] {
+                let array = batch.column(index);
+                assert_eq!(
+                    array.data_type(),
+                    &arrow::datatypes::DataType::Timestamp(unit, None)
+                );
+                assert_eq!(
+                    arrow::util::display::array_value_to_string(array.as_ref(), 0).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
     fn constant_float_output_preserves_zero_sign_across_arrow_restore() {
         fn bits(batch: &RecordBatch) -> u64 {
             assert_eq!(batch.num_rows(), 1);
@@ -1927,6 +2097,51 @@ mod tests {
                 ((-0.0f64).to_bits(), (-0.0f64).to_bits())
             ]
         );
+    }
+
+    #[test]
+    fn all_null_constants_materialize_and_restore_as_arrow_null() {
+        for sql in [
+            "select coalesce(null, null);",
+            "select coalesce(null, null, null), arrow_typeof(coalesce(null, null));",
+            "SELECT greatest(NULL, NULL, NULL)",
+            "SELECT least(NULL, NULL, NULL)",
+        ] {
+            let columns = velorix_core::view_plan::validate_supported_constant_sql(sql)
+                .unwrap()
+                .output_columns;
+            let mut runtime = runtime_with_columns(sql, Vec::new(), columns);
+            let commit = runtime
+                .apply_changes(1, EpochIdempotencyKey::new("first").unwrap(), Vec::new())
+                .unwrap();
+            let restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+            let view = ScopedViewId {
+                tenant_id: runtime.identity.tenant_id.clone(),
+                program_id: runtime.identity.program_id.clone(),
+                view_id: "result".into(),
+            };
+            let page = restored
+                .materialized_view_page(view, SnapshotPageRequest::default())
+                .unwrap();
+            for batch in [&commit.output_batches[0].batches[0], &page.batches[0]] {
+                assert_eq!(batch.num_rows(), 1, "{sql}");
+                assert!(batch.schema().field(0).is_nullable());
+                assert_eq!(
+                    batch.column(0).data_type(),
+                    &arrow::datatypes::DataType::Null
+                );
+                assert_eq!(batch.column(0).logical_null_count(), 1);
+                if sql.contains("arrow_typeof") {
+                    let types = batch
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<arrow::array::StringArray>()
+                        .unwrap();
+                    assert!(!types.is_null(0));
+                    assert_eq!(types.value(0), "Null");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2207,6 +2422,66 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(restored.materialized_delta().records().len(), expected);
+        }
+    }
+
+    #[test]
+    fn constant_power_domain_error_does_not_commit_partial_output() {
+        for sql in [
+            "SELECT pow(0, -0.5)",
+            "SELECT 42 AS first_value, power(-0.0, -1.0) AS bad",
+        ] {
+            let columns = velorix_core::view_plan::validate_supported_constant_sql(sql)
+                .unwrap()
+                .output_columns;
+            let mut runtime = runtime_with_columns(sql, Vec::new(), columns);
+            let before = runtime.checkpoint().unwrap();
+            assert!(
+                matches!(
+                    runtime.apply_changes(
+                        1,
+                        EpochIdempotencyKey::new("power").unwrap(),
+                        Vec::new()
+                    ),
+                    Err(StandingProgramRuntimeError::ZeroToNegativePower)
+                ),
+                "{sql}"
+            );
+            assert!(!runtime.initialized);
+            assert_eq!(runtime.checkpoint().unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn valid_constant_powers_keep_float64_and_null_through_restore() {
+        let sql = "SELECT power(2.0, -2.0) AS fraction, pow(0.0, 0.0) AS unit_value, \
+                   pow(CAST(NULL AS DOUBLE), -1.0) AS missing";
+        let columns = velorix_core::view_plan::validate_supported_constant_sql(sql)
+            .unwrap()
+            .output_columns;
+        let mut runtime = runtime_with_columns(sql, Vec::new(), columns);
+        let commit = runtime
+            .apply_changes(1, EpochIdempotencyKey::new("power").unwrap(), Vec::new())
+            .unwrap();
+        let restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+        let view = ScopedViewId {
+            tenant_id: runtime.identity.tenant_id.clone(),
+            program_id: runtime.identity.program_id.clone(),
+            view_id: "result".into(),
+        };
+        let page = restored
+            .materialized_view_page(view, SnapshotPageRequest::default())
+            .unwrap();
+        for batch in [&commit.output_batches[0].batches[0], &page.batches[0]] {
+            assert_eq!((batch.num_rows(), batch.num_columns()), (1, 3));
+            for (index, expected) in [Some(0.25), Some(1.0), None].into_iter().enumerate() {
+                let array = batch
+                    .column(index)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Float64Array>()
+                    .unwrap();
+                assert_eq!((!array.is_null(0)).then(|| array.value(0)), expected);
+            }
         }
     }
 
@@ -2802,6 +3077,115 @@ mod tests {
     }
 
     #[test]
+    fn ordered_map_decodes_dictionary_keys_and_top_k_payloads_across_restore() {
+        use arrow::array::{AsArray, DictionaryArray, Int32Array, StringArray};
+        use arrow::datatypes::{Int32Type, Int64Type};
+        use velorix_core::view_plan::validate_supported_typed_map_sql;
+
+        let mut source = catalog("items", ["id", "label"]);
+        source.relation_schema.primary_key_column_ids.clear();
+        source.relation_schema.columns[0].semantic_role = RelationSemanticRoleV1::Value;
+        let label = &mut source.relation_schema.columns[1];
+        label.logical_type = VelorixLogicalTypeV1::Utf8;
+        label.physical_arrow_type = ArrowPhysicalTypeV1::DictionaryUtf8 {
+            key_type: DictionaryKeyTypeV1::Int32,
+            ordered: false,
+        };
+        label.nullable = true;
+        let fingerprint =
+            SchemaFingerprintV1::for_relation_schema(&source.relation_schema).unwrap();
+        source.schema_fingerprint = fingerprint.clone();
+        source.incremental_relation.schema_fingerprint = fingerprint;
+        let batch = |ids: Vec<i64>, keys: Vec<Option<i32>>, labels: Vec<Option<&str>>| {
+            let dictionary = DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(keys),
+                Arc::new(StringArray::from(labels)),
+            )
+            .unwrap();
+            RecordBatch::try_new(
+                datafusion_schema_from_catalog(&source).unwrap(),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(dictionary),
+                    Arc::new(Int64Array::from(vec![1, 1, 1])),
+                ],
+            )
+            .unwrap()
+        };
+        // The two dictionaries disagree on key zero. Both a null key and
+        // a non-null key pointing at a null value must yield SQL NULL.
+        let changes = RelationInputBatch {
+            relation_id: "items".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: source.schema_fingerprint.to_string(),
+            stream_id: "rows".into(),
+            partition_id: 0,
+            start_offset_inclusive: 0,
+            end_offset_exclusive: 6,
+            event_time_watermark: None,
+            encoding: RelationInputEncodingV1::SourceRelationV1,
+            batches: vec![
+                batch(
+                    vec![1, 1, 2],
+                    vec![Some(0), Some(1), None],
+                    vec![Some("z"), Some("a")],
+                ),
+                batch(
+                    vec![1, 3, 4],
+                    vec![Some(0), Some(1), Some(2)],
+                    vec![Some("a"), Some("z"), None],
+                ),
+            ],
+        };
+        for (sql, expected) in [
+            (
+                "SELECT * FROM items ORDER BY id, label",
+                vec![
+                    (1, Some("a")),
+                    (1, Some("a")),
+                    (1, Some("z")),
+                    (2, None),
+                    (3, Some("z")),
+                    (4, None),
+                ],
+            ),
+            (
+                "SELECT * FROM items ORDER BY id DESC LIMIT 2",
+                vec![(4, None), (3, Some("z"))],
+            ),
+            (
+                "SELECT * FROM items ORDER BY label DESC NULLS LAST, id LIMIT 3",
+                vec![(1, Some("z")), (3, Some("z")), (1, Some("a"))],
+            ),
+        ] {
+            let plan = validate_supported_typed_map_sql(sql, &source).unwrap();
+            assert_eq!(plan.output_columns[1].data_type, SqlDataType::Utf8);
+            assert!(plan.output_columns[1].nullable);
+            let mut runtime = runtime_with_columns(sql, vec![source.clone()], plan.output_columns);
+            runtime
+                .apply_changes_delta_only(
+                    1,
+                    EpochIdempotencyKey::new("initial").unwrap(),
+                    vec![changes.clone()],
+                )
+                .unwrap();
+            let restored = SetOpsRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
+            for state in [&runtime, &restored] {
+                let output = state.batch(&state.materialized_delta()).unwrap();
+                let ids = output.column(0).as_primitive::<Int64Type>();
+                let labels = output.column(1).as_string::<i32>();
+                let rows = ids
+                    .values()
+                    .iter()
+                    .copied()
+                    .zip(labels.iter())
+                    .collect::<Vec<_>>();
+                assert_eq!(rows, expected, "{sql}");
+            }
+        }
+    }
+
+    #[test]
     fn ranked_map_slices_weights_and_replaces_rows_after_restore() {
         let source = catalog("measurements", ["id", "amount"]);
         let mut runtime=runtime_with_columns(
@@ -2845,6 +3229,86 @@ mod tests {
             )
             .unwrap();
         assert_eq!(values(&runtime.materialized_delta()), [(10, 1), (30, 1)]);
+    }
+
+    #[test]
+    fn typed_map_long_disjunction_survives_ingest_and_checkpoint_restore() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let mut source = catalog("samples", ["id", "x"]);
+        source.relation_schema.columns[1].nullable = true;
+        let fingerprint =
+            SchemaFingerprintV1::for_relation_schema(&source.relation_schema).unwrap();
+        source.schema_fingerprint = fingerprint.clone();
+        source.incremental_relation.schema_fingerprint = fingerprint;
+        let ranges = (0..120)
+            .map(|i| format!("(x >= {} AND x < {})", 10 * i, 10 * i + 2))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let sql = format!(
+            "SELECT x FROM (SELECT x FROM samples WHERE {ranges}) q WHERE x >= 10 ORDER BY x"
+        );
+        let mut runtime = runtime_with_columns(
+            &sql,
+            vec![source.clone()],
+            vec![velorix_core::view_contract::ColumnSchema {
+                name: "x".into(),
+                data_type: SqlDataType::Int64,
+                nullable: true,
+            }],
+        );
+        assert!(matches!(
+            &runtime.logical_plan.execution,
+            VelorixLogicalViewExecutionV1::TypedMap { .. }
+        ));
+        let mut batch = input(
+            &source,
+            0,
+            &[(1, 0, 1), (2, 1, 1), (3, 12, 1), (4, 11, 1), (5, 10, 1)],
+        );
+        let original = &batch.batches[0];
+        batch.batches = vec![RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("x", DataType::Int64, true),
+                Field::new("weight", DataType::Int64, false),
+            ])),
+            vec![
+                original.column(0).clone(),
+                Arc::new(Int64Array::from(vec![
+                    None,
+                    Some(1),
+                    Some(12),
+                    Some(11),
+                    Some(10),
+                ])),
+                original.column(2).clone(),
+            ],
+        )
+        .unwrap()];
+        runtime
+            .apply_changes(1, EpochIdempotencyKey::new("ranges").unwrap(), vec![batch])
+            .unwrap();
+        let restored = SetOpsRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
+        for instance in [&runtime, &restored] {
+            let page = instance
+                .materialized_view_page(
+                    ScopedViewId {
+                        tenant_id: instance.identity.tenant_id.clone(),
+                        program_id: instance.identity.program_id.clone(),
+                        view_id: instance.identity.view_ids[0].clone(),
+                    },
+                    SnapshotPageRequest::default(),
+                )
+                .unwrap();
+            assert!(page.next_page_token.is_none());
+            let x = page.batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(x.iter().collect::<Vec<_>>(), [Some(10), Some(11)]);
+        }
     }
 
     #[test]

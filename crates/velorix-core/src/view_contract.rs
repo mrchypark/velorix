@@ -259,8 +259,7 @@ pub fn validate_materialized_standing_view_spec(
         };
         if spec.shape.multi_input
             || spec.shape.multi_output
-            || crate::view_plan::lower_supported_sql_to_logical_plan(&spec.sql, &[], output)
-                .is_err()
+            || crate::view_plan::reconstruct_source_free_plan(&spec.sql, output).is_err()
         {
             return Err(ViewContractError::InvalidField {
                 field: "input_relations",
@@ -585,7 +584,7 @@ fn published_column_type(
         }
         SqlDataType::Binary { length } => Some((
             VelorixLogicalTypeV1::Binary { length: *length },
-            ArrowPhysicalTypeV1::Binary,
+            ArrowPhysicalTypeV1::FixedSizeBinary { length: *length },
         )),
         SqlDataType::Varbinary => {
             Some((VelorixLogicalTypeV1::Varbinary, ArrowPhysicalTypeV1::Binary))
@@ -987,7 +986,7 @@ fn validate_relation_schemas(schemas: &[RelationSchema]) -> Result<(), ViewContr
     }
     Ok(())
 }
-fn validate_relation_schema(schema: &RelationSchema) -> Result<(), ViewContractError> {
+pub(crate) fn validate_relation_schema(schema: &RelationSchema) -> Result<(), ViewContractError> {
     require_non_empty("relation_id", &schema.relation_id)?;
     require_non_empty("relation_name", &schema.relation_name)?;
     require_non_empty("relation_version", &schema.relation_version)?;
@@ -1130,7 +1129,9 @@ fn validate_sql_data_type_with_limits(
                 field: "char.length",
             });
         }
-        SqlDataType::Binary { length: 0 } => {
+        SqlDataType::Binary { length }
+            if crate::relation::fixed_size_binary_width(*length).is_err() =>
+        {
             return Err(ViewContractError::InvalidField {
                 field: "binary.length",
             });

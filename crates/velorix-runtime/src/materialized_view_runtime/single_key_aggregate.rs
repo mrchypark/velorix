@@ -493,13 +493,21 @@ impl SingleKeySumCountRuntime {
         &self,
         page: SnapshotPageRequest,
     ) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
-        let published_output = self.published_output_batch();
-        materialized_delta_page_batch(
+        super::output::keyed_read_page(
+            &self.logical_plan,
             &self.output_schema,
-            &published_output,
             self.engine.logical_epoch(),
             page,
-            Some(&supported_view_plan_aggregate_outputs(&self.plan)),
+            |page| {
+                let published_output = self.published_output_batch();
+                materialized_delta_page_batch(
+                    &self.output_schema,
+                    &published_output,
+                    self.engine.logical_epoch(),
+                    page,
+                    Some(&supported_view_plan_aggregate_outputs(&self.plan)),
+                )
+            },
         )
     }
 
@@ -1002,6 +1010,7 @@ impl StandingProgramRuntime for SingleKeySumCountRuntime {
                     visible_output,
                     self.plan.top_k.as_ref(),
                     &aggregate_outputs,
+                    &self.output_schema,
                 )?;
                 let output_delta = self
                     .published_output_batch()
@@ -1137,6 +1146,7 @@ impl StandingProgramRuntime for SingleKeySumCountRuntime {
                 full_output,
                 self.plan.top_k.as_ref(),
                 &aggregate_outputs,
+                &self.output_schema,
             )?;
             let output_delta = self
                 .published_output_batch()

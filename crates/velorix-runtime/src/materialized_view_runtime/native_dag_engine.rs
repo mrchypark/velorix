@@ -4,16 +4,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::compiled_expression::CompiledTypedExpr;
-use crate::materialized_view_runtime::expression_eval::RuntimeScalarValue;
-use arrow::array::{Array, BooleanArray, Int64Array};
+use crate::materialized_view_runtime::expression_eval::{RuntimeScalarValue, TimestampProjection};
+use arrow::array::{
+    Array, ArrayRef, BinaryArray, BinaryBuilder, BooleanArray, FixedSizeBinaryArray,
+    FixedSizeBinaryBuilder, Int64Array, ListArray, StructArray,
+};
+use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::compute::{filter, filter_record_batch};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use arrow::ipc::{
     reader::StreamReader,
     writer::{IpcWriteOptions, StreamWriter},
     CompressionType,
 };
 use arrow::record_batch::RecordBatch;
+use velorix_core::arrow_state::ArrowState;
 use velorix_core::engine::LogicalEpoch;
 use velorix_core::relation::{
     validate_record_batch_matches_catalog, VelorixRelationCatalogV1, VelorixRelationSourceV1,
@@ -56,6 +61,122 @@ struct StagedRoots {
     event_frontiers: Vec<InputEventTimeFrontier>,
 }
 
+// Dictionary indices are batch-local, not stable scalar identities. Decode
+// after catalog validation and before source retention, routing or evaluation.
+fn decode_dictionary_utf8(
+    array: &dyn Array,
+    nullable: bool,
+    remaining: &mut usize,
+) -> Result<ArrayRef, String> {
+    use arrow::array::{
+        types::ArrowDictionaryKeyType, DictionaryArray, StringArray, StringBuilder,
+    };
+    use arrow::datatypes::{
+        Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type, UInt64Type, UInt8Type,
+    };
+
+    fn decode<K: ArrowDictionaryKeyType>(
+        array: &dyn Array,
+        nullable: bool,
+        remaining: &mut usize,
+    ) -> Result<ArrayRef, String>
+    where
+        usize: TryFrom<K::Native>,
+    {
+        let dict = array
+            .as_any()
+            .downcast_ref::<DictionaryArray<K>>()
+            .ok_or("dictionary key layout mismatch")?;
+        let values = dict
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or("dictionary requires Utf8 values")?;
+        let lookup = |row| -> Result<Option<&str>, String> {
+            if dict.keys().is_null(row) {
+                return Ok(None);
+            }
+            let key =
+                usize::try_from(dict.keys().value(row)).map_err(|_| "invalid dictionary key")?;
+            if key >= values.len() {
+                return Err("dictionary key out of bounds".into());
+            }
+            Ok((!values.is_null(key)).then(|| values.value(key)))
+        };
+        // Bound offsets, validity and repeated values before allocating.
+        let overhead = dict
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<i32>()))
+            .and_then(|n| n.checked_add(dict.len().div_ceil(8)))
+            .ok_or("dictionary size overflow")?;
+        let mut available = remaining
+            .checked_sub(overhead)
+            .ok_or("dictionary expansion byte limit")?;
+        let mut bytes = 0usize;
+        for row in 0..dict.len() {
+            match lookup(row)? {
+                None if !nullable => return Err("null in non-nullable dictionary".into()),
+                None => {}
+                Some(value) => {
+                    available = available
+                        .checked_sub(value.len())
+                        .ok_or("dictionary expansion byte limit")?;
+                    bytes = bytes
+                        .checked_add(value.len())
+                        .filter(|&n| n <= i32::MAX as usize)
+                        .ok_or("dictionary Utf8 offset overflow")?;
+                }
+            }
+        }
+        let mut strings = StringBuilder::with_capacity(dict.len(), bytes);
+        for row in 0..dict.len() {
+            strings.append_option(lookup(row)?);
+        }
+        *remaining = available;
+        Ok(Arc::new(strings.finish()))
+    }
+
+    let DataType::Dictionary(key, _) = array.data_type() else {
+        return Err("expected dictionary input".into());
+    };
+    match key.as_ref() {
+        DataType::Int8 => decode::<Int8Type>(array, nullable, remaining),
+        DataType::Int16 => decode::<Int16Type>(array, nullable, remaining),
+        DataType::Int32 => decode::<Int32Type>(array, nullable, remaining),
+        DataType::Int64 => decode::<Int64Type>(array, nullable, remaining),
+        DataType::UInt8 => decode::<UInt8Type>(array, nullable, remaining),
+        DataType::UInt16 => decode::<UInt16Type>(array, nullable, remaining),
+        DataType::UInt32 => decode::<UInt32Type>(array, nullable, remaining),
+        DataType::UInt64 => decode::<UInt64Type>(array, nullable, remaining),
+        _ => Err("unsupported dictionary key type".into()),
+    }
+}
+
+fn decode_source_dictionaries(
+    batch: RecordBatch,
+    remaining: &mut usize,
+) -> Result<RecordBatch, String> {
+    let schema = batch.schema();
+    if !schema
+        .fields()
+        .iter()
+        .any(|field| matches!(field.data_type(), DataType::Dictionary(_, _)))
+    {
+        return Ok(batch);
+    }
+    let mut fields = schema.fields().to_vec();
+    let mut columns = batch.columns().to_vec();
+    for (field, column) in fields.iter_mut().zip(&mut columns) {
+        if matches!(field.data_type(), DataType::Dictionary(_, _)) {
+            *column = decode_dictionary_utf8(column.as_ref(), field.is_nullable(), remaining)?;
+            *field = Arc::new(field.as_ref().clone().with_data_type(DataType::Utf8));
+        }
+    }
+    let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+    RecordBatch::try_new(Arc::new(schema), columns).map_err(|error| error.to_string())
+}
+
 /// Validate and stage actual source catalogs, rows and progress without mutation.
 /// Published-input bindings are deliberately rejected until their full contract is wired.
 fn stage_real_roots(
@@ -63,7 +184,9 @@ fn stage_real_roots(
     inputs: &[RelationInputBatch],
     frontiers: &[RelationFrontier],
     event_frontiers: &[InputEventTimeFrontier],
+    limits: super::RuntimeResourceLimits,
 ) -> Result<StagedRoots, String> {
+    let mut dictionary_bytes = limits.max_expansion_bytes;
     let mut staged = StagedRoots {
         inputs: BTreeMap::new(),
         frontiers: frontiers.to_vec(),
@@ -127,6 +250,7 @@ fn stage_real_roots(
                 .ok_or("source weight must be Int64")?
                 .clone();
             let rows = batch.project(&visible).map_err(|error| error.to_string())?;
+            let rows = decode_source_dictionaries(rows, &mut dictionary_bytes)?;
             staged
                 .inputs
                 .entry(source.clone())
@@ -162,9 +286,26 @@ fn stage_real_roots(
     Ok(staged)
 }
 
+fn coarse_timestamp(data_type: &DataType) -> Option<TimeUnit> {
+    match data_type {
+        DataType::Timestamp(unit, None) if *unit != TimeUnit::Nanosecond => Some(*unit),
+        _ => None,
+    }
+}
+
+// Coarse timestamp ticks are signed storage cells, never nanosecond operands.
+// Keep scalar_type strict for expression input binding.
+fn storage_scalar_type(data_type: &DataType) -> Result<RuntimeScalarTypeV1, String> {
+    if coarse_timestamp(data_type).is_some() {
+        Ok(RuntimeScalarTypeV1::Int64)
+    } else {
+        scalar_type(data_type)
+    }
+}
+
 fn scalar_type(data_type: &DataType) -> Result<RuntimeScalarTypeV1, String> {
-    use arrow::datatypes::TimeUnit;
     Ok(match data_type {
+        DataType::Null => RuntimeScalarTypeV1::Null,
         DataType::Boolean => RuntimeScalarTypeV1::Boolean,
         DataType::Int8 => RuntimeScalarTypeV1::Int8,
         DataType::Int16 => RuntimeScalarTypeV1::Int16,
@@ -245,6 +386,102 @@ fn validate_expression_bindings(
     Ok(())
 }
 
+// Check the aggregate's own schema, not just the slots read by its consumers.
+// A folded type inspection, for example, has no remaining column binding.
+fn validate_group_outputs(
+    input: &Schema,
+    group_ordinals: &[usize],
+    aggregates: &[velorix_core::view_plan::generic_dag::GenericDagAggregateV1],
+    outputs: &[velorix_core::view_plan::generic_dag::GenericDagAggregateOutputV1],
+    schema: &Schema,
+) -> Result<(), String> {
+    use velorix_core::view_plan::generic_dag::{
+        GenericDagAggregateOutputV1 as O, GenericDagAggregateV1 as A,
+    };
+    use RuntimeScalarTypeV1 as T;
+
+    if outputs.is_empty()
+        || outputs.len() != schema.fields().len()
+        || aggregates.len() > outputs.len()
+        || group_ordinals.iter().any(|&i| i >= input.fields().len())
+    {
+        return Err("invalid group output".into());
+    }
+    let mut represented = vec![false; aggregates.len()];
+    for (slot, field) in outputs.iter().zip(schema.fields()) {
+        let ty = scalar_type(field.data_type())?;
+        let valid = match slot {
+            O::Group { index } => {
+                let ordinal = *group_ordinals
+                    .get(*index)
+                    .ok_or("invalid group output index")?;
+                let key = input.field(ordinal);
+                ty == scalar_type(key.data_type())? && (field.is_nullable() || !key.is_nullable())
+            }
+            O::Aggregate { index } => {
+                let agg = aggregates
+                    .get(*index)
+                    .ok_or("invalid aggregate output index")?;
+                represented[*index] = true;
+                let type_matches = match agg {
+                    A::Count { .. } => ty == T::Int64,
+                    A::Sum { input, .. } => match input.program.root.result_type {
+                        T::Int8 | T::Int16 | T::Int32 | T::Int64 => ty == T::Int64,
+                        T::UInt8 | T::UInt16 | T::UInt32 | T::UInt64 => ty == T::UInt64,
+                        T::Float32 => matches!(ty, T::Float32 | T::Float64),
+                        T::Float64 => ty == T::Float64,
+                        T::Decimal128 { precision, scale } => matches!(
+                            ty, T::Decimal128 { precision: p, scale: s } if p >= precision && s == scale
+                        ),
+                        _ => false,
+                    },
+                    A::Avg { input, .. } => {
+                        ty == T::Float64
+                            || matches!(
+                                (input.program.root.result_type, ty),
+                                (T::Decimal128 { precision, scale }, T::Decimal128 { precision: p, scale: s })
+                                    if p >= precision && s >= scale
+                            )
+                    }
+                    A::Min { input, .. }
+                    | A::Max { input, .. }
+                    | A::Median { input }
+                    | A::BitAnd { input, .. }
+                    | A::BitOr { input, .. }
+                    | A::BitXor { input, .. }
+                    | A::AnyValue { input } => ty == input.program.root.result_type,
+                    A::PercentileCont { input, .. }
+                        if input.program.root.result_type == T::Float32 =>
+                    {
+                        ty == T::Float32
+                    }
+                    A::PercentileCont { .. }
+                    | A::VarPop { .. }
+                    | A::VarSamp { .. }
+                    | A::StddevPop { .. }
+                    | A::StddevSamp { .. } => ty == T::Float64,
+                    A::BoolAnd { .. } | A::BoolOr { .. } => ty == T::Boolean,
+                    A::StringAgg { .. } => ty == T::Utf8,
+                };
+                let nullable = !matches!(agg, A::Count { .. });
+                type_matches && field.is_nullable() == nullable
+            }
+        };
+        if !valid {
+            return Err(format!(
+                "aggregate output binding mismatch for {}",
+                field.name()
+            ));
+        }
+    }
+    // Group keys may be omitted. Every computed aggregate, however, needs
+    // a typed slot even if the next projection does not expose its value.
+    if represented.contains(&false) {
+        return Err("missing aggregate output slot".into());
+    }
+    Ok(())
+}
+
 fn bound_column<'a>(
     batch: &'a RecordBatch,
     bindings: &[(String, usize)],
@@ -295,7 +532,7 @@ fn fixed_scalar_bytes(data_type: RuntimeScalarTypeV1) -> usize {
         | RuntimeScalarTypeV1::Float64
         | RuntimeScalarTypeV1::TimestampNanosecond => 8,
         RuntimeScalarTypeV1::Decimal128 { .. } => 16,
-        RuntimeScalarTypeV1::Utf8 => 0,
+        RuntimeScalarTypeV1::Null | RuntimeScalarTypeV1::Utf8 => 0,
     }
 }
 
@@ -305,11 +542,241 @@ fn fixed_project_bytes(schema: &arrow::datatypes::Schema, rows: usize) -> Result
         .fields()
         .iter()
         .try_fold(std::mem::size_of::<i64>(), |sum, field| {
-            sum.checked_add(fixed_scalar_bytes(scalar_type(field.data_type())?))
+            sum.checked_add(fixed_scalar_bytes(storage_scalar_type(field.data_type())?))
                 .ok_or_else(|| "DAG work byte overflow".to_owned())
         })?;
     rows.checked_mul(width)
         .ok_or_else(|| "DAG work byte overflow".to_owned())
+}
+
+// Lists are stored at the scan or output boundary, never as typed operands
+// or group keys.
+// The logical Array contract can only reconstruct nullable "item" children.
+fn validate_list_type(mut ty: &DataType) -> Result<(), String> {
+    let mut depth = 0;
+    while let DataType::List(child) = ty {
+        depth += 1;
+        if depth > velorix_core::view_contract::MAX_SQL_TYPE_NESTING_DEPTH
+            || child.name() != "item"
+            || !child.is_nullable()
+            || !child.metadata().is_empty()
+        {
+            return Err("noncanonical or over-deep DAG list".into());
+        }
+        ty = child.data_type();
+    }
+    scalar_type(ty).map(|_| ())
+}
+
+// Scan-only layout. Do not make Struct a scalar operand or a publishable type.
+pub(super) fn inactive_struct_type(
+    fields: &[velorix_core::view_contract::SqlStructField],
+) -> Result<DataType, String> {
+    if fields.is_empty() || fields.len() > velorix_core::view_contract::MAX_SQL_STRUCT_FIELDS {
+        return Err("invalid scan struct width".into());
+    }
+    let fields: Fields = fields
+        .iter()
+        .map(|child| {
+            let ty = super::output::arrow_data_type(&child.data_type).map_err(|e| e.to_string())?;
+            if ty == DataType::Utf8
+                && child.data_type != velorix_core::view_contract::SqlDataType::Utf8
+            {
+                return Err("noncanonical logical scan struct string".into());
+            }
+            Ok(Field::new(&child.name, ty, child.nullable))
+        })
+        .collect::<Result<Vec<_>, String>>()?
+        .into();
+    validate_struct_fields(&fields)?;
+    Ok(DataType::Struct(fields))
+}
+
+fn validate_struct_fields(fields: &Fields) -> Result<(), String> {
+    use velorix_core::view_contract::{MAX_SQL_STRUCT_FIELDS, MAX_SQL_STRUCT_FIELD_NAME_BYTES};
+    if fields.is_empty() || fields.len() > MAX_SQL_STRUCT_FIELDS {
+        return Err("invalid scan struct width".into());
+    }
+    let mut names = BTreeSet::new();
+    for child in fields {
+        if child.name().trim().is_empty()
+            || child.name().len() > MAX_SQL_STRUCT_FIELD_NAME_BYTES
+            || !names.insert(child.name())
+            || !child.metadata().is_empty()
+            || matches!(
+                child.data_type(),
+                DataType::Null | DataType::LargeUtf8 | DataType::Utf8View
+            )
+        {
+            return Err("noncanonical scan struct child".into());
+        }
+        scalar_type(child.data_type())?;
+    }
+    Ok(())
+}
+
+// The largest fixed key is the Decimal128 tag and its 16-byte payload.
+const CELL_AND_KEY_BYTES: usize = std::mem::size_of::<StoredCell>() + 17;
+
+// Even a NULL parent needs a slot in every Arrow child during reconstruction.
+fn struct_row_bytes(fields: &Fields) -> Result<usize, String> {
+    (fields.len() + 1)
+        .checked_mul(CELL_AND_KEY_BYTES)
+        .ok_or_else(|| "struct storage overflow".into())
+}
+
+fn preflight_struct_slots(schema: &Schema, rows: usize, max_bytes: usize) -> Result<bool, String> {
+    let mut width = 0usize;
+    for field in schema.fields() {
+        if let DataType::Struct(children) = field.data_type() {
+            validate_struct_fields(children)?;
+            width = width
+                .checked_add(struct_row_bytes(children)?)
+                .ok_or("struct IPC width overflow")?;
+        }
+    }
+    if width.checked_mul(rows).is_none_or(|n| n > max_bytes) {
+        return Err("runtime_checkpoint_bytes: struct IPC exceeds limit".into());
+    }
+    Ok(width != 0)
+}
+
+// NULL takes a full slot in a fixed-width Arrow buffer. A stored NULL has
+// no payload, so neither its key nor its serialized size bounds allocation.
+pub(super) fn fixed_binary_row_bytes(schema: &Schema) -> Result<usize, String> {
+    schema
+        .fields()
+        .iter()
+        .try_fold(0usize, |bytes, field| match field.data_type() {
+            DataType::FixedSizeBinary(width) if *width > 0 => bytes
+                .checked_add(*width as usize)
+                .ok_or_else(|| "fixed binary row width overflow".into()),
+            DataType::FixedSizeBinary(_) => Err("invalid fixed binary width".into()),
+            _ => Ok(bytes),
+        })
+}
+
+fn preflight_fixed_binary(
+    schema: &Schema,
+    rows: usize,
+    max_bytes: usize,
+    ipc: bool,
+) -> Result<(), String> {
+    let mut width = fixed_binary_row_bytes(schema)?;
+    if width == 0 {
+        return Ok(());
+    }
+    if ipc {
+        // Restore also charges the cell and exact key for every slot, even
+        // when NULL. Check the entire bag before building the first chunk.
+        let columns = schema
+            .fields()
+            .iter()
+            .filter(|f| matches!(f.data_type(), DataType::FixedSizeBinary(_)))
+            .count();
+        width = width
+            .checked_mul(3)
+            .and_then(|n| n.checked_add(columns.checked_mul(CELL_AND_KEY_BYTES)?))
+            .ok_or("fixed binary IPC width overflow")?;
+    }
+    if width.checked_mul(rows).is_none_or(|n| n > max_bytes) {
+        return Err(if ipc {
+            "runtime_checkpoint_bytes: fixed binary IPC exceeds limit".into()
+        } else {
+            "runtime_snapshot_bytes: fixed binary buffers exceed limit".into()
+        });
+    }
+    Ok(())
+}
+
+// Charge materialized cells and their exact keys before expanding Arrow
+// buffers. In particular a NullArray can have many elements and no buffers.
+fn expanded_cell_bytes(array: &dyn Array) -> Result<usize, String> {
+    if let DataType::Struct(fields) = array.data_type() {
+        validate_struct_fields(fields)?;
+        let values = array
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .ok_or("invalid struct array")?;
+        let mut bytes = struct_row_bytes(fields)?
+            .checked_mul(values.len())
+            .ok_or("struct storage overflow")?;
+        for column in values.columns() {
+            if column.data_type() == &DataType::Utf8 {
+                let offsets = column
+                    .as_any()
+                    .downcast_ref::<arrow::array::StringArray>()
+                    .ok_or("invalid struct string")?
+                    .value_offsets();
+                let len = (offsets[values.len()] - offsets[0]) as usize;
+                bytes = len
+                    .checked_mul(2)
+                    .and_then(|n| bytes.checked_add(n))
+                    .ok_or("struct storage overflow")?;
+            }
+        }
+        return Ok(bytes);
+    }
+    // Both the retained cell and its exact row key own the payload. Charge
+    // the slice, not the entire backing buffer, and include fixed NULL slots.
+    if is_binary(array.data_type()) {
+        let payload = match array.data_type() {
+            DataType::FixedSizeBinary(width) if *width > 0 => {
+                array.len().checked_mul(*width as usize)
+            }
+            DataType::Binary => {
+                let offsets = array
+                    .as_any()
+                    .downcast_ref::<BinaryArray>()
+                    .ok_or("invalid binary array")?
+                    .value_offsets();
+                usize::try_from(offsets[array.len()] - offsets[0]).ok()
+            }
+            _ => None,
+        }
+        .ok_or("invalid binary width or storage overflow")?;
+        return array
+            .len()
+            .checked_mul(CELL_AND_KEY_BYTES)
+            .and_then(|n| n.checked_add(payload.checked_mul(2)?))
+            .ok_or_else(|| "binary storage overflow".into());
+    }
+    if !matches!(array.data_type(), DataType::List(_) | DataType::Null) {
+        return Ok(0);
+    }
+    validate_list_type(array.data_type())?;
+    let mut values = array;
+    let mut range = 0..array.len();
+    let mut bytes = 0usize;
+    loop {
+        let cells = range
+            .len()
+            .checked_mul(CELL_AND_KEY_BYTES)
+            .ok_or("list storage overflow")?;
+        bytes = bytes.checked_add(cells).ok_or("list storage overflow")?;
+        if !matches!(values.data_type(), DataType::List(_)) {
+            if matches!(
+                values.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) {
+                for row in range {
+                    let len = column_string_size(values, row).ok_or("invalid list string")?;
+                    bytes = len
+                        .checked_mul(2)
+                        .and_then(|n| bytes.checked_add(n))
+                        .ok_or("list storage overflow")?;
+                }
+            }
+            return Ok(bytes);
+        }
+        let list = values
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or("invalid list array")?;
+        let offsets = list.value_offsets();
+        range = offsets[range.start] as usize..offsets[range.end] as usize;
+        values = list.values().as_ref();
+    }
 }
 
 fn batch_work(
@@ -327,7 +794,17 @@ fn batch_work(
     for position in 0..count {
         let index = columns.map_or(position, |indices| indices[position]);
         let array = batch.rows.column(index);
-        let width = fixed_scalar_bytes(scalar_type(array.data_type())?);
+        if matches!(
+            array.data_type(),
+            DataType::List(_) | DataType::Struct(_) | DataType::Null
+        ) || is_binary(array.data_type())
+        {
+            bytes = bytes
+                .checked_add(expanded_cell_bytes(array.as_ref())?)
+                .ok_or("DAG work byte overflow")?;
+            continue;
+        }
+        let width = fixed_scalar_bytes(storage_scalar_type(array.data_type())?);
         for row in 0..array.len() {
             if keep.is_some_and(|mask| !mask[row]) {
                 continue;
@@ -389,7 +866,7 @@ fn arrow_scalar(array: &dyn Array, row: usize) -> Result<RuntimeScalarValue, Str
     if row >= array.len() {
         return Err("scalar row outside batch".into());
     }
-    let data_type = scalar_type(array.data_type())?;
+    let data_type = storage_scalar_type(array.data_type())?;
     if array.is_null(row) {
         return Ok(RuntimeScalarValue::Null(data_type));
     }
@@ -405,11 +882,17 @@ fn arrow_scalar(array: &dyn Array, row: usize) -> Result<RuntimeScalarValue, Str
         };
     }
     Ok(match data_type {
+        RuntimeScalarTypeV1::Null => RuntimeScalarValue::Null(data_type),
         RuntimeScalarTypeV1::Boolean => primitive!(BooleanArray, Boolean),
         RuntimeScalarTypeV1::Int8 => primitive!(Int8Array, Int8),
         RuntimeScalarTypeV1::Int16 => primitive!(Int16Array, Int16),
         RuntimeScalarTypeV1::Int32 => primitive!(Int32Array, Int32),
-        RuntimeScalarTypeV1::Int64 => primitive!(Int64Array, Int64),
+        RuntimeScalarTypeV1::Int64 => match coarse_timestamp(array.data_type()) {
+            Some(TimeUnit::Second) => primitive!(TimestampSecondArray, Int64),
+            Some(TimeUnit::Millisecond) => primitive!(TimestampMillisecondArray, Int64),
+            Some(TimeUnit::Microsecond) => primitive!(TimestampMicrosecondArray, Int64),
+            _ => primitive!(Int64Array, Int64),
+        },
         RuntimeScalarTypeV1::UInt8 => primitive!(UInt8Array, UInt8),
         RuntimeScalarTypeV1::UInt16 => primitive!(UInt16Array, UInt16),
         RuntimeScalarTypeV1::UInt32 => primitive!(UInt32Array, UInt32),
@@ -521,7 +1004,7 @@ fn scalar_array(
     field: &arrow::datatypes::Field,
 ) -> Result<arrow::array::ArrayRef, String> {
     use arrow::array::*;
-    let data_type = scalar_type(field.data_type())?;
+    let data_type = storage_scalar_type(field.data_type())?;
     macro_rules! collect_values {
         ($variant:ident, $array_type:ty) => {{
             let items = values
@@ -540,11 +1023,26 @@ fn scalar_array(
         }};
     }
     Ok(match data_type {
+        RuntimeScalarTypeV1::Null => {
+            if !field.is_nullable()
+                || values.iter().any(|value| {
+                    !matches!(value, RuntimeScalarValue::Null(RuntimeScalarTypeV1::Null))
+                })
+            {
+                return Err("typed projection scalar mismatch".to_owned());
+            }
+            Arc::new(NullArray::new(values.len())) as ArrayRef
+        }
         RuntimeScalarTypeV1::Boolean => collect_values!(Boolean, BooleanArray),
         RuntimeScalarTypeV1::Int8 => collect_values!(Int8, Int8Array),
         RuntimeScalarTypeV1::Int16 => collect_values!(Int16, Int16Array),
         RuntimeScalarTypeV1::Int32 => collect_values!(Int32, Int32Array),
-        RuntimeScalarTypeV1::Int64 => collect_values!(Int64, Int64Array),
+        RuntimeScalarTypeV1::Int64 => match coarse_timestamp(field.data_type()) {
+            Some(TimeUnit::Second) => collect_values!(Int64, TimestampSecondArray),
+            Some(TimeUnit::Millisecond) => collect_values!(Int64, TimestampMillisecondArray),
+            Some(TimeUnit::Microsecond) => collect_values!(Int64, TimestampMicrosecondArray),
+            _ => collect_values!(Int64, Int64Array),
+        },
         RuntimeScalarTypeV1::UInt8 => collect_values!(UInt8, UInt8Array),
         RuntimeScalarTypeV1::UInt16 => collect_values!(UInt16, UInt16Array),
         RuntimeScalarTypeV1::UInt32 => collect_values!(UInt32, UInt32Array),
@@ -708,13 +1206,49 @@ pub(crate) struct ArrowSchedule {
     output: String,
 }
 
+pub(super) fn terminal_timestamp_units(
+    plan: &velorix_core::view_plan::generic_dag::GenericDagPlanV1,
+) -> Result<(&str, BTreeMap<usize, TimeUnit>), String> {
+    use velorix_core::view_plan::generic_dag::GenericDagNodeKindV1;
+
+    // Only the terminal projection can retain a coarser physical unit.
+    // Interior consumers still require checked nanosecond scalars.
+    let terminal = plan
+        .nodes
+        .iter()
+        .find(|node| node.node_id == plan.output_node_id)
+        .ok_or("missing DAG output")?;
+    let projection_id = match &terminal.kind {
+        GenericDagNodeKindV1::Output { input } => input,
+        _ => &terminal.node_id,
+    };
+    let mut output_units = BTreeMap::new();
+    if let Some(GenericDagNodeKindV1::Project { expressions, .. }) = plan
+        .nodes
+        .iter()
+        .find(|node| &node.node_id == projection_id)
+        .map(|node| &node.kind)
+    {
+        for (index, expression) in expressions.iter().enumerate() {
+            if expression.program.root.result_type == RuntimeScalarTypeV1::TimestampNanosecond {
+                if let Some(timestamp) = TimestampProjection::compile(&expression.program)
+                    .map_err(|error| error.to_string())?
+                {
+                    output_units.insert(index, timestamp.unit());
+                }
+            }
+        }
+    }
+    Ok((projection_id, output_units))
+}
+
 impl ArrowSchedule {
     /// Verify the complete Core logical identity against the runtime's actual bindings.
     pub(crate) fn from_attested_logical_plan(
         logical: &velorix_core::view_plan::VelorixLogicalViewPlanV1,
         catalogs: &[VelorixRelationCatalogV1],
         output_schema: &velorix_core::view_contract::RelationSchema,
-        max_nodes: usize,
+        limits: super::RuntimeResourceLimits,
     ) -> Result<Self, String> {
         use velorix_core::view_plan::{
             generic_dag::validate_native_dag_runtime_binding, VelorixLogicalViewExecutionV1,
@@ -724,7 +1258,7 @@ impl ArrowSchedule {
         let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &logical.execution else {
             return Err("expected native DAG execution".into());
         };
-        Self::from_core_plan(plan, &logical.view_sql, catalogs, output_schema, max_nodes)
+        Self::from_core_plan(plan, &logical.view_sql, catalogs, output_schema, limits)
     }
 
     /// Construct only after the Core planner has revalidated the original SQL and roots.
@@ -734,15 +1268,21 @@ impl ArrowSchedule {
         original_sql: &str,
         catalogs: &[VelorixRelationCatalogV1],
         output_schema: &velorix_core::view_contract::RelationSchema,
-        max_nodes: usize,
+        limits: super::RuntimeResourceLimits,
     ) -> Result<Self, String> {
         use arrow::datatypes::{Field, Schema};
+        use velorix_core::relation::ArrowPhysicalTypeV1;
+        use velorix_core::view_contract::SqlDataType;
         use velorix_core::view_plan::generic_dag::{
             validate_generic_dag_binding, GenericDagAggregateOutputV1, GenericDagAggregateV1,
             GenericDagExprV1, GenericDagNodeKindV1,
         };
+        // This is also the authoritative LeftInMark type/layout guard:
+        // Core runs supports_left_in_mark_keys and validate_left_in_mark_output
+        // before we erase GenericDagFieldV1 identities into Arrow fields.
         validate_generic_dag_binding(plan, original_sql, catalogs, output_schema)
             .map_err(|error| error.to_string())?;
+        let max_nodes = limits.max_expansion_rows;
         let bindings =
             |input: &str, exprs: &[&GenericDagExprV1]| -> Result<Vec<(String, usize)>, String> {
                 let mut result = BTreeMap::<String, usize>::new();
@@ -763,22 +1303,37 @@ impl ArrowSchedule {
                 }
                 Ok(result.into_iter().collect())
             };
+        let (projection_id, output_units) = terminal_timestamp_units(plan)?;
         let mut nodes: Vec<Node> = Vec::with_capacity(plan.nodes.len());
         for node in &plan.nodes {
             let fields = node
                 .fields
                 .iter()
-                .map(|field| {
-                    let data_type = match field.physical_arrow_type.as_ref() {
-                        Some(velorix_core::relation::ArrowPhysicalTypeV1::LargeUtf8) => {
-                            DataType::LargeUtf8
+                .enumerate()
+                .map(|(index, field)| {
+                    let mut data_type = match (&field.data_type, field.physical_arrow_type.as_ref())
+                    {
+                        (SqlDataType::Struct { fields }, None)
+                            if matches!(node.kind, GenericDagNodeKindV1::Scan { .. }) =>
+                        {
+                            inactive_struct_type(fields)?
                         }
-                        Some(velorix_core::relation::ArrowPhysicalTypeV1::Utf8View) => {
-                            DataType::Utf8View
+                        (SqlDataType::Struct { .. }, _)
+                        | (_, Some(ArrowPhysicalTypeV1::Struct { .. })) => {
+                            return Err("struct is only allowed on an attested scan".into())
                         }
+                        (_, Some(ArrowPhysicalTypeV1::LargeUtf8)) => DataType::LargeUtf8,
+                        (_, Some(ArrowPhysicalTypeV1::Utf8View)) => DataType::Utf8View,
                         _ => super::output::arrow_data_type(&field.data_type)
                             .map_err(|error| error.to_string())?,
                     };
+                    if node.node_id == projection_id || node.node_id == plan.output_node_id {
+                        if let (DataType::Timestamp(unit, None), Some(&native)) =
+                            (&mut data_type, output_units.get(&index))
+                        {
+                            *unit = native;
+                        }
+                    }
                     Ok::<_, String>(Field::new(&field.name, data_type, field.nullable))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -824,6 +1379,7 @@ impl ArrowSchedule {
                         })
                         .collect();
                     if visible.len() != source_column_ids.len()
+                        || visible.len() != node.fields.len()
                         || visible.len() != input.columns.len()
                         || visible
                             .iter()
@@ -852,10 +1408,12 @@ impl ArrowSchedule {
                         .iter()
                         .zip(schema.fields())
                         .any(|(a, b)| {
+                            // Only the bounded source dictionary decoder changes layout.
                             (a.data_type() != b.data_type()
                                 && !matches!(
                                     (a.data_type(), b.data_type()),
-                                    (DataType::Utf8View, DataType::Utf8)
+                                    (DataType::Dictionary(key, value), DataType::Utf8)
+                                        if key.is_integer() && **value == DataType::Utf8
                                 ))
                                 || a.is_nullable() != b.is_nullable()
                         })
@@ -939,14 +1497,51 @@ impl ArrowSchedule {
                             .ok_or("missing DataFusion projection input")?
                             .schema,
                     );
-                    let policy = StatelessExprPolicy::default();
-                    let projection = DataFusionStatelessRuntime::compile_sync(async {
-                        CompiledStatelessProjection::compile_async(
-                            input_schema,
-                            projection_sql,
-                            policy,
+                    let list_input = input_schema
+                        .fields()
+                        .iter()
+                        .any(|field| matches!(field.data_type(), DataType::List(_)));
+                    if list_input
+                        || input_schema
+                            .fields()
+                            .iter()
+                            .any(|field| matches!(field.data_type(), DataType::FixedSizeBinary(_)))
+                    {
+                        let [catalog] = catalogs else {
+                            return Err("array scan requires a single input catalog".into());
+                        };
+                        if super::datafusion_scalar_expr::bound_list_projection_sql(
+                            original_sql,
+                            catalog,
                         )
-                        .await
+                        .as_deref()
+                            != Some(projection_sql.as_str())
+                        {
+                            return Err("array projection differs from its SQL binding".into());
+                        }
+                    }
+                    let source_free = plan.input_relations.is_empty();
+                    let mut policy = StatelessExprPolicy::default();
+                    if source_free {
+                        // The DAG charges logical cells after evaluation. Also cap retained
+                        // Arrow output as columns are produced, without raising the DF cap.
+                        policy.max_output_bytes =
+                            policy.max_output_bytes.min(limits.max_expansion_bytes);
+                    }
+                    let mut projection = DataFusionStatelessRuntime::compile_sync(async {
+                        if source_free {
+                            CompiledStatelessProjection::compile_source_free_async(
+                                input_schema, projection_sql, policy,
+                            ).await
+                        } else if list_input {
+                            CompiledStatelessProjection::compile_list_async(
+                                input_schema, projection_sql, policy,
+                            ).await
+                        } else {
+                            CompiledStatelessProjection::compile_async(
+                                input_schema, projection_sql, policy,
+                            ).await
+                        }
                         .map_err(|e| {
                             velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime {
                                 reason: e.to_string(),
@@ -954,6 +1549,10 @@ impl ArrowSchedule {
                         })
                     })
                     .map_err(|e| e.to_string())?;
+                    if projection.expands_rows() {
+                        projection
+                            .limit_expansion(limits.max_expansion_rows, limits.max_expansion_bytes);
+                    }
                     NodeOp::DataFusionProject {
                         input: input.clone(),
                         projection: Arc::new(projection),
@@ -1244,6 +1843,18 @@ impl ArrowSchedule {
             });
         }
         let mut schedule = Self::new(nodes, plan.output_node_id.clone(), max_nodes)?;
+        // Probe the physical keys even for an empty state. This same binding is
+        // used by capability checks, runtime creation and checkpoint restore.
+        let schema = &schedule.nodes[&schedule.output].schema;
+        for key in &plan.output_order {
+            let mut fields = schema.fields().iter().filter(|f| f.name() == &key.column);
+            let field = fields
+                .next()
+                .ok_or_else(|| format!("missing DAG ORDER BY column: {}", key.column))?;
+            if fields.next().is_some() || storage_scalar_type(field.data_type()).is_err() {
+                return Err(format!("invalid DAG ORDER BY column: {}", key.column));
+            }
+        }
         schedule.append_only_sources = catalogs
             .iter()
             .filter(|catalog| {
@@ -1305,6 +1916,90 @@ impl ArrowSchedule {
         }
         if reachable.len() != by_id.len() {
             return Err("unreachable node".into());
+        }
+        // Binary bytes have exact bag identity, not a typed scalar, ordering
+        // or aggregate contract. Reject consumers we cannot restore, even
+        // when admission sees an empty input.
+        for node in by_id.values() {
+            if node.op.inputs().iter().any(|id| {
+                by_id[*id]
+                    .schema
+                    .fields()
+                    .iter()
+                    .any(|f| is_binary(f.data_type()))
+            }) && !matches!(
+                node.op,
+                NodeOp::Project { .. }
+                    | NodeOp::DataFusionProject { .. }
+                    | NodeOp::DataFusionFilter { .. }
+                    | NodeOp::UnionAll { .. }
+            ) {
+                return Err("binary input requires a stateless Arrow projection or filter".into());
+            }
+        }
+        // Output lowers to an identity Project. Since every node is reachable,
+        // a direct Scan -> DataFusionProject -> Output chain also proves there
+        // are no other consumers of a list-valued scan, even on empty input.
+        for node in by_id.values() {
+            let mut has_list = false;
+            let mut has_struct = false;
+            for field in node.schema.fields() {
+                match field.data_type() {
+                    DataType::Struct(fields) => {
+                        validate_struct_fields(fields)?;
+                        has_struct = true;
+                    }
+                    DataType::List(_) => {
+                        validate_list_type(field.data_type())?;
+                        has_list = true;
+                    }
+                    DataType::LargeList(_)
+                    | DataType::FixedSizeList(_, _)
+                    | DataType::ListView(_)
+                    | DataType::LargeListView(_) => {
+                        return Err("unsupported DAG list encoding".into());
+                    }
+                    _ => {}
+                }
+            }
+            if has_struct && (!has_list || !matches!(node.op, NodeOp::Scan(_))) {
+                return Err("inactive struct requires a list-bearing scan".into());
+            }
+            if !has_list {
+                continue;
+            }
+            let NodeOp::Project { input, columns } = &by_id[&output].op else {
+                return Err("list requires terminal DataFusion projection".into());
+            };
+            let projection = &by_id[input];
+            let NodeOp::DataFusionProject {
+                input: source,
+                projection: compiled,
+            } = &projection.op
+            else {
+                return Err("list requires terminal DataFusion projection".into());
+            };
+            if !columns
+                .iter()
+                .copied()
+                .eq(0..projection.schema.fields().len())
+            {
+                return Err("list requires identity output".into());
+            }
+            if matches!(node.op, NodeOp::Scan(_)) {
+                if source != &node.id
+                    || compiled.input_schema().fields() != node.schema.fields()
+                    || projection
+                        .schema
+                        .fields()
+                        .iter()
+                        .any(|field| scalar_type(field.data_type()).is_err())
+                {
+                    return Err("list scan requires direct scalar DataFusion projection".into());
+                }
+            } else if node.id != output && &node.id != input {
+                return Err("list requires terminal DataFusion projection".into());
+            }
         }
         let mut remaining: BTreeSet<String> = by_id.keys().cloned().collect();
         let mut finished = BTreeSet::<String>::new();
@@ -1381,9 +2076,14 @@ impl ArrowSchedule {
                         bindings,
                     )?;
                     for (program, field) in programs.iter().zip(node.schema.fields()) {
-                        if scalar_type(field.data_type())? != program.root.result_type
-                            || (!field.is_nullable() && program.root.nullable)
-                        {
+                        let matches = if let Some(unit) = coarse_timestamp(field.data_type()) {
+                            TimestampProjection::compile(program)
+                                .map_err(|error| error.to_string())?
+                                .is_some_and(|timestamp| timestamp.unit() == unit)
+                        } else {
+                            scalar_type(field.data_type())? == program.root.result_type
+                        };
+                        if !matches || (!field.is_nullable() && program.root.nullable) {
                             return Err("typed projection output binding mismatch".into());
                         }
                     }
@@ -1444,11 +2144,20 @@ impl ArrowSchedule {
                     left_schema,
                     right_schema,
                     join_kind,
+                    filter,
                     ..
                 } => {
                     use velorix_core::view_plan::generic_dag::GenericDagJoinKindV1;
                     if left_keys.is_empty() || left_keys.len() != right_keys.len() {
                         return Err("join keys must be non-empty and equal length".into());
+                    }
+                    if *join_kind == GenericDagJoinKindV1::LeftInMark {
+                        if left_keys.len() != 1 || filter.is_some() {
+                            return Err("LeftInMark requires one key and no residual filter".into());
+                        }
+                        if !node.schema.fields().starts_with(left_schema.fields()) {
+                            return Err("LeftInMark must preserve the left fields".into());
+                        }
                     }
                     for (&lk, &rk) in left_keys.iter().zip(right_keys) {
                         let lf = left_schema
@@ -1500,12 +2209,17 @@ impl ArrowSchedule {
                                 .map(|f| (f.data_type(), f.is_nullable()))
                                 .collect()
                         }
-                        GenericDagJoinKindV1::LeftMark => left_schema
-                            .fields()
-                            .iter()
-                            .map(|f| (f.data_type(), f.is_nullable()))
-                            .chain(std::iter::once((&DataType::Boolean, false)))
-                            .collect(),
+                        GenericDagJoinKindV1::LeftMark | GenericDagJoinKindV1::LeftInMark => {
+                            left_schema
+                                .fields()
+                                .iter()
+                                .map(|f| (f.data_type(), f.is_nullable()))
+                                .chain(std::iter::once((
+                                    &DataType::Boolean,
+                                    *join_kind == GenericDagJoinKindV1::LeftInMark,
+                                )))
+                                .collect()
+                        }
                     };
                     if node.schema.fields().len() != expected_fields.len()
                         || node.schema.fields().iter().zip(expected_fields).any(
@@ -1558,13 +2272,13 @@ impl ArrowSchedule {
                     outputs,
                     bindings,
                 } => {
-                    if group_ordinals
-                        .iter()
-                        .any(|n| *n >= by_id[input].schema.fields().len())
-                        || outputs.len() != node.schema.fields().len()
-                    {
-                        return Err("invalid group output".into());
-                    }
+                    validate_group_outputs(
+                        &by_id[input].schema,
+                        group_ordinals,
+                        aggregates,
+                        outputs,
+                        &node.schema,
+                    )?;
                     let mut programs = group_programs.iter().collect::<Vec<_>>();
                     for aggregate in aggregates {
                         use velorix_core::view_plan::generic_dag::GenericDagAggregateV1 as A;
@@ -1770,6 +2484,34 @@ impl ArrowSchedule {
         true
     }
 
+    fn checkpoint_group_plan(&self, id: &str) -> Result<GroupPlan<'_>, String> {
+        let node = self
+            .nodes
+            .get(id)
+            .ok_or("unknown group node in checkpoint")?;
+        let NodeOp::GroupAggregate {
+            input,
+            group_ordinals,
+            aggregates,
+            outputs,
+            bindings,
+            ..
+        } = &node.op
+        else {
+            return Err("checkpoint group state node kind mismatch".into());
+        };
+        Ok(GroupPlan {
+            input_schema: &self.nodes[input].schema,
+            output_schema: &node.schema,
+            group_ordinals,
+            aggregates,
+            outputs,
+            bindings,
+            allow_algebraic: self.allows_algebraic_group(input),
+            window_key_pos: self.group_window_key_position(input, group_ordinals),
+        })
+    }
+
     fn allows_algebraic_group(&self, node_id: &str) -> bool {
         self.has_upstream_window_assign(node_id) || self.is_append_only_upstream(node_id)
     }
@@ -1953,33 +2695,28 @@ impl ArrowSchedule {
                     right_schema,
                     filter,
                 } => {
-                    for batch in &staged[left] {
-                        for row in 0..batch.rows.num_rows() {
-                            let cells: Vec<StoredCell> = batch
-                                .rows
-                                .columns()
-                                .iter()
-                                .map(|a| arrow_scalar(a.as_ref(), row).map(store_cell))
-                                .collect::<Result<Vec<_>, _>>()?;
-                            let bucket = join_key_from_cells(&cells, left_keys)
-                                .map_or(0, |jk| state_bucket_for_key_with_count(&jk, bucket_count));
-                            touched_cold_keys.insert(join_bucket_cold_key(id, bucket));
-                        }
-                    }
-                    for batch in &staged[right] {
-                        for row in 0..batch.rows.num_rows() {
-                            let cells: Vec<StoredCell> = batch
-                                .rows
-                                .columns()
-                                .iter()
-                                .map(|a| arrow_scalar(a.as_ref(), row).map(store_cell))
-                                .collect::<Result<Vec<_>, _>>()?;
-                            let bucket = join_key_from_cells(&cells, right_keys)
-                                .map_or(0, |jk| state_bucket_for_key_with_count(&jk, bucket_count));
-                            touched_cold_keys.insert(join_bucket_cold_key(id, bucket));
-                        }
-                    }
                     let join_state = join_states.entry(id.clone()).or_default();
+                    // Other joins keep their original input-based tracking. IN marks
+                    // dirty buckets only for consolidated edits to the input bags.
+                    if !node.op.is_left_in_mark() {
+                        for (side, keys) in [(left, left_keys), (right, right_keys)] {
+                            for batch in &staged[side] {
+                                for row in 0..batch.rows.num_rows() {
+                                    let cells = batch
+                                        .rows
+                                        .columns()
+                                        .iter()
+                                        .map(|a| arrow_scalar(a.as_ref(), row).map(store_cell))
+                                        .collect::<Result<Vec<_>, _>>()?;
+                                    let bucket = join_key_from_cells(&cells, keys)
+                                        .map_or(0, |jk| {
+                                            state_bucket_for_key_with_count(&jk, bucket_count)
+                                        });
+                                    touched_cold_keys.insert(join_bucket_cold_key(id, bucket));
+                                }
+                            }
+                        }
+                    }
                     let batch = stage_join_node(
                         &staged[left],
                         &staged[right],
@@ -1991,6 +2728,11 @@ impl ArrowSchedule {
                         &node.schema,
                         filter.as_deref(),
                         join_state,
+                        Some(InMarkTouches {
+                            id,
+                            bucket_count,
+                            touched_cold_keys,
+                        }),
                         &mut GroupBudget {
                             total_rows: &mut total_rows,
                             remaining_bytes: &mut remaining_bytes,
@@ -2242,6 +2984,156 @@ mod tests {
     use arrow::array::{ArrayRef, UInt64Array};
     use arrow::datatypes::{Field, Schema};
 
+    async fn projection_limit_dag(limits: super::super::RuntimeResourceLimits) -> ArrowDag {
+        // Small logical values, but each result column retains an Arrow array.
+        let columns = (0..8)
+            .map(|i| format!("find_in_set('{i}', '1,2,3') AS n{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        source_free_dag(&format!("SELECT {columns}"), limits).await
+    }
+
+    async fn source_free_dag(sql: &str, limits: super::super::RuntimeResourceLimits) -> ArrowDag {
+        use super::super::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view;
+        use velorix_core::view_plan::VelorixLogicalViewExecutionV1;
+
+        let logical = try_plan_datafusion_generic_dag_view(sql, &[], "out", limits)
+            .await
+            .unwrap()
+            .unwrap();
+        let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &logical.execution else {
+            panic!("expected a native DAG");
+        };
+        ArrowDag::from_attested_logical_plan(&logical, &[], &plan.output_schema, limits).unwrap()
+    }
+
+    #[tokio::test]
+    async fn source_free_unnest_reserves_seed_work_before_expansion() {
+        let sql = "SELECT unnest([1, 2, 3, 4]) AS x";
+        let limits = |max_expansion_rows| super::super::RuntimeResourceLimits {
+            max_expansion_rows,
+            ..Default::default()
+        };
+        let key = EpochIdempotencyKey::new("seed").unwrap();
+        let tight = source_free_dag(sql, limits(4)).await;
+        let error = tight
+            .prepare_epoch(&tight.initial_state().unwrap(), 1, &key, &[])
+            .err()
+            .expect("the seed leaves only three rows for expansion");
+        assert!(error.to_string().contains("UNNEST"), "{error}");
+
+        let writer = source_free_dag(sql, limits(9)).await;
+        let PreparedEpoch::Candidate(first) = writer
+            .prepare_epoch(&writer.initial_state().unwrap(), 1, &key, &[])
+            .unwrap()
+        else {
+            panic!("expected expanded seed");
+        };
+        let (state, delta) = first.into_parts();
+        assert_eq!(delta[0].weights.values().as_ref(), &[1, 1, 1, 1]);
+        let checkpoint = writer.encode_state(&state).unwrap();
+        let reader = source_free_dag(sql, limits(3)).await;
+        assert!(reader.restore_state(&checkpoint).is_err());
+        let restored = writer.restore_state(&checkpoint).unwrap();
+        assert_eq!(restored.output, state.output);
+    }
+
+    fn assert_projection_limit<T>(result: Result<T, impl std::fmt::Display>) {
+        let Err(error) = result else {
+            panic!("expected the compiled projection to reject oversized Arrow output");
+        };
+        // The later DAG bag checks would also reject this row, for a different reason.
+        let message = error.to_string();
+        assert!(
+            message.contains("stateless expression output bytes")
+                && message.contains("exceeded limit 256"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn source_free_projection_recompiles_with_the_runtime_output_limit() {
+        let tight = projection_limit_dag(super::super::RuntimeResourceLimits {
+            max_expansion_bytes: 256,
+            ..Default::default()
+        })
+        .await;
+        let initial = tight.initial_state().unwrap();
+        let key = EpochIdempotencyKey::new("seed").unwrap();
+        assert_projection_limit(tight.prepare_epoch(&initial, 1, &key, &[]));
+        assert_eq!(initial.logical_epoch(), 0);
+        assert!(initial.applied.is_empty());
+        assert!(initial.output.is_empty());
+
+        // A failed attempt must not consume the seed or its idempotency key.
+        let normal = projection_limit_dag(Default::default()).await;
+        let original = tight.encode_state(&initial).unwrap();
+        let retry = normal.restore_state(&original).unwrap();
+        let PreparedEpoch::Candidate(candidate) =
+            normal.prepare_epoch(&retry, 1, &key, &[]).unwrap()
+        else {
+            panic!("failed seed was incorrectly treated as committed");
+        };
+        let (state, changes) = candidate.into_parts();
+        assert_eq!(state.logical_epoch(), 1);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].weights, Int64Array::from(vec![1]));
+        let row = changes[0]
+            .rows
+            .columns()
+            .iter()
+            .map(|column| arrow::util::display::array_value_to_string(column.as_ref(), 0).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(row, ["0", "1", "2", "3", "0", "0", "0", "0"]);
+    }
+
+    #[tokio::test]
+    async fn source_free_projection_restore_replays_under_current_limits() {
+        let writer = projection_limit_dag(Default::default()).await;
+        let key = EpochIdempotencyKey::new("seed").unwrap();
+        let initial = writer.initial_state().unwrap();
+        let PreparedEpoch::Candidate(candidate) =
+            writer.prepare_epoch(&initial, 1, &key, &[]).unwrap()
+        else {
+            panic!("expected first seed");
+        };
+        let (committed, _) = candidate.into_parts();
+        let checkpoint = writer.encode_state(&committed).unwrap();
+        let tight = projection_limit_dag(super::super::RuntimeResourceLimits {
+            max_expansion_bytes: 256,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(writer.plan_hash, tight.plan_hash);
+        assert_eq!(writer.physical_hash, tight.physical_hash);
+        let projection_hash = |dag: &ArrowDag| {
+            dag.schedule
+                .nodes
+                .values()
+                .find_map(|node| match &node.op {
+                    NodeOp::DataFusionProject { projection, .. } => {
+                        Some(projection.identity_hash().to_owned())
+                    }
+                    _ => None,
+                })
+                .expect("expected a source-free DF projection")
+        };
+        assert_eq!(projection_hash(&writer), projection_hash(&tight));
+        // Epoch one replays VALUES during restore, before any new input.
+        assert_projection_limit(tight.restore_state(&checkpoint));
+
+        // Reopen the same checkpoint without rewriting it or reapplying the seed.
+        let reader = projection_limit_dag(Default::default()).await;
+        let restored = reader.restore_state(&checkpoint).unwrap();
+        assert_eq!(restored.logical_epoch(), 1);
+        assert_eq!(restored.output, committed.output);
+        assert_eq!(restored.applied, committed.applied);
+        assert!(matches!(
+            reader.prepare_epoch(&restored, 1, &key, &[]).unwrap(),
+            PreparedEpoch::Replay
+        ));
+    }
+
     #[test]
     fn project_reserves_each_batch_before_next_expression() {
         use velorix_core::view_plan::{
@@ -2350,6 +3242,21 @@ mod tests {
             .stage_counts_with_limits(&inputs, &BTreeMap::new(), limits)
             .unwrap();
         assert_eq!(output.len(), 2);
+    }
+
+    #[test]
+    fn all_null_scalar_array_round_trips_without_a_validity_bitmap() {
+        let field = Field::new("n", DataType::Null, true);
+        let null = RuntimeScalarValue::Null(RuntimeScalarTypeV1::Null);
+        let array = scalar_array(std::slice::from_ref(&null), &field).unwrap();
+        assert_eq!(array.data_type(), &DataType::Null);
+        assert_eq!(arrow_scalar(array.as_ref(), 0).unwrap(), null);
+        assert!(scalar_array(
+            &[RuntimeScalarValue::Null(RuntimeScalarTypeV1::Float64)],
+            &field,
+        )
+        .is_err());
+        assert!(scalar_array(&[null], &Field::new("n", DataType::Null, false)).is_err());
     }
 
     #[test]
@@ -3132,6 +4039,7 @@ mod tests {
             std::slice::from_ref(&input),
             &[],
             &[],
+            Default::default(),
         )
         .unwrap();
         assert_eq!(staged.frontiers.len(), 1);
@@ -3151,7 +4059,8 @@ mod tests {
             std::slice::from_ref(&catalog),
             std::slice::from_ref(&input),
             &original,
-            &[]
+            &[],
+            Default::default(),
         )
         .is_err());
         assert_eq!(original[0].committed_offset_exclusive, 2);
@@ -3536,11 +4445,15 @@ mod tests {
             &output,
         )
         .unwrap();
+        let limits = super::super::RuntimeResourceLimits {
+            max_expansion_rows: 16,
+            ..Default::default()
+        };
         assert!(ArrowSchedule::from_attested_logical_plan(
             &logical,
             std::slice::from_ref(&catalog),
             &output,
-            16,
+            limits,
         )
         .is_ok());
         let mut wrong_output = output.clone();
@@ -3549,7 +4462,7 @@ mod tests {
             &logical,
             std::slice::from_ref(&catalog),
             &wrong_output,
-            16,
+            limits,
         )
         .is_err());
         let mut wrong_logical = logical.clone();
@@ -3558,12 +4471,17 @@ mod tests {
             &wrong_logical,
             std::slice::from_ref(&catalog),
             &output,
-            16,
+            limits,
         )
         .is_err());
-        let graph =
-            ArrowSchedule::from_core_plan(&plan, sql, std::slice::from_ref(&catalog), &output, 16)
-                .unwrap();
+        let graph = ArrowSchedule::from_core_plan(
+            &plan,
+            sql,
+            std::slice::from_ref(&catalog),
+            &output,
+            limits,
+        )
+        .unwrap();
         let mut forged = plan.clone();
         let scan = forged
             .nodes
@@ -3588,7 +4506,7 @@ mod tests {
             sql,
             std::slice::from_ref(&catalog),
             &output,
-            16
+            limits
         )
         .is_err());
         assert!(ArrowSchedule::from_core_plan(
@@ -3596,7 +4514,7 @@ mod tests {
             "SELECT 1",
             std::slice::from_ref(&catalog),
             &output,
-            16
+            limits
         )
         .is_err());
         let batch = RecordBatch::try_new(
@@ -3619,7 +4537,14 @@ mod tests {
             None,
             vec![batch],
         );
-        let roots = stage_real_roots(std::slice::from_ref(&catalog), &[input], &[], &[]).unwrap();
+        let roots = stage_real_roots(
+            std::slice::from_ref(&catalog),
+            &[input],
+            &[],
+            &[],
+            Default::default(),
+        )
+        .unwrap();
         let result = graph.stage(&roots.inputs).unwrap();
         assert_eq!(result[0].rows.num_columns(), 2);
         assert_eq!(result[0].rows.schema().field(0).name(), "x");
@@ -3650,6 +4575,31 @@ enum StoredCell {
     Float64(u64),
     Decimal(i128),
     Text(String),
+    List(Vec<StoredCell>),
+    Bytes(Vec<u8>),
+}
+
+fn is_binary(ty: &DataType) -> bool {
+    matches!(ty, DataType::Binary | DataType::FixedSizeBinary(_))
+}
+
+pub(super) fn binary_value(array: &dyn Array, row: usize) -> Result<&[u8], String> {
+    if row >= array.len() || array.is_null(row) {
+        return Err("missing binary value".into());
+    }
+    match array.data_type() {
+        DataType::Binary => array
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .map(|a| a.value(row)),
+        DataType::FixedSizeBinary(width) if *width > 0 => array
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .map(|a| a.value(row))
+            .filter(|bytes| bytes.len() == *width as usize),
+        _ => None,
+    }
+    .ok_or_else(|| "invalid binary array or width".into())
 }
 
 fn store_cell(value: RuntimeScalarValue) -> StoredCell {
@@ -3680,7 +4630,7 @@ fn load_cell(
 ) -> Result<RuntimeScalarValue, String> {
     use RuntimeScalarTypeV1 as T;
     use RuntimeScalarValue as V;
-    let ty = scalar_type(field.data_type())?;
+    let ty = storage_scalar_type(field.data_type())?;
     if matches!(cell, StoredCell::Null) {
         return if field.is_nullable() {
             Ok(V::Null(ty))
@@ -3723,6 +4673,182 @@ fn load_cell(
     })
 }
 
+fn stored_cell_at(array: &dyn Array, row: usize) -> Result<StoredCell, String> {
+    if let DataType::Struct(fields) = array.data_type() {
+        let parent = array
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .filter(|a| row < a.len())
+            .ok_or("invalid struct row")?;
+        // Child slots under a NULL parent are undefined, not part of its key.
+        // The attested field fixes the tuple's arity and child types, so the
+        // existing length-prefixed sequence key is unambiguous at this ordinal.
+        if parent.is_null(row) {
+            return Ok(StoredCell::Null);
+        }
+        let mut children = Vec::with_capacity(fields.len());
+        for (child, column) in fields.iter().zip(parent.columns()) {
+            let cell = store_cell(arrow_scalar(column.as_ref(), row)?);
+            if !child.is_nullable() && matches!(cell, StoredCell::Null) {
+                return Err("null in non-null struct child".into());
+            }
+            children.push(cell);
+        }
+        return Ok(StoredCell::List(children));
+    }
+    if is_binary(array.data_type()) {
+        if row < array.len() && array.is_null(row) {
+            return Ok(StoredCell::Null);
+        }
+        return Ok(StoredCell::Bytes(binary_value(array, row)?.to_vec()));
+    }
+    if !matches!(array.data_type(), DataType::List(_)) {
+        return arrow_scalar(array, row).map(store_cell);
+    }
+    let list = array
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .filter(|list| row < list.len())
+        .ok_or("invalid list row")?;
+    if list.is_null(row) {
+        return Ok(StoredCell::Null);
+    }
+    let offsets = list.value_offsets();
+    let range = offsets[row] as usize..offsets[row + 1] as usize;
+    let mut children = Vec::with_capacity(range.len());
+    for i in range {
+        children.push(stored_cell_at(list.values().as_ref(), i)?);
+    }
+    Ok(StoredCell::List(children))
+}
+
+// Replay starts with stored cells, not Arrow buffers. Account for the same
+// expansion as expanded_cell_bytes before rebuilding a row or its exact key.
+fn replay_cell_bytes(cell: &StoredCell) -> Result<usize, String> {
+    match cell {
+        StoredCell::List(items) => items.iter().try_fold(CELL_AND_KEY_BYTES, |bytes, item| {
+            bytes
+                .checked_add(replay_cell_bytes(item)?)
+                .ok_or_else(|| "list storage overflow".into())
+        }),
+        StoredCell::Text(_) | StoredCell::Bytes(_) => estimate_cell_bytes(cell)
+            .saturating_sub(std::mem::size_of::<StoredCell>())
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(CELL_AND_KEY_BYTES))
+            .ok_or_else(|| "list storage overflow".into()),
+        _ => Ok(CELL_AND_KEY_BYTES),
+    }
+}
+
+fn stored_cells_at(batch: &RecordBatch, row: usize) -> Result<Vec<StoredCell>, String> {
+    batch
+        .columns()
+        .iter()
+        .map(|column| stored_cell_at(column.as_ref(), row))
+        .collect()
+}
+
+fn stored_array<'a>(
+    cells: impl Iterator<Item = &'a StoredCell>,
+    field: &Field,
+) -> Result<ArrayRef, String> {
+    if let DataType::Struct(fields) = field.data_type() {
+        validate_struct_fields(fields)?;
+        let rows = cells
+            .map(|cell| match cell {
+                StoredCell::Null if field.is_nullable() => Ok(None),
+                StoredCell::List(items) if items.len() == fields.len() => {
+                    Ok(Some(items.as_slice()))
+                }
+                _ => Err("checkpoint struct cell mismatch"),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut columns = Vec::with_capacity(fields.len());
+        for (i, child) in fields.iter().enumerate() {
+            // Required children may have null slots only where the parent is
+            // null. Check present rows against the original field first.
+            let ty = scalar_type(child.data_type())?;
+            let values = rows
+                .iter()
+                .map(|row| match row {
+                    Some(items) => load_cell(&items[i], child),
+                    None => Ok(RuntimeScalarValue::Null(ty)),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let storage = child.as_ref().clone().with_nullable(true);
+            columns.push(scalar_array(&values, &storage)?);
+        }
+        let nulls = rows
+            .iter()
+            .any(Option::is_none)
+            .then(|| NullBuffer::from(rows.iter().map(Option::is_some).collect::<Vec<_>>()));
+        let array = StructArray::try_new(fields.clone(), columns, nulls)
+            .map_err(|error| error.to_string())?;
+        return Ok(Arc::new(array));
+    }
+    if is_binary(field.data_type()) {
+        let mut variable = BinaryBuilder::new();
+        let mut fixed = match field.data_type() {
+            DataType::FixedSizeBinary(width) if *width > 0 => {
+                Some(FixedSizeBinaryBuilder::with_capacity(0, *width))
+            }
+            DataType::Binary => None,
+            _ => return Err("invalid fixed binary width".into()),
+        };
+        for cell in cells {
+            match (cell, &mut fixed) {
+                (StoredCell::Null, Some(builder)) if field.is_nullable() => builder.append_null(),
+                (StoredCell::Null, None) if field.is_nullable() => variable.append_null(),
+                (StoredCell::Bytes(bytes), Some(builder)) => {
+                    builder.append_value(bytes).map_err(|e| e.to_string())?;
+                }
+                (StoredCell::Bytes(bytes), None) => variable.append_value(bytes),
+                _ => return Err("invalid binary checkpoint cell".into()),
+            }
+        }
+        return Ok(match fixed {
+            Some(mut builder) => Arc::new(builder.finish()),
+            None => Arc::new(variable.finish()),
+        });
+    }
+    let DataType::List(child) = field.data_type() else {
+        let scalars = cells
+            .map(|cell| load_cell(cell, field))
+            .collect::<Result<Vec<_>, _>>()?;
+        return scalar_array(&scalars, field);
+    };
+    validate_list_type(field.data_type())?;
+    let mut offsets = vec![0i32];
+    let mut valid = Vec::new();
+    let mut children = Vec::new();
+    for cell in cells {
+        match cell {
+            StoredCell::Null if field.is_nullable() => valid.push(false),
+            StoredCell::List(items) => {
+                let end = children
+                    .len()
+                    .checked_add(items.len())
+                    .ok_or("list length overflow")?;
+                i32::try_from(end).map_err(|_| "list offset overflow")?;
+                children.extend(items.iter());
+                valid.push(true);
+            }
+            _ => return Err("checkpoint list cell mismatch".into()),
+        }
+        offsets.push(children.len() as i32);
+    }
+    let values = stored_array(children.into_iter(), child)?;
+    let nulls = valid.contains(&false).then(|| NullBuffer::from(valid));
+    let list = ListArray::try_new(
+        child.clone(),
+        OffsetBuffer::new(offsets.into()),
+        values,
+        nulls,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Arc::new(list))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 struct StoredRow {
     cells: Vec<StoredCell>,
@@ -3752,6 +4878,21 @@ type BucketedRowBag = BTreeMap<GroupBucketKey, Arc<RowBag>>;
 
 const OUTPUT_BATCH_CHUNK_ROWS: usize = 4_096;
 
+fn stored_columns(rows: &[&StoredRow], schema: &SchemaRef) -> Result<Vec<ArrayRef>, String> {
+    if rows
+        .iter()
+        .any(|row| row.cells.len() != schema.fields().len() || row.count <= 0)
+    {
+        return Err("invalid checkpoint row".into());
+    }
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, field)| stored_array(rows.iter().map(|row| &row.cells[i]), field))
+        .collect()
+}
+
 fn rows_to_change_batches(
     rows: &[&StoredRow],
     schema: &SchemaRef,
@@ -3760,25 +4901,32 @@ fn rows_to_change_batches(
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let num_cols = schema.fields().len();
+    preflight_fixed_binary(schema, rows.len(), max_bytes, false)?;
     let mut batches = Vec::with_capacity(rows.len().div_ceil(OUTPUT_BATCH_CHUNK_ROWS));
     let mut total_bytes = 0usize;
     for chunk in rows.chunks(OUTPUT_BATCH_CHUNK_ROWS) {
-        let mut columns = Vec::with_capacity(num_cols);
-        for (col_idx, field) in schema.fields().iter().enumerate() {
-            let mut scalars = Vec::with_capacity(chunk.len());
+        if schema
+            .fields()
+            .iter()
+            .any(|f| matches!(f.data_type(), DataType::List(_)))
+        {
             for row in chunk {
-                if row.cells.len() != num_cols || row.count <= 0 {
-                    return Err("invalid checkpoint row".into());
+                for cell in &row.cells {
+                    if matches!(cell, StoredCell::List(_)) {
+                        total_bytes = total_bytes
+                            .checked_add(estimate_cell_bytes(cell))
+                            .filter(|n| *n <= max_bytes)
+                            .ok_or("snapshot byte limit")?;
+                    }
                 }
-                scalars.push(load_cell(&row.cells[col_idx], field)?);
             }
-            let array = scalar_array(&scalars, field)?;
+        }
+        let columns = stored_columns(chunk, schema)?;
+        for array in &columns {
             total_bytes = total_bytes
                 .checked_add(array.get_array_memory_size())
                 .filter(|n| *n <= max_bytes)
                 .ok_or("snapshot byte limit")?;
-            columns.push(array);
         }
         let weights: Vec<i64> = chunk.iter().map(|r| r.count).collect();
         let batch = RecordBatch::try_new(schema.clone(), columns).map_err(|e| e.to_string())?;
@@ -3788,15 +4936,7 @@ fn rows_to_change_batches(
 }
 
 fn row_batch(row: &StoredRow, schema: &SchemaRef) -> Result<RecordBatch, String> {
-    if row.cells.len() != schema.fields().len() || row.count <= 0 {
-        return Err("invalid checkpoint row".into());
-    }
-    let arrays = row
-        .cells
-        .iter()
-        .zip(schema.fields())
-        .map(|(cell, field)| scalar_array(&[load_cell(cell, field)?], field))
-        .collect::<Result<Vec<_>, String>>()?;
+    let arrays = stored_columns(&[row], schema)?;
     RecordBatch::try_new(schema.clone(), arrays).map_err(|e| e.to_string())
 }
 
@@ -3822,51 +4962,73 @@ fn canon_f64_bits(bits: u64) -> u64 {
     }
 }
 
+fn append_cell_key(out: &mut Vec<u8>, cell: &StoredCell, canonical_float: bool) {
+    match cell {
+        StoredCell::Null => out.push(0),
+        StoredCell::Bool(v) => {
+            out.push(1);
+            out.push(u8::from(*v));
+        }
+        StoredCell::Signed(v) => {
+            out.push(2);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        StoredCell::Unsigned(v) => {
+            out.push(3);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        StoredCell::Float32(v) => {
+            out.push(4);
+            let bits = if canonical_float {
+                canon_f32_bits(*v)
+            } else {
+                *v
+            };
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        StoredCell::Float64(v) => {
+            out.push(5);
+            let bits = if canonical_float {
+                canon_f64_bits(*v)
+            } else {
+                *v
+            };
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        StoredCell::Decimal(v) => {
+            out.push(6);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        StoredCell::Text(v) => {
+            out.push(7);
+            out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            out.extend_from_slice(v.as_bytes());
+        }
+        StoredCell::Bytes(v) => {
+            out.push(9);
+            out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            out.extend_from_slice(v);
+        }
+        StoredCell::List(items) => {
+            out.push(8);
+            out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for item in items {
+                append_cell_key(out, item, canonical_float);
+            }
+        }
+    }
+}
+
 fn row_key_mode(batch: &RecordBatch, row: usize, canonical_float: bool) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     for column in batch.columns() {
-        match store_cell(arrow_scalar(column.as_ref(), row)?) {
-            StoredCell::Null => out.push(0),
-            StoredCell::Bool(v) => {
-                out.push(1);
-                out.push(u8::from(v));
-            }
-            StoredCell::Signed(v) => {
-                out.push(2);
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            StoredCell::Unsigned(v) => {
-                out.push(3);
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            StoredCell::Float32(v) => {
-                out.push(4);
-                let bits = if canonical_float {
-                    canon_f32_bits(v)
-                } else {
-                    v
-                };
-                out.extend_from_slice(&bits.to_le_bytes());
-            }
-            StoredCell::Float64(v) => {
-                out.push(5);
-                let bits = if canonical_float {
-                    canon_f64_bits(v)
-                } else {
-                    v
-                };
-                out.extend_from_slice(&bits.to_le_bytes());
-            }
-            StoredCell::Decimal(v) => {
-                out.push(6);
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            StoredCell::Text(v) => {
-                out.push(7);
-                out.extend_from_slice(&(v.len() as u64).to_le_bytes());
-                out.extend_from_slice(v.as_bytes());
-            }
-        }
+        let cell = if canonical_float {
+            // Group keys remain scalar-only; lists only have exact bag identity.
+            store_cell(arrow_scalar(column.as_ref(), row)?)
+        } else {
+            stored_cell_at(column.as_ref(), row)?
+        };
+        append_cell_key(&mut out, &cell, canonical_float);
     }
     Ok(out)
 }
@@ -3893,21 +5055,18 @@ fn apply_bag(
             .checked_add(batch.rows.num_rows())
             .ok_or("row limit overflow")?;
         for array in batch.rows.columns() {
+            let cell_bytes = expanded_cell_bytes(array.as_ref())?;
             bytes = bytes
                 .checked_add(array.get_array_memory_size())
+                .and_then(|n| n.checked_add(cell_bytes))
                 .ok_or("byte limit overflow")?;
         }
         if rows > limits.max_expansion_rows || bytes > limits.max_expansion_bytes {
             return Err("input expansion limit".into());
         }
         for index in 0..batch.rows.num_rows() {
-            let key = row_key(&batch.rows, index)?;
-            let cells = batch
-                .rows
-                .columns()
-                .iter()
-                .map(|a| arrow_scalar(a.as_ref(), index).map(store_cell))
-                .collect::<Result<Vec<_>, _>>()?;
+            let cells = stored_cells_at(&batch.rows, index)?;
+            let key = encode_stored_cells(&cells);
             let entry = pending.entry(key).or_insert((0, cells));
             entry.0 = entry
                 .0
@@ -3943,6 +5102,10 @@ struct JoinState {
     right_by_key: BTreeMap<Vec<u8>, RowBag>,
     null_left: RowBag,
     null_right: RowBag,
+    // Derived only for LeftInMark. Cold summaries replace evicted index entries.
+    in_mark_unmatched: BTreeSet<Vec<u8>>,
+    in_mark_cold: BTreeMap<u16, InMarkCold>,
+    in_mark_reads: BTreeMap<u16, Arc<InMarkRead>>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -4039,6 +5202,8 @@ struct StoredGroupStateV2 {
 struct StoredJoinStateV2 {
     left: ColumnarBagV2,
     right: ColumnarBagV2,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    in_mark_cold: BTreeMap<u16, InMarkCold>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -4231,10 +5396,26 @@ fn parse_cold_chunk_key(key: &str, bucket_count: u16) -> Option<ColdChunkKindV1>
 const OUTPUT_IPC_CHUNK_ROWS: usize = 8_192;
 
 fn encode_rows_ipc(rows: &[&StoredRow], schema: &SchemaRef) -> Result<ColumnarBagV2, String> {
+    encode_rows_ipc_with_limit(
+        rows,
+        schema,
+        super::RuntimeResourceLimits::default().max_checkpoint_bytes,
+    )
+}
+
+fn encode_rows_ipc_with_limit(
+    rows: &[&StoredRow],
+    schema: &SchemaRef,
+    max_bytes: usize,
+) -> Result<ColumnarBagV2, String> {
     if rows.is_empty() {
         return Ok(ColumnarBagV2::default());
     }
     let row_count = rows.len();
+    preflight_fixed_binary(schema, row_count, max_bytes, true)?;
+    let check_decoded = preflight_struct_slots(schema, row_count, max_bytes)?
+        || fixed_binary_row_bytes(schema)? != 0;
+    let mut remaining = max_bytes;
     let num_cols = schema.fields().len();
     let mut fields = Vec::with_capacity(num_cols + 1);
     for field in schema.fields() {
@@ -4252,21 +5433,11 @@ fn encode_rows_ipc(rows: &[&StoredRow], schema: &SchemaRef) -> Result<ColumnarBa
         let mut writer = StreamWriter::try_new_with_options(&mut bytes, &ipc_schema, options)
             .map_err(|e| e.to_string())?;
         for chunk in rows.chunks(OUTPUT_IPC_CHUNK_ROWS) {
-            let chunk_len = chunk.len();
-            let mut columns = Vec::with_capacity(num_cols + 1);
-            for (col_idx, field) in schema.fields().iter().enumerate() {
-                let mut scalars = Vec::with_capacity(chunk_len);
-                for row in chunk {
-                    if row.cells.len() != num_cols || row.count <= 0 {
-                        return Err("invalid checkpoint row".into());
-                    }
-                    scalars.push(load_cell(&row.cells[col_idx], field)?);
-                }
-                let array = scalar_array(&scalars, field)?;
+            let mut columns = stored_columns(chunk, schema)?;
+            for array in &columns {
                 uncompressed_bytes = uncompressed_bytes
                     .checked_add(array.get_array_memory_size() as u64)
                     .ok_or("checkpoint IPC byte size overflow")?;
-                columns.push(array);
             }
             let weights = Int64Array::from_iter_values(chunk.iter().map(|r| r.count));
             uncompressed_bytes = uncompressed_bytes
@@ -4275,6 +5446,11 @@ fn encode_rows_ipc(rows: &[&StoredRow], schema: &SchemaRef) -> Result<ColumnarBa
             columns.push(Arc::new(weights));
             let batch =
                 RecordBatch::try_new(ipc_schema.clone(), columns).map_err(|e| e.to_string())?;
+            if check_decoded {
+                // Include the actual Arrow buffers, other columns and weight
+                // in the same cumulative budget used by both IPC readers.
+                charge_ipc_batch(&batch, &mut remaining)?;
+            }
             writer.write(&batch).map_err(|e| e.to_string())?;
         }
         writer.finish().map_err(|e| e.to_string())?;
@@ -4305,6 +5481,9 @@ fn open_rows_ipc_reader<'a>(
     if encoded.uncompressed_bytes > max_bytes as u64 {
         return Err("runtime_checkpoint_bytes: columnar IPC exceeds limit".into());
     }
+    let rows = usize::try_from(encoded.rows).map_err(|_| "IPC row count overflow")?;
+    preflight_fixed_binary(schema, rows, max_bytes, true)?;
+    preflight_struct_slots(schema, rows, max_bytes)?;
     let reader = StreamReader::try_new(std::io::Cursor::new(encoded.ipc.0.as_slice()), None)
         .map_err(|e| format!("invalid columnar IPC stream: {e}"))?;
     let ipc_schema = reader.schema();
@@ -4330,18 +5509,40 @@ fn open_rows_ipc_reader<'a>(
     Ok(Some(reader))
 }
 
+// Both restore paths materialize cells: even the Arrow-only snapshot reader
+// builds exact row keys to detect duplicates. Charge the decoded batch, not
+// just the writer's buffer estimate, before either path visits its first row.
+fn charge_ipc_batch(batch: &RecordBatch, remaining: &mut usize) -> Result<(), String> {
+    for column in batch.columns() {
+        let cells = expanded_cell_bytes(column.as_ref())?;
+        *remaining = remaining
+            .checked_sub(column.get_array_memory_size())
+            .and_then(|n| n.checked_sub(cells))
+            .ok_or("runtime_checkpoint_bytes: decoded columnar IPC exceeds limit")?;
+    }
+    Ok(())
+}
+
 fn decode_rows_ipc(
     encoded: &ColumnarBagV2,
     schema: &SchemaRef,
-    max_bytes: usize,
+    mut max_bytes: usize,
 ) -> Result<Vec<(Vec<u8>, StoredRow)>, String> {
-    let Some(mut reader) = open_rows_ipc_reader(encoded, schema, max_bytes)? else {
+    decode_rows_ipc_budgeted(encoded, schema, &mut max_bytes, false)
+}
+
+fn decode_rows_ipc_budgeted(
+    encoded: &ColumnarBagV2,
+    schema: &SchemaRef,
+    remaining: &mut usize,
+    temporary_mark_read: bool,
+) -> Result<Vec<(Vec<u8>, StoredRow)>, String> {
+    let Some(mut reader) = open_rows_ipc_reader(encoded, schema, *remaining)? else {
         return Ok(Vec::new());
     };
     let num_cols = schema.fields().len();
-    let mut out = Vec::with_capacity(usize::try_from(encoded.rows).unwrap_or(0));
+    let mut out = Vec::new();
     let mut total_rows = 0u64;
-    let mut total_bytes = 0usize;
     let mut seen_batch = false;
     while let Some(batch) = reader
         .next()
@@ -4349,19 +5550,7 @@ fn decode_rows_ipc(
         .map_err(|e| format!("invalid columnar IPC batch: {e}"))?
     {
         seen_batch = true;
-        let batch_bytes = batch
-            .columns()
-            .iter()
-            .try_fold(0usize, |acc, col| {
-                acc.checked_add(col.get_array_memory_size())
-            })
-            .ok_or("columnar IPC memory size overflow")?;
-        total_bytes = total_bytes
-            .checked_add(batch_bytes)
-            .ok_or("columnar IPC memory size overflow")?;
-        if total_bytes > max_bytes {
-            return Err("runtime_checkpoint_bytes: decoded columnar IPC exceeds limit".into());
-        }
+        charge_ipc_batch(&batch, remaining)?;
         total_rows = total_rows
             .checked_add(batch.num_rows() as u64)
             .ok_or("columnar IPC row count overflow")?;
@@ -4381,12 +5570,15 @@ fn decode_rows_ipc(
             if count <= 0 {
                 return Err("invalid checkpoint row".into());
             }
-            let mut cells = Vec::with_capacity(num_cols);
-            for col in data_batch.columns() {
-                cells.push(store_cell(arrow_scalar(col.as_ref(), row_idx)?));
+            let cells = stored_cells_at(&data_batch, row_idx)?;
+            let key = encode_stored_cells(&cells);
+            let row = StoredRow { cells, count };
+            if temporary_mark_read {
+                // Scalar IPC buffers can be much smaller than the owned bag.
+                charge_in_mark_read(remaining, estimate_row_bytes(&row))?;
+                charge_in_mark_read(remaining, in_mark_key_bytes(&key))?;
             }
-            let key = row_key(&data_batch, row_idx)?;
-            out.push((key, StoredRow { cells, count }));
+            out.push((key, row));
         }
     }
     if !seen_batch {
@@ -4408,10 +5600,9 @@ fn decode_change_batches_ipc(
     };
     let num_cols = schema.fields().len();
     let mut batches = Vec::new();
-    let mut seen_keys =
-        std::collections::HashSet::with_capacity(usize::try_from(encoded.rows).unwrap_or(0));
+    let mut seen_keys = std::collections::HashSet::new();
     let mut total_rows = 0u64;
-    let mut total_bytes = 0usize;
+    let mut remaining = max_bytes;
     let mut seen_batch = false;
     while let Some(batch) = reader
         .next()
@@ -4419,19 +5610,7 @@ fn decode_change_batches_ipc(
         .map_err(|e| format!("invalid columnar IPC batch: {e}"))?
     {
         seen_batch = true;
-        let batch_bytes = batch
-            .columns()
-            .iter()
-            .try_fold(0usize, |acc, col| {
-                acc.checked_add(col.get_array_memory_size())
-            })
-            .ok_or("columnar IPC memory size overflow")?;
-        total_bytes = total_bytes
-            .checked_add(batch_bytes)
-            .ok_or("columnar IPC memory size overflow")?;
-        if total_bytes > max_bytes {
-            return Err("runtime_checkpoint_bytes: decoded columnar IPC exceeds limit".into());
-        }
+        charge_ipc_batch(&batch, &mut remaining)?;
         total_rows = total_rows
             .checked_add(batch.num_rows() as u64)
             .ok_or("columnar IPC row count overflow")?;
@@ -4491,7 +5670,7 @@ fn encode_group_state_v2<'a>(
     let mut ext_group_idx: Vec<u32> = Vec::new();
     let mut ext_agg_idx: Vec<u32> = Vec::new();
     let mut ext_val: Vec<i64> = Vec::new();
-    let mut ext_count_le: Vec<[u8; 16]> = Vec::new();
+    let mut ext_count_le = BinaryBuilder::new();
 
     let mut alg_keys: Vec<&'a [u8]> = Vec::new();
     let mut alg_key_cells: Vec<Vec<u8>> = Vec::new();
@@ -4502,7 +5681,7 @@ fn encode_group_state_v2<'a>(
     let mut alg_ext_g_idx: Vec<u32> = Vec::new();
     let mut alg_ext_a_idx: Vec<u16> = Vec::new();
     let mut alg_ext_val: Vec<i64> = Vec::new();
-    let mut alg_ext_count: Vec<i64> = Vec::new();
+    let mut alg_ext_count_le = BinaryBuilder::new();
 
     for (key, bag) in groups {
         if let Some(acc) = &bag.algebraic {
@@ -4529,9 +5708,7 @@ fn encode_group_state_v2<'a>(
                     alg_ext_g_idx.push(g_u32);
                     alg_ext_a_idx.push(a_u16);
                     alg_ext_val.push(val);
-                    alg_ext_count.push(
-                        i64::try_from(cnt).map_err(|_| "group alg_extrema_ipc count overflow")?,
-                    );
+                    alg_ext_count_le.append_value(cnt.to_le_bytes());
                 }
             }
             continue;
@@ -4548,7 +5725,7 @@ fn encode_group_state_v2<'a>(
                 ext_group_idx.push(g_u32);
                 ext_agg_idx.push(a_u32);
                 ext_val.push(val);
-                ext_count_le.push(cnt.to_le_bytes());
+                ext_count_le.append_value(cnt.to_le_bytes());
             }
         }
     }
@@ -4606,14 +5783,13 @@ fn encode_group_state_v2<'a>(
             Field::new("val", DataType::Int64, false),
             Field::new("count_le", DataType::Binary, false),
         ]));
-        let count_refs: Vec<&[u8]> = ext_count_le.iter().map(|b| b.as_slice()).collect();
         let ext_batch = RecordBatch::try_new(
             ext_schema,
             vec![
                 Arc::new(arrow::array::UInt32Array::from(ext_group_idx)),
                 Arc::new(arrow::array::UInt32Array::from(ext_agg_idx)),
                 Arc::new(Int64Array::from(ext_val)),
-                Arc::new(arrow::array::BinaryArray::from_vec(count_refs)),
+                Arc::new(ext_count_le.finish()),
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -4657,7 +5833,7 @@ fn encode_group_state_v2<'a>(
             Field::new("group_idx", DataType::UInt32, false),
             Field::new("agg_idx", DataType::UInt16, false),
             Field::new("val", DataType::Int64, false),
-            Field::new("count", DataType::Int64, false),
+            Field::new("count_le", DataType::Binary, false),
         ]));
         let ext_batch = RecordBatch::try_new(
             ext_schema,
@@ -4665,7 +5841,7 @@ fn encode_group_state_v2<'a>(
                 Arc::new(arrow::array::UInt32Array::from(alg_ext_g_idx)),
                 Arc::new(arrow::array::UInt16Array::from(alg_ext_a_idx)),
                 Arc::new(Int64Array::from(alg_ext_val)),
-                Arc::new(Int64Array::from(alg_ext_count)),
+                Arc::new(alg_ext_count_le.finish()),
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -4682,12 +5858,27 @@ fn encode_group_state_v2<'a>(
     })
 }
 
+fn decode_extrema_count(counts: &BinaryArray, row: usize) -> Result<i128, String> {
+    if counts.is_null(row) {
+        return Err("null checkpoint extrema count".into());
+    }
+    let bytes = counts
+        .value(row)
+        .try_into()
+        .map_err(|_| "group extrema_ipc count_le width mismatch")?;
+    let count = i128::from_le_bytes(bytes);
+    if count <= 0 {
+        return Err("invalid checkpoint extrema multiplicity".into());
+    }
+    Ok(count)
+}
+
 fn decode_group_state_v2(
     encoded: &StoredGroupStateV2,
-    input_schema: &SchemaRef,
+    plan: &GroupPlan<'_>,
     max_bytes: usize,
 ) -> Result<GroupState, String> {
-    let decoded_rows = decode_rows_ipc(&encoded.rows, input_schema, max_bytes)?;
+    let decoded_rows = decode_rows_ipc(&encoded.rows, plan.input_schema, max_bytes)?;
     let mut groups = GroupState::new();
     let decode_batch_checked = |bag: &ColumnarBagV2, label: &str| -> Result<RecordBatch, String> {
         if bag.uncompressed_bytes > max_bytes as u64 {
@@ -4764,16 +5955,25 @@ fn decode_group_state_v2(
             .as_any()
             .downcast_ref::<arrow::array::UInt32Array>()
             .ok_or("group algebraic_ipc extrema_len type mismatch")?;
-        let mut alg_ext_vecs: Vec<Vec<BTreeMap<i64, i128>>> = (0..alg_batch.num_rows())
-            .map(|i| vec![BTreeMap::new(); ext_len_col.value(i) as usize])
-            .collect();
+        // Check widths against the bound plan before allocating checkpoint-sized vectors.
+        let width = plan.aggregates.len();
+        if !is_algebraic_group_plan(plan)
+            || (0..alg_batch.num_rows()).any(|i| {
+                ext_len_col.value(i) as usize != width
+                    || nn_col.value(i).len() != width * std::mem::size_of::<i128>()
+                    || sum_col.value(i).len() != width * std::mem::size_of::<i128>()
+            })
+        {
+            return Err("invalid checkpoint algebraic aggregate dimensions".into());
+        }
+        let mut alg_ext_vecs = vec![vec![BTreeMap::new(); width]; alg_batch.num_rows()];
         if let Some(ext_bag) = &encoded.alg_extrema_ipc {
             let ext_batch = decode_batch_checked(ext_bag, "group alg_extrema_ipc")?;
             let expected_ext = Schema::new(vec![
                 Field::new("group_idx", DataType::UInt32, false),
                 Field::new("agg_idx", DataType::UInt16, false),
                 Field::new("val", DataType::Int64, false),
-                Field::new("count", DataType::Int64, false),
+                Field::new("count_le", DataType::Binary, false),
             ]);
             if ext_batch.schema().fields() != expected_ext.fields() {
                 return Err("group alg_extrema_ipc schema mismatch".into());
@@ -4796,13 +5996,13 @@ fn decode_group_state_v2(
             let c_col = ext_batch
                 .column(3)
                 .as_any()
-                .downcast_ref::<Int64Array>()
-                .ok_or("group alg_extrema_ipc count type mismatch")?;
+                .downcast_ref::<BinaryArray>()
+                .ok_or("group alg_extrema_ipc count_le type mismatch")?;
             for i in 0..ext_batch.num_rows() {
                 let g_idx = g_col.value(i) as usize;
                 let a_idx = a_col.value(i) as usize;
                 let val = v_col.value(i);
-                let cnt = i128::from(c_col.value(i));
+                let cnt = decode_extrema_count(c_col, i)?;
                 let slot = alg_ext_vecs
                     .get_mut(g_idx)
                     .and_then(|v| v.get_mut(a_idx))
@@ -4831,6 +6031,7 @@ fn decode_group_state_v2(
                 sums: decode_i128_vec(sum_col.value(idx))?,
                 extrema,
             };
+            validate_algebraic_acc(&acc, plan)?;
             if groups
                 .insert(
                     key_col.value(idx).to_vec(),
@@ -4879,9 +6080,11 @@ fn decode_group_state_v2(
             .ok_or("group meta_ipc extrema_len type mismatch")?;
 
         let n_groups = meta_batch.num_rows();
-        let mut extrema_vecs: Vec<Vec<BTreeMap<i64, i128>>> = (0..n_groups)
-            .map(|i| vec![BTreeMap::new(); ext_len_col.value(i) as usize])
-            .collect();
+        let width = plan.aggregates.len();
+        if (0..n_groups).any(|i| ext_len_col.value(i) as usize != width) {
+            return Err("invalid checkpoint group extrema dimensions".into());
+        }
+        let mut extrema_vecs = vec![vec![BTreeMap::new(); width]; n_groups];
 
         if let Some(ext_bag) = &encoded.extrema_ipc {
             let ext_batch = decode_batch_checked(ext_bag, "group extrema_ipc")?;
@@ -4912,17 +6115,13 @@ fn decode_group_state_v2(
             let c_col = ext_batch
                 .column(3)
                 .as_any()
-                .downcast_ref::<arrow::array::BinaryArray>()
+                .downcast_ref::<BinaryArray>()
                 .ok_or("group extrema_ipc count_le type mismatch")?;
             for i in 0..ext_batch.num_rows() {
                 let g_idx = g_col.value(i) as usize;
                 let a_idx = a_col.value(i) as usize;
                 let val = v_col.value(i);
-                let bytes: [u8; 16] = c_col
-                    .value(i)
-                    .try_into()
-                    .map_err(|_| "group extrema_ipc count_le width mismatch")?;
-                let cnt = i128::from_le_bytes(bytes);
+                let cnt = decode_extrema_count(c_col, i)?;
                 let slot = extrema_vecs
                     .get_mut(g_idx)
                     .and_then(|v| v.get_mut(a_idx))
@@ -5008,6 +6207,10 @@ fn decode_group_state_v2(
 fn estimate_cell_bytes(cell: &StoredCell) -> usize {
     std::mem::size_of::<StoredCell>().saturating_add(match cell {
         StoredCell::Text(s) => s.len(),
+        StoredCell::Bytes(bytes) => bytes.len(),
+        StoredCell::List(items) => items.iter().fold(0usize, |n, item| {
+            n.saturating_add(estimate_cell_bytes(item))
+        }),
         _ => 0,
     })
 }
@@ -5069,6 +6272,8 @@ pub(super) struct EngineState {
     cold_state_refs: BTreeMap<String, EventTimeStateRef>,
     bucket_last_epoch: BTreeMap<String, u64>,
     hydrated_cold_keys: BTreeSet<String>,
+    // Transient only: all LeftInMark nodes share one cold-read allowance.
+    in_mark_read_bytes: usize,
 }
 
 fn apply_bucketed_bag(
@@ -5088,15 +6293,18 @@ fn apply_bucketed_bag(
             .checked_add(batch.rows.num_rows())
             .ok_or("row limit overflow")?;
         for array in batch.rows.columns() {
+            let cell_bytes = expanded_cell_bytes(array.as_ref())?;
             bytes = bytes
                 .checked_add(array.get_array_memory_size())
+                .and_then(|n| n.checked_add(cell_bytes))
                 .ok_or("byte limit overflow")?;
         }
         if rows > limits.max_expansion_rows || bytes > limits.max_expansion_bytes {
             return Err("expansion limit exceeded".into());
         }
         for row in 0..batch.rows.num_rows() {
-            let key = row_key(&batch.rows, row)?;
+            let cells = stored_cells_at(&batch.rows, row)?;
+            let key = encode_stored_cells(&cells);
             let bucket = if let Some(col) = output_window_col {
                 if let Some(array) = batch.rows.columns().get(col) {
                     if let Ok(RuntimeScalarValue::TimestampNanosecond(w))
@@ -5120,10 +6328,6 @@ fn apply_bucketed_bag(
             if let Some(entry) = pending.get_mut(&key) {
                 entry.0 = entry.0.checked_add(delta).ok_or("weight overflow")?;
             } else {
-                let mut cells = Vec::with_capacity(batch.rows.num_columns());
-                for column in batch.rows.columns() {
-                    cells.push(store_cell(arrow_scalar(column.as_ref(), row)?));
-                }
                 pending.insert(key, (delta, cells));
             }
         }
@@ -5181,6 +6385,11 @@ impl EngineState {
             }
         }
         for (id, js) in &self.joins {
+            total = total.saturating_add(
+                js.in_mark_cold
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(u16, InMarkCold)>()),
+            );
             for (jk, bag) in &js.left_by_key {
                 let bkey = join_bucket_cold_key(
                     id,
@@ -5189,6 +6398,7 @@ impl EngineState {
                 if !self.cold_state_refs.contains_key(&bkey) {
                     total = total
                         .saturating_add(jk.len())
+                        .saturating_add(js.in_mark_index_bytes(jk))
                         .saturating_add(estimate_bag_bytes(bag));
                 }
             }
@@ -5217,9 +6427,17 @@ impl EngineState {
 pub(super) struct EngineCandidate {
     state: EngineState,
     output: Vec<ChangeBatch>,
+    encoded: Option<ArrowState>,
 }
 impl EngineCandidate {
-    pub(super) fn into_parts(self) -> (EngineState, Vec<ChangeBatch>) {
+    pub(super) fn into_precommit_parts(
+        self,
+    ) -> (EngineState, Vec<ChangeBatch>, Option<ArrowState>) {
+        (self.state, self.output, self.encoded)
+    }
+
+    #[cfg(test)]
+    fn into_parts(self) -> (EngineState, Vec<ChangeBatch>) {
         (self.state, self.output)
     }
 }
@@ -5310,13 +6528,9 @@ impl ArrowDag {
                 limits.validate_checkpoint_value(logical)?;
             }
         }
-        let schedule = ArrowSchedule::from_attested_logical_plan(
-            logical,
-            catalogs,
-            output_schema,
-            limits.max_expansion_rows,
-        )
-        .map_err(engine_error)?;
+        let schedule =
+            ArrowSchedule::from_attested_logical_plan(logical, catalogs, output_schema, limits)
+                .map_err(engine_error)?;
         let implementation = logical
             .execution_implementation
             .as_ref()
@@ -5395,6 +6609,7 @@ impl ArrowDag {
             cold_state_refs: BTreeMap::new(),
             bucket_last_epoch: BTreeMap::new(),
             hydrated_cold_keys: BTreeSet::new(),
+            in_mark_read_bytes: 0,
         };
         self.encode_state(&state)?;
         Ok(state)
@@ -5430,6 +6645,7 @@ impl ArrowDag {
             inputs,
             &state.frontiers,
             &state.event_frontiers,
+            self.limits,
         )
         .map_err(engine_error)?;
         let mut work = BTreeMap::<String, usize>::new();
@@ -5450,6 +6666,10 @@ impl ArrowDag {
                     .flatten()
                     .try_fold(0usize, |n, batch| n.checked_add(batch.rows.num_rows()))
                     .ok_or_else(|| engine_error("work overflow"))?,
+                // The static lower bound for UNNEST and its identity output is zero:
+                // even a nonempty batch can contain only empty or NULL lists.
+                // transform_batch bounds expansion and charges both nodes at actual size.
+                NodeOp::DataFusionProject { projection, .. } if projection.expands_rows() => 0,
                 NodeOp::Project { input, .. }
                 | NodeOp::TypedFilter { input, .. }
                 | NodeOp::TypedProject { input, .. }
@@ -5571,6 +6791,7 @@ impl ArrowDag {
             next.cold_state_refs.remove(&key);
             next.hydrated_cold_keys.remove(&key);
         }
+        next.release_in_mark_reads();
         for key in pruned_cold_keys {
             next.cold_state_refs.remove(&key);
             next.bucket_last_epoch.remove(&key);
@@ -5590,15 +6811,44 @@ impl ArrowDag {
         super::checkpoint_common::retain_recent_applied_epochs(&mut next.applied);
         next.frontiers = roots.frontiers;
         next.event_frontiers = roots.event_frontiers;
-        // Skip redundant double serialization when budget is ample; exact
-        // ArrowState encoding and validation still runs in checkpoint().
-        if self.limits.max_checkpoint_bytes <= 1_048_576 {
-            self.encode_state(&next)?;
-        }
+        // Struct child buffers and exact keys can exceed the restore ceiling
+        // even when the compressed input is small. Check before committing.
+        let encoded = if self.limits.max_checkpoint_bytes <= 1_048_576 || self.has_struct_input() {
+            Some(self.encode_state(&next)?)
+        } else {
+            None
+        };
         Ok(PreparedEpoch::Candidate(EngineCandidate {
             state: next,
             output: delta,
+            encoded,
         }))
+    }
+
+    pub(super) fn output_schema(&self) -> &SchemaRef {
+        &self.schedule.nodes[&self.schedule.output].schema
+    }
+
+    pub(super) fn has_struct_input(&self) -> bool {
+        self.schedule.sources.values().any(|schema| {
+            schema
+                .fields()
+                .iter()
+                .any(|field| matches!(field.data_type(), DataType::Struct(_)))
+        })
+    }
+
+    pub(super) fn has_fixed_binary(&self) -> bool {
+        self.schedule
+            .sources
+            .values()
+            .chain(std::iter::once(self.output_schema()))
+            .any(|schema| {
+                schema
+                    .fields()
+                    .iter()
+                    .any(|field| matches!(field.data_type(), DataType::FixedSizeBinary(_)))
+            })
     }
 
     pub(super) fn output_bag(
@@ -5731,6 +6981,8 @@ pub(super) fn checkpoint_output_with_schema(
         .field_bounded("output", limits.max_snapshot_bytes)
         .map_err(|_| field("output"))?
         .ok_or_else(|| field("output"))?;
+    preflight_fixed_binary(schema, rows.len(), limits.max_snapshot_bytes, false)
+        .map_err(engine_error)?;
     for row in rows {
         let batch = row_batch(&row, schema).map_err(engine_error)?;
         let key = row_key(&batch, 0).map_err(engine_error)?;
@@ -5756,7 +7008,15 @@ impl ArrowDag {
         for bag in state.output.values() {
             out_rows.extend(bag.values());
         }
-        let output_ipc = Some(encode_rows_ipc(&out_rows, output_schema).map_err(engine_error)?);
+        // The detached publication reader has a separate snapshot ceiling.
+        let output_limit = self
+            .limits
+            .max_checkpoint_bytes
+            .min(self.limits.max_snapshot_bytes);
+        let output_ipc = Some(
+            encode_rows_ipc_with_limit(&out_rows, output_schema, output_limit)
+                .map_err(engine_error)?,
+        );
         let mut sources_ipc = Vec::new();
         if retains_sources {
             for (source, bag) in &state.sources {
@@ -5765,9 +7025,11 @@ impl ArrowDag {
                     .sources
                     .get(source)
                     .ok_or_else(|| engine_error("unknown source schema in encode_state"))?;
+                let rows = bag.values().collect::<Vec<_>>();
                 sources_ipc.push((
                     source.clone(),
-                    encode_row_bag_ipc(bag, schema).map_err(engine_error)?,
+                    encode_rows_ipc_with_limit(&rows, schema, self.limits.max_checkpoint_bytes)
+                        .map_err(engine_error)?,
                 ));
             }
         }
@@ -5814,13 +7076,21 @@ impl ArrowDag {
             else {
                 return Err(engine_error("join state node kind mismatch"));
             };
+            // Staged exports and hydrated read-only buckets are still resident
+            // but serialize by reference, just like fully evicted buckets.
+            let mut in_mark_cold = js.in_mark_cold.clone();
+            let in_mark = self.schedule.nodes[id].op.is_left_in_mark();
             let mut left_rows: Vec<&StoredRow> = Vec::new();
             for (jk, bag) in &js.left_by_key {
-                if !state.cold_state_refs.contains_key(&join_bucket_cold_key(
-                    id,
-                    state_bucket_for_key_with_count(jk, state.bucket_count),
-                )) {
+                let bucket = state_bucket_for_key_with_count(jk, state.bucket_count);
+                if !state
+                    .cold_state_refs
+                    .contains_key(&join_bucket_cold_key(id, bucket))
+                {
                     left_rows.extend(bag.values());
+                } else if in_mark {
+                    in_mark_cold.entry(bucket).or_default().has_unmatched |=
+                        js.in_mark_unmatched.contains(jk);
                 }
             }
             if !state
@@ -5828,14 +7098,19 @@ impl ArrowDag {
                 .contains_key(&join_bucket_cold_key(id, 0))
             {
                 left_rows.extend(js.null_left.values());
+            } else if in_mark && (!js.null_left.is_empty() || !js.null_right.is_empty()) {
+                in_mark_cold.entry(0).or_default().has_null = !js.null_right.is_empty();
             }
             let mut right_rows: Vec<&StoredRow> = Vec::new();
             for (jk, bag) in &js.right_by_key {
-                if !state.cold_state_refs.contains_key(&join_bucket_cold_key(
-                    id,
-                    state_bucket_for_key_with_count(jk, state.bucket_count),
-                )) {
+                let bucket = state_bucket_for_key_with_count(jk, state.bucket_count);
+                if !state
+                    .cold_state_refs
+                    .contains_key(&join_bucket_cold_key(id, bucket))
+                {
                     right_rows.extend(bag.values());
+                } else if in_mark {
+                    in_mark_cold.entry(bucket).or_default().has_right = true;
                 }
             }
             if !state
@@ -5844,12 +7119,13 @@ impl ArrowDag {
             {
                 right_rows.extend(js.null_right.values());
             }
-            if !left_rows.is_empty() || !right_rows.is_empty() {
+            if !left_rows.is_empty() || !right_rows.is_empty() || !in_mark_cold.is_empty() {
                 joins_ipc.insert(
                     id.clone(),
                     StoredJoinStateV2 {
                         left: encode_rows_ipc(&left_rows, left_schema).map_err(engine_error)?,
                         right: encode_rows_ipc(&right_rows, right_schema).map_err(engine_error)?,
+                        in_mark_cold,
                     },
                 );
             }
@@ -5975,6 +7251,9 @@ impl ArrowDag {
         {
             return Err(engine_error("mixed v1/v2 checkpoint state fields"));
         }
+        if body.sources_omitted && self.retains_sources() {
+            return Err(engine_error("checkpoint omits required replay sources"));
+        }
         if body.sources_omitted && (!body.sources.is_empty() || !body.sources_ipc.is_empty()) {
             return Err(engine_error("sources present when sources_omitted is true"));
         }
@@ -6000,6 +7279,9 @@ impl ArrowDag {
                     .get(&id)
                     .ok_or_else(|| engine_error("checkpoint source mismatch"))?;
                 let mut bag = RowBag::new();
+                preflight_fixed_binary(schema, rows.len(), max_bytes, true)
+                    .map_err(engine_error)?;
+                preflight_struct_slots(schema, rows.len(), max_bytes).map_err(engine_error)?;
                 for row in rows {
                     let batch = row_batch(&row, schema).map_err(engine_error)?;
                     let key = row_key(&batch, 0).map_err(engine_error)?;
@@ -6035,6 +7317,8 @@ impl ArrowDag {
                 }
             }
         } else {
+            preflight_fixed_binary(schema, body.output.len(), max_bytes, true)
+                .map_err(engine_error)?;
             for row in body.output {
                 let batch = row_batch(&row, schema).map_err(engine_error)?;
                 let key = row_key(&batch, 0).map_err(engine_error)?;
@@ -6163,18 +7447,12 @@ impl ArrowDag {
         };
         if is_v2 {
             for (id, encoded) in body.groups_ipc {
-                let input_schema = match &self
+                let plan = self
                     .schedule
-                    .nodes
-                    .get(&id)
-                    .ok_or_else(|| engine_error("unknown group node in checkpoint"))?
-                    .op
-                {
-                    NodeOp::GroupAggregate { input, .. } => &self.schedule.nodes[input].schema,
-                    _ => return Err(engine_error("checkpoint group state node kind mismatch")),
-                };
-                let decoded = decode_group_state_v2(&encoded, input_schema, max_bytes)
+                    .checkpoint_group_plan(&id)
                     .map_err(engine_error)?;
+                let decoded =
+                    decode_group_state_v2(&encoded, &plan, max_bytes).map_err(engine_error)?;
                 groups.insert(id.clone(), insert_flat_groups(&id, decoded));
             }
         } else {
@@ -6233,6 +7511,22 @@ impl ArrowDag {
                         return Err(engine_error("duplicate checkpoint join null right row"));
                     }
                 }
+                if node.op.is_left_in_mark() {
+                    for (&bucket, summary) in &stored_join.in_mark_cold {
+                        if bucket >= bucket_count
+                            || (bucket != 0 && summary.has_null)
+                            || !body
+                                .cold_state_refs
+                                .contains_key(&join_bucket_cold_key(&id, bucket))
+                        {
+                            return Err(engine_error("invalid LeftInMark cold summary"));
+                        }
+                    }
+                    js.in_mark_cold = stored_join.in_mark_cold;
+                    js.index_in_mark();
+                } else if !stored_join.in_mark_cold.is_empty() {
+                    return Err(engine_error("unexpected LeftInMark cold summary"));
+                }
                 joins.insert(id, js);
             }
         } else {
@@ -6284,6 +7578,9 @@ impl ArrowDag {
                     } else if js.null_right.insert(rk, row).is_some() {
                         return Err(engine_error("duplicate checkpoint join null right row"));
                     }
+                }
+                if node.op.is_left_in_mark() {
+                    js.index_in_mark();
                 }
                 joins.insert(id, js);
             }
@@ -6472,6 +7769,13 @@ impl ArrowDag {
                     ) {
                         return Err(engine_error("cold join ref node mismatch"));
                     }
+                    if self.schedule.nodes[&node_id].op.is_left_in_mark()
+                        && !joins
+                            .get(&node_id)
+                            .is_some_and(|js| js.in_mark_cold.contains_key(&bucket))
+                    {
+                        return Err(engine_error("missing LeftInMark cold summary"));
+                    }
                     if joins.get(&node_id).is_some_and(|js| {
                         js.left_by_key
                             .keys()
@@ -6516,7 +7820,69 @@ impl ArrowDag {
             cold_state_refs: body.cold_state_refs,
             bucket_last_epoch: body.bucket_last_epoch,
             hydrated_cold_keys: BTreeSet::new(),
+            in_mark_read_bytes: 0,
         })
+    }
+
+    // Validate only the incoming bucket. Source-backed restore instead compares
+    // the complete groups reconstructed by SnapshotReplay.
+    fn validate_restored_group_bucket(
+        &self,
+        groups: &GroupState,
+        plan: &GroupPlan<'_>,
+    ) -> Result<(), String> {
+        // Match group_row_key, not exact row identity (signed zero and NaNs).
+        let mut derived = Vec::new();
+        for (key, bag) in groups {
+            let mut total_rows = 0;
+            let mut remaining_bytes = self.limits.max_expansion_bytes;
+            let mut budget = GroupBudget {
+                total_rows: &mut total_rows,
+                remaining_bytes: &mut remaining_bytes,
+                limits: self.limits,
+                snapshot: true,
+            };
+            if let Some(acc) = &bag.algebraic {
+                derived.clear();
+                for cell in &acc.key_cells {
+                    append_cell_key(&mut derived, cell, true);
+                }
+                if derived != *key {
+                    return Err("checkpoint group key mismatch".into());
+                }
+                let cells = algebraic_group_output_cells(acc, plan)?;
+                reserve_algebraic_group_row(&cells, plan, &mut budget)?;
+                continue;
+            }
+            if plan.group_ordinals.is_empty() {
+                // A global group has an empty key even when it has no rows.
+                if !key.is_empty() {
+                    return Err("checkpoint group key mismatch".into());
+                }
+            } else {
+                if bag.rows.is_empty() {
+                    return Err("checkpoint source, aggregate, or output mismatch".into());
+                }
+                for row in bag.rows.values() {
+                    derived.clear();
+                    for &ordinal in plan.group_ordinals {
+                        let cell = row
+                            .cells
+                            .get(ordinal)
+                            .ok_or("missing checkpoint group key")?;
+                        append_cell_key(&mut derived, cell, true);
+                    }
+                    if derived != *key {
+                        return Err("checkpoint group key mismatch".into());
+                    }
+                }
+            }
+            let (_, extrema) = integer_group_row(&bag.rows, plan, &mut budget)?;
+            if extrema != bag.extrema {
+                return Err("checkpoint source, aggregate, or output mismatch".into());
+            }
+        }
+        Ok(())
     }
 
     /// Structural integrity validation used when raw `sources` are omitted
@@ -6527,74 +7893,13 @@ impl ArrowDag {
         watermark_gates: &BTreeMap<String, WatermarkGateState>,
     ) -> Result<(), velorix_core::standing_program::StandingProgramRuntimeError> {
         for (id, buckets) in groups {
-            let Some(node) = self.schedule.nodes.get(id) else {
-                return Err(engine_error("unknown group node in checkpoint"));
-            };
-            let NodeOp::GroupAggregate {
-                input,
-                group_ordinals,
-                aggregates,
-                outputs,
-                bindings,
-                ..
-            } = &node.op
-            else {
-                return Err(engine_error("checkpoint group state node kind mismatch"));
-            };
-            let plan = GroupPlan {
-                input_schema: &self.schedule.nodes[input].schema,
-                output_schema: &node.schema,
-                group_ordinals,
-                aggregates,
-                outputs,
-                bindings,
-                allow_algebraic: self.schedule.allows_algebraic_group(input),
-                window_key_pos: self
-                    .schedule
-                    .group_window_key_position(input, group_ordinals),
-            };
+            let plan = self
+                .schedule
+                .checkpoint_group_plan(id)
+                .map_err(engine_error)?;
             for gs in buckets.values() {
-                for bag in gs.values() {
-                    if let Some(acc) = &bag.algebraic {
-                        if !is_algebraic_group_plan(&plan)
-                            || acc.total_rows < 0
-                            || (acc.total_rows == 0 && !group_ordinals.is_empty())
-                            || acc.nonnull.len() != aggregates.len()
-                            || acc.sums.len() != aggregates.len()
-                            || acc.extrema.len() != aggregates.len()
-                            || acc.key_cells.len() != group_ordinals.len()
-                        {
-                            return Err(engine_error(
-                                "checkpoint source, aggregate, or output mismatch",
-                            ));
-                        }
-                        algebraic_group_output_cells(acc, &plan).map_err(engine_error)?;
-                        continue;
-                    }
-                    if bag.rows.is_empty() && !group_ordinals.is_empty() {
-                        return Err(engine_error(
-                            "checkpoint source, aggregate, or output mismatch",
-                        ));
-                    }
-                    let mut total_rows = 0usize;
-                    let mut remaining_bytes = self.limits.max_expansion_bytes;
-                    let (_, extrema) = integer_group_row(
-                        &bag.rows,
-                        &plan,
-                        &mut GroupBudget {
-                            total_rows: &mut total_rows,
-                            remaining_bytes: &mut remaining_bytes,
-                            limits: self.limits,
-                            snapshot: true,
-                        },
-                    )
+                self.validate_restored_group_bucket(gs, &plan)
                     .map_err(engine_error)?;
-                    if extrema != bag.extrema {
-                        return Err(engine_error(
-                            "checkpoint source, aggregate, or output mismatch",
-                        ));
-                    }
-                }
             }
         }
         for (id, ws) in watermark_gates {
@@ -6767,6 +8072,7 @@ impl ArrowDag {
                     Some(StoredJoinStateV2 {
                         left: encode_rows_ipc(&left_rows, left_schema).map_err(engine_error)?,
                         right: encode_rows_ipc(&right_rows, right_schema).map_err(engine_error)?,
+                        in_mark_cold: BTreeMap::new(),
                     }),
                 )
             }
@@ -6910,6 +8216,7 @@ impl ArrowDag {
                     entry.0 = entry
                         .0
                         .saturating_add(jk.len())
+                        .saturating_add(js.in_mark_index_bytes(jk))
                         .saturating_add(estimate_bag_bytes(bag));
                 }
                 for (jk, bag) in &js.right_by_key {
@@ -7050,15 +8357,28 @@ impl ArrowDag {
                     }
                     ColdChunkKindV1::JoinBucket { node_id, bucket } => {
                         if let Some(js) = state.joins.get_mut(&node_id) {
+                            let mut summary = InMarkCold::default();
                             js.left_by_key.retain(|jk, _| {
-                                state_bucket_for_key_with_count(jk, state.bucket_count) != bucket
+                                let keep = state_bucket_for_key_with_count(jk, state.bucket_count)
+                                    != bucket;
+                                if !keep {
+                                    summary.has_unmatched |= js.in_mark_unmatched.remove(jk);
+                                }
+                                keep
                             });
                             js.right_by_key.retain(|jk, _| {
-                                state_bucket_for_key_with_count(jk, state.bucket_count) != bucket
+                                let keep = state_bucket_for_key_with_count(jk, state.bucket_count)
+                                    != bucket;
+                                summary.has_right |= !keep;
+                                keep
                             });
                             if bucket == 0 {
+                                summary.has_null = !js.null_right.is_empty();
                                 js.null_left.clear();
                                 js.null_right.clear();
+                            }
+                            if self.schedule.nodes[&node_id].op.is_left_in_mark() {
+                                js.in_mark_cold.entry(bucket).or_insert(summary);
                             }
                         }
                     }
@@ -7073,6 +8393,15 @@ impl ArrowDag {
         node_id: &str,
         ordinals: &[usize],
     ) -> Option<(SourceId, Vec<usize>)> {
+        self.resolve_scan_ordinals(node_id, ordinals, true)
+    }
+
+    fn resolve_scan_ordinals(
+        &self,
+        node_id: &str,
+        ordinals: &[usize],
+        through_gate: bool,
+    ) -> Option<(SourceId, Vec<usize>)> {
         let mut current = node_id;
         let mut mapped = ordinals.to_vec();
         loop {
@@ -7086,6 +8415,14 @@ impl ArrowDag {
                         .collect::<Option<Vec<_>>>()?;
                     current = input;
                 }
+                NodeOp::DataFusionProject { input, projection } if !through_gate => {
+                    mapped = mapped
+                        .into_iter()
+                        .map(|index| projection.direct_input_column(index))
+                        .collect::<Option<Vec<_>>>()?;
+                    current = input;
+                }
+                NodeOp::WatermarkGate { .. } if !through_gate => return None,
                 NodeOp::TypedFilter { input, .. }
                 | NodeOp::DataFusionFilter { input, .. }
                 | NodeOp::WatermarkGate { input, .. } => {
@@ -7231,6 +8568,7 @@ impl ArrowDag {
             inputs,
             &state.frontiers,
             &state.event_frontiers,
+            self.limits,
         )
         .map_err(engine_error)?;
         // Pre-compute touched group buckets ONCE per node (O(input_rows) instead
@@ -7418,6 +8756,21 @@ impl ArrowDag {
             };
             group_touched.insert(node_id, touched);
         }
+        let mut in_mark_needed = BTreeMap::new();
+        for (id, js) in &state.joins {
+            if !js.in_mark_cold.is_empty() {
+                let buckets = self
+                    .in_mark_requests(
+                        &self.schedule.nodes[id].op,
+                        js,
+                        &staged,
+                        state.bucket_count,
+                        !inputs.is_empty(),
+                    )
+                    .map_err(engine_error)?;
+                in_mark_needed.insert(id.clone(), buckets);
+            }
+        }
         let mut needed: BTreeMap<String, EventTimeStateRef> = BTreeMap::new();
         for (key, reference) in &state.cold_state_refs {
             if state.hydrated_cold_keys.contains(key) {
@@ -7517,6 +8870,11 @@ impl ArrowDag {
                     Some(Some(set)) => set.contains(&GroupBucketKey::Window { window_ns, bucket }),
                     _ => !staged.inputs.is_empty(),
                 },
+                ColdChunkKindV1::JoinBucket { node_id, bucket }
+                    if in_mark_needed.contains_key(&node_id) =>
+                {
+                    in_mark_needed[&node_id].contains(&bucket)
+                }
                 ColdChunkKindV1::JoinBucket { node_id, bucket } => {
                     let Some(NodeOp::Join {
                         left,
@@ -7589,6 +8947,21 @@ impl ArrowDag {
         request: &EventTimeStateRequest,
         payload: &velorix_core::arrow_state::ArrowState,
     ) -> Result<(), velorix_core::standing_program::StandingProgramRuntimeError> {
+        let result = self.try_hydrate_cold_chunk(binding, state, request, payload);
+        if result.is_err() {
+            // A failed read can end a hydration sequence before apply is called.
+            state.release_in_mark_reads();
+        }
+        result
+    }
+
+    fn try_hydrate_cold_chunk(
+        &self,
+        binding: &str,
+        state: &mut EngineState,
+        request: &EventTimeStateRequest,
+        payload: &velorix_core::arrow_state::ArrowState,
+    ) -> Result<(), velorix_core::standing_program::StandingProgramRuntimeError> {
         let reference = request
             .reference
             .as_ref()
@@ -7633,26 +9006,23 @@ impl ArrowDag {
                 ws.released_by_end.insert(window_end_ns, bag);
             }
             ColdChunkKindV1::GroupBucket { node_id, bucket } => {
-                let node = self
+                let plan = self
                     .schedule
-                    .nodes
-                    .get(&node_id)
-                    .ok_or_else(|| engine_error("event_time_state_identity"))?;
-                let NodeOp::GroupAggregate { input, .. } = &node.op else {
-                    return Err(engine_error("event_time_state_identity"));
-                };
+                    .checkpoint_group_plan(&node_id)
+                    .map_err(engine_error)?;
                 let encoded = chunk
                     .group_bucket
                     .as_ref()
                     .ok_or_else(|| engine_error("missing cold group bucket"))?;
                 let decoded =
-                    decode_group_state_v2(encoded, &self.schedule.nodes[input].schema, max_bytes)
-                        .map_err(engine_error)?;
+                    decode_group_state_v2(encoded, &plan, max_bytes).map_err(engine_error)?;
                 if decoded.keys().any(|g_key| {
                     state_bucket_for_key_with_count(g_key, state.bucket_count) != bucket
                 }) {
                     return Err(engine_error("cold group bucket key mismatch"));
                 }
+                self.validate_restored_group_bucket(&decoded, &plan)
+                    .map_err(engine_error)?;
                 let gs = Arc::make_mut(
                     state
                         .groups
@@ -7670,36 +9040,26 @@ impl ArrowDag {
                 window_ns,
                 bucket,
             } => {
-                let node = self
+                let plan = self
                     .schedule
-                    .nodes
-                    .get(&node_id)
-                    .ok_or_else(|| engine_error("event_time_state_identity"))?;
-                let NodeOp::GroupAggregate {
-                    input,
-                    group_ordinals,
-                    ..
-                } = &node.op
-                else {
-                    return Err(engine_error("event_time_state_identity"));
-                };
-                let window_key_pos = self
-                    .schedule
-                    .group_window_key_position(input, group_ordinals);
+                    .checkpoint_group_plan(&node_id)
+                    .map_err(engine_error)?;
+                let window_key_pos = plan.window_key_pos;
                 let expected_key = GroupBucketKey::Window { window_ns, bucket };
                 let encoded = chunk
                     .group_bucket
                     .as_ref()
                     .ok_or_else(|| engine_error("missing cold group bucket"))?;
                 let decoded =
-                    decode_group_state_v2(encoded, &self.schedule.nodes[input].schema, max_bytes)
-                        .map_err(engine_error)?;
+                    decode_group_state_v2(encoded, &plan, max_bytes).map_err(engine_error)?;
                 if decoded.iter().any(|(g_key, bag)| {
                     group_bucket_key_from_encoded(g_key, bag, window_key_pos, state.bucket_count)
                         != expected_key
                 }) {
                     return Err(engine_error("cold group bucket key mismatch"));
                 }
+                self.validate_restored_group_bucket(&decoded, &plan)
+                    .map_err(engine_error)?;
                 let gs = Arc::make_mut(
                     state
                         .groups
@@ -7732,10 +9092,33 @@ impl ArrowDag {
                     .join_bucket
                     .as_ref()
                     .ok_or_else(|| engine_error("missing cold join bucket"))?;
-                let js = state.joins.entry(node_id).or_default();
-                for (rk, row) in
-                    decode_rows_ipc(&encoded.left, left_schema, max_bytes).map_err(engine_error)?
-                {
+                if !encoded.in_mark_cold.is_empty() {
+                    return Err(engine_error("unexpected nested cold join summary"));
+                }
+                // max_hot_state_bytes triggers spill; even a single cold object
+                // can exceed it. Share the cold IPC decode ceiling across both
+                // bags and every temporary IN read, not one ceiling per object.
+                let in_mark = node.op.is_left_in_mark();
+                let mut remaining = max_bytes.saturating_sub(state.in_mark_read_bytes);
+                if in_mark {
+                    charge_in_mark_read(&mut remaining, std::mem::size_of::<InMarkRead>())
+                        .map_err(engine_error)?;
+                }
+                let mut decode = |bag: &ColumnarBagV2, schema: &SchemaRef| {
+                    if in_mark {
+                        decode_rows_ipc_budgeted(bag, schema, &mut remaining, true)
+                    } else {
+                        decode_rows_ipc(bag, schema, max_bytes)
+                    }
+                };
+                let resident = state.joins.entry(node_id).or_default();
+                let mut incoming = JoinState::default();
+                let js = if in_mark {
+                    &mut incoming
+                } else {
+                    &mut *resident
+                };
+                for (rk, row) in decode(&encoded.left, left_schema).map_err(engine_error)? {
                     if let Some(jk) = join_key_from_cells(&row.cells, left_keys) {
                         if state_bucket_for_key_with_count(&jk, state.bucket_count) != bucket {
                             return Err(engine_error("cold join left bucket key mismatch"));
@@ -7748,9 +9131,7 @@ impl ArrowDag {
                         js.null_left.insert(rk, row);
                     }
                 }
-                for (rk, row) in decode_rows_ipc(&encoded.right, right_schema, max_bytes)
-                    .map_err(engine_error)?
-                {
+                for (rk, row) in decode(&encoded.right, right_schema).map_err(engine_error)? {
                     if let Some(jk) = join_key_from_cells(&row.cells, right_keys) {
                         if state_bucket_for_key_with_count(&jk, state.bucket_count) != bucket {
                             return Err(engine_error("cold join right bucket key mismatch"));
@@ -7762,6 +9143,53 @@ impl ArrowDag {
                         }
                         js.null_right.insert(rk, row);
                     }
+                }
+                if in_mark {
+                    // Account for the map keys, read-release key lists and
+                    // unmatched index before cloning keys into those indexes.
+                    for key in incoming
+                        .left_by_key
+                        .keys()
+                        .chain(incoming.right_by_key.keys())
+                    {
+                        let bytes =
+                            in_mark_key_bytes(key).saturating_add(std::mem::size_of::<RowBag>());
+                        charge_in_mark_read(&mut remaining, bytes).map_err(engine_error)?;
+                        charge_in_mark_read(&mut remaining, in_mark_key_bytes(key))
+                            .map_err(engine_error)?;
+                    }
+                    for key in incoming.left_by_key.keys() {
+                        if !incoming.right_by_key.contains_key(key) {
+                            charge_in_mark_read(&mut remaining, in_mark_key_bytes(key))
+                                .map_err(engine_error)?;
+                        }
+                    }
+                    incoming.index_in_mark();
+                    let summary = InMarkCold {
+                        has_right: !incoming.right_by_key.is_empty(),
+                        has_null: !incoming.null_right.is_empty(),
+                        has_unmatched: !incoming.in_mark_unmatched.is_empty(),
+                    };
+                    if resident.in_mark_cold.get(&bucket) != Some(&summary) {
+                        return Err(engine_error("LeftInMark cold summary mismatch"));
+                    }
+                    resident.in_mark_cold.remove(&bucket);
+                    resident.in_mark_reads.insert(
+                        bucket,
+                        Arc::new(InMarkRead {
+                            summary,
+                            left: incoming.left_by_key.keys().cloned().collect(),
+                            right: incoming.right_by_key.keys().cloned().collect(),
+                        }),
+                    );
+                    resident.left_by_key.extend(incoming.left_by_key);
+                    resident.right_by_key.extend(incoming.right_by_key);
+                    resident.null_left.extend(incoming.null_left);
+                    resident.null_right.extend(incoming.null_right);
+                    resident
+                        .in_mark_unmatched
+                        .extend(incoming.in_mark_unmatched);
+                    state.in_mark_read_bytes = max_bytes - remaining;
                 }
             }
         }
@@ -7866,6 +9294,222 @@ mod checkpoint_cell_tests {
     use super::*;
     use arrow::array::{Float64Array, UInt64Array};
     use arrow::datatypes::{Field, Schema};
+
+    #[test]
+    fn scan_struct_ipc_preserves_masked_required_children_and_bounds_layout() {
+        let fields: Fields = vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+        ]
+        .into();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "aux",
+            DataType::Struct(fields.clone()),
+            true,
+        )]));
+        let absent = StoredRow {
+            cells: vec![StoredCell::Null],
+            count: 2,
+        };
+        let required = schema.field(0).clone().with_nullable(false);
+        assert!(stored_array(absent.cells.iter(), &required).is_err());
+        let present = StoredRow {
+            cells: vec![StoredCell::List(vec![
+                StoredCell::Signed(7),
+                StoredCell::Text("abc".into()),
+            ])],
+            count: 1,
+        };
+        let rows = [&absent, &present];
+        let bytes = 6 * CELL_AND_KEY_BYTES;
+        let columns = stored_columns(&rows, &schema).unwrap();
+        assert_eq!(expanded_cell_bytes(columns[0].as_ref()).unwrap(), bytes + 6);
+        assert!(encode_rows_ipc_with_limit(&rows, &schema, bytes - 1).is_err());
+        let encoded = encode_rows_ipc(&rows, &schema).unwrap();
+        let bag = decode_row_bag_ipc(&encoded, &schema, 65536).unwrap();
+        for row in rows {
+            assert_eq!(&bag[&encode_stored_cells(&row.cells)], row);
+        }
+        let mut understated = encoded.clone();
+        understated.uncompressed_bytes = 1;
+        assert!(decode_row_bag_ipc(&understated, &schema, bytes - 1).is_err());
+        assert!(decode_change_batches_ipc(&understated, &schema, bytes).is_err());
+        let changed = Arc::new(Schema::new(vec![Field::new(
+            "aux",
+            DataType::Struct(
+                vec![
+                    Field::new("id", DataType::Int64, true),
+                    fields[1].as_ref().clone(),
+                ]
+                .into(),
+            ),
+            true,
+        )]));
+        assert!(decode_row_bag_ipc(&encoded, &changed, 65536).is_err());
+        for invalid in [
+            StoredCell::List(vec![]),
+            StoredCell::List(vec![StoredCell::Null, StoredCell::Null]),
+            StoredCell::List(vec![StoredCell::Signed(1), StoredCell::Signed(2)]),
+        ] {
+            assert!(stored_array([&invalid].into_iter(), schema.field(0)).is_err());
+        }
+        let nested: Fields = vec![Field::new("n", DataType::Struct(fields), true)].into();
+        assert!(validate_struct_fields(&nested).is_err());
+        assert!(validate_struct_fields(&Fields::default()).is_err());
+        let wide: Fields = (0..=velorix_core::view_contract::MAX_SQL_STRUCT_FIELDS)
+            .map(|i| Field::new(format!("c{i}"), DataType::Int64, true))
+            .collect::<Vec<_>>()
+            .into();
+        assert!(validate_struct_fields(&wide).is_err());
+    }
+
+    #[test]
+    fn terminal_list_signed_changes_preserve_null_empty_and_null_element() {
+        use StoredCell::{List, Null};
+        let lists = ListArray::from_iter_primitive::<arrow::datatypes::Int64Type, _, _>([
+            None,
+            Some(vec![]),
+            Some(vec![None]),
+            Some(vec![Some(-7), None]),
+            Some(vec![Some(-7), None]),
+        ]);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            lists.data_type().clone(),
+            true,
+        )]));
+        let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(lists)]).unwrap();
+        // A negative change before its matching positive change must cancel
+        // within this epoch, not underflow or leave a zero-weight entry.
+        let delta = ChangeBatch::new(rows.clone(), Int64Array::from(vec![2, 3, 4, -5, 5])).unwrap();
+        let mut output = BucketedRowBag::new();
+        let mut replay = RowBag::new();
+        apply_bucketed_bag(
+            &mut output,
+            std::slice::from_ref(&delta),
+            1,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        apply_bag(&mut replay, &[delta], Default::default()).unwrap();
+        assert_eq!(output[&GroupBucketKey::Hash(0)].as_ref(), &replay);
+        assert_eq!(replay.len(), 3);
+        for (cell, count) in [(Null, 2), (List(vec![]), 3), (List(vec![Null]), 4)] {
+            let cells = vec![cell];
+            assert_eq!(
+                replay[&encode_stored_cells(&cells)],
+                StoredRow { cells, count }
+            );
+        }
+
+        let encoded = encode_row_bag_ipc(&replay, &schema).unwrap();
+        let mut restored = decode_row_bag_ipc(&encoded, &schema, 65536).unwrap();
+        assert_eq!(restored, replay);
+        let snapshot = decode_change_batches_ipc(&encoded, &schema, 65536).unwrap();
+        let mut published = RowBag::new();
+        apply_bag(&mut published, &snapshot, Default::default()).unwrap();
+        assert_eq!(published, replay);
+
+        let retract =
+            ChangeBatch::new(rows.slice(0, 3), Int64Array::from(vec![-2, -3, -4])).unwrap();
+        let changes = std::slice::from_ref(&retract);
+        apply_bucketed_bag(&mut output, changes, 1, None, Default::default()).unwrap();
+        apply_bag(&mut restored, changes, Default::default()).unwrap();
+        assert!(output.is_empty() && restored.is_empty());
+        assert!(apply_bucketed_bag(&mut output, changes, 1, None, Default::default()).is_err());
+        assert!(apply_bag(&mut restored, changes, Default::default()).is_err());
+    }
+
+    fn wrap_list(values: ArrayRef) -> ArrayRef {
+        let item = Arc::new(Field::new("item", values.data_type().clone(), true));
+        let offsets = OffsetBuffer::new(vec![0, i32::try_from(values.len()).unwrap()].into());
+        Arc::new(ListArray::try_new(item, offsets, values, None).unwrap())
+    }
+
+    #[test]
+    fn terminal_list_depth_is_bounded_before_cell_expansion() {
+        let mut values: ArrayRef = Arc::new(arrow::array::NullArray::new(1));
+        for _ in 0..velorix_core::view_contract::MAX_SQL_TYPE_NESTING_DEPTH {
+            values = wrap_list(values);
+        }
+        assert!(expanded_cell_bytes(values.as_ref()).unwrap() > 0);
+        let over_deep = wrap_list(values);
+        assert!(expanded_cell_bytes(over_deep.as_ref())
+            .unwrap_err()
+            .contains("over-deep"));
+        let field = Field::new("a", over_deep.data_type().clone(), true);
+        assert!(stored_array(std::iter::empty(), &field).is_err());
+    }
+
+    // Write one row per batch without ever allocating the child cells.
+    fn nested_null_ipc(lengths: &[usize]) -> (SchemaRef, ColumnarBagV2) {
+        let values = |len| wrap_list(wrap_list(Arc::new(arrow::array::NullArray::new(len))));
+        let field = Field::new("a", values(0).data_type().clone(), true);
+        let schema = Arc::new(Schema::new(vec![field.clone()]));
+        let ipc_schema = Arc::new(Schema::new(vec![
+            field,
+            Field::new(BAG_WEIGHT_COLUMN, DataType::Int64, false),
+        ]));
+        let mut uncompressed_bytes = 0;
+        let mut bytes = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut bytes, &ipc_schema).unwrap();
+            for &len in lengths {
+                let batch = RecordBatch::try_new(
+                    ipc_schema.clone(),
+                    vec![values(len), Arc::new(Int64Array::from(vec![1]))],
+                )
+                .unwrap();
+                for column in batch.columns() {
+                    uncompressed_bytes += column.get_array_memory_size() as u64;
+                }
+                writer.write(&batch).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let encoded = ColumnarBagV2 {
+            ipc: IpcBytes(bytes),
+            rows: lengths.len() as u64,
+            uncompressed_bytes,
+        };
+        (schema, encoded)
+    }
+
+    #[test]
+    fn ipc_restore_charges_nested_null_slots_before_materializing_cells_or_keys() {
+        let budget = 1536 * CELL_AND_KEY_BYTES;
+        let (schema, single) = nested_null_ipc(&[1024]);
+        let rows = decode_rows_ipc(&single, &schema, budget).unwrap();
+        assert_eq!(
+            rows[0].1.cells,
+            vec![StoredCell::List(vec![StoredCell::List(
+                vec![StoredCell::Null; 1024]
+            )])]
+        );
+        assert_eq!(
+            decode_change_batches_ipc(&single, &schema, budget)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // A single huge bufferless child, or two individually affordable
+        // batches whose combined cells exceed the stream budget.
+        for lengths in [&[1 << 20][..], &[1024, 1025]] {
+            let (schema, encoded) = nested_null_ipc(lengths);
+            assert!(encoded.uncompressed_bytes < budget as u64);
+            for error in [
+                decode_rows_ipc(&encoded, &schema, budget).unwrap_err(),
+                decode_change_batches_ipc(&encoded, &schema, budget).unwrap_err(),
+            ] {
+                assert!(
+                    error.contains("decoded columnar IPC exceeds limit"),
+                    "{error}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn values_preserve_null_and_typed_rows_under_budget() {
@@ -8112,6 +9756,942 @@ mod restore_consistency_tests {
         )
         .unwrap();
         (engine, catalog)
+    }
+
+    #[test]
+    fn dictionary_ingest_checks_all_key_widths_nulls_and_expansion() {
+        use arrow::array::{DictionaryArray, PrimitiveArray, StringArray};
+        use arrow::datatypes::{
+            Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type, UInt64Type,
+            UInt8Type,
+        };
+        let values = Arc::new(StringArray::from(vec![Some("λ"), None, Some("")]));
+        macro_rules! check {
+            ($key:ty) => {{
+                let keys =
+                    PrimitiveArray::<$key>::from(vec![Some(0), None, Some(1), Some(2), Some(0)]);
+                let dict = DictionaryArray::try_new(keys, values.clone()).unwrap();
+                // Six i32 offsets, one validity byte, two copies of a two-byte value.
+                let mut budget = 29;
+                assert!(decode_dictionary_utf8(&dict, false, &mut budget).is_err());
+                assert_eq!(budget, 29);
+                let decoded = decode_dictionary_utf8(&dict, true, &mut budget).unwrap();
+                assert_eq!(budget, 0);
+                assert_eq!(
+                    decoded.as_any().downcast_ref::<StringArray>().unwrap(),
+                    &StringArray::from(vec![Some("λ"), None, None, Some(""), Some("λ")])
+                );
+                let mut short = 28;
+                assert!(decode_dictionary_utf8(&dict, true, &mut short).is_err());
+            }};
+        }
+        check!(Int8Type);
+        check!(Int16Type);
+        check!(Int32Type);
+        check!(Int64Type);
+        check!(UInt8Type);
+        check!(UInt16Type);
+        check!(UInt32Type);
+        check!(UInt64Type);
+        let other = DictionaryArray::try_new(
+            PrimitiveArray::<Int32Type>::from(vec![0]),
+            Arc::new(Int64Array::from(vec![42])),
+        )
+        .unwrap();
+        let mut budget = 128;
+        assert!(decode_dictionary_utf8(&other, true, &mut budget).is_err());
+    }
+
+    #[test]
+    fn typed_scan_keeps_large_and_view_layouts_while_decoding_dictionary_values() {
+        use arrow::array::{
+            DictionaryArray, Int32Array, LargeStringArray, StringArray, StringViewArray,
+        };
+        use velorix_core::relation::DictionaryKeyTypeV1;
+        use velorix_core::view_contract::RelationSchema;
+        use velorix_core::view_plan::generic_dag::{
+            infer_generic_dag_output_columns, plan_generic_dag, validate_generic_dag_binding,
+        };
+
+        let mut relation = fixture().1.relation_schema;
+        let mut weight = relation.columns.pop().unwrap();
+        let dictionary = ArrowPhysicalTypeV1::DictionaryUtf8 {
+            key_type: DictionaryKeyTypeV1::Int32,
+            ordered: false,
+        };
+        relation.columns = [
+            ("a", ArrowPhysicalTypeV1::Utf8),
+            ("b", ArrowPhysicalTypeV1::Utf8),
+            ("large_s", ArrowPhysicalTypeV1::LargeUtf8),
+            ("view_s", ArrowPhysicalTypeV1::Utf8View),
+            ("dict_s", dictionary),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, physical_arrow_type))| RelationColumnV1 {
+            column_id: name.into(),
+            name: name.into(),
+            logical_type: VelorixLogicalTypeV1::Utf8,
+            physical_arrow_type,
+            nullable: true,
+            ordinal: i as u32,
+            semantic_role: RelationSemanticRoleV1::Value,
+        })
+        .collect();
+        weight.ordinal = relation.columns.len() as u32;
+        relation.columns.push(weight);
+        let catalogs = [VelorixRelationCatalogV1::from_relation_schema(
+            relation,
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap()];
+        let left = vec![Some("Andrew"), Some("Xiangpeng"), None];
+        let plain = Arc::new(StringArray::from(left.clone()));
+        let right = Arc::new(StringArray::from(vec!["X", "Xiangpeng", "X"]));
+        let dict = DictionaryArray::try_new(
+            Int32Array::from(vec![1, 0, 1]),
+            Arc::new(StringArray::from(vec!["Xiangpeng", "X"])),
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            datafusion_schema_from_catalog(&catalogs[0]).unwrap(),
+            vec![
+                plain.clone(),
+                right.clone(),
+                Arc::new(LargeStringArray::from(left.clone())),
+                Arc::new(StringViewArray::from(left)),
+                Arc::new(dict),
+                Arc::new(Int64Array::from(vec![1; 3])),
+            ],
+        )
+        .unwrap();
+        let input = RelationInputBatch::source_relation(
+            "source".into(),
+            "v1".into(),
+            "stream".into(),
+            0,
+            catalogs[0].schema_fingerprint.to_string(),
+            0,
+            1,
+            None,
+            vec![batch],
+        );
+        let roots = stage_real_roots(&catalogs, &[input], &[], &[], Default::default()).unwrap();
+        let sql = "SELECT a, b, view_s = dict_s, dict_s = view_s,
+                   view_s <> dict_s, dict_s <> view_s FROM source";
+        let output = RelationSchema {
+            relation_id: "out".into(),
+            relation_name: "out".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: "out-schema".into(),
+            columns: infer_generic_dag_output_columns(sql, &catalogs).unwrap(),
+            primary_key: vec![],
+        };
+        let limits = super::super::RuntimeResourceLimits {
+            max_expansion_rows: 16,
+            ..Default::default()
+        };
+        for query in [sql.to_owned(), format!("{sql} WHERE b IS NOT NULL")] {
+            let plan = plan_generic_dag(&query, &catalogs, &output).unwrap();
+            let view = Some(ArrowPhysicalTypeV1::Utf8View);
+            for (index, layout) in [(2, None), (3, None), (4, view)] {
+                let mut forged = plan.clone();
+                forged.nodes[0].fields[index].physical_arrow_type = layout;
+                assert!(validate_generic_dag_binding(&forged, &query, &catalogs, &output).is_err());
+            }
+            let schedule =
+                ArrowSchedule::from_core_plan(&plan, &query, &catalogs, &output, limits).unwrap();
+            let scan = schedule.sources.values().next().unwrap();
+            assert_eq!(scan.field(2).data_type(), &DataType::LargeUtf8);
+            assert_eq!(scan.field(3).data_type(), &DataType::Utf8View);
+            assert_eq!(scan.field(4).data_type(), &DataType::Utf8);
+            let changes = schedule.stage(&roots.inputs).unwrap();
+            assert_eq!(changes.len(), 1);
+            let rows = &changes[0].rows;
+            assert_eq!(rows.column(0).to_data(), plain.to_data());
+            assert_eq!(rows.column(1).to_data(), right.to_data());
+            for i in 2..6 {
+                let expected = BooleanArray::from(vec![Some(i >= 4), Some(i < 4), None]);
+                assert_eq!(rows.column(i).to_data(), expected.to_data());
+            }
+        }
+    }
+
+    #[test]
+    fn dictionary_scan_binds_catalog_and_retracts_by_value_after_restore() {
+        use arrow::array::{DictionaryArray, StringArray, UInt32Array};
+        use velorix_core::relation::DictionaryKeyTypeV1;
+        use velorix_core::view_contract::RelationSchema;
+        use velorix_core::view_plan::generic_dag::{
+            infer_generic_dag_output_columns, plan_generic_dag,
+        };
+        let (mut engine, original) = fixture();
+        let mut relation = original.relation_schema;
+        relation.columns[0].logical_type = VelorixLogicalTypeV1::Utf8;
+        relation.columns[0].physical_arrow_type = ArrowPhysicalTypeV1::DictionaryUtf8 {
+            key_type: DictionaryKeyTypeV1::UInt32,
+            ordered: false,
+        };
+        relation.columns[0].nullable = true;
+        let catalog = VelorixRelationCatalogV1::from_relation_schema(
+            relation,
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap();
+        engine.catalogs = vec![catalog.clone()];
+        let sql = "SELECT v AS label FROM source";
+        let output = RelationSchema {
+            relation_id: "out".into(),
+            relation_name: "out".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: "out-schema".into(),
+            columns: infer_generic_dag_output_columns(sql, &engine.catalogs).unwrap(),
+            primary_key: vec![],
+        };
+        let plan = plan_generic_dag(sql, &engine.catalogs, &output).unwrap();
+        let limits = super::super::RuntimeResourceLimits {
+            max_expansion_rows: 16,
+            ..Default::default()
+        };
+        engine.schedule =
+            ArrowSchedule::from_core_plan(&plan, sql, &engine.catalogs, &output, limits).unwrap();
+        let change = |start: u64, keys: Vec<u32>, values: Vec<&str>, weight: i64| {
+            let dict = DictionaryArray::try_new(
+                UInt32Array::from(keys),
+                Arc::new(StringArray::from(values)),
+            )
+            .unwrap();
+            let batch = RecordBatch::try_new(
+                datafusion_schema_from_catalog(&catalog).unwrap(),
+                vec![Arc::new(dict), Arc::new(Int64Array::from(vec![weight; 2]))],
+            )
+            .unwrap();
+            RelationInputBatch::source_relation(
+                "source".into(),
+                "v1".into(),
+                "stream".into(),
+                0,
+                catalog.schema_fingerprint.to_string(),
+                start,
+                start + 1,
+                None,
+                vec![batch],
+            )
+        };
+        let insert = change(0, vec![0, 0], vec!["λ", "other"], 1);
+        let mut wrong = insert.clone();
+        wrong.batches[0] = RecordBatch::try_from_iter([
+            ("v", Arc::new(StringArray::from(vec!["λ", "λ"])) as ArrayRef),
+            ("weight", Arc::new(Int64Array::from(vec![1, 1])) as ArrayRef),
+        ])
+        .unwrap();
+        let initial = engine.initial_state().unwrap();
+        let key = EpochIdempotencyKey::new("insert").unwrap();
+        assert!(engine.prepare_epoch(&initial, 1, &key, &[wrong]).is_err());
+        let PreparedEpoch::Candidate(first) =
+            engine.prepare_epoch(&initial, 1, &key, &[insert]).unwrap()
+        else {
+            panic!("expected insert")
+        };
+        let (state, _) = first.into_parts();
+        let restored = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_eq!(restored.sources, state.sources);
+        let published = engine.output_bag(&restored).unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].weights.value(0), 2);
+        assert_eq!(
+            published[0]
+                .rows
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "λ"
+        );
+        let key = EpochIdempotencyKey::new("retract").unwrap();
+        let wrong = change(1, vec![0, 0], vec!["other", "λ"], -1);
+        assert!(engine.prepare_epoch(&restored, 2, &key, &[wrong]).is_err());
+        let retract = change(1, vec![1, 1], vec!["other", "λ"], -1);
+        let PreparedEpoch::Candidate(next) = engine
+            .prepare_epoch(&restored, 2, &key, &[retract])
+            .unwrap()
+        else {
+            panic!("expected retract")
+        };
+        assert!(engine.output_bag(&next.into_parts().0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn binary_scan_projection_preserves_exact_bytes_signed_changes_and_ipc() {
+        use super::super::datafusion_scalar_expr::{
+            CompiledStatelessProjection, DataFusionStatelessRuntime, StatelessExprPolicy,
+        };
+        for (logical, physical, ty) in [
+            (
+                VelorixLogicalTypeV1::Binary { length: 2 },
+                ArrowPhysicalTypeV1::FixedSizeBinary { length: 2 },
+                DataType::FixedSizeBinary(2),
+            ),
+            (
+                VelorixLogicalTypeV1::Varbinary,
+                ArrowPhysicalTypeV1::Binary,
+                DataType::Binary,
+            ),
+        ] {
+            let (mut engine, original) = fixture();
+            let mut relation = original.relation_schema;
+            relation.columns[0].logical_type = logical;
+            relation.columns[0].physical_arrow_type = physical;
+            relation.columns[0].nullable = true;
+            let catalog = VelorixRelationCatalogV1::from_relation_schema(
+                relation,
+                CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+            )
+            .unwrap();
+            let full = datafusion_schema_from_catalog(&catalog).unwrap();
+            let visible = Arc::new(full.project(&[0]).unwrap());
+            assert_eq!(visible.field(0).data_type(), &ty);
+            let source = SourceId {
+                relation_id: "source".into(),
+                relation_version: "v1".into(),
+                schema_fingerprint: catalog.schema_fingerprint.to_string(),
+            };
+            engine.catalogs = vec![catalog];
+            let projection = DataFusionStatelessRuntime::compile_sync(async {
+                CompiledStatelessProjection::compile_async(
+                    visible.clone(),
+                    "v AS payload",
+                    StatelessExprPolicy::default(),
+                )
+                .await
+                .map_err(engine_error)
+            })
+            .unwrap();
+            let projected = projection.output_schema().clone();
+            assert_eq!(projected.field(0).data_type(), &ty);
+            engine.schedule = ArrowSchedule::new(
+                vec![
+                    Node {
+                        id: "scan".into(),
+                        schema: visible.clone(),
+                        op: NodeOp::Scan(source.clone()),
+                    },
+                    Node {
+                        id: "project".into(),
+                        schema: projected.clone(),
+                        op: NodeOp::DataFusionProject {
+                            input: "scan".into(),
+                            projection: Arc::new(projection),
+                        },
+                    },
+                    Node {
+                        id: "out".into(),
+                        schema: projected,
+                        op: NodeOp::Project {
+                            input: "project".into(),
+                            columns: vec![0],
+                        },
+                    },
+                ],
+                "out".into(),
+                3,
+            )
+            .unwrap();
+            let change = |start, cells: &[StoredCell], weights: Vec<i64>| {
+                let data = stored_array(cells.iter(), visible.field(0)).unwrap();
+                let batch = RecordBatch::try_new(
+                    full.clone(),
+                    vec![data, Arc::new(Int64Array::from(weights))],
+                )
+                .unwrap();
+                RelationInputBatch::source_relation(
+                    "source".into(),
+                    "v1".into(),
+                    "stream".into(),
+                    0,
+                    source.schema_fingerprint.clone(),
+                    start,
+                    start + 1,
+                    None,
+                    vec![batch],
+                )
+            };
+            let a = StoredCell::Bytes(vec![0, 255]);
+            let b = StoredCell::Bytes(vec![255, 0]);
+            let cells = [a.clone(), b.clone(), StoredCell::Null, a.clone()];
+            let PreparedEpoch::Candidate(first) = engine
+                .prepare_epoch(
+                    &engine.initial_state().unwrap(),
+                    1,
+                    &EpochIdempotencyKey::new("binary").unwrap(),
+                    &[change(0, &cells, vec![3, 1, 1, -1])],
+                )
+                .unwrap()
+            else {
+                panic!("expected candidate")
+            };
+            let (state, _) = first.into_parts();
+            let restored = engine
+                .restore_state(&engine.encode_state(&state).unwrap())
+                .unwrap();
+            assert_eq!(restored.sources, state.sources);
+            let mut published = RowBag::new();
+            apply_bag(
+                &mut published,
+                &engine.output_bag(&restored).unwrap(),
+                engine.limits,
+            )
+            .unwrap();
+            assert_eq!(published.len(), 3);
+            assert_eq!(
+                published[&encode_stored_cells(std::slice::from_ref(&a))].count,
+                2
+            );
+            assert_eq!(published, restored.sources[&source]);
+            let key = EpochIdempotencyKey::new("binary-retract").unwrap();
+            let wrong = change(1, &[StoredCell::Bytes(vec![0, 0])], vec![-1]);
+            assert!(engine.prepare_epoch(&restored, 2, &key, &[wrong]).is_err());
+            let retract = change(1, &[a, b, StoredCell::Null], vec![-2, -1, -1]);
+            let PreparedEpoch::Candidate(next) = engine
+                .prepare_epoch(&restored, 2, &key, &[retract])
+                .unwrap()
+            else {
+                panic!("expected retraction")
+            };
+            assert!(engine.output_bag(&next.into_parts().0).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn fixed_binary_checkpoint_charges_null_storage_before_publication() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            DataType::FixedSizeBinary(1024),
+            true,
+        )]));
+        let row = StoredRow {
+            cells: vec![StoredCell::Null],
+            count: 1,
+        };
+        assert!(encode_rows_ipc_with_limit(&[&row; 8], &schema, 4096).is_err());
+        let encoded = encode_rows_ipc_with_limit(&[&row], &schema, 65536).unwrap();
+        assert!(decode_row_bag_ipc(&encoded, &schema, 65536).is_ok());
+        assert!(decode_change_batches_ipc(&encoded, &schema, 65536).is_ok());
+    }
+
+    #[test]
+    fn binary_keys_and_restore_reject_ambiguous_or_invalid_cells() {
+        let bytes = StoredCell::Bytes(vec![0, 255]);
+        let cells = [bytes.clone(), StoredCell::Bytes(vec![]), StoredCell::Null];
+        let key = encode_stored_cells(&cells);
+        assert_eq!(decode_stored_cells(&key).unwrap(), cells);
+        assert!(decode_stored_cells(&key[..9]).is_err());
+        assert_ne!(
+            encode_stored_cells(&[StoredCell::Text(String::new())]),
+            encode_stored_cells(&[StoredCell::Bytes(vec![])])
+        );
+        let schema = |ty| Arc::new(Schema::new(vec![Field::new("v", ty, false)]));
+        let fixed = schema(DataType::FixedSizeBinary(2));
+        for invalid in [
+            StoredCell::Null,
+            StoredCell::Bytes(vec![1]),
+            StoredCell::Text("ab".into()),
+        ] {
+            assert!(stored_array([&invalid].into_iter(), fixed.field(0)).is_err());
+        }
+        let row = StoredRow {
+            cells: vec![bytes],
+            count: 2,
+        };
+        let ipc = encode_rows_ipc(&[&row], &fixed).unwrap();
+        for wrong in [DataType::FixedSizeBinary(3), DataType::Binary] {
+            let bad = schema(wrong);
+            assert!(decode_row_bag_ipc(&ipc, &bad, usize::MAX).is_err());
+            assert!(decode_change_batches_ipc(&ipc, &bad, usize::MAX).is_err());
+        }
+    }
+
+    fn list_scan_catalog(mut relation: VelorixRelationSchemaV1) -> VelorixRelationCatalogV1 {
+        relation.columns[0].logical_type = VelorixLogicalTypeV1::Array {
+            element_type: Box::new(VelorixLogicalTypeV1::Int64),
+        };
+        relation.columns[0].physical_arrow_type = ArrowPhysicalTypeV1::List {
+            element_type: Box::new(ArrowPhysicalTypeV1::Int64),
+        };
+        relation.columns[0].nullable = true;
+        VelorixRelationCatalogV1::from_relation_schema(
+            relation,
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap()
+    }
+
+    fn list_change(
+        catalog: &VelorixRelationCatalogV1,
+        start: u64,
+        lists: Vec<Option<Vec<Option<i64>>>>,
+        weights: Vec<i64>,
+    ) -> RelationInputBatch {
+        let values = ListArray::from_iter_primitive::<arrow::datatypes::Int64Type, _, _>(lists);
+        let batch = RecordBatch::try_new(
+            datafusion_schema_from_catalog(catalog).unwrap(),
+            vec![Arc::new(values), Arc::new(Int64Array::from(weights))],
+        )
+        .unwrap();
+        RelationInputBatch::source_relation(
+            "source".into(),
+            "v1".into(),
+            "stream".into(),
+            0,
+            catalog.schema_fingerprint.to_string(),
+            start,
+            start + 1,
+            None,
+            vec![batch],
+        )
+    }
+
+    #[tokio::test]
+    async fn list_scan_retains_unread_struct_identity_across_signed_replay() {
+        use super::super::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view;
+        use velorix_core::relation::{ArrowStructFieldV1, VelorixStructFieldV1};
+        use velorix_core::view_plan::VelorixLogicalViewExecutionV1;
+
+        let mut relation = fixture().1.relation_schema;
+        let names = ["c0", "c1"];
+        relation.columns[1].ordinal = 2;
+        relation.columns.insert(
+            1,
+            RelationColumnV1 {
+                column_id: "aux".into(),
+                name: "aux".into(),
+                ordinal: 1,
+                logical_type: VelorixLogicalTypeV1::Struct {
+                    fields: names
+                        .iter()
+                        .map(|&name| VelorixStructFieldV1 {
+                            name: name.into(),
+                            logical_type: VelorixLogicalTypeV1::Int64,
+                            nullable: true,
+                        })
+                        .collect(),
+                },
+                physical_arrow_type: ArrowPhysicalTypeV1::Struct {
+                    fields: names
+                        .iter()
+                        .map(|&name| ArrowStructFieldV1 {
+                            name: name.into(),
+                            physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+                            nullable: true,
+                        })
+                        .collect(),
+                },
+                nullable: true,
+                semantic_role: RelationSemanticRoleV1::Value,
+            },
+        );
+        let catalog = list_scan_catalog(relation);
+        let catalogs = std::slice::from_ref(&catalog);
+        let schema = datafusion_schema_from_catalog(&catalog).unwrap();
+        let DataType::Struct(children) = schema.field(1).data_type() else {
+            panic!("expected struct sibling");
+        };
+        let change =
+            |start, parents: Vec<bool>, ids: Vec<Option<i64>>, weights: Vec<i64>| {
+                let lists = ListArray::from_iter_primitive::<arrow::datatypes::Int64Type, _, _>(
+                    vec![Some(vec![Some(7), Some(7)]); weights.len()],
+                );
+                let aux = StructArray::try_new(
+                    children.clone(),
+                    vec![
+                        Arc::new(Int64Array::from(ids)),
+                        Arc::new(Int64Array::from(vec![None::<i64>; weights.len()])),
+                    ],
+                    Some(NullBuffer::from(parents)),
+                )
+                .unwrap();
+                let batch = RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(lists),
+                        Arc::new(aux),
+                        Arc::new(Int64Array::from(weights)),
+                    ],
+                )
+                .unwrap();
+                RelationInputBatch::source_relation(
+                    "source".into(),
+                    "v1".into(),
+                    "stream".into(),
+                    0,
+                    catalog.schema_fingerprint.to_string(),
+                    start,
+                    start + 1,
+                    None,
+                    vec![batch],
+                )
+            };
+        for sql in [
+            "SELECT unnest(v) AS x, aux FROM source",
+            "SELECT aux IS NULL AS missing FROM source",
+        ] {
+            assert!(
+                !Box::pin(try_plan_datafusion_generic_dag_view(
+                    sql,
+                    catalogs,
+                    "out",
+                    Default::default()
+                ))
+                .await
+                .is_ok_and(|plan| plan.is_some()),
+                "{sql}"
+            );
+        }
+        for (sql, expected_weights, remaining) in [
+            (
+                "SELECT unnest(v) AS x FROM source",
+                &[-1i64, -1, -3, -3][..],
+                4,
+            ),
+            (
+                "SELECT array_length(v) AS n FROM source",
+                &[-1i64, -3][..],
+                2,
+            ),
+        ] {
+            let logical = Box::pin(try_plan_datafusion_generic_dag_view(
+                sql,
+                catalogs,
+                "out",
+                Default::default(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &logical.execution else {
+                panic!("expected list scan DAG");
+            };
+            let build = || {
+                ArrowDag::from_attested_logical_plan(
+                    &logical,
+                    catalogs,
+                    &plan.output_schema,
+                    Default::default(),
+                )
+                .unwrap()
+            };
+            let writer = build();
+            let insert = change(
+                0,
+                vec![false, true, true],
+                vec![Some(99), None, Some(8)],
+                vec![1, 2, 3],
+            );
+            let PreparedEpoch::Candidate(first) = writer
+                .prepare_epoch(
+                    &writer.initial_state().unwrap(),
+                    1,
+                    &EpochIdempotencyKey::new("add").unwrap(),
+                    &[insert],
+                )
+                .unwrap()
+            else {
+                panic!("expected insert")
+            };
+            let (state, _) = first.into_parts();
+            let reader = build();
+            let restored = reader
+                .restore_state(&writer.encode_state(&state).unwrap())
+                .unwrap();
+            assert_eq!(state.sources, restored.sources);
+            assert_eq!(restored.sources.values().next().unwrap().len(), 3);
+            let key = EpochIdempotencyKey::new("remove").unwrap();
+            // The projected output has enough copies, but these full rows do not.
+            for bad in [
+                change(1, vec![false], vec![None], vec![-2]),
+                change(1, vec![true], vec![Some(9)], vec![-1]),
+            ] {
+                let err = reader
+                    .prepare_epoch(&restored, 2, &key, &[bad])
+                    .err()
+                    .unwrap();
+                assert!(
+                    err.to_string().contains("no matching multiplicity"),
+                    "{err}"
+                );
+            }
+            // Different masked bytes do not change a NULL parent's identity.
+            let remove = change(1, vec![false, true], vec![Some(55), Some(8)], vec![-1, -3]);
+            let PreparedEpoch::Candidate(second) =
+                reader.prepare_epoch(&restored, 2, &key, &[remove]).unwrap()
+            else {
+                panic!("expected retraction")
+            };
+            let (next, delta) = second.into_parts();
+            assert_eq!(delta[0].weights.values().as_ref(), expected_weights);
+            let reopened = reader
+                .restore_state(&reader.encode_state(&next).unwrap())
+                .unwrap();
+            let rows = reopened.sources.values().next().unwrap();
+            assert_eq!(rows.len(), 1);
+            let row = rows.values().next().unwrap();
+            assert_eq!(row.count, 2);
+            assert_eq!(
+                row.cells[1],
+                StoredCell::List(vec![StoredCell::Null, StoredCell::Null])
+            );
+            assert_eq!(
+                reader.output_bag(&reopened).unwrap()[0].weights.value(0),
+                remaining
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_unnest_charges_actual_rows_and_replays_signed_multiplicity() {
+        use super::super::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view;
+        use velorix_core::view_plan::VelorixLogicalViewExecutionV1;
+
+        let catalog = list_scan_catalog(fixture().1.relation_schema);
+        let catalogs = std::slice::from_ref(&catalog);
+        let logical = Box::pin(try_plan_datafusion_generic_dag_view(
+            "SELECT unnest(v) AS x FROM source",
+            catalogs,
+            "out",
+            Default::default(),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+        let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &logical.execution else {
+            panic!("expected native list expansion");
+        };
+        let build = |max_expansion_rows| {
+            ArrowDag::from_attested_logical_plan(
+                &logical,
+                catalogs,
+                &plan.output_schema,
+                super::super::RuntimeResourceLimits {
+                    max_expansion_rows,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let repeated = Some(vec![Some(7), None, Some(7)]);
+        let mut lists = vec![None; 9];
+        lists[1] = Some(vec![]);
+        lists[2] = repeated.clone();
+        lists[3] = Some(vec![Some(8)]);
+        let changes = [list_change(
+            &catalog,
+            0,
+            lists,
+            vec![1, 1, 3, 1, 1, 1, 1, 1, 1],
+        )];
+        // Nine scan rows + four expanded rows + four identity output rows.
+        // The remaining eight rows must not be used as an input length cap.
+        let key = EpochIdempotencyKey::new("expand").unwrap();
+        let tight = build(16);
+        let error = tight
+            .prepare_epoch(&tight.initial_state().unwrap(), 1, &key, &changes)
+            .err()
+            .expect("the identity output must also charge four rows");
+        assert!(error.to_string().contains("DAG work row limit"), "{error}");
+        let writer = build(17);
+        let PreparedEpoch::Candidate(first) = writer
+            .prepare_epoch(&writer.initial_state().unwrap(), 1, &key, &changes)
+            .unwrap()
+        else {
+            panic!("expected expanded changes");
+        };
+        let (state, delta) = first.into_parts();
+        assert_eq!(delta[0].weights.values().as_ref(), &[3, 3, 3, 1]);
+        let reader = build(17);
+        let restored = reader
+            .restore_state(&writer.encode_state(&state).unwrap())
+            .unwrap();
+        assert_eq!(restored.sources, state.sources);
+        let retract = list_change(&catalog, 1, vec![repeated], vec![-2]);
+        let PreparedEpoch::Candidate(second) = reader
+            .prepare_epoch(
+                &restored,
+                2,
+                &EpochIdempotencyKey::new("retract").unwrap(),
+                &[retract],
+            )
+            .unwrap()
+        else {
+            panic!("expected expanded retraction");
+        };
+        let (next, delta) = second.into_parts();
+        assert_eq!(delta[0].weights.values().as_ref(), &[-2, -2, -2]);
+        let recovered = reader
+            .restore_state(&reader.encode_state(&next).unwrap())
+            .unwrap();
+        let mut bag = RowBag::new();
+        apply_bag(
+            &mut bag,
+            &reader.output_bag(&recovered).unwrap(),
+            reader.limits,
+        )
+        .unwrap();
+        assert_eq!(bag.len(), 3);
+        for (value, count) in [
+            (StoredCell::Signed(7), 2),
+            (StoredCell::Null, 1),
+            (StoredCell::Signed(8), 1),
+        ] {
+            assert_eq!(bag[&encode_stored_cells(&[value])].count, count);
+        }
+    }
+
+    #[test]
+    fn list_scan_replays_exact_signed_sources_through_scalar_projection() {
+        use super::super::datafusion_scalar_expr::{
+            CompiledStatelessProjection, DataFusionStatelessRuntime, StatelessExprPolicy,
+        };
+        let (mut engine, original) = fixture();
+        let catalog = list_scan_catalog(original.relation_schema);
+        let full = datafusion_schema_from_catalog(&catalog).unwrap();
+        let source = SourceId {
+            relation_id: "source".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: catalog.schema_fingerprint.to_string(),
+        };
+        engine.catalogs = vec![catalog];
+        let scan = Node {
+            id: "scan".into(),
+            schema: Arc::new(full.project(&[0]).unwrap()),
+            op: NodeOp::Scan(source.clone()),
+        };
+        let projection = DataFusionStatelessRuntime::compile_sync(async {
+            CompiledStatelessProjection::compile_async(
+                scan.schema.clone(),
+                "v IS NULL AS missing",
+                StatelessExprPolicy::default(),
+            )
+            .await
+            .map_err(engine_error)
+        })
+        .unwrap();
+        let project = Node {
+            id: "project".into(),
+            schema: projection.output_schema().clone(),
+            op: NodeOp::DataFusionProject {
+                input: scan.id.clone(),
+                projection: Arc::new(projection),
+            },
+        };
+        let output = Node {
+            id: "out".into(),
+            schema: project.schema.clone(),
+            op: NodeOp::Project {
+                input: project.id.clone(),
+                columns: vec![0],
+            },
+        };
+        // A scan cannot publish lists directly or feed even an identity
+        // intermediate project before the scalar DataFusion expression.
+        let identity = Node {
+            id: "identity".into(),
+            schema: scan.schema.clone(),
+            op: NodeOp::Project {
+                input: scan.id.clone(),
+                columns: vec![0],
+            },
+        };
+        assert!(
+            ArrowSchedule::new(vec![scan.clone(), identity.clone()], identity.id.clone(), 2)
+                .is_err()
+        );
+        let mut indirect = project.clone();
+        let NodeOp::DataFusionProject { input, .. } = &mut indirect.op else {
+            unreachable!()
+        };
+        *input = identity.id.clone();
+        assert!(ArrowSchedule::new(
+            vec![scan.clone(), identity, indirect, output.clone()],
+            "out".into(),
+            4
+        )
+        .is_err());
+        engine.schedule = ArrowSchedule::new(vec![scan, project, output], "out".into(), 3).unwrap();
+
+        let change =
+            |start, lists, weights| list_change(&engine.catalogs[0], start, lists, weights);
+        let first = change(
+            0,
+            vec![None, Some(vec![]), Some(vec![None]), Some(vec![None])],
+            vec![1, 1, -1, 3],
+        );
+        let PreparedEpoch::Candidate(first) = engine
+            .prepare_epoch(
+                &engine.initial_state().unwrap(),
+                1,
+                &EpochIdempotencyKey::new("lists").unwrap(),
+                &[first],
+            )
+            .unwrap()
+        else {
+            panic!("expected candidate")
+        };
+        let (state, _) = first.into_parts();
+        let restored = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_eq!(restored.sources[&source].len(), 3);
+        assert_eq!(restored.sources, state.sources);
+        let mut published = RowBag::new();
+        apply_bag(
+            &mut published,
+            &engine.output_bag(&restored).unwrap(),
+            engine.limits,
+        )
+        .unwrap();
+        assert_eq!(published.len(), 2);
+        assert_eq!(
+            published[&encode_stored_cells(&[StoredCell::Bool(true)])].count,
+            1
+        );
+        assert_eq!(
+            published[&encode_stored_cells(&[StoredCell::Bool(false)])].count,
+            3
+        );
+
+        // [7] would also project to false, but was never inserted.
+        let key = EpochIdempotencyKey::new("retract").unwrap();
+        let wrong = change(1, vec![Some(vec![Some(7)])], vec![-1]);
+        assert!(engine.prepare_epoch(&restored, 2, &key, &[wrong]).is_err());
+        let retract = change(
+            1,
+            vec![None, Some(vec![]), Some(vec![None])],
+            vec![-1, -1, -2],
+        );
+        let PreparedEpoch::Candidate(next) = engine
+            .prepare_epoch(&restored, 2, &key, &[retract])
+            .unwrap()
+        else {
+            panic!("expected retraction")
+        };
+        let (next, _) = next.into_parts();
+        assert!(next.sources[&source].is_empty());
+        assert!(engine.output_bag(&next).unwrap().is_empty());
+
+        let omitted = mutated(&engine, &state, |body| {
+            body.sources_omitted = true;
+            body.sources_ipc.clear();
+        });
+        assert!(engine.restore_state(&omitted).is_err());
+        engine.limits.max_expansion_bytes = CELL_AND_KEY_BYTES;
+        let error = SnapshotReplay::new(&engine, &[])
+            .run(&state.sources, true)
+            .err()
+            .expect("replay must reserve the list cell and weight before rebuilding the row");
+        assert_eq!(error, "DAG work byte limit");
     }
 
     #[test]
@@ -8706,6 +11286,66 @@ mod restore_consistency_tests {
             .is_err());
     }
 
+    #[tokio::test]
+    async fn bound_projection_keeps_its_output_policy_and_dag_budget() {
+        use super::super::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view;
+        use velorix_core::view_plan::VelorixLogicalViewExecutionV1;
+
+        let (_, catalog) = fixture();
+        let catalogs = std::slice::from_ref(&catalog);
+        let logical = try_plan_datafusion_generic_dag_view(
+            "SELECT abs(v) AS magnitude FROM source",
+            catalogs,
+            "out",
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &logical.execution else {
+            panic!("expected a bound native DAG");
+        };
+        let limits = super::super::RuntimeResourceLimits {
+            max_expansion_bytes: 1,
+            ..Default::default()
+        };
+        let dag =
+            ArrowDag::from_attested_logical_plan(&logical, catalogs, &plan.output_schema, limits)
+                .unwrap();
+        let projection = dag
+            .schedule
+            .nodes
+            .values()
+            .find_map(|node| match &node.op {
+                NodeOp::DataFusionProject { projection, .. } => Some(projection),
+                _ => None,
+            })
+            .expect("expected a bound DF projection");
+        // Isolate the compiled policy: the full DAG charges the scan first.
+        let batch = RecordBatch::try_new(
+            Arc::clone(projection.input_schema()),
+            vec![Arc::new(Int64Array::from(vec![-7]))],
+        )
+        .unwrap();
+        let result = projection.evaluate_batch(&batch).unwrap();
+        let values = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(values, &Int64Array::from(vec![7]));
+
+        let initial = dag.initial_state().unwrap();
+        let key = EpochIdempotencyKey::new("bound").unwrap();
+        let Err(error) = dag.prepare_epoch(&initial, 1, &key, &[input(&catalog, 0, 1)]) else {
+            panic!("the bound scan must still respect the DAG expansion budget");
+        };
+        assert!(
+            error.to_string().contains("input expansion limit"),
+            "{error}"
+        );
+    }
+
     fn input(catalog: &VelorixRelationCatalogV1, start: u64, weight: i64) -> RelationInputBatch {
         let batch = RecordBatch::try_new(
             datafusion_schema_from_catalog(catalog).unwrap(),
@@ -9065,7 +11705,10 @@ mod generic_aggregate_red_tests {
     }
 
     fn engine(sql: &str, catalog: &VelorixRelationCatalogV1) -> ArrowDag {
-        let catalogs = std::slice::from_ref(catalog);
+        engine_with_catalogs(sql, std::slice::from_ref(catalog))
+    }
+
+    fn engine_with_catalogs(sql: &str, catalogs: &[VelorixRelationCatalogV1]) -> ArrowDag {
         let columns = infer_generic_dag_output_columns(sql, catalogs)
             .expect("Core must infer the supported SQL");
         let output = RelationSchema {
@@ -9087,6 +11730,167 @@ mod generic_aggregate_red_tests {
         .unwrap_or_else(|error| {
             panic!("native aggregate admission failed after Core attestation: {error}")
         })
+    }
+
+    #[test]
+    fn aggregate_slots_are_checked_even_when_the_project_ignores_them() {
+        use velorix_core::view_plan::generic_dag::GenericDagAggregateOutputV1 as O;
+
+        let schedule = engine(
+            "SELECT n FROM (SELECT g, COUNT(*) AS n, BIT_XOR(v) AS bits, COUNT(v) AS c \
+             FROM measurements GROUP BY g) t",
+            &catalog(false),
+        )
+        .schedule;
+        let rebuild = |slot: usize, output: O, ty: DataType, nullable: bool| {
+            let mut nodes: Vec<_> = schedule.nodes.values().cloned().collect();
+            for node in &mut nodes {
+                if let NodeOp::GroupAggregate { outputs, .. } = &mut node.op {
+                    outputs[slot] = output;
+                    let mut fields = node.schema.fields().to_vec();
+                    fields[slot] = Arc::new(Field::new("hidden", ty, nullable));
+                    node.schema = Arc::new(Schema::new(fields));
+                    break;
+                }
+            }
+            ArrowSchedule::new(nodes, schedule.output.clone(), schedule.nodes.len())
+        };
+        // Valid hidden slots need no consumer binding.
+        rebuild(2, O::Aggregate { index: 1 }, DataType::Int64, true).unwrap();
+        // A key need not be published, and slots can repeat a valid aggregate.
+        rebuild(0, O::Aggregate { index: 0 }, DataType::Int64, false).unwrap();
+        for (slot, output, ty, nullable) in [
+            (0, O::Group { index: 1 }, DataType::Int64, true),
+            (0, O::Group { index: 0 }, DataType::Int64, false),
+            (0, O::Group { index: 0 }, DataType::UInt64, true),
+            (2, O::Aggregate { index: 3 }, DataType::Int64, true),
+            (2, O::Aggregate { index: 1 }, DataType::Int8, true),
+            (2, O::Aggregate { index: 1 }, DataType::Int64, false),
+            (3, O::Aggregate { index: 2 }, DataType::Int64, true),
+            (3, O::Aggregate { index: 2 }, DataType::Float64, false),
+            // Same type as COUNT(v), but this would leave it without a slot.
+            (3, O::Aggregate { index: 0 }, DataType::Int64, false),
+        ] {
+            let error = rebuild(slot, output, ty, nullable)
+                .err()
+                .expect("invalid slot must fail before any input");
+            assert!(error.contains("output"), "{error}");
+        }
+    }
+
+    #[test]
+    fn aggregate_slot_budget_includes_hidden_columns_and_both_signed_rows_once() {
+        let catalog = catalog(false);
+        let mut engine = engine(
+            "SELECT n FROM (SELECT COUNT(*) AS n, COUNT(v) AS c FROM measurements) t",
+            &catalog,
+        );
+        let schedule = &mut engine.schedule;
+        let mut limits = engine.limits;
+        // Empty global row: two counts and a weight, then one count and a
+        // weight at both the typed projection and the terminal output.
+        limits.max_expansion_rows = 3;
+        limits.max_expansion_bytes = 24 + 16 + 16;
+        let empty = BTreeMap::new();
+        schedule
+            .stage_counts_with_limits(&empty, &BTreeMap::new(), limits)
+            .unwrap();
+        schedule.append_only_sources = schedule.sources.keys().cloned().collect();
+        let mut groups = BTreeMap::new();
+        schedule
+            .stage_counts_with_groups(
+                &empty,
+                &BTreeMap::new(),
+                &mut groups,
+                &mut BTreeMap::new(),
+                limits,
+            )
+            .unwrap();
+
+        let input = input_i64(&catalog, 0, &[(Some(1), Some(7), 1)]);
+        let roots = stage_real_roots(&[catalog], &[input], &[], &[], Default::default()).unwrap();
+        let stage = |rows, bytes| {
+            let mut limits = limits;
+            limits.max_expansion_rows = rows;
+            limits.max_expansion_bytes = bytes;
+            schedule.stage_counts_with_groups(
+                &roots.inputs,
+                &BTreeMap::new(),
+                &mut groups.clone(),
+                &mut BTreeMap::new(),
+                limits,
+            )
+        };
+        // Scan + aggregate input, then retract/insert through all three outputs.
+        let bytes = 24 + 24 + 2 * (24 + 16 + 16);
+        assert_eq!(stage(7, bytes).unwrap_err(), "DAG work row limit");
+        assert_eq!(stage(8, bytes - 1).unwrap_err(), "DAG work byte limit");
+        let (changes, _) = stage(8, bytes).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].weights, Int64Array::from(vec![-1, 1]));
+    }
+
+    #[test]
+    fn algebraic_restore_charges_hidden_slots_and_weight_once() {
+        let mut engine = engine(
+            "SELECT n FROM (SELECT COUNT(*) AS n, COUNT(v) AS c FROM measurements) t",
+            &catalog(false),
+        );
+        engine.schedule.append_only_sources = engine.schedule.sources.keys().cloned().collect();
+        let initial = engine.initial_state().unwrap();
+        assert!(initial
+            .groups
+            .values()
+            .flat_map(|buckets| buckets.values())
+            .flat_map(|groups| groups.values())
+            .any(|group| group.algebraic.is_some()));
+        let payload = engine.encode_state(&initial).unwrap();
+        let mut body: StoredState = velorix_core::arrow_state::from_state(&payload).unwrap();
+        let normal_limits = engine.limits;
+        // Replay just the global group. The terminal bag independently charges
+        // Arrow allocation and stored cells, not the logical row's 24 bytes.
+        let replay_group = |engine: &ArrowDag| {
+            let mut replay = SnapshotReplay::new(engine, &[]);
+            let node = replay.groups.keys().next().unwrap().clone();
+            assert!(replay.edges.remove(&node).is_some());
+            replay.push(SnapshotEvent::GroupNext { node, after: None })?;
+            replay.drain()?;
+            Ok::<_, String>(replay.output_replay_steps)
+        };
+        engine.limits.max_expansion_rows = 1;
+        engine.limits.max_expansion_bytes = 23;
+        assert_eq!(replay_group(&engine).unwrap_err(), "DAG work byte limit");
+        engine.limits.max_expansion_bytes = 24;
+        assert_eq!(replay_group(&engine).unwrap(), 1);
+
+        // At epoch zero the source bag is empty. Exercise both structural
+        // validation and snapshot replay without charging any input rows.
+        for omitted in [true, false] {
+            body.sources_omitted = omitted;
+            let checkpoint = engine.limits.checkpoint_arrow(&body).unwrap();
+            engine.limits.max_expansion_rows = 1;
+            // The project emits only 16 bytes, but its input has two counts.
+            engine.limits.max_expansion_bytes = 23;
+            let err = engine
+                .restore_state(&checkpoint)
+                .err()
+                .expect("hidden count must be charged");
+            assert!(
+                matches!(
+                    err,
+                    velorix_core::standing_program::StandingProgramRuntimeError::ExternalRuntime { ref reason }
+                        if reason.contains("DAG work byte limit")
+                ),
+                "sources_omitted={omitted}: {err}"
+            );
+            engine.limits.max_expansion_bytes = 24;
+            if !omitted {
+                // Full replay also materializes the projected output in apply_bag.
+                engine.limits = normal_limits;
+            }
+            let restored = engine.restore_state(&checkpoint).unwrap();
+            assert_output(&engine, &restored, vec![(vec![i(0)], 1)]);
+        }
     }
 
     fn input_i64(
@@ -9817,6 +12621,456 @@ mod generic_aggregate_red_tests {
         }
     }
 
+    fn dates_catalog(append_only: bool) -> VelorixRelationCatalogV1 {
+        let mut source = catalog(false).relation_schema;
+        source.relation_name = "dates".into();
+        source.columns.remove(0);
+        source.columns[0].ordinal = 0;
+        source.columns[0].name = "value".into();
+        source.columns[0].logical_type = VelorixLogicalTypeV1::Date;
+        source.columns[0].physical_arrow_type = ArrowPhysicalTypeV1::Date32;
+        source.columns[1].ordinal = 1;
+        if append_only {
+            source.allowed_operations = vec![RelationOperationV1::Insert];
+        }
+        VelorixRelationCatalogV1::from_relation_schema(
+            source,
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap()
+    }
+
+    fn date_input(
+        catalog: &VelorixRelationCatalogV1,
+        start: u64,
+        rows: &[(Option<i32>, i64)],
+    ) -> RelationInputBatch {
+        let batch = RecordBatch::try_new(
+            datafusion_schema_from_catalog(catalog).unwrap(),
+            vec![
+                Arc::new(arrow::array::Date32Array::from_iter(
+                    rows.iter().map(|r| r.0),
+                )),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+            ],
+        )
+        .unwrap();
+        RelationInputBatch::source_relation(
+            catalog.relation_schema.relation_id.clone(),
+            "v1".into(),
+            "source-stream".into(),
+            0,
+            catalog.schema_fingerprint.to_string(),
+            start,
+            start + rows.len() as u64,
+            None,
+            vec![batch],
+        )
+    }
+
+    fn assert_dates(engine: &ArrowDag, state: &EngineState, expected: [Option<i32>; 2]) {
+        let output = engine.output_bag(state).unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].weights, Int64Array::from(vec![1]));
+        assert_eq!(output[0].rows.num_columns(), 2);
+        for (column, day) in output[0].rows.columns().iter().zip(expected) {
+            let dates = column
+                .as_any()
+                .downcast_ref::<arrow::array::Date32Array>()
+                .expect("extrema must retain the Arrow Date32 type");
+            assert_eq!(dates, &arrow::array::Date32Array::from(vec![day]));
+        }
+    }
+
+    #[test]
+    fn extrema_checkpoint_preserves_wide_row_and_algebraic_counts() {
+        for append_only in [false, true] {
+            let mut source = catalog(false).relation_schema;
+            if append_only {
+                source.allowed_operations = vec![RelationOperationV1::Insert];
+            }
+            let catalog = VelorixRelationCatalogV1::from_relation_schema(
+                source,
+                CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+            )
+            .unwrap();
+            let engine = engine("SELECT MIN(v) AS lo FROM measurements", &catalog);
+            // Distinct source rows keep each weight in i64, but the tie spans 65 bits.
+            let rows = [
+                (Some(1), Some(-7), i64::MAX),
+                (Some(2), Some(-7), i64::MAX),
+                (Some(3), Some(-7), 3),
+            ];
+            let state = advance(
+                &engine,
+                &engine.initial_state().unwrap(),
+                1,
+                input_i64(&catalog, 0, &rows),
+            );
+            let restored = engine
+                .restore_state(&engine.encode_state(&state).unwrap())
+                .unwrap();
+            let group = restored
+                .groups
+                .values()
+                .flat_map(|buckets| buckets.values())
+                .flat_map(|groups| groups.values())
+                .next()
+                .unwrap();
+            assert_eq!(group.algebraic.is_some(), append_only);
+            let extrema = match &group.algebraic {
+                Some(acc) => &acc.extrema,
+                None => &group.extrema,
+            };
+            assert_eq!(extrema[0][&-7], (1_i128 << 64) + 1);
+            assert_output(&engine, &restored, vec![(vec![i(-7)], 1)]);
+        }
+    }
+
+    #[test]
+    fn extrema_checkpoint_rejects_invalid_count_bytes() {
+        let mut builder = BinaryBuilder::new();
+        builder.append_value(i128::MAX.to_le_bytes());
+        builder.append_value([1_u8; 15]);
+        builder.append_value([1_u8; 17]);
+        builder.append_value(0_i128.to_le_bytes());
+        builder.append_value((-1_i128).to_le_bytes());
+        builder.append_null();
+        let counts = builder.finish();
+        assert_eq!(decode_extrema_count(&counts, 0).unwrap(), i128::MAX);
+        for row in 1..counts.len() {
+            assert!(decode_extrema_count(&counts, row).is_err(), "row {row}");
+        }
+    }
+
+    #[test]
+    fn date32_extrema_empty_null_ties_restore_and_retractions() {
+        let catalog = dates_catalog(false);
+        let engine = engine("SELECT MIN(value), MAX(value) FROM dates", &catalog);
+        assert_eq!(engine.output_schema().field(0).name(), "min(dates.value)");
+        assert_eq!(engine.output_schema().field(1).name(), "max(dates.value)");
+        let mut state = engine.initial_state().unwrap();
+        assert_dates(&engine, &state, [None, None]);
+        let days = (1..=5).map(|day| (Some(day), 1)).collect::<Vec<_>>();
+        state = advance(&engine, &state, 1, date_input(&catalog, 0, &days));
+        assert_dates(&engine, &state, [Some(1), Some(5)]);
+        state = advance(
+            &engine,
+            &state,
+            2,
+            date_input(&catalog, 5, &[(Some(-2), 2), (Some(5), 1), (None, 1)]),
+        );
+        state = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_dates(&engine, &state, [Some(-2), Some(5)]);
+        let retract = [(Some(-2), -1), (Some(5), -1)];
+        let key = EpochIdempotencyKey::new("remove-one-copy").unwrap();
+        let PreparedEpoch::Candidate(candidate) = engine
+            .prepare_epoch(&state, 3, &key, &[date_input(&catalog, 8, &retract)])
+            .unwrap()
+        else {
+            panic!("expected a new epoch");
+        };
+        let (state, delta) = candidate.into_parts();
+        assert!(delta.is_empty(), "ties must not emit an output change");
+        let state = advance(&engine, &state, 4, date_input(&catalog, 10, &retract));
+        assert_dates(&engine, &state, [Some(1), Some(4)]);
+        let missing = date_input(&catalog, 12, &[(Some(5), -1)]);
+        let key = EpochIdempotencyKey::new("missing").unwrap();
+        assert!(engine.prepare_epoch(&state, 5, &key, &[missing]).is_err());
+        let rest = (1..=4).map(|day| (Some(day), -1)).collect::<Vec<_>>();
+        let state = advance(&engine, &state, 5, date_input(&catalog, 12, &rest));
+        assert_dates(&engine, &state, [None, None]);
+        let state = advance(&engine, &state, 6, date_input(&catalog, 16, &[(None, -1)]));
+        assert_dates(&engine, &state, [None, None]);
+    }
+
+    #[tokio::test]
+    async fn date32_distinct_extrema_restore_counts_ties_across_rows() {
+        use super::super::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view;
+        use arrow::array::Date32Array;
+        use velorix_core::view_plan::VelorixLogicalViewExecutionV1;
+
+        let mut source = catalog(false).relation_schema;
+        for column in &mut source.columns[..2] {
+            column.logical_type = VelorixLogicalTypeV1::Date;
+            column.physical_arrow_type = ArrowPhysicalTypeV1::Date32;
+        }
+        let catalog = VelorixRelationCatalogV1::from_relation_schema(
+            source,
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap();
+        let catalogs = std::slice::from_ref(&catalog);
+        let limits = super::super::RuntimeResourceLimits::default();
+        let logical = try_plan_datafusion_generic_dag_view(
+            "SELECT MIN(DISTINCT v) AS lo, MAX(g) AS hi FROM measurements",
+            catalogs,
+            "date_extrema",
+            limits,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &logical.execution else {
+            panic!("expected a native DAG");
+        };
+        let engine =
+            ArrowDag::from_attested_logical_plan(&logical, catalogs, &plan.output_schema, limits)
+                .unwrap();
+        assert!(engine.schedule.nodes.values().any(|node| {
+            matches!(&node.op, NodeOp::GroupAggregate { aggregates, .. }
+                if aggregates.iter().any(|agg| agg.is_distinct()))
+        }));
+
+        // Equal dates in v belong to different rows because g differs.
+        let input = |start: u64, g: Vec<i32>, weights: Vec<i64>| {
+            let batch = RecordBatch::try_new(
+                datafusion_schema_from_catalog(&catalog).unwrap(),
+                vec![
+                    Arc::new(Date32Array::from(g)),
+                    Arc::new(Date32Array::from(vec![-2; weights.len()])),
+                    Arc::new(Int64Array::from(weights)),
+                ],
+            )
+            .unwrap();
+            RelationInputBatch::source_relation(
+                catalog.relation_schema.relation_id.clone(),
+                "v1".into(),
+                "source-stream".into(),
+                0,
+                catalog.schema_fingerprint.to_string(),
+                start,
+                start + batch.num_rows() as u64,
+                None,
+                vec![batch],
+            )
+        };
+        let state = advance(
+            &engine,
+            &engine.initial_state().unwrap(),
+            1,
+            input(0, vec![3, 5], vec![2, 1]),
+        );
+        let state = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_dates(&engine, &state, [Some(-2), Some(5)]);
+        let state = advance(&engine, &state, 2, input(2, vec![5], vec![-1]));
+        assert_dates(&engine, &state, [Some(-2), Some(3)]);
+        let state = advance(&engine, &state, 3, input(3, vec![3], vec![-2]));
+        assert_dates(&engine, &state, [None, None]);
+    }
+
+    #[test]
+    fn algebraic_extrema_reject_only_net_null_underflow() {
+        let catalog = dates_catalog(false);
+        let mut engine = engine("SELECT MIN(value), MAX(value) FROM dates", &catalog);
+        // Exercise signed updates on the algebraic path without a window fixture.
+        engine.schedule.append_only_sources = engine.schedule.sources.keys().cloned().collect();
+        let state = advance(
+            &engine,
+            &engine.initial_state().unwrap(),
+            1,
+            date_input(&catalog, 0, &[(Some(7), 2), (None, 1)]),
+        );
+        let before = engine.encode_state(&state).unwrap();
+        let key = EpochIdempotencyKey::new("excess-null").unwrap();
+        let error = engine
+            .prepare_epoch(&state, 2, &key, &[date_input(&catalog, 2, &[(None, -2)])])
+            .err()
+            .expect("positive total cannot mask a missing NULL");
+        assert!(error.to_string().contains("group row retraction underflow"));
+        assert_eq!(engine.encode_state(&state).unwrap(), before);
+
+        let state = advance(
+            &engine,
+            &state,
+            2,
+            date_input(&catalog, 2, &[(None, -2), (None, 1), (Some(7), -1)]),
+        );
+        let state = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_dates(&engine, &state, [Some(7), Some(7)]);
+        let state = advance(
+            &engine,
+            &state,
+            3,
+            date_input(&catalog, 5, &[(Some(7), -1)]),
+        );
+        assert_dates(&engine, &state, [None, None]);
+    }
+
+    #[test]
+    fn date32_extrema_restore_rejects_inconsistent_algebraic_state() {
+        let catalog = dates_catalog(true);
+        let engine = engine("SELECT MIN(value), MAX(value) FROM dates", &catalog);
+        let state = advance(
+            &engine,
+            &engine.initial_state().unwrap(),
+            1,
+            date_input(&catalog, 0, &[(Some(-1), 2), (Some(4), 1), (None, 1)]),
+        );
+        let restored = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        assert_dates(&engine, &restored, [Some(-1), Some(4)]);
+        let reject = |corrupt: fn(&mut AlgebraicGroupAcc)| {
+            let mut bad = restored.clone();
+            let groups = bad.groups.values_mut().next().unwrap();
+            let bucket = Arc::make_mut(groups.values_mut().next().unwrap());
+            let acc = bucket
+                .values_mut()
+                .next()
+                .unwrap()
+                .algebraic
+                .as_mut()
+                .unwrap();
+            corrupt(acc);
+            let payload = engine.encode_state(&bad).unwrap();
+            assert!(engine.restore_state(&payload).is_err());
+        };
+        reject(|acc| acc.nonnull.truncate(1));
+        reject(|acc| acc.sums.clear());
+        reject(|acc| acc.extrema.truncate(1));
+        reject(|acc| acc.key_cells.push(StoredCell::Null));
+        reject(|acc| acc.total_rows = 2);
+        reject(|acc| acc.nonnull[1] = 2);
+        reject(|acc| acc.nonnull.fill(2));
+        reject(|acc| acc.extrema[1] = BTreeMap::from([(4, 3)]));
+        reject(|acc| acc.extrema[0] = BTreeMap::from([(-1, 2), (2, 0), (4, 1)]));
+        reject(|acc| acc.extrema[0] = BTreeMap::from([(-1, 3), (2, -1), (4, 1)]));
+        reject(|acc| acc.extrema[0] = BTreeMap::from([(-1, 2), (i64::from(i32::MAX) + 1, 1)]));
+    }
+
+    #[test]
+    fn restore_rejects_group_key_disagreement_in_accumulator_or_later_row() {
+        let catalog = catalog(false);
+        for algebraic in [false, true] {
+            let mut engine = engine(
+                "SELECT g, MIN(v) AS lo FROM measurements GROUP BY g",
+                &catalog,
+            );
+            if algebraic {
+                engine.schedule.append_only_sources =
+                    engine.schedule.sources.keys().cloned().collect();
+            }
+            let mut state = advance(
+                &engine,
+                &engine.initial_state().unwrap(),
+                1,
+                input_i64(&catalog, 0, &[(Some(1), Some(2), 1), (Some(1), Some(4), 1)]),
+            );
+            let (id, buckets) = state.groups.iter_mut().next().unwrap();
+            let plan = engine.schedule.checkpoint_group_plan(id).unwrap();
+            let groups = Arc::make_mut(buckets.values_mut().next().unwrap());
+            let bag = groups.values_mut().next().unwrap();
+            if algebraic {
+                bag.algebraic.as_mut().unwrap().key_cells[0] = StoredCell::Signed(2);
+            } else {
+                // Keep the first row and the extrema valid.
+                let later = bag.rows.values_mut().next_back().unwrap();
+                later.cells[plan.group_ordinals[0]] = StoredCell::Signed(2);
+            }
+            let payload = engine.encode_state(&state).unwrap();
+            let err = engine
+                .restore_state(&payload)
+                .err()
+                .expect("wrong group key");
+            assert!(err.to_string().contains("checkpoint group key mismatch"));
+        }
+    }
+
+    #[test]
+    fn restore_rejects_nonempty_key_for_empty_global_group() {
+        for append_only in [false, true] {
+            let catalog = dates_catalog(append_only);
+            let engine = engine("SELECT MIN(value), MAX(value) FROM dates", &catalog);
+            let mut state = engine.initial_state().unwrap();
+            let buckets = state.groups.values_mut().next().unwrap();
+            let groups = Arc::make_mut(buckets.values_mut().next().unwrap());
+            let (key, bag) = groups.pop_first().unwrap();
+            assert!(key.is_empty());
+            groups.insert(vec![0], bag);
+            let payload = engine.encode_state(&state).unwrap();
+            let err = engine
+                .restore_state(&payload)
+                .err()
+                .expect("nonempty global key");
+            assert!(err.to_string().contains("checkpoint group key mismatch"));
+        }
+    }
+
+    #[test]
+    fn cold_group_rejects_corrupt_row_extrema_before_publication() {
+        let catalog = dates_catalog(false);
+        let engine = engine("SELECT MIN(value), MAX(value) FROM dates", &catalog);
+        let mut state = advance(
+            &engine,
+            &engine.initial_state().unwrap(),
+            1,
+            date_input(&catalog, 0, &[(Some(3), 2), (Some(5), 1)]),
+        );
+        let (id, buckets) = state.groups.iter_mut().next().unwrap();
+        let (&key, groups) = buckets.iter_mut().next().unwrap();
+        let bag = Arc::make_mut(groups).values_mut().next().unwrap();
+        *bag.extrema[0].get_mut(&3).unwrap() += 1;
+
+        // Seal the corrupted index with a valid hash and matching bucket identity.
+        let window_key = group_bucket_key_cold_key(id, key);
+        let kind = parse_cold_chunk_key(&window_key, state.bucket_count).unwrap();
+        let object = engine
+            .build_cold_chunk_object("test", &state, kind, state.epoch)
+            .unwrap();
+        let refs = std::slice::from_ref(&object.reference);
+        engine.stage_cold_chunks("test", &mut state, refs).unwrap();
+        engine.acknowledge_cold_chunks(&mut state, refs).unwrap();
+        let request = EventTimeStateRequest {
+            window_key,
+            logical_epoch: state.epoch,
+            reference: Some(object.reference),
+        };
+        let before = state.groups.clone();
+        let err = engine
+            .hydrate_cold_chunk("test", &mut state, &request, &object.payload)
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("checkpoint source, aggregate, or output mismatch"));
+        assert_eq!(state.groups, before);
+        assert!(!state.hydrated_cold_keys.contains(&request.window_key));
+    }
+
+    #[test]
+    fn date32_extrema_delta_fits_a_smaller_row_budget_after_restore() {
+        for append_only in [false, true] {
+            let catalog = dates_catalog(append_only);
+            let sql = "SELECT MAX(value) AS hi, MIN(value) AS lo FROM dates";
+            let mut engine = engine(sql, &catalog);
+            let days = (0..64).map(|day| (Some(day), 1)).collect::<Vec<_>>();
+            let state = advance(
+                &engine,
+                &engine.initial_state().unwrap(),
+                1,
+                date_input(&catalog, 0, &days),
+            );
+            let state = engine
+                .restore_state(&engine.encode_state(&state).unwrap())
+                .unwrap();
+            assert!(state.sources.is_empty());
+            engine.limits.max_expansion_rows = 16;
+            let (change, expected) = if append_only {
+                ((Some(-1), 1), [Some(63), Some(-1)])
+            } else {
+                ((Some(63), -1), [Some(62), Some(0)])
+            };
+            let state = advance(&engine, &state, 2, date_input(&catalog, 64, &[change]));
+            assert_dates(&engine, &state, expected);
+        }
+    }
+
     #[test]
     fn global_int64_count_sum_min_max_avg_empty_null_and_last_copy_retractions() {
         let catalog = catalog(false);
@@ -9885,6 +13139,67 @@ mod generic_aggregate_red_tests {
                 vec![i(0), Cell::Null, Cell::Null, Cell::Null, Cell::Null],
                 1,
             )],
+        );
+    }
+
+    #[test]
+    fn grouped_signed_zeros_project_one_positive_infinity_in_either_order() {
+        // DataFusion 56 negative_zero.slt:119, then the same group with -0.0 first.
+        for sql in [
+            "SELECT a, 1.0 / a AS inv, COUNT(*) \
+             FROM (SELECT 0.0 AS a UNION ALL SELECT -0.0 UNION ALL SELECT 0.0) GROUP BY a",
+            "SELECT a, 1.0 / a AS inv, COUNT(*) \
+             FROM (SELECT -0.0 AS a UNION ALL SELECT 0.0 UNION ALL SELECT 0.0) GROUP BY a",
+        ] {
+            let engine = engine_with_catalogs(sql, &[]);
+            let initial = engine.initial_state().unwrap();
+            let key = EpochIdempotencyKey::new("signed-zero").unwrap();
+            let PreparedEpoch::Candidate(candidate) =
+                engine.prepare_epoch(&initial, 1, &key, &[]).unwrap()
+            else {
+                panic!("first input must commit");
+            };
+            let (state, _) = candidate.into_parts();
+            assert_output(
+                &engine,
+                &state,
+                vec![(vec![f(0.0), f(f64::INFINITY), i(3)], 1)],
+            );
+        }
+    }
+
+    #[test]
+    fn retractable_group_does_not_project_the_first_rows_zero_sign() {
+        let catalog = catalog(true);
+        let engine = engine(
+            "SELECT v, 1.0 / v AS inv, COUNT(*) FROM measurements GROUP BY v",
+            &catalog,
+        );
+        let batch = RecordBatch::try_new(
+            datafusion_schema_from_catalog(&catalog).unwrap(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Float64Array::from(vec![-0.0, 0.0, 0.0])),
+                Arc::new(Int64Array::from(vec![1, 1, 1])),
+            ],
+        )
+        .unwrap();
+        let input = RelationInputBatch::source_relation(
+            "aggregate-source".into(),
+            "v1".into(),
+            "source-stream".into(),
+            0,
+            catalog.schema_fingerprint.to_string(),
+            0,
+            3,
+            None,
+            vec![batch],
+        );
+        let state = advance(&engine, &engine.initial_state().unwrap(), 1, input);
+        assert_output(
+            &engine,
+            &state,
+            vec![(vec![f(0.0), f(f64::INFINITY), i(3)], 1)],
         );
     }
 
@@ -10245,11 +13560,9 @@ mod generic_aggregate_red_tests {
         for corrupt_extrema in [false, true] {
             let mut body: StoredState = velorix_core::arrow_state::from_state(&payload).unwrap();
             let (node_id, encoded) = body.groups_ipc.iter_mut().next().unwrap();
-            let input_schema = match &engine.schedule.nodes[node_id].op {
-                NodeOp::GroupAggregate { input, .. } => &engine.schedule.nodes[input].schema,
-                _ => panic!("expected group node"),
-            };
-            let mut gs = decode_group_state_v2(encoded, input_schema, usize::MAX).unwrap();
+            let plan = engine.schedule.checkpoint_group_plan(node_id).unwrap();
+            let input_schema = plan.input_schema;
+            let mut gs = decode_group_state_v2(encoded, &plan, usize::MAX).unwrap();
             let group = gs
                 .values_mut()
                 .find(|group| !group.rows.is_empty())
@@ -10300,11 +13613,9 @@ mod generic_aggregate_red_tests {
         let mut body: StoredState =
             velorix_core::arrow_state::from_state(&engine.encode_state(&state).unwrap()).unwrap();
         let (node_id, encoded) = body.groups_ipc.iter_mut().next().unwrap();
-        let input_schema = match &engine.schedule.nodes[node_id].op {
-            NodeOp::GroupAggregate { input, .. } => &engine.schedule.nodes[input].schema,
-            _ => panic!("expected group node"),
-        };
-        let mut gs = decode_group_state_v2(encoded, input_schema, usize::MAX).unwrap();
+        let plan = engine.schedule.checkpoint_group_plan(node_id).unwrap();
+        let input_schema = plan.input_schema;
+        let mut gs = decode_group_state_v2(encoded, &plan, usize::MAX).unwrap();
         let mut patched = false;
         for group in gs.values_mut() {
             for row in group.rows.values_mut() {
@@ -10480,6 +13791,52 @@ mod generic_aggregate_red_tests {
                 i(0)
             };
             assert_output(&engine, &state, vec![(vec![expected], 1)]);
+        }
+    }
+
+    #[test]
+    fn date_trunc_preserves_values_timestamp_seconds_through_restore() {
+        let sql = "SELECT date_trunc('second', to_timestamp_seconds(ts)) \
+                   FROM (VALUES (10000000000)) AS timestamps(ts)";
+        let output = RelationSchema {
+            relation_id: "timestamp-output".into(),
+            relation_name: "timestamp_output".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: "timestamp-output-schema".into(),
+            columns: infer_generic_dag_output_columns(sql, &[]).unwrap(),
+            primary_key: vec![],
+        };
+        let plan = lower_native_dag_to_logical_plan(sql, &[], &output).unwrap();
+        let engine = ArrowDag::from_attested_logical_plan(
+            &plan,
+            &[],
+            &output,
+            super::super::RuntimeResourceLimits::default(),
+        )
+        .unwrap();
+        let initial = engine.initial_state().unwrap();
+        let key = EpochIdempotencyKey::new("timestamp").unwrap();
+        let PreparedEpoch::Candidate(candidate) =
+            engine.prepare_epoch(&initial, 1, &key, &[]).unwrap()
+        else {
+            panic!("first input must commit");
+        };
+        let (state, _) = candidate.into_parts();
+        let restored = engine
+            .restore_state(&engine.encode_state(&state).unwrap())
+            .unwrap();
+        for state in [&state, &restored] {
+            let batches = engine.output_bag(state).unwrap();
+            assert_eq!(batches.len(), 1);
+            let values = batches[0].rows.column(0);
+            assert_eq!(
+                values.data_type(),
+                &DataType::Timestamp(TimeUnit::Second, None)
+            );
+            assert_eq!(
+                arrow::util::display::array_value_to_string(values.as_ref(), 0).unwrap(),
+                "2286-11-20T17:46:40"
+            );
         }
     }
 
@@ -10803,6 +14160,7 @@ fn integer_group_row(
     let mut generic_mins = vec![None::<RuntimeScalarValue>; aggregates.len()];
     let mut generic_maxs = vec![None::<RuntimeScalarValue>; aggregates.len()];
     let mut extrema = vec![BTreeMap::<i64, i128>::new(); aggregates.len()];
+    let indexed_dates = date_extrema_only(plan);
     let mut medians = vec![Vec::<(u64, i128)>::new(); aggregates.len()];
     let mut median_bytes = 0_usize;
     let mut median_capacities = vec![0_usize; aggregates.len()];
@@ -10818,38 +14176,7 @@ fn integer_group_row(
     let programs = compile_group_agg_programs(aggregates)?;
     let encode_distinct_scalar = |v: &RuntimeScalarValue| -> Vec<u8> {
         let mut out = Vec::with_capacity(17);
-        match store_cell(v.clone()) {
-            StoredCell::Null => out.push(0),
-            StoredCell::Bool(b) => {
-                out.push(1);
-                out.push(u8::from(b));
-            }
-            StoredCell::Signed(n) => {
-                out.push(2);
-                out.extend_from_slice(&n.to_le_bytes());
-            }
-            StoredCell::Unsigned(n) => {
-                out.push(3);
-                out.extend_from_slice(&n.to_le_bytes());
-            }
-            StoredCell::Float32(bits) => {
-                out.push(4);
-                out.extend_from_slice(&canon_f32_bits(bits).to_le_bytes());
-            }
-            StoredCell::Float64(bits) => {
-                out.push(5);
-                out.extend_from_slice(&canon_f64_bits(bits).to_le_bytes());
-            }
-            StoredCell::Decimal(d) => {
-                out.push(6);
-                out.extend_from_slice(&d.to_le_bytes());
-            }
-            StoredCell::Text(s) => {
-                out.push(7);
-                out.extend_from_slice(&(s.len() as u64).to_le_bytes());
-                out.extend_from_slice(s.as_bytes());
-            }
-        }
+        append_cell_key(&mut out, &store_cell(v.clone()), true);
         out
     };
     let mut keys = Vec::new();
@@ -10891,7 +14218,9 @@ fn integer_group_row(
                 if matches!(value, RuntimeScalarValue::Null(_)) {
                     continue;
                 }
-                let eff_w = if aggregate.is_distinct() {
+                // DISTINCT cannot change a date extremum. Its index must retain every
+                // row weight, including ties from different rows, for later retractions.
+                let eff_w = if !indexed_dates && aggregate.is_distinct() {
                     if !distinct_seen[index].insert(encode_distinct_scalar(&value)) {
                         continue;
                     }
@@ -11159,6 +14488,15 @@ fn integer_group_row(
                             )?;
                         }
                         other if matches!(aggregate, A::Min { .. } | A::Max { .. }) => {
+                            // Restore independently checks the index against exact row weights.
+                            if indexed_dates && canonical_extrema_index(aggregates, index) == index
+                            {
+                                update_signed_extrema(
+                                    &mut extrema[index],
+                                    other.clone(),
+                                    i128::from(row.count),
+                                )?;
+                            }
                             update_generic_extrema(
                                 &mut generic_mins[index],
                                 &mut generic_maxs[index],
@@ -11175,7 +14513,13 @@ fn integer_group_row(
     for output in outputs {
         let out_field_dt = output_schema.field(values.len()).data_type().clone();
         values.push(match output {
-            O::Group { index } => keys.get(*index).cloned().ok_or("invalid group output")?,
+            // Project the group's zero, not the sign of an arbitrary source row.
+            // Keep the source bag bit-exact for retractions and aggregate inputs.
+            O::Group { index } => match keys.get(*index).ok_or("invalid group output")? {
+                RuntimeScalarValue::Float32(0.0) => RuntimeScalarValue::Float32(0.0),
+                RuntimeScalarValue::Float64(0.0) => RuntimeScalarValue::Float64(0.0),
+                other => other.clone(),
+            },
             O::Aggregate { index } => {
                 let aggregate = aggregates.get(*index).ok_or("invalid aggregate output")?;
                 let count = nonnull[*index];
@@ -11502,6 +14846,57 @@ fn update_generic_extrema(
     Ok(())
 }
 
+// Both ordinary restore and cold group hydration pass through this check.
+// MIN and MAX over one program share its first index but retain separate counts.
+fn validate_algebraic_acc(acc: &AlgebraicGroupAcc, plan: &GroupPlan<'_>) -> Result<(), String> {
+    use velorix_core::view_plan::generic_dag::GenericDagAggregateV1 as A;
+    let width = plan.aggregates.len();
+    if acc.key_cells.len() != plan.group_ordinals.len()
+        || acc.nonnull.len() != width
+        || acc.sums.len() != width
+        || acc.extrema.len() != width
+        || acc.total_rows < 0
+        || (acc.total_rows == 0 && !plan.group_ordinals.is_empty())
+    {
+        return Err("invalid checkpoint algebraic aggregate dimensions".into());
+    }
+    for (index, agg) in plan.aggregates.iter().enumerate() {
+        let count = acc.nonnull[index];
+        if !(0..=acc.total_rows).contains(&count) {
+            return Err("invalid checkpoint non-null count".into());
+        }
+        let counts = &acc.extrema[index];
+        let (A::Min { input, .. } | A::Max { input, .. }) = agg else {
+            if !counts.is_empty() {
+                return Err("unexpected checkpoint extrema".into());
+            }
+            continue;
+        };
+        let canonical = canonical_extrema_index(plan.aggregates, index);
+        if acc.sums[index] != 0 || (!input.program.root.nullable && count != acc.total_rows) {
+            return Err("invalid checkpoint extrema accumulator".into());
+        }
+        if canonical != index {
+            if !counts.is_empty() || count != acc.nonnull[canonical] {
+                return Err("inconsistent shared checkpoint extrema".into());
+            }
+            continue;
+        }
+        let date = input.program.root.result_type == RuntimeScalarTypeV1::Date32;
+        let mut total = 0_i128;
+        for (&key, &weight) in counts {
+            if weight <= 0 || (date && i32::try_from(key).is_err()) {
+                return Err("invalid checkpoint extrema key or multiplicity".into());
+            }
+            total = total.checked_add(weight).ok_or("extrema count overflow")?;
+        }
+        if total != count {
+            return Err("checkpoint extrema multiplicity does not match non-null count".into());
+        }
+    }
+    Ok(())
+}
+
 fn is_algebraic_group_plan(plan: &GroupPlan<'_>) -> bool {
     if !plan.allow_algebraic {
         return false;
@@ -11556,7 +14951,10 @@ fn is_algebraic_group_plan(plan: &GroupPlan<'_>) -> bool {
                     | RuntimeScalarTypeV1::UInt64
             ),
             A::Min { input, .. } | A::Max { input, .. } => {
-                input.program.root.result_type == RuntimeScalarTypeV1::Int64
+                matches!(
+                    input.program.root.result_type,
+                    RuntimeScalarTypeV1::Int64 | RuntimeScalarTypeV1::Date32
+                )
             }
             A::Median { .. }
             | A::PercentileCont { .. }
@@ -11626,6 +15024,77 @@ fn canonical_extrema_index(
     idx
 }
 
+// Signed epoch days preserve Date32 order in the same lossless key domain
+// as Int64. The bound field, not the index key, determines the Arrow type.
+fn update_signed_extrema(
+    counts: &mut BTreeMap<i64, i128>,
+    value: RuntimeScalarValue,
+    delta: i128,
+) -> Result<(), String> {
+    let key = match value {
+        RuntimeScalarValue::Null(_) => return Ok(()),
+        RuntimeScalarValue::Date32(days) => i64::from(days),
+        RuntimeScalarValue::Int64(v) => v,
+        _ => return Err("unsupported algebraic min/max type".into()),
+    };
+    let count = counts.entry(key).or_default();
+    *count = count
+        .checked_add(delta)
+        .ok_or("extrema multiplicity overflow")?;
+    if *count < 0 {
+        return Err("group row retraction underflow".into());
+    }
+    if *count == 0 {
+        counts.remove(&key);
+    }
+    Ok(())
+}
+
+fn extrema_cell(
+    extrema: &[BTreeMap<i64, i128>],
+    plan: &GroupPlan<'_>,
+    index: usize,
+) -> Result<StoredCell, String> {
+    use velorix_core::view_plan::generic_dag::GenericDagAggregateV1 as A;
+    let counts = extrema
+        .get(canonical_extrema_index(plan.aggregates, index))
+        .ok_or("missing extrema index")?;
+    let endpoint = match plan.aggregates.get(index) {
+        Some(A::Min { .. }) => counts.keys().next(),
+        Some(A::Max { .. }) => counts.keys().next_back(),
+        _ => return Err("invalid extrema output".into()),
+    };
+    Ok(endpoint
+        .copied()
+        .map_or(StoredCell::Null, StoredCell::Signed))
+}
+
+fn reserve_algebraic_group_row(
+    cells: &[StoredCell],
+    plan: &GroupPlan<'_>,
+    budget: &mut GroupBudget<'_>,
+) -> Result<(), String> {
+    let bytes = cells.iter().zip(plan.output_schema.fields()).try_fold(
+        std::mem::size_of::<i64>(),
+        |sum, (cell, field)| {
+            let size = match cell {
+                StoredCell::Null => 0,
+                StoredCell::Text(text) => text.len(),
+                _ => fixed_scalar_bytes(scalar_type(field.data_type())?),
+            };
+            sum.checked_add(size)
+                .ok_or_else(|| "group output overflow".to_owned())
+        },
+    )?;
+    reserve_work(
+        1,
+        bytes,
+        budget.total_rows,
+        budget.remaining_bytes,
+        budget.limits,
+    )
+}
+
 fn algebraic_group_output_cells(
     acc: &AlgebraicGroupAcc,
     plan: &GroupPlan<'_>,
@@ -11642,7 +15111,8 @@ fn algebraic_group_output_cells(
                     .key_cells
                     .get(*index)
                     .ok_or("invalid algebraic group output")?;
-                out.push(c.clone());
+                // As in integer_group_row, do not expose the first row's zero sign.
+                out.push(canonical_stored_cell(c));
                 continue;
             }
             O::Aggregate { index } => {
@@ -11678,18 +15148,10 @@ fn algebraic_group_output_cells(
                             ),
                         }
                     }
-                    A::Min { .. } => acc.extrema[canonical_extrema_index(plan.aggregates, *index)]
-                        .keys()
-                        .next()
-                        .copied()
-                        .map(RuntimeScalarValue::Int64)
-                        .unwrap_or(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64)),
-                    A::Max { .. } => acc.extrema[canonical_extrema_index(plan.aggregates, *index)]
-                        .keys()
-                        .next_back()
-                        .copied()
-                        .map(RuntimeScalarValue::Int64)
-                        .unwrap_or(RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64)),
+                    A::Min { .. } | A::Max { .. } => {
+                        let cell = extrema_cell(&acc.extrema, plan, *index)?;
+                        load_cell(&cell, out_field)?
+                    }
                     A::Avg { .. } if count == 0 => RuntimeScalarValue::Null(
                         scalar_type(out_field.data_type()).unwrap_or(RuntimeScalarTypeV1::Float64),
                     ),
@@ -11799,20 +15261,8 @@ fn apply_algebraic_row_delta(
                     .ok_or("sum overflow")?;
             }
             A::Min { .. } | A::Max { .. } => {
-                let RuntimeScalarValue::Int64(v) = value else {
-                    return Err("unsupported algebraic min/max type".into());
-                };
                 if canonical_extrema_index(aggregates, index) == index {
-                    let entry = acc.extrema[index].entry(v).or_default();
-                    *entry = entry
-                        .checked_add(delta_w)
-                        .ok_or("extrema multiplicity overflow")?;
-                    if *entry < 0 {
-                        return Err("group row retraction underflow".into());
-                    }
-                    if *entry == 0 {
-                        acc.extrema[index].remove(&v);
-                    }
+                    update_signed_extrema(&mut acc.extrema[index], value, delta_w)?;
                 }
             }
             _ => return Err("unsupported algebraic aggregate".into()),
@@ -11958,6 +15408,11 @@ fn stage_group_aggregate_algebraic(
     for (bucket, entries) in touched {
         let gs = Arc::make_mut(buckets.entry(bucket).or_default());
         for (g_key, (old_cells, acc, _had_old)) in entries {
+            // NULL multiplicity is total minus non-null. Check after cancelling
+            // deltas have settled, before dropping a group with zero rows.
+            if acc.nonnull.iter().any(|&count| count > acc.total_rows) {
+                return Err("group row retraction underflow".into());
+            }
             let present = group_ordinals.is_empty() || acc.total_rows > 0;
             let new_cells = if present {
                 Some(algebraic_group_output_cells(&acc, plan)?)
@@ -11970,19 +15425,14 @@ fn stage_group_aggregate_algebraic(
                 _ => true,
             };
             if changed {
-                if let Some(oc) = old_cells {
-                    emitted_rows.push(StoredRow {
-                        cells: oc,
-                        count: 1,
-                    });
-                    emitted_weights.push(-1);
-                }
-                if let Some(nc) = new_cells {
-                    emitted_rows.push(StoredRow {
-                        cells: nc,
-                        count: 1,
-                    });
-                    emitted_weights.push(1);
+                // Unlike integer_group_row, the algebraic path has not charged
+                // these rows yet. Reserve before buffering or building Arrow
+                // columns, including slots a downstream project will discard.
+                for (cells, weight) in [(old_cells, -1_i64), (new_cells, 1)] {
+                    let Some(cells) = cells else { continue };
+                    reserve_algebraic_group_row(&cells, plan, budget)?;
+                    emitted_rows.push(StoredRow { cells, count: 1 });
+                    emitted_weights.push(weight);
                 }
             }
             if present {
@@ -12029,6 +15479,42 @@ fn stage_group_aggregate_algebraic(
     Ok(out_batches)
 }
 
+fn date_extrema_only(plan: &GroupPlan<'_>) -> bool {
+    use velorix_core::view_plan::generic_dag::GenericDagAggregateV1 as A;
+    !plan.aggregates.is_empty()
+        && plan.aggregates.iter().all(|agg| {
+            matches!(agg, A::Min { input, .. } | A::Max { input, .. }
+                if input.program.root.result_type == RuntimeScalarTypeV1::Date32)
+        })
+}
+
+// Retractable groups retain exact rows to reject deletes of a different row
+// with the same date. Only changed rows feed the ordered multiplicity index.
+fn indexed_extrema_row(
+    bag: &GroupBag,
+    plan: &GroupPlan<'_>,
+    budget: &mut GroupBudget<'_>,
+) -> Result<RecordBatch, String> {
+    use velorix_core::view_plan::generic_dag::GenericDagAggregateOutputV1 as O;
+    let mut cells = Vec::with_capacity(plan.outputs.len());
+    for output in plan.outputs {
+        cells.push(match output {
+            O::Group { index } => {
+                let key = bag
+                    .rows
+                    .values()
+                    .next()
+                    .and_then(|row| row.cells.get(plan.group_ordinals[*index]))
+                    .ok_or("missing extrema group key")?;
+                canonical_stored_cell(key)
+            }
+            O::Aggregate { index } => extrema_cell(&bag.extrema, plan, *index)?,
+        });
+    }
+    reserve_algebraic_group_row(&cells, plan, budget)?;
+    row_batch(&StoredRow { cells, count: 1 }, plan.output_schema)
+}
+
 fn stage_group_aggregate(
     id: &str,
     plan: &GroupPlan<'_>,
@@ -12040,6 +15526,9 @@ fn stage_group_aggregate(
     if is_algebraic_group_plan(plan) {
         return stage_group_aggregate_algebraic(id, plan, batches, states, bucket_count, budget);
     }
+    let indexed = date_extrema_only(plan)
+        .then(|| compile_group_agg_programs(plan.aggregates))
+        .transpose()?;
     let group_ordinals = plan.group_ordinals;
     let existed = states.contains_key(id);
     let buckets = states.entry(id.to_owned()).or_default();
@@ -12111,7 +15600,10 @@ fn stage_group_aggregate(
     let mut result = Vec::new();
     for (key, (bucket, pending)) in changes {
         let old = buckets.get(&bucket).and_then(|gs| gs.get(&key));
-        let old_row = if let Some(bag) = old {
+        let old_row = if indexed.is_some() {
+            old.map(|bag| indexed_extrema_row(bag, plan, budget))
+                .transpose()?
+        } else if let Some(bag) = old {
             let (row, extrema) = integer_group_row(&bag.rows, plan, budget)?;
             if extrema != bag.extrema {
                 return Err("invalid stored extrema".into());
@@ -12121,6 +15613,10 @@ fn stage_group_aggregate(
             None
         };
         let mut bag = old.cloned().unwrap_or_default();
+        if indexed.is_some() && old.is_none() {
+            bag.extrema
+                .resize_with(plan.aggregates.len(), BTreeMap::new);
+        }
         for (row_key, (delta, cells)) in pending {
             let current = i128::from(bag.rows.get(&row_key).map_or(0, |row| row.count));
             let next = current
@@ -12128,6 +15624,38 @@ fn stage_group_aggregate(
                 .ok_or("group multiplicity overflow")?;
             if next < 0 {
                 return Err("group row retraction underflow".into());
+            }
+            if let Some(programs) = &indexed {
+                if delta == 0 {
+                    continue;
+                }
+                let ordinal = |id: &str| {
+                    plan.bindings
+                        .iter()
+                        .find(|(name, _)| name == id)
+                        .map(|(_, index)| *index)
+                };
+                for (index, program) in programs.iter().enumerate() {
+                    if canonical_extrema_index(plan.aggregates, index) != index {
+                        continue;
+                    }
+                    let value = program
+                        .as_ref()
+                        .ok_or("missing extrema input")?
+                        .evaluate_with_string_budget(
+                            &|id| {
+                                let col = ordinal(id)?;
+                                load_cell(cells.get(col)?, plan.input_schema.field(col)).ok()
+                            },
+                            &|id| match cells.get(ordinal(id)?)? {
+                                StoredCell::Text(text) => Some(text.len()),
+                                _ => Some(0),
+                            },
+                            budget.remaining_bytes,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    update_signed_extrema(&mut bag.extrema[index], value, delta)?;
+                }
             }
             if next == 0 {
                 bag.rows.remove(&row_key);
@@ -12142,7 +15670,9 @@ fn stage_group_aggregate(
             }
         }
         let present = group_ordinals.is_empty() || !bag.rows.is_empty();
-        let new_row = if present {
+        let new_row = if present && indexed.is_some() {
+            Some(indexed_extrema_row(&bag, plan, budget)?)
+        } else if present {
             let (row, extrema) = integer_group_row(&bag.rows, plan, budget)?;
             bag.extrema = extrema;
             Some(row)
@@ -12188,44 +15718,25 @@ fn transform_batch(
     let mut remaining = *budget.remaining_bytes;
     let result = match &node.op {
         NodeOp::Scan(_) | NodeOp::UnionAll { .. } => {
-            let columns = if matches!(&node.op, NodeOp::Scan(_)) {
-                if batch.rows.schema().fields().len() != node.schema.fields().len() {
+            if matches!(&node.op, NodeOp::Scan(_)) {
+                let actual = batch.rows.schema();
+                if actual.fields().len() != node.schema.fields().len()
+                    || actual
+                        .fields()
+                        .iter()
+                        .zip(node.schema.fields())
+                        .any(|(a, b)| {
+                            a.data_type() != b.data_type() || a.is_nullable() != b.is_nullable()
+                        })
+                {
                     return Err("source batch schema mismatch".into());
                 }
-                let mut cols = Vec::with_capacity(node.schema.fields().len());
-                for ((actual_field, expected_field), col) in batch
-                    .rows
-                    .schema()
-                    .fields()
-                    .iter()
-                    .zip(node.schema.fields())
-                    .zip(batch.rows.columns())
-                {
-                    if actual_field.is_nullable() != expected_field.is_nullable() {
-                        return Err("source batch schema mismatch".into());
-                    }
-                    if actual_field.data_type() == expected_field.data_type() {
-                        cols.push(Arc::clone(col));
-                    } else if matches!(
-                        (actual_field.data_type(), expected_field.data_type()),
-                        (DataType::Utf8View, DataType::Utf8)
-                    ) {
-                        cols.push(
-                            arrow::compute::cast(col, &DataType::Utf8)
-                                .map_err(|e| e.to_string())?,
-                        );
-                    } else {
-                        return Err("source batch schema mismatch".into());
-                    }
-                }
-                cols
-            } else {
-                batch.rows.columns().to_vec()
-            };
+            }
             let (rows, bytes) = batch_work(batch, None, None)?;
             reserve_work(rows, bytes, &mut rows_used, &mut remaining, limits)?;
             ChangeBatch::new(
-                RecordBatch::try_new(node.schema.clone(), columns).map_err(|e| e.to_string())?,
+                RecordBatch::try_new(node.schema.clone(), batch.rows.columns().to_vec())
+                    .map_err(|e| e.to_string())?,
                 batch.weights.clone(),
             )
         }
@@ -12269,9 +15780,17 @@ fn transform_batch(
             Ok(out)
         }
         NodeOp::DataFusionProject { projection, .. } => {
-            let out = projection
-                .evaluate_change_batch(batch)
-                .map_err(|e| e.to_string())?;
+            let out = if projection.expands_rows() {
+                // Bound allocation before gathering rows and signed weights. Never
+                // carry a batch's remaining budget into another epoch or replay.
+                let mut bounded = projection.as_ref().clone();
+                let available = limits.max_expansion_rows.saturating_sub(rows_used);
+                bounded.limit_expansion(available, remaining);
+                bounded.evaluate_change_batch(batch)
+            } else {
+                projection.evaluate_change_batch(batch)
+            }
+            .map_err(|e| e.to_string())?;
             let (rows, bytes) = batch_work(&out, None, None)?;
             reserve_work(rows, bytes, &mut rows_used, &mut remaining, limits)?;
             Ok(out)
@@ -12289,9 +15808,26 @@ fn transform_batch(
         NodeOp::TypedProject {
             programs, bindings, ..
         } => {
+            enum Projection<'a> {
+                Scalar(CompiledTypedExpr<'a>),
+                Timestamp(TimestampProjection<'a>),
+            }
             let compiled = programs
                 .iter()
-                .map(|p| CompiledTypedExpr::compile(p).map_err(|e| e.to_string()))
+                .zip(node.schema.fields())
+                .map(|(program, field)| {
+                    if let Some(unit) = coarse_timestamp(field.data_type()) {
+                        TimestampProjection::compile(program)
+                            .map_err(|e| e.to_string())?
+                            .filter(|timestamp| timestamp.unit() == unit)
+                            .map(Projection::Timestamp)
+                            .ok_or_else(|| "typed timestamp projection unit mismatch".to_owned())
+                    } else {
+                        CompiledTypedExpr::compile(program)
+                            .map(Projection::Scalar)
+                            .map_err(|e| e.to_string())
+                    }
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let reserved = fixed_project_bytes(&node.schema, batch.rows.num_rows())?;
             reserve_work(
@@ -12304,14 +15840,25 @@ fn transform_batch(
             let mut columns = vec![Vec::with_capacity(batch.rows.num_rows()); programs.len()];
             for row in 0..batch.rows.num_rows() {
                 for (index, expr) in compiled.iter().enumerate() {
-                    columns[index].push(
-                        expr.evaluate_with_string_budget(
-                            &|id| arrow_scalar(bound_column(&batch.rows, bindings, id)?, row).ok(),
-                            &|id| column_string_size(bound_column(&batch.rows, bindings, id)?, row),
-                            &mut remaining,
-                        )
-                        .map_err(|e| e.to_string())?,
-                    );
+                    let get =
+                        |id: &str| arrow_scalar(bound_column(&batch.rows, bindings, id)?, row).ok();
+                    let size = |id: &str| {
+                        column_string_size(bound_column(&batch.rows, bindings, id)?, row)
+                    };
+                    let value = match expr {
+                        Projection::Scalar(expr) => {
+                            expr.evaluate_with_string_budget(&get, &size, &mut remaining)
+                        }
+                        Projection::Timestamp(expr) => expr
+                            .evaluate_with_string_budget(&get, &size, &mut remaining)
+                            .map(|ticks| {
+                                ticks.map_or(
+                                    RuntimeScalarValue::Null(RuntimeScalarTypeV1::Int64),
+                                    RuntimeScalarValue::Int64,
+                                )
+                            }),
+                    };
+                    columns[index].push(value.map_err(|e| e.to_string())?);
                 }
             }
             let bytes = columns.iter().flatten().try_fold(
@@ -12581,10 +16128,25 @@ impl<'a> SnapshotReplay<'a> {
                 let bytes = row.cells.iter().zip(schema.fields()).try_fold(
                     8usize,
                     |n, (cell, field)| {
-                        let value_bytes = match cell {
-                            StoredCell::Null => 0,
-                            StoredCell::Text(v) => v.len(),
-                            _ => fixed_scalar_bytes(scalar_type(field.data_type())?),
+                        let value_bytes = match (field.data_type(), cell) {
+                            (DataType::Struct(fields), StoredCell::Null) => {
+                                struct_row_bytes(fields)?
+                            }
+                            (
+                                DataType::List(_)
+                                | DataType::Struct(_)
+                                | DataType::Null
+                                | DataType::Binary,
+                                _,
+                            ) => replay_cell_bytes(cell)?,
+                            (DataType::FixedSizeBinary(width), _) if *width > 0 => (*width
+                                as usize)
+                                .checked_mul(2)
+                                .and_then(|n| n.checked_add(CELL_AND_KEY_BYTES))
+                                .ok_or("binary storage overflow")?,
+                            (_, StoredCell::Null) => 0,
+                            (_, StoredCell::Text(v)) => v.len(),
+                            (ty, _) => fixed_scalar_bytes(storage_scalar_type(ty)?),
                         };
                         n.checked_add(value_bytes)
                             .ok_or("snapshot source byte overflow".to_owned())
@@ -12839,6 +16401,7 @@ impl<'a> SnapshotReplay<'a> {
                                 &operator.schema,
                                 filter.as_deref(),
                                 join_state,
+                                None,
                                 &mut GroupBudget {
                                     total_rows: &mut used,
                                     remaining_bytes: &mut remaining,
@@ -13037,8 +16600,15 @@ impl<'a> SnapshotReplay<'a> {
                             allow_algebraic: self.engine.schedule.allows_algebraic_group(input),
                             window_key_pos: None,
                         };
+                        let mut budget = GroupBudget {
+                            total_rows: &mut used,
+                            remaining_bytes: &mut remaining,
+                            limits: self.engine.limits,
+                            snapshot: true,
+                        };
                         let (row, extrema_update) = if let Some(acc) = &group.algebraic {
                             let cells = algebraic_group_output_cells(acc, &plan)?;
+                            reserve_algebraic_group_row(&cells, &plan, &mut budget)?;
                             let arrays = cells
                                 .iter()
                                 .zip(operator.schema.fields())
@@ -13050,16 +16620,8 @@ impl<'a> SnapshotReplay<'a> {
                                 None,
                             )
                         } else {
-                            let (row, extrema) = integer_group_row(
-                                &group.rows,
-                                &plan,
-                                &mut GroupBudget {
-                                    total_rows: &mut used,
-                                    remaining_bytes: &mut remaining,
-                                    limits: self.engine.limits,
-                                    snapshot: true,
-                                },
-                            )?;
+                            let (row, extrema) =
+                                integer_group_row(&group.rows, &plan, &mut budget)?;
                             (row, Some(extrema))
                         };
                         if let Some(extrema) = extrema_update {
@@ -13091,38 +16653,7 @@ impl<'a> SnapshotReplay<'a> {
 fn encode_stored_cells(cells: &[StoredCell]) -> Vec<u8> {
     let mut out = Vec::new();
     for cell in cells {
-        match cell {
-            StoredCell::Null => out.push(0),
-            StoredCell::Bool(v) => {
-                out.push(1);
-                out.push(u8::from(*v));
-            }
-            StoredCell::Signed(v) => {
-                out.push(2);
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            StoredCell::Unsigned(v) => {
-                out.push(3);
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            StoredCell::Float32(v) => {
-                out.push(4);
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            StoredCell::Float64(v) => {
-                out.push(5);
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            StoredCell::Decimal(v) => {
-                out.push(6);
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            StoredCell::Text(v) => {
-                out.push(7);
-                out.extend_from_slice(&(v.len() as u64).to_le_bytes());
-                out.extend_from_slice(v.as_bytes());
-            }
-        }
+        append_cell_key(&mut out, cell, false);
     }
     out
 }
@@ -13172,12 +16703,22 @@ fn decode_stored_cells(mut bytes: &[u8]) -> Result<Vec<StoredCell>, String> {
                     .map_err(|_| "invalid utf8 in stored cell")?;
                 StoredCell::Text(s.to_owned())
             }
+            9 => {
+                let raw = take(&mut bytes, 8)?
+                    .try_into()
+                    .map_err(|_| "cell binary len")?;
+                let len = usize::try_from(u64::from_le_bytes(raw))
+                    .map_err(|_| "cell binary len overflow")?;
+                StoredCell::Bytes(take(&mut bytes, len)?.to_vec())
+            }
             _ => return Err("invalid stored cell tag".into()),
         };
         out.push(cell);
     }
     Ok(out)
 }
+
+include!("native_dag_left_in_mark.rs");
 
 fn join_key_from_cells(cells: &[StoredCell], key_indices: &[usize]) -> Option<Vec<u8>> {
     let mut key_cells = Vec::with_capacity(key_indices.len());
@@ -13395,6 +16936,7 @@ fn eval_filtered_join_bucket(
                 }
             }
         }
+        J::LeftInMark => return Err("LeftInMark does not admit a residual filter".into()),
         J::LeftMark => {
             for (li, (lc, lw)) in left_rows.iter().enumerate() {
                 let mut combined = Vec::with_capacity(left_len + 1);
@@ -13419,11 +16961,27 @@ fn stage_join_node(
     output_schema: &SchemaRef,
     filter: Option<&super::datafusion_scalar_expr::CompiledStatelessFilter>,
     state: &mut JoinState,
+    in_mark_touches: Option<InMarkTouches<'_>>,
     budget: &mut GroupBudget<'_>,
 ) -> Result<ChangeBatch, String> {
     use velorix_core::view_plan::generic_dag::GenericDagJoinKindV1;
     let left_net = consolidate_join_inputs(left_deltas, left_schema)?;
     let right_net = consolidate_join_inputs(right_deltas, right_schema)?;
+    if join_kind == GenericDagJoinKindV1::LeftInMark {
+        if filter.is_some() || left_keys.len() != 1 || right_keys.len() != 1 {
+            return Err("LeftInMark requires one key and no residual filter".into());
+        }
+        return stage_left_in_mark(
+            left_net,
+            right_net,
+            left_keys,
+            right_keys,
+            output_schema,
+            state,
+            in_mark_touches,
+            budget,
+        );
+    }
     let left_len = left_schema.fields().len();
     let right_len = right_schema.fields().len();
     let mut emitted: std::collections::HashMap<Vec<u8>, (Vec<StoredCell>, i64)> =
@@ -13635,6 +17193,7 @@ fn stage_join_node(
                             push_out(l_cells.clone(), *dw_l)?;
                         }
                     }
+                    GenericDagJoinKindV1::LeftInMark => unreachable!("handled above"),
                     GenericDagJoinKindV1::LeftMark => {
                         let mut combined = Vec::with_capacity(left_len + 1);
                         combined.extend_from_slice(l_cells);
@@ -13767,6 +17326,7 @@ fn stage_join_node(
                             }
                         }
                     }
+                    GenericDagJoinKindV1::LeftInMark => unreachable!("handled above"),
                     GenericDagJoinKindV1::LeftMark => {
                         if let Some(lb) = l_bag {
                             if r_old_total == 0 && r_new_total > 0 {
@@ -13903,6 +17463,9 @@ fn encode_cells_key(cells: &[StoredCell], ordinals: &[usize], canonical_float: b
                 out.extend_from_slice(&(s.len() as u64).to_be_bytes());
                 out.extend_from_slice(s.as_bytes());
             }
+            StoredCell::List(_) | StoredCell::Bytes(_) => {
+                append_cell_key(&mut out, &cell, canonical_float)
+            }
         }
     }
     out
@@ -13933,6 +17496,7 @@ fn cmp_stored_cell_order(
     right: &StoredCell,
     descending: bool,
     nulls_first: bool,
+    distinguish_signed_zero: bool,
 ) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (left, right) {
@@ -13958,7 +17522,7 @@ fn cmp_stored_cell_order(
                 (StoredCell::Unsigned(x), StoredCell::Unsigned(y)) => x.cmp(y),
                 (StoredCell::Float32(x), StoredCell::Float32(y)) => {
                     let (fx, fy) = (f32::from_bits(*x), f32::from_bits(*y));
-                    if fx == 0.0 && fy == 0.0 {
+                    if !distinguish_signed_zero && fx == 0.0 && fy == 0.0 {
                         Ordering::Equal
                     } else {
                         fx.total_cmp(&fy)
@@ -13966,7 +17530,7 @@ fn cmp_stored_cell_order(
                 }
                 (StoredCell::Float64(x), StoredCell::Float64(y)) => {
                     let (fx, fy) = (f64::from_bits(*x), f64::from_bits(*y));
-                    if fx == 0.0 && fy == 0.0 {
+                    if !distinguish_signed_zero && fx == 0.0 && fy == 0.0 {
                         Ordering::Equal
                     } else {
                         fx.total_cmp(&fy)
@@ -14300,7 +17864,7 @@ fn eval_window_agg_slice(
                     continue;
                 }
                 if best.is_none_or(|b| {
-                    cmp_stored_cell_order(c, b, false, false) == std::cmp::Ordering::Less
+                    cmp_stored_cell_order(c, b, false, false, false) == std::cmp::Ordering::Less
                 }) {
                     best = Some(c);
                 }
@@ -14315,7 +17879,7 @@ fn eval_window_agg_slice(
                     continue;
                 }
                 if best.is_none_or(|b| {
-                    cmp_stored_cell_order(c, b, false, false) == std::cmp::Ordering::Greater
+                    cmp_stored_cell_order(c, b, false, false, false) == std::cmp::Ordering::Greater
                 }) {
                     best = Some(c);
                 }
@@ -14580,6 +18144,12 @@ fn eval_analytic_window_bag(
             partitions.entry(pk).or_default().push(inst_idx);
         }
         let out_field = output_schema.field(in_len + w_idx);
+        // LIMIT selects a prefix of the same Arrow total order used by
+        // ordered_output_page. SQL peers and aggregate comparisons still
+        // treat signed zeros as equal.
+        let limit_rank = matches!(window.func, F::RowNumber)
+            && window.partition_by.is_empty()
+            && out_field.name().starts_with("__velorix_lim_rn_");
         for indices in partitions.into_values() {
             let mut order = indices;
             order.sort_by(|&a, &b| {
@@ -14591,6 +18161,7 @@ fn eval_analytic_window_bag(
                         &cb[spec.ordinal],
                         spec.descending,
                         spec.nulls_first,
+                        limit_rank,
                     );
                     if ord != std::cmp::Ordering::Equal {
                         return ord;

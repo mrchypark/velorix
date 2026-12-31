@@ -10,6 +10,15 @@ pub struct OutputSortKey {
     pub nulls_first: bool,
 }
 
+// After a key ties, comparing the same column again cannot break the tie,
+// even with different direction or null placement. Keep the attested SQL
+// keys intact but concatenate each physical sort column at most once.
+fn distinct_order_keys(keys: &[OutputSortKey]) -> impl Iterator<Item = &OutputSortKey> {
+    let mut seen = BTreeSet::new();
+    keys.iter()
+        .filter(move |key| seen.insert(key.column.as_str()))
+}
+
 /// Rank only through the requested page, gathering payload columns only
 /// for the selected rows. Input batches are in canonical materialized order.
 pub fn ordered_output_page(
@@ -38,7 +47,7 @@ pub fn ordered_output_page(
     }
     let len = u32::try_from(total).map_err(|_| invalid())?;
     let mut columns = Vec::with_capacity(keys.len() + 1);
-    for key in keys {
+    for key in distinct_order_keys(keys) {
         let index = schema.index_of(&key.column)?;
         let values = if batches.len() == 1 {
             first.column(index).clone()
@@ -333,6 +342,11 @@ pub fn validate_supported_typed_map_sql(
         },
         input_column_ids,
     };
+    let grouped = !plan.group_key_column_ids.is_empty();
+    let ordered = query.order_by.is_some() && !global_group && !grouped;
+    let mut project = |expr: &Expr, name: &str| {
+        push_projection(&mut plan, expr, name, catalog, &table.alias, ordered)
+    };
     for item in &select.projection {
         match item {
             SelectItem::Wildcard(options)
@@ -346,28 +360,26 @@ pub fn validate_supported_typed_map_sql(
                 for column in &catalog.relation_schema.columns {
                     if column.column_id != catalog.relation_schema.weight_column_id {
                         let expr = Expr::Identifier(sqlparser::ast::Ident::new(&column.name));
-                        push_projection(&mut plan, &expr, &column.name, catalog, &table.alias)?;
+                        project(&expr, &column.name)?;
                     }
                 }
             }
             SelectItem::ExprWithAlias { expr, alias } => {
-                push_projection(&mut plan, expr, &alias.value, catalog, &table.alias)?;
+                project(expr, &alias.value)?;
             }
             SelectItem::UnnamedExpr(expr @ Expr::Identifier(id)) => {
-                push_projection(&mut plan, expr, &id.value, catalog, &table.alias)?;
+                project(expr, &id.value)?;
             }
             SelectItem::UnnamedExpr(expr @ Expr::CompoundIdentifier(ids)) if !ids.is_empty() => {
-                push_projection(
-                    &mut plan,
-                    expr,
-                    &ids.last().unwrap().value,
-                    catalog,
-                    &table.alias,
-                )?;
+                project(expr, &ids.last().unwrap().value)?;
             }
             SelectItem::UnnamedExpr(expr) => {
-                let output_name = expr.to_string();
-                push_projection(&mut plan, expr, &output_name, catalog, &table.alias)?;
+                let output_name = if !grouped {
+                    expr.to_string()
+                } else {
+                    generic_dag::grouped_column_name(expr, catalog, &table.alias)?
+                };
+                project(expr, &output_name)?;
             }
             _ => {
                 return unsupported(
@@ -495,8 +507,35 @@ fn push_projection(
     name: &str,
     catalog: &VelorixRelationCatalogV1,
     alias: &str,
+    ordered: bool,
 ) -> Result<(), ViewPlanError> {
-    let program = scalar_program(expr, catalog, alias)?;
+    // Dictionary keys are batch-local. Ordered maps project the decoded
+    // logical value, both for sort keys and for payload carried through Top-K.
+    // Do not change scalar function or predicate binding for encoded inputs.
+    let dictionary = if ordered {
+        expression_catalog_column(expr, catalog, Some(alias)).filter(|column| {
+            matches!(
+                column.physical_arrow_type,
+                ArrowPhysicalTypeV1::DictionaryUtf8 { .. }
+            )
+        })
+    } else {
+        None
+    };
+    let program = if let Some(column) = dictionary {
+        TypedExprProgramV1 {
+            encoding_version: TYPED_EXPR_PROGRAM_SCHEMA_VERSION_V1,
+            root: TypedExprNodeV1 {
+                result_type: RuntimeScalarTypeV1::Utf8,
+                nullable: column.nullable,
+                kind: TypedExprKindV1::Column {
+                    column_id: column.column_id.clone(),
+                },
+            },
+        }
+    } else {
+        scalar_program(expr, catalog, alias)?
+    };
     plan.output_columns.push(ColumnSchema {
         name: name.into(),
         data_type: scalar_sql_type(program.root.result_type)?,
@@ -559,6 +598,7 @@ fn map_error(reason: impl Into<String>) -> ViewPlanError {
 
 fn scalar_sql_type(value: RuntimeScalarTypeV1) -> Result<SqlDataType, ViewPlanError> {
     Ok(match value {
+        RuntimeScalarTypeV1::Null => SqlDataType::Null,
         RuntimeScalarTypeV1::Boolean => SqlDataType::Bool,
         RuntimeScalarTypeV1::Int8 => SqlDataType::Int8,
         RuntimeScalarTypeV1::Int16 => SqlDataType::Int16,
@@ -902,6 +942,7 @@ fn validate_typed_map_nested_source(
             &name.value,
             catalog,
             &catalog.relation_schema.relation_id,
+            false,
         )?;
     }
     plan.output_order = output_order(query, &plan)?;
@@ -1403,6 +1444,20 @@ fn bind_map_expr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_order_keys_only_use_the_first_physical_column_comparison() {
+        let key = |column: &str, descending| OutputSortKey {
+            column: column.into(),
+            descending,
+            nulls_first: descending,
+        };
+        let keys = [key("v", true), key("V", false), key("v", false)];
+        assert_eq!(
+            distinct_order_keys(&keys).collect::<Vec<_>>(),
+            [&keys[0], &keys[1]]
+        );
+    }
 
     #[test]
     fn shared_column_resolver_uses_existing_scalar_compiler_and_budget() {

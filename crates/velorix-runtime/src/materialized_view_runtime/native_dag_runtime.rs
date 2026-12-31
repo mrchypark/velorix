@@ -1,5 +1,6 @@
 //! Private integration candidate. The engine owns all row/state/epoch semantics.
 use super::native_dag_engine::{ArrowDag, ChangeBatch, EngineState, PreparedEpoch};
+use super::output::ListBudget;
 use super::*;
 use arrow::array::{ArrayRef, UInt32Array};
 use arrow::compute::take;
@@ -204,7 +205,7 @@ impl NativeDagRuntime {
         limits.validate_checkpoint_size(expanded)?;
         let engine = ArrowDag::from_attested_logical_plan(&logical, &catalogs, &output, limits)?;
         let changes = engine.checkpoint_output(&saved_engine, checkpoint)?;
-        Self::validate_output_for(&output, &changes, true)?;
+        Self::validate_output_for(&output, engine.output_schema(), &changes, true)?;
         Ok((output, changes))
     }
 
@@ -224,12 +225,22 @@ impl NativeDagRuntime {
         row_count: usize,
     ) -> Result<Vec<DeltaRecord>, StandingProgramRuntimeError> {
         let end_row = start_row.checked_add(row_count).ok_or_else(invalid)?;
-        if end_row > batch.num_rows() || batch.num_rows() != weights.len() {
+        if end_row > batch.num_rows()
+            || batch.num_rows() != weights.len()
+            || weights.null_count() != 0
+        {
             return Err(invalid());
         }
-        let mut records = Vec::with_capacity(row_count);
+        Self::validate_output_schema(output, batch.schema().as_ref())?;
+        Self::validate_output_columns(batch)?;
+        let limits = RuntimeResourceLimits::default();
+        let mut budget = OutputBudget::new(limits, false);
+        let mut records = Vec::new();
         for row in start_row..end_row {
-            records.push(output_record(output, batch, row, weights.value(row))?);
+            if weights.value(row) == 0 {
+                return Err(invalid());
+            }
+            records.push(budget.record(output, batch, row, weights.value(row), 1)?);
         }
         Ok(records)
     }
@@ -238,6 +249,7 @@ impl NativeDagRuntime {
         &self,
     ) -> Result<(RelationSchema, Vec<ChangeBatch>), StandingProgramRuntimeError> {
         let changes = self.engine.live_output_change_batches(&self.state)?;
+        self.validate_output(&changes, true)?;
         Ok((self.output.clone(), changes))
     }
 
@@ -259,7 +271,7 @@ impl NativeDagRuntime {
             &catalogs,
             (&inputs, &output),
             &logical,
-            &engine,
+            &engine.encode_state(&state)?,
             &state,
             limits,
         )?;
@@ -338,13 +350,12 @@ impl NativeDagRuntime {
         catalogs: &[VelorixRelationCatalogV1],
         schemas: (&[RelationSchema], &RelationSchema),
         logical: &VelorixLogicalViewPlanV1,
-        engine: &ArrowDag,
+        engine_state: &ArrowState,
         state: &EngineState,
         limits: RuntimeResourceLimits,
     ) -> Result<RuntimeCheckpoint, StandingProgramRuntimeError> {
         let (inputs, output) = schemas;
-        let engine_state = engine.encode_state(state)?;
-        limits.validate_checkpoint(&engine_state)?;
+        limits.validate_checkpoint(engine_state)?;
         let saved = StateRef {
             schema_version: 1,
             runtime_kind: RUNTIME_KIND,
@@ -354,7 +365,7 @@ impl NativeDagRuntime {
             input_schemas: inputs,
             output_schema: output,
             logical_plan: logical,
-            engine: &engine_state,
+            engine: engine_state,
         };
         let measured = limits.measure_checkpoint_value(&saved)?;
         let expanded = measured
@@ -600,37 +611,66 @@ impl NativeDagRuntime {
         changes: &[ChangeBatch],
         positive: bool,
     ) -> Result<(), StandingProgramRuntimeError> {
-        Self::validate_output_for(&self.output, changes, positive)
+        Self::validate_output_for(&self.output, self.engine.output_schema(), changes, positive)
+    }
+
+    fn validate_output_schema(
+        output: &RelationSchema,
+        planned: &Schema,
+    ) -> Result<(), StandingProgramRuntimeError> {
+        if planned.fields().len() != output.columns.len() {
+            return Err(invalid());
+        }
+        for (field, expected) in planned.fields().iter().zip(&output.columns) {
+            if (expected.data_type == SqlDataType::Null && !expected.nullable)
+                || (matches!(expected.data_type, SqlDataType::Array { .. })
+                    && output.primary_key.contains(&expected.name))
+            {
+                return Err(invalid());
+            }
+            let type_ok = match (&expected.data_type, field.data_type()) {
+                (SqlDataType::Timestamp { timezone: None }, DataType::Timestamp(_, None))
+                | (SqlDataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View) => true,
+                (logical, physical) => physical == &arrow_type(logical)?,
+            };
+            if field.name() != &expected.name
+                || !type_ok
+                || field.is_nullable() != expected.nullable
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_output_columns(batch: &RecordBatch) -> Result<(), StandingProgramRuntimeError> {
+        // A batch can be constructed with relaxed nested field-name matching.
+        // Check the arrays themselves too, including empty/all-null lists.
+        for (array, field) in batch.columns().iter().zip(batch.schema().fields()) {
+            if array.data_type() != field.data_type()
+                || (!field.is_nullable() && array.logical_null_count() != 0)
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
     }
 
     fn validate_output_for(
         output: &RelationSchema,
+        planned: &Schema,
         changes: &[ChangeBatch],
         positive: bool,
     ) -> Result<(), StandingProgramRuntimeError> {
+        Self::validate_output_schema(output, planned)?;
         for change in changes {
             if change.rows.num_rows() != change.weights.len()
                 || change.weights.null_count() != 0
-                || change.rows.num_columns() != output.columns.len()
+                || change.rows.schema().fields() != planned.fields()
             {
                 return Err(invalid());
             }
-            for (field, expected) in change.rows.schema().fields().iter().zip(&output.columns) {
-                let type_ok = field.data_type() == &arrow_type(&expected.data_type)?
-                    || (expected.data_type == SqlDataType::Utf8
-                        && matches!(field.data_type(), DataType::LargeUtf8 | DataType::Utf8View));
-                if field.name() != &expected.name
-                    || !type_ok
-                    || field.is_nullable() != expected.nullable
-                {
-                    return Err(invalid());
-                }
-            }
-            for (array, column) in change.rows.columns().iter().zip(&output.columns) {
-                if !column.nullable && array.null_count() != 0 {
-                    return Err(invalid());
-                }
-            }
+            Self::validate_output_columns(&change.rows)?;
             for weight in change.weights.values().iter() {
                 if *weight == 0 || (positive && *weight < 0) {
                     return Err(invalid());
@@ -641,6 +681,7 @@ impl NativeDagRuntime {
     }
 
     fn delta(&self, changes: &[ChangeBatch]) -> Result<DeltaBatch, StandingProgramRuntimeError> {
+        self.validate_output(changes, false)?;
         Self::delta_for(&self.output, self.limits, changes)
     }
 
@@ -649,19 +690,17 @@ impl NativeDagRuntime {
         limits: RuntimeResourceLimits,
         changes: &[ChangeBatch],
     ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
-        Self::validate_output_for(output, changes, false)?;
         let mut records = Vec::new();
-        let (mut bytes, mut rows) = (0, 0);
+        let mut budget = OutputBudget::new(limits, false);
         for change in changes {
             for row in 0..change.rows.num_rows() {
-                let record = output_record(output, &change.rows, row, change.weights.value(row))?;
-                limits.charge_expansion(
-                    &mut bytes,
-                    &mut rows,
-                    resource_limits::row_width(&record)?,
+                records.push(budget.record(
+                    output,
+                    &change.rows,
+                    row,
+                    change.weights.value(row),
                     1,
-                )?;
-                records.push(record);
+                )?);
             }
         }
         Ok(DeltaBatch::from_records(records))
@@ -671,7 +710,54 @@ impl NativeDagRuntime {
         self.delta(&self.engine.output_bag(&self.state)?)
     }
 
+    fn requires_precommit_checkpoint(&self) -> bool {
+        self.limits.max_checkpoint_bytes <= 1_048_576
+            || self.engine.has_fixed_binary()
+            || self.engine.has_struct_input()
+    }
+
+    // The inner state may fit while the enclosing catalog, plan and schemas
+    // push the expanded checkpoint over budget. Validate both before commit.
+    fn precommit_checkpoint(
+        &self,
+        state: &EngineState,
+        prepared: Option<ArrowState>,
+    ) -> Result<Option<RuntimeCheckpoint>, StandingProgramRuntimeError> {
+        if !self.requires_precommit_checkpoint() {
+            return Ok(None);
+        }
+        let encoded = match prepared {
+            Some(encoded) => encoded,
+            None => self.engine.encode_state(state)?,
+        };
+        Self::encode_checkpoint(
+            &self.identity,
+            &self.catalogs,
+            (&self.inputs, &self.output),
+            &self.logical,
+            &encoded,
+            state,
+            self.limits,
+        )
+        .map(Some)
+    }
+
     fn apply(
+        &mut self,
+        epoch: u64,
+        key: EpochIdempotencyKey,
+        inputs: Vec<RelationInputBatch>,
+        snapshot: bool,
+    ) -> Result<EpochCommit, StandingProgramRuntimeError> {
+        let result = self.try_apply(epoch, key, inputs, snapshot);
+        // Successful candidates have already released read-only buckets.
+        // Replay and every failure (including publication) leave the old
+        // state installed, with any temporary reads still attached.
+        self.state.release_in_mark_reads();
+        result
+    }
+
+    fn try_apply(
         &mut self,
         epoch: u64,
         key: EpochIdempotencyKey,
@@ -681,7 +767,7 @@ impl NativeDagRuntime {
         let prepared = self
             .engine
             .prepare_epoch(&self.state, epoch, &key, &inputs)?;
-        let (candidate, changes) = match prepared {
+        let (candidate, changes, encoded) = match prepared {
             PreparedEpoch::Replay => {
                 let output_batches = if snapshot {
                     self.snapshot(&self.state)?
@@ -697,7 +783,7 @@ impl NativeDagRuntime {
                     output_batches,
                 });
             }
-            PreparedEpoch::Candidate(candidate) => candidate.into_parts(),
+            PreparedEpoch::Candidate(candidate) => candidate.into_precommit_parts(),
         };
         let delta = self.delta(&changes)?;
         let output_batches = if snapshot {
@@ -706,22 +792,7 @@ impl NativeDagRuntime {
         } else {
             Vec::new()
         };
-        // Serialization and all fallible output construction precede the only commit.
-        // Skip redundant full-state checkpoint encoding per epoch when budget is ample;
-        // checkpoint() encodes lazily on demand.
-        let maybe_checkpoint = if self.limits.max_checkpoint_bytes <= 1_048_576 {
-            Some(Self::encode_checkpoint(
-                &self.identity,
-                &self.catalogs,
-                (&self.inputs, &self.output),
-                &self.logical,
-                &self.engine,
-                &candidate,
-                self.limits,
-            )?)
-        } else {
-            None
-        };
+        let maybe_checkpoint = self.precommit_checkpoint(&candidate, encoded)?;
         let commit = EpochCommit {
             logical_epoch: candidate.logical_epoch(),
             idempotency_key: key,
@@ -749,6 +820,89 @@ impl NativeDagRuntime {
             schema_fingerprint: self.output.schema_fingerprint.clone(),
             batches,
         }])
+    }
+
+    // Sort one row per canonical bag entry, carrying its weight as payload,
+    // never as a tie breaker. A page can cut through even a very large weight.
+    // Neither the engine's state nor the signed delta/publication paths change.
+    fn ordered_prefix(
+        &self,
+        changes: Vec<ChangeBatch>,
+        end: usize,
+    ) -> Result<Vec<ChangeBatch>, StandingProgramRuntimeError> {
+        let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &self.logical.execution else {
+            return Err(invalid());
+        };
+        if plan.output_order.is_empty() || changes.is_empty() {
+            return Ok(changes);
+        }
+        let schema = self.engine.output_schema();
+        let mut fields = schema.fields().to_vec();
+        let width = fields.len();
+        fields.push(Arc::new(Field::new(
+            "__velorix_weight",
+            DataType::Int64,
+            false,
+        )));
+        let weighted_schema = Arc::new(Schema::new(fields));
+        // Multi-batch sorting concatenates each distinct key once. Single
+        // batches only clone array references. Do not charge repeated keys.
+        let mut concat_keys = std::collections::BTreeSet::new();
+        if changes.len() > 1 {
+            for key in &plan.output_order {
+                concat_keys.insert(schema.index_of(&key.column).map_err(|_| invalid())?);
+            }
+        }
+        let mut batches = Vec::with_capacity(changes.len());
+        let mut count = 0;
+        let mut bytes = 0;
+        for change in changes {
+            let mut columns = change.rows.columns().to_vec();
+            columns.push(Arc::new(change.weights));
+            let batch =
+                RecordBatch::try_new(weighted_schema.clone(), columns).map_err(|_| invalid())?;
+            // Budget physical sort work separately from expanded page copies.
+            // Include the canonical tie-break positions and the sort permutation.
+            self.limits.charge_expansion(
+                &mut bytes,
+                &mut count,
+                2 * std::mem::size_of::<u32>(),
+                batch.num_rows(),
+            )?;
+            bytes = concat_keys
+                .iter()
+                .try_fold(bytes, |used, &index| {
+                    used.checked_add(batch.column(index).get_array_memory_size())
+                })
+                .and_then(|used| used.checked_add(batch.get_array_memory_size()))
+                .filter(|n| *n <= self.limits.max_expansion_bytes)
+                .ok_or(StandingProgramRuntimeError::InvalidProgramIdentity {
+                    field: "runtime_expansion_bytes",
+                })?;
+            if bytes > self.limits.max_snapshot_bytes {
+                return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                    field: "runtime_snapshot_bytes",
+                });
+            }
+            batches.push(batch);
+        }
+        // Each entry has at least one copy. The first 'end' physical rows
+        // therefore cover the page; one more suffices to detect a continuation.
+        let prefix = count.min(end.saturating_add(1));
+        let sorted =
+            velorix_core::view_plan::ordered_output_page(&batches, &plan.output_order, 0..prefix)
+                .map_err(|error| StandingProgramRuntimeError::ExternalRuntime {
+                reason: format!("DAG output ordering failed: {error}"),
+            })?;
+        let weights = sorted
+            .column(width)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(invalid)?
+            .clone();
+        let rows = RecordBatch::try_new(schema.clone(), sorted.columns()[..width].to_vec())
+            .map_err(|_| invalid())?;
+        Ok(vec![ChangeBatch { rows, weights }])
     }
 
     fn page(
@@ -794,8 +948,9 @@ impl NativeDagRuntime {
             .ok_or_else(invalid)?;
         let output = self.engine.output_bag(state)?;
         self.validate_output(&output, true)?;
+        let output = self.ordered_prefix(output, end)?;
         let mut position = 0usize;
-        let (mut bytes, mut rows) = (0usize, 0usize);
+        let mut budget = OutputBudget::new(self.limits, true);
         let mut batches = Vec::new();
         for change in output {
             let mut indices = Vec::new();
@@ -804,18 +959,7 @@ impl NativeDagRuntime {
                 let next = position.checked_add(count).ok_or_else(invalid)?;
                 let take_rows = next.min(end).saturating_sub(position.max(offset));
                 if take_rows > 0 {
-                    let record = output_record(&self.output, &change.rows, row, 1)?;
-                    self.limits.charge_expansion(
-                        &mut bytes,
-                        &mut rows,
-                        resource_limits::row_width(&record)?,
-                        take_rows,
-                    )?;
-                    if bytes > self.limits.max_snapshot_bytes {
-                        return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                            field: "runtime_snapshot_bytes",
-                        });
-                    }
+                    budget.record(&self.output, &change.rows, row, 1, take_rows)?;
                     let index = u32::try_from(row).map_err(|_| invalid())?;
                     indices.extend(std::iter::repeat_n(index, take_rows));
                 }
@@ -838,7 +982,7 @@ impl NativeDagRuntime {
             return Err(invalid());
         }
         if batches.is_empty() {
-            batches.push(RecordBatch::new_empty(output_arrow_schema(&self.output)?));
+            batches.push(RecordBatch::new_empty(self.engine.output_schema().clone()));
         }
         let next_page_token = if end < position {
             let state_hash = match cached_state_hash {
@@ -872,7 +1016,7 @@ impl NativeDagRuntime {
             &self.catalogs,
             (&self.inputs, &self.output),
             &self.logical,
-            &self.engine,
+            &self.engine.encode_state(&self.state)?,
             &self.state,
             self.limits,
         )?;
@@ -939,6 +1083,7 @@ impl StandingProgramRuntime for NativeDagRuntime {
                 velorix_core::standing_program::DemandFrontierMode::Install { .. }
             )
         {
+            self.state.release_in_mark_reads();
             return Ok(EpochCommit {
                 logical_epoch: self.state.logical_epoch(),
                 idempotency_key: key,
@@ -986,7 +1131,9 @@ impl StandingProgramRuntime for NativeDagRuntime {
         request: &EventTimeStateRequest,
         payload: &ArrowState,
     ) -> Result<(), StandingProgramRuntimeError> {
-        let binding = self.runtime_binding()?;
+        let binding = self.runtime_binding().inspect_err(|_| {
+            self.state.release_in_mark_reads();
+        })?;
         self.engine
             .hydrate_cold_chunk(&binding, &mut self.state, request, payload)
     }
@@ -1004,19 +1151,7 @@ impl StandingProgramRuntime for NativeDagRuntime {
         let mut next = self.state.clone();
         self.engine
             .stage_cold_chunks(&binding, &mut next, references)?;
-        let maybe_checkpoint = if self.limits.max_checkpoint_bytes <= 1_048_576 {
-            Some(Self::encode_checkpoint(
-                &self.identity,
-                &self.catalogs,
-                (&self.inputs, &self.output),
-                &self.logical,
-                &self.engine,
-                &next,
-                self.limits,
-            )?)
-        } else {
-            None
-        };
+        let maybe_checkpoint = self.precommit_checkpoint(&next, None)?;
         self.state = next;
         *self.committed.get_mut().unwrap() = maybe_checkpoint;
         Ok(())
@@ -1027,7 +1162,9 @@ impl StandingProgramRuntime for NativeDagRuntime {
     ) -> Result<(), StandingProgramRuntimeError> {
         self.engine
             .acknowledge_cold_chunks(&mut self.state, references)?;
-        if self.limits.max_checkpoint_bytes > 1_048_576 {
+        // Acknowledgement only evicts hot copies already excluded by staging.
+        // Keep the validated checkpoint for the same durable cut.
+        if !self.requires_precommit_checkpoint() {
             *self.committed.get_mut().unwrap() = None;
         }
         Ok(())
@@ -1039,6 +1176,10 @@ impl StandingProgramRuntime for NativeDagRuntime {
 
 fn arrow_type(ty: &SqlDataType) -> Result<DataType, StandingProgramRuntimeError> {
     Ok(match ty {
+        SqlDataType::Array { .. } | SqlDataType::Binary { .. } | SqlDataType::Varbinary => {
+            super::output::arrow_data_type(ty)?
+        }
+        SqlDataType::Null => DataType::Null,
         SqlDataType::Bool => DataType::Boolean,
         SqlDataType::Int8 => DataType::Int8,
         SqlDataType::Int16 => DataType::Int16,
@@ -1055,28 +1196,64 @@ fn arrow_type(ty: &SqlDataType) -> Result<DataType, StandingProgramRuntimeError>
         }
         SqlDataType::Utf8 => DataType::Utf8,
         SqlDataType::Date => DataType::Date32,
-        SqlDataType::Timestamp { timezone: None } => {
-            DataType::Timestamp(TimeUnit::Nanosecond, None)
-        }
         _ => return Err(invalid()),
     })
 }
 
-fn output_arrow_schema(
-    schema: &RelationSchema,
-) -> Result<Arc<Schema>, StandingProgramRuntimeError> {
-    let fields = schema
-        .columns
-        .iter()
-        .map(|column| {
-            Ok(Field::new(
-                &column.name,
-                arrow_type(&column.data_type)?,
-                column.nullable,
-            ))
-        })
-        .collect::<Result<Vec<_>, StandingProgramRuntimeError>>()?;
-    Ok(Arc::new(Schema::new(fields)))
+struct OutputBudget {
+    limits: RuntimeResourceLimits,
+    snapshot: bool,
+    bytes: usize,
+    rows: usize,
+}
+
+impl OutputBudget {
+    fn new(limits: RuntimeResourceLimits, snapshot: bool) -> Self {
+        Self {
+            limits,
+            snapshot,
+            bytes: 0,
+            rows: 0,
+        }
+    }
+
+    // Deltas retain one weighted record. Pages actually expand the selected
+    // copies, so bound each copy before allocating even the first nested Vec.
+    fn record(
+        &mut self,
+        schema: &RelationSchema,
+        batch: &RecordBatch,
+        row: usize,
+        weight: i64,
+        copies: usize,
+    ) -> Result<DeltaRecord, StandingProgramRuntimeError> {
+        let (limit, field) =
+            if self.snapshot && self.limits.max_snapshot_bytes < self.limits.max_expansion_bytes {
+                (self.limits.max_snapshot_bytes, "runtime_snapshot_bytes")
+            } else {
+                (self.limits.max_expansion_bytes, "runtime_expansion_bytes")
+            };
+        let remaining = limit
+            .saturating_sub(self.bytes)
+            .checked_div(copies)
+            .ok_or_else(invalid)?;
+        let mut budget = ListBudget::new(remaining, field);
+        let record = output_record(schema, batch, row, weight, &mut budget)?;
+        // The encoded row does not include Arrow's fixed-width slots. The take
+        // kernel allocates those for every copy, even if all values are NULL.
+        let fixed = super::native_dag_engine::fixed_binary_row_bytes(batch.schema().as_ref())
+            .map_err(|_| invalid())?;
+        let width = resource_limits::row_width(&record)?
+            .checked_add(budget.slot_bytes)
+            .and_then(|n| n.checked_add(fixed))
+            .ok_or_else(invalid)?;
+        self.limits
+            .charge_expansion(&mut self.bytes, &mut self.rows, width, copies)?;
+        if self.bytes > limit {
+            return Err(StandingProgramRuntimeError::InvalidProgramIdentity { field });
+        }
+        Ok(record)
+    }
 }
 
 // DeltaBatch is the existing StandingProgramRuntime output boundary, not persisted
@@ -1086,10 +1263,14 @@ fn output_record(
     batch: &RecordBatch,
     row: usize,
     weight: i64,
+    budget: &mut ListBudget,
 ) -> Result<DeltaRecord, StandingProgramRuntimeError> {
     let mut values = Map::new();
     for (column, array) in schema.columns.iter().zip(batch.columns()) {
-        values.insert(column.name.clone(), array_value(array.as_ref(), row)?);
+        values.insert(
+            column.name.clone(),
+            array_value(array.as_ref(), row, budget)?,
+        );
     }
     let key = if schema.primary_key.is_empty() {
         Value::Null
@@ -1117,9 +1298,13 @@ fn output_record(
     })
 }
 
-fn array_value(array: &dyn Array, row: usize) -> Result<Value, StandingProgramRuntimeError> {
+fn array_value(
+    array: &dyn Array,
+    row: usize,
+    budget: &mut ListBudget,
+) -> Result<Value, StandingProgramRuntimeError> {
     use arrow::array::*;
-    if array.is_null(row) {
+    if array.data_type() == &DataType::Null || array.is_null(row) {
         return Ok(Value::Null);
     }
     macro_rules! integer {
@@ -1134,6 +1319,20 @@ fn array_value(array: &dyn Array, row: usize) -> Result<Value, StandingProgramRu
         };
     }
     Ok(match array.data_type() {
+        DataType::List(_) => {
+            let list = array
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(invalid)?;
+            let offsets = list.value_offsets();
+            let range = offsets[row] as usize..offsets[row + 1] as usize;
+            budget.slots(range.len())?;
+            let mut items = Vec::with_capacity(range.len());
+            for index in range {
+                items.push(array_value(list.values().as_ref(), index, budget)?);
+            }
+            Value::Array(items)
+        }
         DataType::Boolean => integer!(BooleanArray),
         DataType::Int8 => integer!(Int8Array),
         DataType::Int16 => integer!(Int16Array),
@@ -1144,7 +1343,24 @@ fn array_value(array: &dyn Array, row: usize) -> Result<Value, StandingProgramRu
         DataType::UInt32 => integer!(UInt32Array),
         DataType::UInt64 => integer!(UInt64Array),
         DataType::Date32 => integer!(Date32Array),
-        DataType::Timestamp(TimeUnit::Nanosecond, None) => integer!(TimestampNanosecondArray),
+        DataType::Timestamp(unit, None) => {
+            macro_rules! ticks {
+                ($array:ty) => {
+                    array
+                        .as_any()
+                        .downcast_ref::<$array>()
+                        .ok_or_else(invalid)?
+                        .value(row)
+                };
+            }
+            let value = match unit {
+                TimeUnit::Second => ticks!(TimestampSecondArray),
+                TimeUnit::Millisecond => ticks!(TimestampMillisecondArray),
+                TimeUnit::Microsecond => ticks!(TimestampMicrosecondArray),
+                TimeUnit::Nanosecond => ticks!(TimestampNanosecondArray),
+            };
+            super::output::timestamp_delta_value(*unit, value)
+        }
         DataType::Float32 => typed_scalar_value_to_json(RuntimeScalarValue::Float32(
             array
                 .as_any()
@@ -1169,14 +1385,21 @@ fn array_value(array: &dyn Array, row: usize) -> Result<Value, StandingProgramRu
                 unscaled, *scale,
             ))
         }
-        DataType::Utf8 => Value::String(
-            array
+        DataType::Binary | DataType::FixedSizeBinary(_) => {
+            let bytes =
+                super::native_dag_engine::binary_value(array, row).map_err(|_| invalid())?;
+            budget.reserve(bytes.len().checked_mul(2).ok_or_else(invalid)?)?;
+            Value::String(hex::encode(bytes))
+        }
+        DataType::Utf8 => {
+            let text = array
                 .as_any()
                 .downcast_ref::<StringArray>()
                 .ok_or_else(invalid)?
-                .value(row)
-                .to_owned(),
-        ),
+                .value(row);
+            budget.reserve(text.len())?;
+            Value::String(text.to_owned())
+        }
         DataType::LargeUtf8 => Value::String(
             array
                 .as_any()
@@ -1587,13 +1810,18 @@ mod tests {
             &logical.execution,
             VelorixLogicalViewExecutionV1::NativeDag { .. }
         ));
-        let identity = StandingProgramIdentity {
+        let identity = values_regression_identity(sql, &output);
+        create_standing_runtime_with_sql_and_catalogs(&identity, &[], sql, &[], &[output]).unwrap()
+    }
+
+    fn values_regression_identity(sql: &str, output: &RelationSchema) -> StandingProgramIdentity {
+        StandingProgramIdentity {
             tenant_id: "tenant".into(),
             program_id: "values-regression".into(),
             view_ids: vec!["result".into()],
             sql_hash: stable_bytes_hash(sql.as_bytes()),
             input_catalog_hash: stable_bytes_hash(b"[]"),
-            output_schema_hash: metadata_hash(&[&output]).unwrap(),
+            output_schema_hash: metadata_hash(&[output]).unwrap(),
             planner_identity: "velorix-logical-view-planner".into(),
             builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
                 name: CRATE_NAME.into(),
@@ -1603,8 +1831,409 @@ mod tests {
             runtime_compatibility: "velorix-materialized-view-runtime-v1".into(),
             checkpoint_codec_identity: OUTER_CODEC.into(),
             native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+        }
+    }
+
+    #[tokio::test]
+    async fn in_mark_failed_publication_releases_cold_reads_for_retry() {
+        use super::super::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view;
+
+        let left = fixture("SELECT COUNT(*) AS n FROM t").catalogs.remove(0);
+        let mut relation = left.relation_schema.clone();
+        relation.relation_id = "choices".into();
+        relation.relation_name = "choices".into();
+        let right = VelorixRelationCatalogV1::from_relation_schema(
+            relation,
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap();
+        let catalogs = vec![left, right];
+        let limits = RuntimeResourceLimits {
+            max_hot_state_bytes: 1,
+            ..Default::default()
         };
-        create_standing_runtime_with_sql_and_catalogs(&identity, &[], sql, &[], &[output]).unwrap()
+        let sql = "SELECT id, value IN (SELECT value FROM choices WHERE id > 0) AS hit FROM t";
+        let logical = Box::pin(try_plan_datafusion_generic_dag_view(
+            sql, &catalogs, "result", limits,
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+        let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &logical.execution else {
+            panic!("expected a native DAG");
+        };
+        let output = plan.output_schema.clone();
+        let schemas: Vec<_> = catalogs
+            .iter()
+            .map(|c| catalog_input_relation_schema(c).unwrap())
+            .collect();
+        let mut identity = values_regression_identity(sql, &output);
+        identity.input_catalog_hash = metadata_hash(&schemas).unwrap();
+        let mut runtime =
+            NativeDagRuntime::new_with_limits(identity, catalogs, schemas, output, logical, limits)
+                .unwrap();
+        let rows: Vec<_> = (0..16).map(|id| (id, Some(id), 1)).collect();
+        let seed = input(&runtime, 0, &rows);
+        runtime
+            .apply_changes_delta_only(1, EpochIdempotencyKey::new("seed").unwrap(), vec![seed])
+            .unwrap();
+        let objects = runtime.export_event_time_state().unwrap();
+        let refs: Vec<_> = objects.iter().map(|o| o.reference.clone()).collect();
+        runtime.stage_event_time_state(&refs).unwrap();
+        runtime.acknowledge_event_time_state(&refs).unwrap();
+        let before = runtime.checkpoint().unwrap();
+        let mut rhs = input(&runtime, 0, &[(1, None, 1)]);
+        rhs.relation_id = "choices".into();
+        rhs.schema_fingerprint = runtime.catalogs[1].schema_fingerprint.to_string();
+        rhs.stream_id = "choices-stream".into();
+        let changes = vec![rhs];
+        let requests = runtime.event_time_state_requests(&changes).unwrap();
+        assert!(requests.len() > 1);
+        let hydrate = |rt: &mut NativeDagRuntime| {
+            for request in &requests {
+                let object = objects
+                    .iter()
+                    .find(|o| o.reference.window_key == request.window_key)
+                    .unwrap();
+                rt.hydrate_event_time_state(request, &object.payload)
+                    .unwrap();
+            }
+        };
+        hydrate(&mut runtime);
+        assert!(runtime
+            .event_time_state_requests(&changes)
+            .unwrap()
+            .is_empty());
+        // Force the wrapper to fail after prepare_epoch has built a candidate.
+        runtime.limits.max_expansion_bytes = 1;
+        let key = EpochIdempotencyKey::new("retry").unwrap();
+        assert!(matches!(
+            runtime.apply_changes_delta_only(2, key.clone(), changes.clone()),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "runtime_expansion_bytes",
+            })
+        ));
+        runtime.limits = limits;
+        assert_eq!(runtime.checkpoint().unwrap(), before);
+        assert_eq!(
+            runtime.event_time_state_requests(&changes).unwrap(),
+            requests
+        );
+        hydrate(&mut runtime);
+        let commit = runtime.apply_changes_delta_only(2, key, changes).unwrap();
+        assert_eq!(
+            commit.output_deltas[0].delta.records().len(),
+            2 * rows.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_lists_round_trip_through_public_pages_deltas_and_restore() {
+        let sql = "SELECT [[1, NULL], [2, 3]] AS nested, array_remove([1], 1) AS emptied, \
+                   CAST(NULL AS BIGINT[]) AS absent, [CAST(NULL AS BIGINT)] AS one_null";
+        let logical = super::super::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view(
+            sql,
+            &[],
+            "result",
+            RuntimeResourceLimits::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &logical.execution else {
+            panic!("expected a native DAG");
+        };
+        let output = plan.output_schema.clone();
+        let identity = values_regression_identity(sql, &output);
+        let mut runtime = create_standing_runtime_with_logical_plan_and_catalogs(
+            &identity,
+            &[],
+            logical,
+            &[],
+            std::slice::from_ref(&output),
+        )
+        .unwrap();
+        let commit = runtime
+            .apply_changes(1, EpochIdempotencyKey::new("lists").unwrap(), vec![])
+            .unwrap();
+        let expected = serde_json::json!({
+            "nested": [[1, null], [2, 3]], "emptied": [], "absent": null, "one_null": [null]
+        });
+        let delta = &commit.output_deltas[0].delta;
+        assert_eq!(delta.records().len(), 1);
+        assert_eq!(delta.records()[0].value.as_json(), &expected);
+        assert_eq!(delta.records()[0].weight, 1);
+        let checkpoint = runtime.checkpoint().unwrap();
+        let published = native_dag_checkpoint_publication_output_with_limits(
+            &checkpoint,
+            RuntimeResourceLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(&published, delta);
+        let detached = materialized_bag_canonical_batch(&output, &published).unwrap();
+        let canonical = materialized_canonical_output_batch(&output, &published).unwrap();
+        let restored = restore_standing_runtime(checkpoint).unwrap();
+        let page = restored
+            .materialized_view_page(
+                ScopedViewId {
+                    tenant_id: identity.tenant_id,
+                    program_id: identity.program_id,
+                    view_id: "result".into(),
+                },
+                SnapshotPageRequest::default(),
+            )
+            .unwrap();
+        let list = DataType::new_list(DataType::Int64, true);
+        for batch in [
+            &commit.output_batches[0].batches[0],
+            &detached,
+            &canonical,
+            &page.batches[0],
+        ] {
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(
+                batch.column(0).data_type(),
+                &DataType::new_list(list.clone(), true)
+            );
+            for array in &batch.columns()[1..] {
+                assert_eq!(array.data_type(), &list);
+            }
+            let records =
+                native_dag_output_slice_to_delta(&output, batch, &Int64Array::from(vec![1]), 0, 1)
+                    .unwrap();
+            assert_eq!(records.as_slice(), delta.records());
+        }
+    }
+
+    #[test]
+    fn binary_delta_preserves_signed_weights_nulls_and_schema_width() {
+        use velorix_core::view_contract::ColumnSchema;
+        let mut schema = RelationSchema {
+            relation_id: "binary".into(),
+            relation_name: "binary".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: stable_bytes_hash(b"binary"),
+            columns: vec![ColumnSchema {
+                name: "payload".into(),
+                data_type: SqlDataType::Binary { length: 2 },
+                nullable: true,
+            }],
+            primary_key: vec![],
+        };
+        let values = [serde_json::json!("00ff"), Value::Null];
+        let array =
+            super::super::output::output_column_value_array(&schema.columns[0], &values).unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "payload",
+                DataType::FixedSizeBinary(2),
+                true,
+            )])),
+            vec![array],
+        )
+        .unwrap();
+        let weights = Int64Array::from(vec![-2, 3]);
+        let records = native_dag_output_slice_to_delta(&schema, &batch, &weights, 0, 2).unwrap();
+        let null_width = resource_limits::row_width(&records[1]).unwrap();
+        let limits = RuntimeResourceLimits {
+            max_snapshot_bytes: (null_width + 1) * 3,
+            ..Default::default()
+        };
+        let mut budget = OutputBudget::new(limits, true);
+        assert!(budget.record(&schema, &batch, 1, 3, 3).is_err());
+        assert_eq!(records.len(), 2);
+        for (index, row) in records.iter().enumerate() {
+            assert_eq!(row.weight, weights.value(index));
+            assert_eq!(row.value.as_json()["payload"], values[index]);
+        }
+        for wrong in [SqlDataType::Binary { length: 3 }, SqlDataType::Varbinary] {
+            schema.columns[0].data_type = wrong;
+            assert!(native_dag_output_slice_to_delta(&schema, &batch, &weights, 0, 2).is_err());
+        }
+    }
+
+    #[test]
+    fn terminal_list_limits_count_nested_slots_and_only_visible_copies() {
+        use arrow::array::{ListArray, NullArray};
+        use arrow::buffer::{NullBuffer, OffsetBuffer};
+        use velorix_core::view_contract::ColumnSchema;
+
+        let column = ColumnSchema {
+            name: "items".into(),
+            data_type: SqlDataType::Array {
+                element_type: Box::new(SqlDataType::Array {
+                    element_type: Box::new(SqlDataType::Null),
+                }),
+            },
+            nullable: true,
+        };
+        let mut schema = RelationSchema {
+            relation_id: "result".into(),
+            relation_name: "result".into(),
+            relation_version: "v1".into(),
+            schema_fingerprint: stable_bytes_hash(b"nested-null"),
+            columns: vec![column.clone()],
+            primary_key: vec![],
+        };
+        let array = super::super::output::output_column_value_array(
+            &column,
+            &[serde_json::json!([[], null, [null]])],
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "items",
+                array.data_type().clone(),
+                true,
+            )])),
+            vec![array],
+        )
+        .unwrap();
+        let weights = Int64Array::from(vec![2]);
+        let records = native_dag_output_slice_to_delta(&schema, &batch, &weights, 0, 1).unwrap();
+        assert_eq!(
+            records[0].value.as_json(),
+            &serde_json::json!({"items":[[], null, [null]]})
+        );
+        let width =
+            resource_limits::row_width(&records[0]).unwrap() + 4 * std::mem::size_of::<Value>();
+        let mut limits = RuntimeResourceLimits {
+            max_expansion_bytes: width,
+            max_snapshot_bytes: 2 * width - 1,
+            ..RuntimeResourceLimits::default()
+        };
+        let change = ChangeBatch::new(batch.clone(), weights).unwrap();
+        assert_eq!(
+            NativeDagRuntime::delta_for(&schema, limits, std::slice::from_ref(&change))
+                .unwrap()
+                .records(),
+            records.as_slice()
+        );
+        limits.max_expansion_bytes -= 1;
+        assert!(matches!(
+            NativeDagRuntime::delta_for(&schema, limits, &[change]),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "runtime_expansion_bytes"
+            })
+        ));
+        limits.max_expansion_bytes = 2 * width;
+        assert!(matches!(
+            OutputBudget::new(limits, true).record(&schema, &batch, 0, 1, 2),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "runtime_snapshot_bytes"
+            })
+        ));
+        limits.max_snapshot_bytes += 1;
+        OutputBudget::new(limits, true)
+            .record(&schema, &batch, 0, 1, 2)
+            .unwrap();
+
+        // A masked null may span arbitrary children. Neither it nor a slice
+        // of the empty row may inherit the cost of its huge neighbor.
+        schema.columns[0].data_type = SqlDataType::Array {
+            element_type: Box::new(SqlDataType::Null),
+        };
+        let n = (RuntimeResourceLimits::default().max_expansion_bytes
+            / std::mem::size_of::<Value>()
+            + 1) as i32;
+        let array = ListArray::try_new(
+            Arc::new(Field::new("item", DataType::Null, true)),
+            OffsetBuffer::new(vec![0, n, n, 2 * n, 2 * n + 1].into()),
+            Arc::new(NullArray::new((2 * n + 1) as usize)),
+            Some(NullBuffer::from(vec![false, true, true, true])),
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "items",
+                array.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(array)],
+        )
+        .unwrap();
+        let weights = Int64Array::from(vec![1; 4]);
+        let first = native_dag_output_slice_to_delta(&schema, &batch, &weights, 0, 2).unwrap();
+        assert_eq!(first[0].value.as_json(), &serde_json::json!({"items":null}));
+        assert_eq!(first[1].value.as_json(), &serde_json::json!({"items":[]}));
+        assert!(matches!(
+            native_dag_output_slice_to_delta(&schema, &batch, &weights, 2, 1),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "runtime_expansion_bytes"
+            })
+        ));
+        let last = native_dag_output_slice_to_delta(
+            &schema,
+            &batch.slice(3, 1),
+            &Int64Array::from(vec![1]),
+            0,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            last[0].value.as_json(),
+            &serde_json::json!({"items":[null]})
+        );
+        let noncanonical = Schema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new("other", DataType::Null, true))),
+            true,
+        )]);
+        let empty = RecordBatch::new_empty(Arc::new(noncanonical));
+        assert!(native_dag_output_slice_to_delta(
+            &schema,
+            &empty,
+            &Int64Array::from(Vec::<i64>::new()),
+            0,
+            0,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn date_trunc_values_preserves_units_in_pages_deltas_and_restore() {
+        let sql = "SELECT date_trunc('second', to_timestamp_seconds(ts)) AS s \
+                   FROM (VALUES (10000000000)) AS timestamps(ts)";
+        let mut runtime = values_regression_factory(sql);
+        let view = ScopedViewId {
+            tenant_id: "tenant".into(),
+            program_id: "values-regression".into(),
+            view_id: "result".into(),
+        };
+        let empty = runtime
+            .materialized_view_page(view.clone(), SnapshotPageRequest::default())
+            .unwrap();
+        let seconds = DataType::Timestamp(TimeUnit::Second, None);
+        assert_eq!(empty.batches[0].column(0).data_type(), &seconds);
+        let first = runtime
+            .apply_changes(1, EpochIdempotencyKey::new("timestamp").unwrap(), vec![])
+            .unwrap();
+        let checkpoint = runtime.checkpoint().unwrap();
+        let published = NativeDagRuntime::checkpoint_published_output(
+            &checkpoint,
+            RuntimeResourceLimits::default(),
+        )
+        .unwrap();
+        let restored = restore_standing_runtime(checkpoint).unwrap();
+        let page = restored
+            .materialized_view_page(view, SnapshotPageRequest::default())
+            .unwrap();
+        let detached = super::super::output::materialized_bag_canonical_batch(
+            &runtime.output_schemas()[0],
+            &published,
+        )
+        .unwrap();
+        for batch in [
+            &first.output_batches[0].batches[0],
+            &page.batches[0],
+            &detached,
+        ] {
+            assert_eq!(batch.column(0).data_type(), &seconds);
+            assert_eq!(
+                arrow::util::display::array_value_to_string(batch.column(0).as_ref(), 0).unwrap(),
+                "2286-11-20T17:46:40"
+            );
+        }
     }
 
     #[test]
@@ -1802,13 +2431,15 @@ mod tests {
         let output = runtime.engine.output_bag(&runtime.state).unwrap();
         assert_eq!(output.len(), 1);
         assert_eq!(output[0].rows.num_rows(), 1);
-        let record = output_record(
-            &runtime.output,
-            &output[0].rows,
-            0,
-            output[0].weights.value(0),
-        )
-        .unwrap();
+        let record = OutputBudget::new(runtime.limits, false)
+            .record(
+                &runtime.output,
+                &output[0].rows,
+                0,
+                output[0].weights.value(0),
+                1,
+            )
+            .unwrap();
         let count_output_bytes = resource_limits::row_width(&record).unwrap();
         let expansion_bytes = source_row_bytes - 1;
         assert!(count_output_bytes < expansion_bytes && expansion_bytes < source_row_bytes);
@@ -2119,6 +2750,138 @@ mod tests {
         let mut hash_wrong = checkpoint;
         hash_wrong.state_root.content_hash = stable_bytes_hash(b"wrong");
         expect_restore_err(hash_wrong, "hash_wrong");
+    }
+
+    #[tokio::test]
+    async fn struct_scan_rejects_oversized_outer_checkpoint_before_commit_and_retries() {
+        use super::super::datafusion_scalar_expr::try_plan_datafusion_generic_dag_view;
+        use arrow::array::{new_null_array, ListArray};
+        use arrow::datatypes::Int64Type;
+
+        let mut relation = fixture("SELECT COUNT(*) AS n FROM t")
+            .catalogs
+            .remove(0)
+            .relation_schema;
+        relation.primary_key_column_ids.clear();
+        let items = &mut relation.columns[0];
+        items.semantic_role = RelationSemanticRoleV1::Value;
+        items.logical_type = VelorixLogicalTypeV1::Array {
+            element_type: Box::new(VelorixLogicalTypeV1::Int64),
+        };
+        items.physical_arrow_type = ArrowPhysicalTypeV1::List {
+            element_type: Box::new(ArrowPhysicalTypeV1::Int64),
+        };
+        let sibling = &mut relation.columns[1];
+        sibling.logical_type = VelorixLogicalTypeV1::Struct {
+            fields: vec![VelorixStructFieldV1 {
+                name: "child".into(),
+                logical_type: VelorixLogicalTypeV1::Int64,
+                nullable: false,
+            }],
+        };
+        sibling.physical_arrow_type = ArrowPhysicalTypeV1::Struct {
+            fields: vec![ArrowStructFieldV1 {
+                name: "child".into(),
+                physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+                nullable: false,
+            }],
+        };
+        let catalog = VelorixRelationCatalogV1::from_relation_schema(
+            relation,
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap();
+        let sql = "SELECT unnest(id) AS x FROM t";
+        let logical = Box::pin(try_plan_datafusion_generic_dag_view(
+            sql,
+            std::slice::from_ref(&catalog),
+            "result",
+            RuntimeResourceLimits::default(),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+        let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &logical.execution else {
+            panic!("expected a native DAG");
+        };
+        let output = plan.output_schema.clone();
+        let mut identity = values_regression_identity(sql, &output);
+        identity.input_catalog_hash = catalog.schema_fingerprint.to_string();
+        let input_schema = catalog_input_relation_schema(&catalog).unwrap();
+        let schema = datafusion_schema_from_catalog(&catalog).unwrap();
+        let list = ListArray::from_iter_primitive::<Int64Type, _, _>([Some(vec![Some(7)])]);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(list),
+                new_null_array(schema.field(1).data_type(), 1),
+                Arc::new(Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        // A compressible frontier makes the expanded inner state exceed 1 MiB
+        // without depending on a particular IPC compression ratio or row count.
+        let changes = RelationInputBatch::source_relation(
+            "t".into(),
+            "v1".into(),
+            "s".repeat(1_048_576),
+            0,
+            catalog.schema_fingerprint.to_string(),
+            0,
+            1,
+            None,
+            vec![batch],
+        );
+        let runtime = NativeDagRuntime::new_with_limits(
+            identity,
+            vec![catalog],
+            vec![input_schema],
+            output,
+            logical,
+            RuntimeResourceLimits::default(),
+        )
+        .unwrap();
+        let before = runtime.checkpoint().unwrap();
+        let key = EpochIdempotencyKey::new("struct-retry").unwrap();
+        let PreparedEpoch::Candidate(probe) = runtime
+            .engine
+            .prepare_epoch(&runtime.state, 1, &key, std::slice::from_ref(&changes))
+            .unwrap()
+        else {
+            panic!("expected a new epoch");
+        };
+        let inner = probe
+            .into_precommit_parts()
+            .2
+            .expect("checked Struct state");
+        assert!(inner.len() > 1_048_576);
+        let limits = RuntimeResourceLimits {
+            max_checkpoint_bytes: inner.len(),
+            ..RuntimeResourceLimits::default()
+        };
+        let mut runtime = NativeDagRuntime::restore_with_limits(before.clone(), limits).unwrap();
+        assert!(matches!(
+            runtime.apply_changes_delta_only(1, key.clone(), vec![changes.clone()]),
+            Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                field: "runtime_checkpoint_bytes"
+            })
+        ));
+        assert_eq!(runtime.logical_epoch(), 0);
+        assert_eq!(runtime.checkpoint().unwrap(), before);
+        assert!(values(&runtime).is_empty());
+
+        // Only relax the outer budget: the same engine, key and input must work.
+        runtime.limits = RuntimeResourceLimits::default();
+        runtime
+            .apply_changes_delta_only(1, key, vec![changes])
+            .unwrap();
+        assert_eq!(runtime.logical_epoch(), 1);
+        assert_eq!(values(&runtime), [Some(7)]);
+        runtime.stage_event_time_state(&[]).unwrap();
+        runtime.acknowledge_event_time_state(&[]).unwrap();
+        assert!(runtime.committed.lock().unwrap().is_some());
+        let restored = NativeDagRuntime::restore(runtime.checkpoint().unwrap()).unwrap();
+        assert_eq!(values(&restored), [Some(7)]);
     }
 
     #[test]

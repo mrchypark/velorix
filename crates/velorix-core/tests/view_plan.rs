@@ -1861,6 +1861,8 @@ fn filter_project_sql_expands_qualified_select_star_in_schema_order() {
     for sql in [
         "select scores.* from scores where score > 0",
         "select s.* from scores s where s.score > 0",
+        "select s.* from (select * from scores) s where s.score > 0",
+        "with s as (select * from scores) select s.* from s where s.score > 0",
     ] {
         let plan = lower_supported_sql_to_logical_plan(
             sql,
@@ -1893,6 +1895,24 @@ fn filter_project_sql_expands_qualified_select_star_in_schema_order() {
         );
         assert!(supported.predicate_expr.is_some());
         validate_logical_view_plan(&plan).unwrap();
+    }
+}
+
+#[test]
+fn filter_project_qualified_star_cannot_restore_omitted_keys_or_values() {
+    let catalog = scores_catalog();
+    for sql in [
+        "SELECT t.* FROM (SELECT user_id FROM scores) t",
+        "SELECT t.* FROM (SELECT score FROM scores) t",
+        "WITH t AS (SELECT user_id FROM scores) SELECT t.* FROM t",
+        "WITH t AS (SELECT score FROM scores) SELECT s.* FROM t s",
+    ] {
+        let error = validate_supported_filter_project_sql(sql, &catalog).unwrap_err();
+        assert!(
+            matches!(&error, ViewPlanError::UnsupportedShape { reason }
+                if reason.contains("require identity SELECT * source")),
+            "{sql}: {error}"
+        );
     }
 }
 
@@ -2266,6 +2286,308 @@ fn row_number_sql_rejects_source_filter_on_non_runtime_visible_column() {
     assert!(matches!(error, ViewPlanError::UnsupportedShape { .. }));
 }
 
+mod analytic_frame_dispatch {
+    use super::*;
+    use velorix_core::view_plan::{
+        supported_analytic_window_frame_output_columns, supported_ordered_window_output_columns,
+        supported_ordered_window_output_primary_key, validate_supported_analytic_window_frame_sql,
+        validate_supported_ordered_window_sql, OrderedWindowFrameBoundV1 as Bound,
+        OrderedWindowFrameUnitsV1 as Units, OrderedWindowFrameV1, OrderedWindowFunctionV1 as Func,
+        OrderedWindowQualifyValueV1, SupportedOrderedWindowPlanV1,
+    };
+
+    fn query(call: &str, frame: &str, filters: &str) -> String {
+        format!(
+            "SELECT user_id, {call} OVER (PARTITION BY user_id_adjustment ORDER BY score {frame}) AS v FROM scores {filters}"
+        )
+    }
+
+    fn output() -> RelationSchema {
+        let mut schema = scores_projection_output_schema();
+        schema.columns[1].name = "v".into();
+        schema.columns[1].nullable = true;
+        schema
+    }
+
+    fn ordered(sql: &str) -> SupportedOrderedWindowPlanV1 {
+        let catalog = generic_adapter_catalog(scores_with_adjustment_catalog());
+        assert!(
+            matches!(
+                validate_supported_analytic_window_frame_sql(sql, &catalog),
+                Err(ViewPlanError::UnsupportedShape { .. })
+            ),
+            "{sql}"
+        );
+        let expected = validate_supported_ordered_window_sql(sql, &catalog).unwrap();
+        let mut schema = output();
+        schema.columns = supported_ordered_window_output_columns(sql, &catalog, &expected).unwrap();
+        schema.primary_key =
+            supported_ordered_window_output_primary_key(&catalog, &expected).unwrap();
+        assert_eq!(schema.primary_key, vec!["user_id".to_string()]);
+        assert_eq!(schema.columns[1].name, "v");
+        assert!(schema.columns[1].nullable);
+        let logical = lower_supported_sql_to_logical_plan(sql, &[catalog], &schema).unwrap();
+        validate_logical_view_plan(&logical).unwrap();
+        let VelorixLogicalViewExecutionV1::OrderedWindows { plan } = logical.execution else {
+            panic!("ordered window lost dispatch for {sql}");
+        };
+        assert_eq!(*plan, expected);
+        *plan
+    }
+
+    #[test]
+    fn implicit_frame_preserves_peers_and_directional_rows_keep_both_bounds() {
+        // Different user IDs can share a score; the key tie-break is not a peer boundary.
+        for frame in ["", "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"] {
+            let plan = ordered(&query("LAST_VALUE(user_id)", frame, ""));
+            assert!(matches!(
+                &plan.outputs[0].function,
+                Func::LastValue {
+                    frame: OrderedWindowFrameV1 {
+                        units: Units::Range,
+                        start: Bound::UnboundedPreceding,
+                        end: Bound::CurrentRow,
+                    },
+                    ..
+                }
+            ));
+        }
+        for (call, frame, start, end) in [
+            (
+                "FIRST_VALUE(score)",
+                "ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING",
+                Bound::Following(1),
+                Bound::Following(2),
+            ),
+            (
+                "LAST_VALUE(score)",
+                "ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING",
+                Bound::Preceding(2),
+                Bound::Preceding(1),
+            ),
+            (
+                "NTH_VALUE(score, 2)",
+                "ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+                Bound::CurrentRow,
+                Bound::UnboundedFollowing,
+            ),
+            (
+                "LAST_VALUE(score)",
+                "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+                Bound::UnboundedPreceding,
+                Bound::CurrentRow,
+            ),
+        ] {
+            let plan = ordered(&query(call, frame, ""));
+            let actual = match &plan.outputs[0].function {
+                Func::FirstValue { frame, .. }
+                | Func::LastValue { frame, .. }
+                | Func::NthValue { frame, .. } => *frame,
+                _ => panic!("unexpected navigation function"),
+            };
+            assert_eq!(
+                actual,
+                OrderedWindowFrameV1 {
+                    units: Units::Rows,
+                    start,
+                    end
+                }
+            );
+        }
+        for call in ["FIRST_VALUE(score)", "NTH_VALUE(score, 2)"] {
+            let plan = ordered(&query(call, "", ""));
+            let frame = match &plan.outputs[0].function {
+                Func::FirstValue { frame, .. } | Func::NthValue { frame, .. } => frame,
+                _ => panic!("unexpected navigation function"),
+            };
+            assert_eq!(frame.units, Units::Range);
+            assert_eq!(frame.start, Bound::UnboundedPreceding);
+            assert_eq!(frame.end, Bound::CurrentRow);
+        }
+    }
+
+    #[test]
+    fn ordered_fallback_keeps_pre_and_post_window_filters_and_null_treatment() {
+        let rows = "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW";
+        for (tail, pre, post) in [
+            ("WHERE score >= 20", true, false),
+            ("QUALIFY v = 20", false, true),
+            ("WHERE score >= 20 QUALIFY v = 20", true, true),
+        ] {
+            let plan = ordered(&query("FIRST_VALUE(score)", rows, tail));
+            assert_eq!(plan.predicate_expr.is_some(), pre);
+            if pre {
+                let Some(RowPredicateExpr::Atom { predicate }) = &plan.predicate_expr else {
+                    panic!("missing source filter");
+                };
+                assert_eq!(predicate.column_id, "score");
+                assert_eq!(predicate.op, PredicateOp::GtEq);
+                assert_eq!(predicate.literal, json!(20));
+            }
+            assert_eq!(plan.qualify_expr.is_some(), post);
+            if let Some(q) = &plan.qualify_expr {
+                assert_eq!(q.output_column_id, "v");
+                assert_eq!(q.op, PredicateOp::Eq);
+                assert_eq!(q.value, OrderedWindowQualifyValueV1::Int(20));
+            }
+        }
+        let lag = ordered(&query(
+            "LAG(score, 1)",
+            "",
+            "WHERE score > 0 QUALIFY v = 20",
+        ));
+        assert!(lag.predicate_expr.is_some() && lag.qualify_expr.is_some());
+        let ignored = ordered(&query("FIRST_VALUE(score) IGNORE NULLS", rows, ""));
+        assert!(matches!(
+            &ignored.outputs[0].function,
+            Func::FirstValue {
+                ignore_nulls: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn exact_specializations_match_schema_and_reject_wrong_output() {
+        let catalog = generic_adapter_catalog(scores_with_adjustment_catalog());
+        for (call, frame, before, after) in [
+            ("LAG(score, 1)", "", 0, 0),
+            ("LEAD(score, 2)", "", 0, 0),
+            (
+                "LAG(score, 1)",
+                "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW",
+                1,
+                0,
+            ),
+            ("FIRST_VALUE(score)", "ROWS 2 PRECEDING", 2, 0),
+            (
+                "LAST_VALUE(score)",
+                "ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING",
+                0,
+                2,
+            ),
+            ("FIRST_VALUE(score)", "ROWS CURRENT ROW", 0, 0),
+            (
+                "NTH_VALUE(score, 2)",
+                "ROWS BETWEEN 3 PRECEDING AND 1 FOLLOWING",
+                3,
+                1,
+            ),
+        ] {
+            let sql = query(call, frame, "");
+            let expected = validate_supported_analytic_window_frame_sql(&sql, &catalog).unwrap();
+            assert_eq!(
+                (expected.frame_preceding, expected.frame_following),
+                (before, after)
+            );
+            let mut schema = output();
+            assert_eq!(
+                supported_analytic_window_frame_output_columns(&catalog, &expected).unwrap(),
+                schema.columns
+            );
+            let catalogs = std::slice::from_ref(&catalog);
+            let logical = lower_supported_sql_to_logical_plan(&sql, catalogs, &schema).unwrap();
+            let VelorixLogicalViewExecutionV1::AnalyticWindowFrames { plan } = logical.execution
+            else {
+                panic!("lost valid specialization for {sql}");
+            };
+            assert_eq!(*plan, expected);
+            schema.columns[1].nullable = false;
+            assert!(
+                lower_supported_sql_to_logical_plan(&sql, catalogs, &schema).is_err(),
+                "{sql}"
+            );
+            schema.columns[1].nullable = true;
+            schema.primary_key = vec!["v".into()];
+            assert!(
+                lower_supported_sql_to_logical_plan(&sql, catalogs, &schema).is_err(),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_bounds_and_unsupported_modifiers_have_no_lossy_fallback() {
+        let catalog = generic_adapter_catalog(scores_with_adjustment_catalog());
+        let rows = "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW";
+        for (call, frame, tail) in [
+            (
+                "FIRST_VALUE(score)",
+                "ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING",
+                "",
+            ),
+            (
+                "LAST_VALUE(score)",
+                "ROWS BETWEEN 2 FOLLOWING AND 1 FOLLOWING",
+                "",
+            ),
+            (
+                "NTH_VALUE(score, 2)",
+                "ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING",
+                "",
+            ),
+            ("LAG(score, 1)", "ROWS 1 FOLLOWING", ""),
+            (
+                "LEAD(score, 1)",
+                "ROWS BETWEEN CURRENT ROW AND 1 PRECEDING",
+                "",
+            ),
+            (
+                "FIRST_VALUE(score)",
+                "GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW",
+                "",
+            ),
+            (
+                "FIRST_VALUE(score)",
+                "RANGE BETWEEN 1 PRECEDING AND CURRENT ROW",
+                "",
+            ),
+            (
+                "FIRST_VALUE(score)",
+                "ROWS BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING",
+                "",
+            ),
+            ("FIRST_VALUE(DISTINCT score)", rows, ""),
+            ("FIRST_VALUE(score) FILTER (WHERE score > 10)", rows, ""),
+            ("FIRST_VALUE(score) WITHIN GROUP (ORDER BY score)", rows, ""),
+            ("FIRST_VALUE(delta)", rows, ""),
+            ("FIRST_VALUE(score ORDER BY user_id)", rows, ""),
+            ("LAG(score, 1) IGNORE NULLS", "", ""),
+            ("FIRST_VALUE(score)", rows, "QUALIFY score = 20"),
+            ("FIRST_VALUE(score)", rows, "WHERE absent_column = 1"),
+            ("LAG(score, 1)", rows, "WHERE score >= 20"),
+            ("LEAD(score, 1)", rows, "QUALIFY v = 20"),
+        ] {
+            let sql = query(call, frame, tail);
+            assert!(
+                validate_supported_analytic_window_frame_sql(&sql, &catalog).is_err(),
+                "{sql}"
+            );
+            assert!(
+                validate_supported_ordered_window_sql(&sql, &catalog).is_err(),
+                "{sql}"
+            );
+            let error = lower_supported_sql_to_logical_plan(
+                &sql,
+                std::slice::from_ref(&catalog),
+                &output(),
+            )
+            .unwrap_err();
+            match error {
+                ViewPlanError::UnsupportedShape { reason } => {
+                    assert!(
+                        reason.contains("analytic_window_frame: "),
+                        "{sql}: {reason}"
+                    );
+                    assert!(reason.contains("ordered_window: "), "{sql}: {reason}");
+                }
+                ViewPlanError::Parse(_) => {} // Dialect may reject modifiers before admission.
+                other => panic!("{sql}: {other}"),
+            }
+        }
+    }
+}
+
 #[test]
 fn row_number_sql_rejects_unsupported_window_shapes() {
     let catalog = scores_catalog();
@@ -2491,6 +2813,31 @@ fn filter_project_sql_accepts_parenthesized_select() {
         VelorixLogicalViewExecutionV1::FilterProject { .. }
     ));
     validate_logical_view_plan(&plan).unwrap();
+}
+
+#[test]
+fn parenthesized_select_cannot_hide_order_by() {
+    let catalog = scores_catalog();
+    let catalogs = std::slice::from_ref(&catalog);
+    let schema = scores_projection_output_schema();
+    let select = "SELECT user_id, score FROM scores WHERE score > 0";
+    for sql in [
+        format!("({select} ORDER BY score DESC)"),
+        format!("(({select} ORDER BY score DESC))"),
+    ] {
+        let err = lower_supported_sql_to_logical_plan(&sql, catalogs, &schema).unwrap_err();
+        assert!(matches!(err, ViewPlanError::UnsupportedShape { .. }));
+        assert!(err.to_string().contains("ORDER BY"), "{sql}: {err}");
+    }
+
+    let plan = validate_supported_filter_project_sql(
+        &format!("({select}) ORDER BY score DESC LIMIT 2"),
+        &catalog,
+    )
+    .unwrap();
+    let top_k = plan.top_k.unwrap();
+    assert!(top_k.descending);
+    assert_eq!(top_k.limit, 2);
 }
 
 #[test]
@@ -5625,6 +5972,22 @@ fn filter_project_sql_rejects_predicate_on_weight_column() {
     .unwrap_err();
 
     assert!(matches!(error, ViewPlanError::UnsupportedShape { .. }));
+}
+
+#[test]
+fn filter_project_never_drops_exclusions_while_expanding_a_wildcard() {
+    let catalog = scores_catalog();
+    for sql in [
+        "SELECT * EXCEPT(score) FROM scores",
+        "SELECT scores.* EXCEPT(score) FROM scores",
+        "SELECT user_id, score FROM (SELECT * EXCEPT(score) FROM scores) t",
+        "WITH t AS (SELECT * EXCEPT(score) FROM scores) SELECT user_id, score FROM t",
+    ] {
+        assert!(
+            validate_supported_filter_project_sql(sql, &catalog).is_err(),
+            "{sql}"
+        );
+    }
 }
 
 #[test]
@@ -10637,6 +11000,47 @@ fn filter_project_sql_accepts_nullable_direct_projection() {
 }
 
 #[test]
+fn keyed_order_requires_a_projected_order_preserving_binding() {
+    use velorix_core::view_plan::keyed_output_order;
+    let schema = scores_projection_output_schema();
+    let bind = |key: &str| {
+        keyed_output_order(
+            &format!("SELECT user_id, score FROM scores ORDER BY {key} DESC NULLS LAST"),
+            &schema,
+        )
+    };
+    let order = bind("CAST(score AS BIGINT)").unwrap();
+    assert_eq!(order, bind("2").unwrap());
+    assert_eq!(order[0].column, "score");
+    assert!(order[0].descending && !order[0].nulls_first);
+    for bad in [
+        "CAST(user_id AS BIGINT)",
+        "CAST(score AS INT)",
+        "score + 1",
+        "missing",
+    ] {
+        assert!(bind(bad).is_err(), "{bad}");
+        assert!(lower_supported_filter_project_sql_to_logical_plan(
+            &format!("SELECT user_id, score FROM scores WHERE score > 0 ORDER BY {bad}"),
+            &scores_catalog(),
+            &schema,
+        )
+        .is_err());
+    }
+    let sql = "SELECT user_id, min(score) AS first, min(score) AS second FROM scores GROUP BY user_id ORDER BY min(score)";
+    let mut repeated = schema;
+    repeated.columns[1].name = "first".into();
+    repeated.columns.push(ColumnSchema {
+        name: "second".into(),
+        ..repeated.columns[1].clone()
+    });
+    assert_eq!(
+        keyed_output_order(sql, &repeated).unwrap()[0].column,
+        "first"
+    );
+}
+
+#[test]
 fn filter_project_sql_accepts_trailing_order_by_without_changing_materialization() {
     let catalog = scores_catalog();
     let output_schema = scores_projection_output_schema();
@@ -13422,6 +13826,28 @@ fn in_subquery_decorrelates_to_semi_anti_join() {
     );
 }
 
+#[test]
+fn in_subquery_specialization_never_rebinds_an_outer_projection_to_the_rhs() {
+    let catalogs = [scores_catalog(), accounts_catalog_with_user_id_key()];
+    let output = scores_projection_output_schema();
+    for op in ["IN", "NOT IN"] {
+        let lower = |rhs: &str| {
+            lower_supported_sql_to_logical_plan(
+                &format!(
+                    "SELECT s.user_id, s.score FROM scores s WHERE s.user_id {op} \
+                     (SELECT {rhs} FROM accounts a)"
+                ),
+                &catalogs,
+                &output,
+            )
+        };
+        assert!(lower("a.user_id").is_ok());
+        for rhs in ["s.user_id", "unknown.user_id", "outer_alias.a.user_id"] {
+            assert!(lower(rhs).is_err(), "{op} ({rhs})");
+        }
+    }
+}
+
 /// Phase 6.7 exit gate: verify admitted type representations round-trip
 /// through SQL admission without lossy implicit conversion.
 #[test]
@@ -14744,6 +15170,194 @@ fn generic_dag_binds_anonymous_union_aggregate_and_rejects_forgery() {
 }
 
 #[test]
+fn generic_dag_orders_projected_aggregate_aliases_and_attests_every_key() {
+    use velorix_core::view_plan::{
+        generic_dag::{
+            infer_generic_dag_output_columns, lower_native_dag_to_logical_plan, plan_generic_dag,
+            validate_generic_dag_binding,
+        },
+        OutputSortKey,
+    };
+
+    let catalogs = [scores_catalog()];
+    let body =
+        r#"SELECT user_id, SUM(score) AS "Total", COUNT(*) AS n FROM scores GROUP BY user_id"#;
+    let sql = format!(r#"{body} ORDER BY "Total" DESC NULLS LAST, 3 ASC NULLS FIRST, USER_ID"#);
+    let mut output = scores_output_schema();
+    output.primary_key.clear();
+    output.columns = infer_generic_dag_output_columns(&sql, &catalogs).unwrap();
+    let plan = plan_generic_dag(&sql, &catalogs, &output).unwrap();
+    assert_eq!(
+        plan.output_order,
+        [
+            OutputSortKey {
+                column: "Total".into(),
+                descending: true,
+                nulls_first: false,
+            },
+            OutputSortKey {
+                column: "n".into(),
+                descending: false,
+                nulls_first: true,
+            },
+            OutputSortKey {
+                column: "user_id".into(),
+                descending: false,
+                nulls_first: false,
+            },
+        ]
+    );
+    let mut unordered = plan_generic_dag(body, &catalogs, &output).unwrap();
+    assert!(unordered.output_order.is_empty());
+    assert_eq!(unordered.nodes, plan.nodes);
+    unordered.output_order.clone_from(&plan.output_order);
+    assert!(validate_generic_dag_binding(&unordered, body, &catalogs, &output).is_err());
+    let logical = lower_native_dag_to_logical_plan(&sql, &catalogs, &output).unwrap();
+    validate_logical_view_plan(&logical).unwrap();
+    for mutation in 0..5 {
+        let mut forged = logical.clone();
+        let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &mut forged.execution else {
+            panic!("expected a native DAG");
+        };
+        match mutation {
+            0 => plan.output_order.clear(),
+            1 => plan.output_order[0].column = "n".into(),
+            2 => plan.output_order[0].descending = false,
+            3 => plan.output_order[0].nulls_first = true,
+            _ => plan.output_order.swap(0, 1),
+        }
+        assert!(validate_generic_dag_binding(plan, &sql, &catalogs, &output).is_err());
+        forged.plan_hash = Some(logical_view_plan_hash(&forged).unwrap());
+        assert!(validate_logical_view_plan(&forged).is_err());
+    }
+    let repeated = format!("{body} ORDER BY SUM(score) DESC");
+    let order = plan_generic_dag(&repeated, &catalogs, &output)
+        .unwrap()
+        .output_order;
+    assert_eq!(order[0].column, "Total");
+    assert!(order[0].descending && order[0].nulls_first);
+}
+
+#[test]
+fn generic_dag_orders_final_union_and_qualified_join_projection_only() {
+    use velorix_core::view_plan::generic_dag::{
+        bind_output_order, infer_generic_dag_output_columns, plan_generic_dag,
+    };
+
+    let catalogs = [scores_catalog()];
+    let sql = "SELECT user_id AS k, score AS v FROM scores UNION ALL \
+               SELECT user_id, score FROM scores ORDER BY 2 DESC, k";
+    let mut output = scores_projection_output_schema();
+    output.primary_key.clear();
+    output.columns = infer_generic_dag_output_columns(sql, &catalogs).unwrap();
+    let plan = plan_generic_dag(sql, &catalogs, &output).unwrap();
+    assert_eq!(plan.output_order[0].column, "v");
+    assert_eq!(plan.output_order[1].column, "k");
+    assert!(bind_output_order(&sql.replace("2 DESC", "score"), &output.columns).is_err());
+    let qualified =
+        "SELECT s.user_id AS k, score AS v FROM scores s ORDER BY s.score DESC, user_id";
+    let direct = plan_generic_dag(qualified, &catalogs, &output).unwrap();
+    assert_eq!(direct.output_order, plan.output_order);
+    assert!(bind_output_order(
+        &qualified.replace("s.score", "scores.score"),
+        &output.columns
+    )
+    .is_err());
+    assert!(bind_output_order(
+        "SELECT user_id, score FROM scores ORDER BY v",
+        &output.columns
+    )
+    .is_err());
+
+    // The runtime plans the join. Core rebinds its SQL without flattening
+    // left and right references to the same unqualified name.
+    let join = "SELECT l.user_id AS k, r.score AS v FROM scores l \
+                JOIN scores r ON l.user_id = r.user_id";
+    for keys in ["r.score DESC, k", "V DESC, l.user_id", "2 DESC, 1"] {
+        let order = bind_output_order(&format!("{join} ORDER BY {keys}"), &output.columns).unwrap();
+        assert_eq!(order, plan.output_order);
+    }
+    for key in ["l.score", "r.user_id", "missing.score", "r.v", "score"] {
+        assert!(bind_output_order(&format!("{join} ORDER BY {key}"), &output.columns).is_err());
+    }
+    let window = "SELECT user_id AS k, ROW_NUMBER() OVER (ORDER BY score) AS v FROM scores";
+    assert!(bind_output_order(window, &output.columns)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn generic_dag_rejects_hidden_ambiguous_nested_and_unorderable_keys() {
+    use velorix_core::view_plan::generic_dag::{
+        bind_output_order, infer_generic_dag_output_columns,
+    };
+
+    let catalogs = [scores_catalog()];
+    for sql in [
+        "SELECT score FROM scores WHERE user_id = 'a' ORDER BY user_id",
+        "SELECT score AS a, score AS b FROM scores ORDER BY score",
+        "SELECT score AS a, user_id AS A FROM scores ORDER BY a",
+        "SELECT score AS \"Mixed\" FROM scores ORDER BY Mixed",
+        "SELECT user_id FROM scores GROUP BY user_id ORDER BY SUM(score)",
+        "SELECT score FROM scores ORDER BY score + 1",
+        "SELECT score FROM scores ORDER BY 0",
+        "SELECT score FROM scores ORDER BY -1",
+        "SELECT score FROM scores ORDER BY 1.5",
+        "SELECT score FROM scores ORDER BY 2",
+        "SELECT score FROM scores ORDER BY 18446744073709551616",
+        "SELECT score FROM scores ORDER BY 1 LIMIT 1",
+        "SELECT score FROM scores ORDER BY 1 OFFSET 1",
+        "SELECT score FROM scores ORDER BY 1 FETCH FIRST 1 ROW ONLY",
+        "SELECT score FROM (SELECT score FROM scores ORDER BY 1) t ORDER BY score",
+        "SELECT score FROM scores UNION ALL (SELECT score FROM scores ORDER BY score)",
+    ] {
+        assert!(
+            infer_generic_dag_output_columns(sql, &catalogs).is_err(),
+            "{sql}"
+        );
+    }
+    let mut columns = scores_distinct_score_output_schema().columns;
+    assert!(
+        bind_output_order("SELECT score FROM scores LIMIT 0", &columns)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(bind_output_order("SELECT score FROM scores LIMIT 0.5", &columns).is_err());
+    assert_eq!(
+        bind_output_order(
+            "SELECT score FROM scores ORDER BY score DESC LIMIT 3 OFFSET 1",
+            &columns
+        )
+        .unwrap()[0]
+            .column,
+        "score"
+    );
+    for sql in [
+        "SELECT score FROM (SELECT score FROM scores ORDER BY score) t",
+        "SELECT score FROM (VALUES (1), (2) ORDER BY 1) t(score)",
+        "WITH t AS (SELECT score FROM scores ORDER BY score) SELECT score FROM t",
+        "SELECT score FROM scores WHERE score IN (SELECT score FROM scores ORDER BY 1)",
+        "SELECT score FROM (SELECT score FROM scores LIMIT 2) t ORDER BY 1",
+    ] {
+        assert!(bind_output_order(sql, &columns).is_err(), "{sql}");
+    }
+    for ty in [
+        SqlDataType::Null,
+        SqlDataType::Decimal {
+            precision: 39,
+            scale: 2,
+        },
+        SqlDataType::Binary { length: 8 },
+        SqlDataType::Array {
+            element_type: Box::new(SqlDataType::Int64),
+        },
+    ] {
+        columns[0].data_type = ty;
+        assert!(bind_output_order("SELECT score FROM scores ORDER BY 1", &columns).is_err());
+    }
+}
+
+#[test]
 fn generic_dag_values_source_binds_alias_bag_null_and_source_free() {
     use velorix_core::view_plan::generic_dag::{
         generic_dag_is_source_free, infer_generic_dag_output_columns,
@@ -15032,6 +15646,157 @@ fn source_free_negative_float_literals_fold_sign_without_runtime_arithmetic() {
 }
 
 #[test]
+fn typed_log_binds_common_width_for_native_columns_and_rejects_stale_types() {
+    use velorix_core::view_plan::{
+        generic_dag::infer_generic_dag_output_columns, validate_supported_typed_map_plan,
+        validate_supported_typed_map_sql,
+    };
+    let mut catalog = generic_adapter_catalog(scores_catalog());
+    let column = &mut catalog.relation_schema.columns[1];
+    column.logical_type = VelorixLogicalTypeV1::Float32;
+    column.physical_arrow_type = ArrowPhysicalTypeV1::Float32;
+    column.nullable = true;
+    refresh_catalog_fingerprint(&mut catalog);
+    let sql = "SELECT log(4, score) AS int_base, log(2.5, score) AS wide_base, \
+               log(score, 10.9) AS wide_value, log(score, score) AS narrow, \
+               log(score) AS unary_log, log(NULL, score) AS bare_base, \
+               log(NULL::double, score) AS typed_base, log(score, NULL) AS bare_value FROM scores";
+    let mut plan = validate_supported_typed_map_sql(sql, &catalog).unwrap();
+    validate_supported_typed_map_plan(&plan).unwrap();
+    let columns = infer_generic_dag_output_columns(sql, &[catalog]).unwrap();
+    assert_eq!(columns, plan.output_columns);
+    use SqlDataType::{Float32, Float64};
+    let expected = [
+        Float64, Float64, Float64, Float32, Float32, Float32, Float64, Float64,
+    ];
+    assert_eq!(columns.len(), expected.len());
+    for (column, data_type) in columns.iter().zip(expected) {
+        assert!(column.nullable);
+        assert_eq!(column.data_type, data_type);
+    }
+    plan.projection[0].root.result_type = RuntimeScalarTypeV1::Float32;
+    plan.output_columns[0].data_type = SqlDataType::Float32;
+    assert!(validate_supported_typed_map_plan(&plan).is_err());
+}
+
+#[test]
+fn generic_dag_bitwise_aggregates_bind_integer_widths_and_distinct() {
+    use velorix_core::view_plan::generic_dag::{
+        infer_generic_dag_output_columns, validate_native_dag_runtime_binding,
+        GenericDagAggregateV1 as Agg, GenericDagNodeKindV1,
+    };
+    // DataFusion 55.1.0 aggregate.slt:273-309 exercises both bag and DISTINCT
+    // inputs across signed and unsigned columns. XOR must distinguish the two.
+    use ArrowPhysicalTypeV1 as P;
+    use SqlDataType as S;
+    use VelorixLogicalTypeV1 as L;
+    for (logical, physical, expected) in [
+        (L::Int8, P::Int8, S::Int8),
+        (L::Int16, P::Int16, S::Int16),
+        (L::Int32, P::Int32, S::Int32),
+        (L::Int64, P::Int64, S::Int64),
+        (L::UInt8, P::UInt8, S::UInt8),
+        (L::UInt16, P::UInt16, S::UInt16),
+        (L::UInt32, P::UInt32, S::UInt32),
+        (L::UInt64, P::UInt64, S::UInt64),
+    ] {
+        let mut catalog = generic_adapter_catalog(scores_catalog());
+        catalog.relation_schema.columns[1].logical_type = logical;
+        catalog.relation_schema.columns[1].physical_arrow_type = physical;
+        refresh_catalog_fingerprint(&mut catalog);
+        let catalogs = [catalog];
+        let sql = "SELECT bit_and(score), bit_or(score), bit_xor(score), \
+                   bit_and(DISTINCT score), bit_or(DISTINCT score), bit_xor(DISTINCT score) \
+                   FROM scores";
+        let mut output = scores_output_schema();
+        output.primary_key.clear();
+        output.columns = infer_generic_dag_output_columns(sql, &catalogs).unwrap();
+        assert_eq!(output.columns.len(), 6);
+        assert!(output
+            .columns
+            .iter()
+            .all(|field| field.data_type == expected && field.nullable));
+        let logical = lower_supported_sql_to_logical_plan(sql, &catalogs, &output).unwrap();
+        validate_native_dag_runtime_binding(&logical, &catalogs, &output).unwrap();
+        let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &logical.execution else {
+            panic!("expected native DAG");
+        };
+        let aggregates = plan
+            .nodes
+            .iter()
+            .find_map(|node| match &node.kind {
+                GenericDagNodeKindV1::Aggregate { aggregates, .. } => Some(aggregates),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            aggregates.as_slice(),
+            [
+                Agg::BitAnd {
+                    distinct: false,
+                    ..
+                },
+                Agg::BitOr {
+                    distinct: false,
+                    ..
+                },
+                Agg::BitXor {
+                    distinct: false,
+                    ..
+                },
+                Agg::BitAnd { distinct: true, .. },
+                Agg::BitOr { distinct: true, .. },
+                Agg::BitXor { distinct: true, .. },
+            ]
+        ));
+    }
+}
+
+#[test]
+fn generic_dag_bitwise_aggregates_bind_nullable_groups_and_reject_invalid_inputs() {
+    use velorix_core::view_plan::generic_dag::{
+        infer_generic_dag_output_columns, plan_generic_dag, validate_generic_dag_binding,
+        GenericDagNodeKindV1,
+    };
+    let sql = "SELECT tag, BIT_AND(x) AS a, BIT_OR(x) AS b, BIT_XOR(DISTINCT x) AS c \
+               FROM (VALUES ('A', 5), ('A', 5), ('B', CAST(NULL AS BIGINT))) t(tag, x) \
+               GROUP BY tag";
+    let mut output = scores_output_schema();
+    output.primary_key.clear();
+    output.columns = infer_generic_dag_output_columns(sql, &[]).unwrap();
+    assert_eq!(output.columns[0].data_type, SqlDataType::Utf8);
+    assert!(output.columns[1..]
+        .iter()
+        .all(|field| field.data_type == SqlDataType::Int64 && field.nullable));
+    let mut plan = plan_generic_dag(sql, &[], &output).unwrap();
+    validate_generic_dag_binding(&plan, sql, &[], &output).unwrap();
+    for node in &mut plan.nodes {
+        if let GenericDagNodeKindV1::Aggregate { aggregates, .. } = &mut node.kind {
+            aggregates.swap(0, 2);
+        }
+    }
+    assert!(validate_generic_dag_binding(&plan, sql, &[], &output).is_err());
+
+    for sql in [
+        "SELECT \"BIT_AND\"(1)",
+        "SELECT other.bit_and(1)",
+        "SELECT bit_and(true)",
+        "SELECT bit_or('1')",
+        "SELECT bit_xor(DISTINCT 1.5)",
+        "SELECT bit_and(NULL)",
+        "SELECT bit_or(*)",
+        "SELECT bit_xor(1, 2)",
+        "SELECT bit_or(missing) FROM (VALUES (1)) t(x)",
+        "SELECT bit_and(1) FILTER (WHERE false)",
+        "SELECT bit_or(DISTINCT 1) OVER ()",
+        "SELECT bit_xor(x ORDER BY x) FROM (VALUES (1)) t(x)",
+        "SELECT bit_and(1), sum(DISTINCT 1)",
+    ] {
+        assert!(infer_generic_dag_output_columns(sql, &[]).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn generic_dag_percentile_original_values_forms_bind_and_reject_forgery() {
     use velorix_core::view_plan::generic_dag::{
         infer_generic_dag_output_columns, plan_generic_dag, validate_generic_dag_binding,
@@ -15280,6 +16045,76 @@ fn extract_accepts_quoted_supported_field_names_and_rejects_unknown() {
         &[]
     )
     .is_err());
+}
+
+#[test]
+fn date_bin_lowers_the_entire_signed_fixed_stride() {
+    use velorix_core::view_plan::validate_supported_constant_sql;
+
+    for (stride, expected) in [
+        ("INTERVAL '1 day -23 hours 30 minutes'", 5_400_000_000_000),
+        ("(INTERVAL '-1 day 25 hours')", 3_600_000_000_000),
+        (
+            "INTERVAL '23 hours 59 minutes 59 seconds'",
+            86_399_000_000_000,
+        ),
+        ("'1 HOUR -30 minutes +5 us'", 1_800_000_005_000),
+        ("INTERVAL '0.000000010 seconds'", 10),
+        ("INTERVAL '1 second -0.5 milliseconds'", 999_500_000),
+        ("INTERVAL '15' MINUTE", 900_000_000_000),
+        ("INTERVAL '9223372036854775 us 807 ns'", i64::MAX),
+    ] {
+        let sql = format!("SELECT date_bin({stride}, timestamp '2023-01-01 18:18:18')");
+        let plan = validate_supported_constant_sql(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let TypedExprKindV1::Call {
+            function: BuiltinScalarFunctionV1::DateBinNanoseconds,
+            args,
+        } = &plan.rows[0][0].root.kind
+        else {
+            panic!("expected DATE_BIN: {sql}");
+        };
+        assert_eq!(
+            args[0].kind,
+            TypedExprKindV1::Literal {
+                value: ScalarLiteralV1::Int64(expected),
+            },
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn date_bin_rejects_nonpositive_incomplete_and_unrepresentable_strides() {
+    use velorix_core::view_plan::validate_supported_constant_sql;
+
+    for stride in [
+        "INTERVAL '1 day -25 hours'",
+        "'1 day -24 hours'",
+        "(INTERVAL '-2 days 47 hours')",
+        "INTERVAL '0' SECOND",
+    ] {
+        let sql = format!("SELECT date_bin({stride}, timestamp '2023-01-01 18:18:18')");
+        let error = validate_supported_constant_sql(&sql).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("DATE_BIN stride must be greater than zero"),
+            "{sql}: {error}"
+        );
+    }
+    for stride in [
+        "INTERVAL '1 day garbage'",
+        "INTERVAL '1 day 3'",
+        "'1 hour 2 months'",
+        "INTERVAL '1 day 1 nanosecond extra'",
+        "INTERVAL '1 second 0.1 ns'",
+        "INTERVAL '9223372036854775 us 808 ns'",
+        "INTERVAL '9223372036854775807 weeks'",
+        "INTERVAL '1 day trailing' + INTERVAL '1 hour'",
+    ] {
+        let sql = format!("SELECT date_bin({stride}, timestamp '2023-01-01 18:18:18')");
+        assert!(validate_supported_constant_sql(&sql).is_err(), "{sql}");
+    }
 }
 
 #[test]
@@ -15575,4 +16410,519 @@ fn temporal_join_admits_non_pk_keys_valid_until_and_horizon() {
         1_000_000,
     )
     .is_err());
+}
+
+mod source_free_df_projection {
+    use super::*;
+    use velorix_core::{
+        view_contract::{stable_bytes_hash, MAX_SQL_TYPE_NESTING_DEPTH},
+        view_plan::{
+            build_source_free_df_projection,
+            generic_dag::{
+                build_native_dag_logical_plan, generic_dag_is_source_free,
+                validate_generic_dag_binding, validate_native_dag_runtime_binding,
+                GenericDagNodeKindV1 as Kind, GenericDagPlanV1,
+            },
+        },
+    };
+
+    const SQL: &str = "SELECT [1, 2] AS items";
+
+    fn output(depth: usize) -> RelationSchema {
+        let mut schema = scores_output_schema();
+        schema.primary_key.clear();
+        schema.columns = vec![ColumnSchema {
+            name: "items".into(),
+            data_type: (0..depth).fold(SqlDataType::Int64, |element_type, _| SqlDataType::Array {
+                element_type: Box::new(element_type),
+            }),
+            nullable: false,
+        }];
+        schema
+    }
+
+    #[test]
+    fn canonical_projection_binds_one_private_row_and_no_catalogs() {
+        let output = output(1);
+        let logical = build_source_free_df_projection(SQL, &output).unwrap();
+        validate_native_dag_runtime_binding(&logical, &[], &output).unwrap();
+        let VelorixLogicalViewExecutionV1::NativeDag { plan, catalogs } = &logical.execution else {
+            panic!("expected native DAG");
+        };
+        assert!(catalogs.is_empty() && generic_dag_is_source_free(plan));
+        validate_generic_dag_binding(plan, SQL, &[], &output).unwrap();
+        let [seed, project, sink] = plan.nodes.as_slice() else {
+            panic!("expected only seed, projection and output");
+        };
+        let Kind::Values { rows } = &seed.kind else {
+            panic!("expected private seed");
+        };
+        assert_eq!(seed.fields[0].name, "__empty_one");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 1);
+        assert_eq!(
+            rows[0][0].root.kind,
+            TypedExprKindV1::Literal {
+                value: ScalarLiteralV1::Int64(1)
+            }
+        );
+        let Kind::DataFusionProject {
+            input,
+            projection_sql,
+            ..
+        } = &project.kind
+        else {
+            panic!("expected DataFusion projection");
+        };
+        assert_eq!(input, &seed.node_id);
+        assert_eq!(projection_sql, "[1, 2] AS items");
+        assert!(matches!(&sink.kind, Kind::Output { input } if input == &project.node_id));
+        assert_eq!(sink.node_id, plan.output_node_id);
+        assert_eq!(project.fields[0].data_type, output.columns[0].data_type);
+        assert_eq!(
+            build_native_dag_logical_plan((**plan).clone(), vec![]).unwrap(),
+            logical
+        );
+    }
+
+    #[test]
+    fn ordinary_scalar_sql_cannot_use_the_array_projection_path() {
+        let scalar = output(0);
+        let sql = "SELECT CAST(array_length([1, 2]) AS BIGINT) AS items";
+        build_source_free_df_projection(sql, &scalar).unwrap();
+        for sql in [
+            "SELECT 1 AS items",
+            "SELECT abs(-1) AS items",
+            "SELECT 1 + 2 AS items",
+            "SELECT length('array_length([1])') AS items",
+            "SELECT 1 AS items /* [1] */",
+        ] {
+            let error = build_source_free_df_projection(sql, &scalar).unwrap_err();
+            assert!(
+                error.to_string().contains("requires an array"),
+                "{sql}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_open_expressions_and_non_projection_clauses() {
+        let output = output(1);
+        for sql in [
+            "SELECT [__empty_one] AS items",
+            "SELECT array_append([1], \"__empty_one\") AS items",
+            "SELECT [t.x] AS items",
+            "SELECT [$1] AS items",
+            "SELECT [(SELECT 1)] AS items",
+            "SELECT [count(*)] AS items",
+            "SELECT [sum(1) OVER ()] AS items",
+            "SELECT [1] AS items FROM t",
+            "SELECT [1] AS items WHERE false",
+            "SELECT DISTINCT [1] AS items",
+            "SELECT [1] AS items GROUP BY 1",
+            "SELECT [1] AS items ORDER BY 1",
+            "SELECT [1] AS items LIMIT 1",
+            "SELECT [1] AS items UNION ALL SELECT [2]",
+            "SELECT [1] AS items; SELECT [2]",
+        ] {
+            let error = build_source_free_df_projection(sql, &output).unwrap_err();
+            assert!(
+                matches!(error, ViewPlanError::UnsupportedShape { .. }),
+                "{sql}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_expansion_even_nested_inside_an_array_expression() {
+        let output = output(1);
+        for expr in [
+            "array_length(range(1000000000))",
+            "array_length(array_range(1000000000))",
+            "array_length(list_range(1000000000))",
+            "array_length(generate_series(1, 1000000000))",
+            "array_length(array_generate_series(1, 1000000000))",
+            "array_length(list_generate_series(1, 1000000000))",
+            "array_length(array_fill(1, 1000000000))",
+            "array_length(list_fill(1, 1000000000))",
+            "array_length(ARRAY_REPEAT(1, 1000000000))",
+            "array_length(list_repeat(1, 1000000000))",
+            "array_length(array_resize([1], 1000000000))",
+            "array_length(list_resize([1], 1000000000))",
+            "length(repeat('x', 1000000000))",
+            "length(lpad('x', 1000000000))",
+            "length(rpad('x', 1000000000))",
+            "length(space(1000000000))",
+        ] {
+            let sql = format!("SELECT [{expr}] AS items");
+            let error = build_source_free_df_projection(&sql, &output).unwrap_err();
+            assert!(
+                error.to_string().contains("closed scalar"),
+                "{sql}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_mismatched_keyed_and_over_depth_output() {
+        let mut schema = output(1);
+        for sql in ["SELECT [1] AS other", "SELECT [1] AS items, [2] AS more"] {
+            assert!(
+                build_source_free_df_projection(sql, &schema).is_err(),
+                "{sql}"
+            );
+        }
+        schema.primary_key.push("items".into());
+        assert!(build_source_free_df_projection(SQL, &schema).is_err());
+
+        let depth = MAX_SQL_TYPE_NESTING_DEPTH + 1;
+        let sql = format!(
+            "SELECT {}1{} AS items",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
+        let error = build_source_free_df_projection(&sql, &output(depth)).unwrap_err();
+        assert!(error.to_string().contains("data_type.depth"), "{error}");
+    }
+
+    #[test]
+    fn rejects_rehashed_logical_edge_with_unchanged_execution() {
+        let output = output(1);
+        let mut logical = build_source_free_df_projection(SQL, &output).unwrap();
+        let VelorixLogicalViewPlanNodeV1::GenericOperator { inputs, .. } = &mut logical.nodes[1]
+        else {
+            panic!("expected projection input");
+        };
+        inputs[0].fields[0].name = "other".into();
+        logical.plan_hash = Some(logical_view_plan_hash(&logical).unwrap());
+        assert!(validate_logical_view_plan(&logical).is_err());
+        assert!(validate_native_dag_runtime_binding(&logical, &[], &output).is_err());
+    }
+
+    #[test]
+    fn rejects_forged_bindings_even_with_fresh_hashes_and_matching_logical_nodes() {
+        let output = output(1);
+        let logical = build_source_free_df_projection(SQL, &output).unwrap();
+        let reject = |mutate: fn(&mut GenericDagPlanV1)| {
+            let mut forged = logical.clone();
+            let VelorixLogicalViewExecutionV1::NativeDag { plan, .. } = &mut forged.execution
+            else {
+                panic!("expected native DAG");
+            };
+            mutate(plan);
+            forged.view_sql.clone_from(&plan.view_sql);
+            plan.sql_hash = stable_bytes_hash(forged.view_sql.as_bytes());
+            for (node, actual) in forged.nodes.iter_mut().zip(&plan.nodes) {
+                if let VelorixLogicalViewPlanNodeV1::GenericOperator { node, .. } = node {
+                    node.as_mut().clone_from(actual);
+                }
+            }
+            assert!(validate_generic_dag_binding(plan, &forged.view_sql, &[], &output).is_err());
+            assert!(build_native_dag_logical_plan((**plan).clone(), vec![]).is_err());
+            forged.plan_hash = Some(logical_view_plan_hash(&forged).unwrap());
+            assert!(validate_logical_view_plan(&forged).is_err());
+            assert!(validate_native_dag_runtime_binding(&forged, &[], &output).is_err());
+        };
+        reject(|plan| plan.view_sql = "SELECT [3, 4] AS items".into());
+        reject(|plan| {
+            let Kind::DataFusionProject { projection_sql, .. } = &mut plan.nodes[1].kind else {
+                unreachable!()
+            };
+            *projection_sql = "[__empty_one] AS items".into();
+        });
+        reject(|plan| {
+            let Kind::Values { rows } = &mut plan.nodes[0].kind else {
+                unreachable!()
+            };
+            rows[0][0].root.kind = TypedExprKindV1::Literal {
+                value: ScalarLiteralV1::Int64(2),
+            };
+        });
+        reject(|plan| {
+            let Kind::Values { rows } = &mut plan.nodes[0].kind else {
+                unreachable!()
+            };
+            rows.push(rows[0].clone());
+        });
+        reject(|plan| {
+            let Kind::DataFusionProject { backend_id, .. } = &mut plan.nodes[1].kind else {
+                unreachable!()
+            };
+            backend_id.push_str("-forged");
+        });
+        reject(|plan| plan.nodes[1].fields[0].nullable = true);
+        reject(|plan| plan.output_node_id.clone_from(&plan.nodes[0].node_id));
+    }
+}
+
+mod bound_array_scan {
+    use super::*;
+    use velorix_core::{
+        view_contract::{catalog_input_relation_schema, stable_bytes_hash},
+        view_plan::{
+            generic_dag::{
+                build_native_dag_logical_plan, validate_generic_dag_binding,
+                validate_native_dag_runtime_binding, GenericDagAggregateOutputV1,
+                GenericDagAggregateV1, GenericDagFieldIdV1, GenericDagFieldV1,
+                GenericDagNodeKindV1 as Kind, GenericDagNodeV1, GenericDagPlanV1,
+            },
+            LogicalPlanRelationRef,
+        },
+    };
+
+    const SQL: &str = "SELECT CAST(array_length(score) AS BIGINT) AS n FROM scores";
+    const BACKEND: &str = "datafusion-56.0.0-stateless-physical-expr-v1";
+
+    fn fixture(
+        physical: ArrowPhysicalTypeV1,
+        array_key: bool,
+    ) -> (GenericDagPlanV1, VelorixRelationCatalogV1) {
+        let mut catalog = generic_adapter_catalog(scores_catalog());
+        let score = &mut catalog.relation_schema.columns[1];
+        score.logical_type = VelorixLogicalTypeV1::Array {
+            element_type: Box::new(VelorixLogicalTypeV1::Utf8),
+        };
+        score.physical_arrow_type = ArrowPhysicalTypeV1::List {
+            element_type: Box::new(physical),
+        };
+        if array_key {
+            catalog
+                .relation_schema
+                .primary_key_column_ids
+                .push("score".into());
+        }
+        refresh_catalog_fingerprint(&mut catalog);
+        let schema = catalog_input_relation_schema(&catalog).unwrap();
+        let relation = LogicalPlanRelationRef {
+            relation_id: schema.relation_id,
+            relation_name: schema.relation_name,
+            relation_version: schema.relation_version,
+            schema_fingerprint: schema.schema_fingerprint,
+        };
+        let mut output = scores_output_schema();
+        output.primary_key.clear();
+        output.columns = vec![ColumnSchema {
+            name: "n".into(),
+            data_type: SqlDataType::Int64,
+            nullable: true,
+        }];
+        let node = |id: &str, columns: &[ColumnSchema], kind| GenericDagNodeV1 {
+            node_id: id.into(),
+            fields: columns
+                .iter()
+                .enumerate()
+                .map(|(ordinal, column)| GenericDagFieldV1 {
+                    id: GenericDagFieldIdV1 {
+                        node_id: id.into(),
+                        ordinal: ordinal as u32,
+                    },
+                    name: column.name.clone(),
+                    data_type: column.data_type.clone(),
+                    nullable: column.nullable,
+                    physical_arrow_type: None,
+                })
+                .collect(),
+            kind,
+        };
+        let nodes = vec![
+            node(
+                "scan",
+                &schema.columns,
+                Kind::Scan {
+                    relation: relation.clone(),
+                    source_column_ids: vec!["user_id".into(), "score".into()],
+                },
+            ),
+            node(
+                "project",
+                &output.columns,
+                Kind::DataFusionProject {
+                    input: "scan".into(),
+                    backend_id: BACKEND.into(),
+                    projection_sql: "CAST(array_length(score) AS BIGINT) AS n".into(),
+                },
+            ),
+            node(
+                "output",
+                &output.columns,
+                Kind::Output {
+                    input: "project".into(),
+                },
+            ),
+        ];
+        let plan = GenericDagPlanV1 {
+            schema_version: 1,
+            view_sql: SQL.into(),
+            sql_hash: stable_bytes_hash(SQL.as_bytes()),
+            input_relations: vec![relation],
+            output_schema: output,
+            output_order: Vec::new(),
+            output_node_id: "output".into(),
+            nodes,
+        };
+        (plan, catalog)
+    }
+
+    #[track_caller]
+    fn reject(plan: GenericDagPlanV1, catalog: &VelorixRelationCatalogV1) {
+        let catalogs = std::slice::from_ref(catalog);
+        assert!(validate_generic_dag_binding(&plan, SQL, catalogs, &plan.output_schema).is_err());
+        assert!(build_native_dag_logical_plan(plan, catalogs.to_vec()).is_err());
+    }
+
+    #[test]
+    fn runtime_dag_rebinds_order_even_when_the_stored_vector_is_empty() {
+        use velorix_core::view_plan::generic_dag::bind_output_order;
+
+        let (mut plan, catalog) = fixture(ArrowPhysicalTypeV1::Utf8, false);
+        let catalogs = [catalog];
+        let validate = |p: &GenericDagPlanV1| {
+            validate_generic_dag_binding(p, &p.view_sql, &catalogs, &p.output_schema)
+        };
+        let sql = format!("{SQL} ORDER BY n DESC NULLS LAST");
+        plan.output_order = bind_output_order(&sql, &plan.output_schema.columns).unwrap();
+        assert!(validate(&plan).is_err());
+        plan.view_sql = sql;
+        plan.sql_hash = stable_bytes_hash(plan.view_sql.as_bytes());
+        validate(&plan).unwrap();
+        let mut forged = plan.clone();
+        forged.output_order[0].nulls_first = true;
+        assert!(validate(&forged).is_err());
+        forged.output_order.clear();
+        assert!(validate(&forged).is_err());
+        for suffix in [" LIMIT 1", " LIMIT 0", " OFFSET 1"] {
+            let mut limited = plan.clone();
+            limited.view_sql.push_str(suffix);
+            limited.sql_hash = stable_bytes_hash(limited.view_sql.as_bytes());
+            assert!(validate(&limited).is_err(), "{suffix}");
+        }
+        forged.view_sql = SQL.replace("FROM scores", "FROM (SELECT * FROM scores ORDER BY 1) s");
+        forged.sql_hash = stable_bytes_hash(forged.view_sql.as_bytes());
+        assert!(validate(&forged).is_err());
+    }
+
+    #[test]
+    fn list_scan_binds_only_the_stateless_projection_input() {
+        let (plan, catalog) = fixture(ArrowPhysicalTypeV1::Utf8, false);
+        let output = plan.output_schema.clone();
+        let catalogs = [catalog];
+        validate_generic_dag_binding(&plan, SQL, &catalogs, &output).unwrap();
+        let mut logical = build_native_dag_logical_plan(plan, catalogs.to_vec()).unwrap();
+        validate_native_dag_runtime_binding(&logical, &catalogs, &output).unwrap();
+        let VelorixLogicalViewPlanNodeV1::GenericOperator { inputs, .. } = &mut logical.nodes[1]
+        else {
+            panic!("expected projection");
+        };
+        assert!(matches!(
+            inputs[0].fields[1].data_type,
+            SqlDataType::Array { .. }
+        ));
+        inputs[0].fields[1].physical_arrow_type = Some(ArrowPhysicalTypeV1::Utf8);
+        logical.plan_hash = Some(logical_view_plan_hash(&logical).unwrap());
+        assert!(validate_native_dag_runtime_binding(&logical, &catalogs, &output).is_err());
+    }
+
+    #[test]
+    fn list_scan_requires_exact_catalog_layout_and_non_key_column() {
+        for physical in [
+            ArrowPhysicalTypeV1::LargeUtf8,
+            ArrowPhysicalTypeV1::Utf8View,
+        ] {
+            let (plan, catalog) = fixture(physical, false);
+            reject(plan, &catalog);
+        }
+        let (plan, catalog) = fixture(ArrowPhysicalTypeV1::Utf8, true);
+        reject(plan, &catalog);
+        let (plan, catalog) = fixture(ArrowPhysicalTypeV1::Utf8, false);
+        let mut forged = plan.clone();
+        forged.nodes[0].fields[1].physical_arrow_type = Some(ArrowPhysicalTypeV1::LargeUtf8);
+        reject(forged, &catalog);
+        let mut forged = plan.clone();
+        forged.nodes[0].fields[1].nullable = true;
+        reject(forged, &catalog);
+        let mut forged = plan.clone();
+        forged.nodes[0].fields[1].data_type = SqlDataType::Array {
+            element_type: Box::new(SqlDataType::Int64),
+        };
+        reject(forged, &catalog);
+        let mut forged = plan.clone();
+        forged.input_relations[0].relation_name.push_str("_other");
+        reject(forged, &catalog);
+        let mut truncated = plan.clone();
+        truncated.nodes[0].fields.truncate(1);
+        let Kind::Scan {
+            source_column_ids, ..
+        } = &mut truncated.nodes[0].kind
+        else {
+            unreachable!()
+        };
+        source_column_ids.truncate(1);
+        reject(truncated, &catalog);
+        let mut forged = plan;
+        let Kind::Scan {
+            source_column_ids, ..
+        } = &mut forged.nodes[0].kind
+        else {
+            unreachable!()
+        };
+        source_column_ids.swap(0, 1);
+        reject(forged, &catalog);
+    }
+
+    #[test]
+    fn lists_cannot_bypass_projection_or_reach_filters_aggregates_or_output() {
+        let (plan, catalog) = fixture(ArrowPhysicalTypeV1::Utf8, false);
+        let mut bypass = plan.clone();
+        bypass.nodes[2].kind = Kind::Output {
+            input: "scan".into(),
+        };
+        reject(bypass, &catalog);
+        let mut keyed = plan.clone();
+        keyed.output_schema.primary_key.push("n".into());
+        reject(keyed, &catalog);
+        let mut wrong_backend = plan.clone();
+        let Kind::DataFusionProject { backend_id, .. } = &mut wrong_backend.nodes[1].kind else {
+            unreachable!()
+        };
+        backend_id.push_str("-other");
+        reject(wrong_backend, &catalog);
+        let mut wrong_layout = plan.clone();
+        wrong_layout.nodes[1].fields[0].physical_arrow_type = Some(ArrowPhysicalTypeV1::Utf8View);
+        wrong_layout.nodes[2].fields[0].physical_arrow_type = Some(ArrowPhysicalTypeV1::Utf8View);
+        reject(wrong_layout, &catalog);
+        let mut terminal = plan.clone();
+        let list = plan.nodes[0].fields[1].data_type.clone();
+        terminal.nodes[1].fields[0].data_type = list.clone();
+        terminal.nodes[2].fields[0].data_type = list.clone();
+        terminal.output_schema.columns[0].data_type = list;
+        reject(terminal, &catalog);
+        let mut filtered = plan.clone();
+        let mut filter = filtered.nodes[0].clone();
+        filter.node_id = "filter".into();
+        for field in &mut filter.fields {
+            field.id.node_id.clone_from(&filter.node_id);
+        }
+        filter.kind = Kind::DataFusionFilter {
+            input: "scan".into(),
+            backend_id: BACKEND.into(),
+            predicate_sql: "array_length(score) > 0".into(),
+        };
+        let Kind::DataFusionProject { input, .. } = &mut filtered.nodes[1].kind else {
+            unreachable!()
+        };
+        *input = "filter".into();
+        filtered.nodes.insert(1, filter);
+        reject(filtered, &catalog);
+        let mut aggregated = plan;
+        aggregated.nodes[1].kind = Kind::Aggregate {
+            input: "scan".into(),
+            group_keys: vec![],
+            aggregates: vec![GenericDagAggregateV1::Count {
+                input: None,
+                distinct: false,
+            }],
+            output: vec![GenericDagAggregateOutputV1::Aggregate { index: 0 }],
+        };
+        reject(aggregated, &catalog);
+    }
 }

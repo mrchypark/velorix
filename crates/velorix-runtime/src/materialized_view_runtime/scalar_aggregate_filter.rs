@@ -325,83 +325,72 @@ impl StandingProgramRuntime for ScalarAggregateFilterRuntime {
         let mut next_event_time_frontiers = self.input_event_time_frontiers.clone();
         // Phase 7.2 contract: both inputs are applied atomically before the
         // end-of-epoch scalar and output are computed.
-        // Save state for rollback on resource contract failure.
         let outer_rows_before = self.outer_rows.clone();
         let scalar_state_before = self.scalar_state.clone();
         let scalar_before = self.current_scalar()?;
-        for input in &input_changes {
-            if input.relation_id == self.plan.outer_input_relation_id {
-                self.apply_outer_input(input)?;
-            } else if input.relation_id == self.plan.scalar_input_relation_id {
-                self.apply_scalar_input(input)?;
-            } else {
+        // Both input mutators can fail after changing state. Keep all fallible
+        // work inside one boundary, including frontier and Arrow validation.
+        let staged = (|| {
+            for input in &input_changes {
+                if input.relation_id == self.plan.outer_input_relation_id {
+                    self.apply_outer_input(input)?;
+                } else if input.relation_id == self.plan.scalar_input_relation_id {
+                    self.apply_scalar_input(input)?;
+                } else {
+                    return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                        field: "scalar_aggregate_filter_input_relation",
+                    });
+                }
+                advance_input_frontier(&mut next_frontiers, input)?;
+                advance_input_event_time_frontier(&mut next_event_time_frontiers, input)?;
+            }
+            if u64::try_from(self.outer_rows.len()).unwrap_or(u64::MAX)
+                > self.plan.resource_contract.max_outer_rows
+            {
                 return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                    field: "scalar_aggregate_filter_input_relation",
+                    field: "scalar_aggregate_filter_resource_contract",
                 });
             }
-            advance_input_frontier(&mut next_frontiers, input)?;
-            advance_input_event_time_frontier(&mut next_event_time_frontiers, input)?;
-        }
-        if u64::try_from(self.outer_rows.len()).unwrap_or(u64::MAX)
-            > self.plan.resource_contract.max_outer_rows
-        {
-            // Rollback state mutation on resource contract failure.
-            self.outer_rows = outer_rows_before;
-            self.scalar_state = scalar_state_before;
-            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                field: "scalar_aggregate_filter_resource_contract",
-            });
-        }
-        let scalar_after = self.current_scalar()?;
-        let scalar_changed = scalar_before != scalar_after;
-        let next_output = if scalar_changed {
-            self.recompute_all_outputs()?
-        } else {
-            self.apply_outer_deltas_only()?
-        };
-        let output_delta = match self.published_output.diff(&next_output) {
-            Ok(delta) => delta,
-            Err(_) => {
-                self.outer_rows = outer_rows_before;
-                self.scalar_state = scalar_state_before;
-                return Err(invalid_runtime_state());
-            }
-        };
-        let delta_len = match output_delta.net_rows() {
-            Ok(rows) => rows.len(),
-            Err(_) => {
-                self.outer_rows = outer_rows_before;
-                self.scalar_state = scalar_state_before;
-                return Err(invalid_runtime_state());
-            }
-        };
-        if u64::try_from(delta_len).unwrap_or(u64::MAX)
-            > self.plan.resource_contract.max_output_delta_rows
-        {
-            self.outer_rows = outer_rows_before;
-            self.scalar_state = scalar_state_before;
-            return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
-                field: "scalar_aggregate_filter_resource_contract",
-            });
-        }
-        // Validate output before commit — use next_output (local), not self.published_output.
-        // Rollback state if serialization fails.
-        let output_batches =
-            match materialized_generic_delta_to_record_batch(&self.output_schema, &next_output) {
-                Ok(batch) => vec![ViewOutputBatch {
-                    view_id: self.identity.view_ids[0].clone(),
-                    schema_fingerprint: self.output_schema_fingerprint(),
-                    batches: vec![batch],
-                }],
-                Err(e) => {
-                    self.outer_rows = outer_rows_before;
-                    self.scalar_state = scalar_state_before;
-                    return Err(e);
-                }
+            let scalar_after = self.current_scalar()?;
+            let scalar_changed = scalar_before != scalar_after;
+            let next_output = if scalar_changed {
+                self.recompute_all_outputs()?
+            } else {
+                self.apply_outer_deltas_only()?
             };
-        // Commit staged state — only after all validations pass
+            let output_delta = self
+                .published_output
+                .diff(&next_output)
+                .map_err(|_| invalid_runtime_state())?;
+            let delta_len = output_delta
+                .net_rows()
+                .map_err(|_| invalid_runtime_state())?
+                .len();
+            if u64::try_from(delta_len).unwrap_or(u64::MAX)
+                > self.plan.resource_contract.max_output_delta_rows
+            {
+                return Err(StandingProgramRuntimeError::InvalidProgramIdentity {
+                    field: "scalar_aggregate_filter_resource_contract",
+                });
+            }
+            let batch =
+                materialized_generic_delta_to_record_batch(&self.output_schema, &next_output)?;
+            Ok((next_output, output_delta, batch))
+        })();
+        let (next_output, output_delta, batch) = match staged {
+            Ok(staged) => staged,
+            Err(error) => {
+                self.outer_rows = outer_rows_before;
+                self.scalar_state = scalar_state_before;
+                return Err(error);
+            }
+        };
+        let output_batches = vec![ViewOutputBatch {
+            view_id: self.identity.view_ids[0].clone(),
+            schema_fingerprint: self.output_schema_fingerprint(),
+            batches: vec![batch],
+        }];
         self.published_output = next_output;
-        // Commit staged state
         self.input_frontiers = next_frontiers.clone();
         self.input_event_time_frontiers = next_event_time_frontiers.clone();
         self.applied_epochs

@@ -718,12 +718,20 @@ impl TumblingEventTimeAggregateRuntime {
         &self,
         page: SnapshotPageRequest,
     ) -> Result<(RecordBatch, Option<String>), StandingProgramRuntimeError> {
-        materialized_tumbling_delta_page_batch(
+        super::output::keyed_read_page(
+            &self.logical_plan,
             &self.output_schema,
-            &self.snapshot_output(),
-            &self.plan.aggregate_outputs,
             self.logical_epoch,
             page,
+            |page| {
+                materialized_tumbling_delta_page_batch(
+                    &self.output_schema,
+                    &self.snapshot_output(),
+                    &self.plan.aggregate_outputs,
+                    self.logical_epoch,
+                    page,
+                )
+            },
         )
     }
 
@@ -1818,6 +1826,7 @@ impl StandingProgramRuntime for TumblingEventTimeAggregateRuntime {
                 full_output,
                 self.plan.top_k.as_ref(),
                 &self.plan.aggregate_outputs,
+                &self.output_schema,
             )?;
             let output_delta = self
                 .published_output

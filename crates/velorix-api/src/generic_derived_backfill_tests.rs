@@ -593,7 +593,12 @@ async fn legacy_derived_checkpoint_upgrade_case(late_catchup: bool) {
     )
     .unwrap()
     .unwrap();
-    let batch = published_delta_to_record_batch(&input.binding, &output).unwrap();
+    let batch = published_delta_to_record_batch(
+        &input.binding,
+        &output,
+        state.max_standing_runtime_expansion_bytes,
+    )
+    .unwrap();
     ensure_standing_runtime_for_active_view(&state, &active)
         .await
         .unwrap();

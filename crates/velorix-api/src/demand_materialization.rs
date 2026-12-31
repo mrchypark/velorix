@@ -79,6 +79,11 @@ pub(super) struct DemandCheckpoint {
     pub(super) certificates: Vec<DemandCertificate>,
     /// Only full dependency completion permits the ordinary producer protocol.
     pub(super) full_complete: bool,
+    /// Authenticated snapshot of every reachable physical relation at seal
+    /// time. Only completed producers may supply this proof to a consumer.
+    /// None is not equivalent to a proven source-free closure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) root_cuts: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) event_time_replay_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -312,6 +317,24 @@ pub(super) struct DemandCertificate {
     pub(super) scope_sql: Option<String>,
     pub(super) scope_hash: String,
     pub(super) captured_cut_hash: String,
+}
+
+fn physical_root_cuts(
+    cuts: &[RelationIngestSourceIdentityCutV1],
+) -> Result<BTreeMap<String, String>, ApiError> {
+    let mut roots = BTreeMap::new();
+    for cut in cuts {
+        // Include schema, version, generation, namespace, partition offsets
+        // and publication identities, including an empty relation's identity.
+        let digest = stable_bytes_hash(&serde_json::to_vec(cut).map_err(ApiError::internal)?);
+        if roots
+            .insert(cut.relation.relation_id.clone(), digest)
+            .is_some()
+        {
+            return Err(ApiError::bad_request("ambiguous physical input relation"));
+        }
+    }
+    Ok(roots)
 }
 
 impl DemandCheckpoint {
@@ -835,6 +858,12 @@ async fn fresh_complete_demand_preflight(
         Some(_) => Some(scope_hash(scope_sql)?),
     };
     let requested_scope_ref = requested_scope.as_deref().unwrap_or(full_scope);
+    if scope_sql.is_none() && !progress.full_complete {
+        return Ok(None);
+    }
+    if progress.full_complete && progress.root_cuts.as_ref() != Some(&physical_root_cuts(&cuts)?) {
+        return Ok(None);
+    }
     let cut_hash = stable_bytes_hash(&serde_json::to_vec(&cuts).map_err(ApiError::internal)?);
     if !progress.certificates.iter().any(|certificate| {
         certificate.captured_cut_hash == cut_hash
@@ -936,13 +965,7 @@ async fn fresh_complete_demand_preflight(
             .end_offset_exclusive
             .checked_sub(artifact.publication.start_offset_inclusive)
             .ok_or_else(|| ApiError::bad_request("invalid demand artifact offsets"))?;
-        let covered_by_frontier = previous.checkpoint.input_frontiers.iter().any(|frontier| {
-            frontier.relation_id == artifact.relation.relation_id
-                && frontier.relation_version == artifact.relation.relation_version
-                && frontier.stream_id == artifact.stream_id
-                && frontier.partition_id == artifact.partition_id
-                && frontier.committed_offset_exclusive >= artifact.publication.end_offset_exclusive
-        });
+        let covered_by_frontier = source_frontier_covers(&previous, artifact);
         if let Some(entry) = progress.artifacts.get(&key) {
             if entry.artifact_hash != artifact.publication.object_digest
                 || entry.applied.rows_total() != rows
@@ -1131,6 +1154,7 @@ async fn materialize_no_input_demand(
         artifacts: BTreeMap::new(),
         certificates: Vec::new(),
         full_complete: true,
+        root_cuts: Some(BTreeMap::new()),
         event_time_replay_id: None,
         event_time_output_readiness: Vec::new(),
     };
@@ -1198,6 +1222,10 @@ pub(super) fn validate_no_input_checkpoint(
             .as_ref()
             .is_none_or(|progress| {
                 !progress.full_complete
+                    || progress
+                        .root_cuts
+                        .as_ref()
+                        .is_none_or(|roots| !roots.is_empty())
                     || progress.spec_hash != active.spec_hash
                     || progress.plan_hash != plan_hash
                     || progress.output_schema_hash != identity.output_schema_hash
@@ -1265,6 +1293,158 @@ fn source_cut_watermark(
         latest = Some(watermark.clone());
     }
     Ok(latest)
+}
+
+pub(super) fn source_frontier_covers(
+    record: &StandingRuntimeCheckpointRecord,
+    artifact: &demand_source::DemandSourceArtifact,
+) -> bool {
+    record.checkpoint.input_frontiers.iter().any(|frontier| {
+        frontier.relation_id == artifact.relation.relation_id
+            && frontier.relation_version == artifact.relation.relation_version
+            && frontier.stream_id == artifact.stream_id
+            && frontier.partition_id == artifact.partition_id
+            && frontier.committed_offset_exclusive >= artifact.publication.end_offset_exclusive
+    })
+}
+
+fn reconcile_source_artifacts<'a>(
+    state: &ApiState,
+    artifacts: &'a [demand_source::DemandSourceArtifact],
+    previous: Option<&StandingRuntimeCheckpointRecord>,
+    progress: &mut DemandCheckpoint,
+    scan_scope: &str,
+) -> Result<Vec<(String, &'a demand_source::DemandSourceArtifact)>, ApiError> {
+    let mut keyed = Vec::with_capacity(artifacts.len());
+    for artifact in artifacts {
+        let key = if let Some(cache) = state.materialized_read_cache.as_ref() {
+            let cache_key = materialized_read_cache::DemandArtifactKeyCacheKey {
+                relation_id: artifact.relation.relation_id.clone(),
+                relation_version: artifact.relation.relation_version.clone(),
+                schema_fingerprint: artifact.relation.schema_fingerprint.clone(),
+                stream_id: artifact.stream_id.clone(),
+                partition_id: artifact.partition_id,
+                object_key: artifact.publication.object_key.clone(),
+                object_digest: artifact.publication.object_digest.clone(),
+                request_id: artifact.publication.request_id.clone(),
+                start_offset_inclusive: artifact.publication.start_offset_inclusive,
+                end_offset_exclusive: artifact.publication.end_offset_exclusive,
+            };
+            if let Some(hit) = cache.demand_artifact_key(&cache_key) {
+                hit
+            } else {
+                let computed = demand_source::demand_source_artifact_key_validated(artifact)?;
+                cache.insert_demand_artifact_key(cache_key, computed.clone());
+                computed
+            }
+        } else {
+            demand_source::demand_source_artifact_key_validated(artifact)?
+        };
+        let rows = artifact
+            .publication
+            .end_offset_exclusive
+            .checked_sub(artifact.publication.start_offset_inclusive)
+            .ok_or_else(|| ApiError::bad_request("invalid demand artifact offsets"))?;
+        let entry = progress.artifacts.entry(key.clone()).or_insert_with(|| {
+            let previously_applied =
+                previous.is_some_and(|record| source_frontier_covers(record, artifact));
+            DemandArtifactProgress {
+                artifact_key: key.clone(),
+                artifact_hash: artifact.publication.object_digest.clone(),
+                applied: ProcessedSpans::from_prefix(
+                    rows,
+                    if previously_applied { rows } else { 0 },
+                )
+                .expect("bounded prefix"),
+                inspected: BTreeMap::new(),
+                source_watermark: None,
+            }
+        });
+        if entry.artifact_hash != artifact.publication.object_digest
+            || entry.applied.rows_total() != rows
+        {
+            return Err(ApiError::bad_request(
+                "demand artifact differs from persisted identity",
+            ));
+        }
+        if entry.applied.is_complete() {
+            entry
+                .inspected
+                .insert(scan_scope.to_owned(), entry.applied.clone());
+        }
+        keyed.push((key, artifact));
+    }
+    Ok(keyed)
+}
+
+fn source_frontier_batches(
+    active: &ActiveMaterializedView,
+    relation_catalogs: &[VelorixRelationCatalogV1],
+    cuts: &[RelationIngestSourceIdentityCutV1],
+    keyed: &[(String, &demand_source::DemandSourceArtifact)],
+    previous: Option<&StandingRuntimeCheckpointRecord>,
+    progress: &DemandCheckpoint,
+    mut selected_inputs: Vec<RelationInputBatch>,
+) -> Result<Vec<RelationInputBatch>, ApiError> {
+    for cut in cuts {
+        let catalog = relation_catalogs
+            .iter()
+            .find(|catalog| {
+                catalog.relation_schema.relation_id == cut.relation.relation_id
+                    && catalog.relation_schema.relation_version == cut.relation.relation_version
+            })
+            .ok_or_else(|| ApiError::bad_request("demand source catalog missing"))?;
+        let logical_schema =
+            catalog_input_relation_schema(catalog).map_err(ApiError::bad_request)?;
+        if catalog.schema_fingerprint.as_str() != cut.relation.schema_fingerprint.as_str()
+            || !active.spec.input_relations.contains(&logical_schema)
+        {
+            return Err(ApiError::bad_request(
+                "demand source catalog identity mismatch",
+            ));
+        }
+        for partition in &cut.cut.partitions {
+            let watermark = source_cut_watermark(
+                progress,
+                keyed,
+                &cut.relation.relation_id,
+                &partition.stream_id,
+                partition.partition_id,
+            )?;
+            if let Some(last) = selected_inputs.iter_mut().rev().find(|input| {
+                input.relation_id == cut.relation.relation_id
+                    && input.relation_version == cut.relation.relation_version
+                    && input.stream_id == partition.stream_id
+                    && input.partition_id == partition.partition_id
+            }) {
+                last.end_offset_exclusive = partition.committed_offset_exclusive;
+                last.event_time_watermark = watermark;
+            } else {
+                let frontier = previous
+                    .and_then(|record| {
+                        record.checkpoint.input_frontiers.iter().find(|frontier| {
+                            frontier.relation_id == cut.relation.relation_id
+                                && frontier.stream_id == partition.stream_id
+                                && frontier.partition_id == partition.partition_id
+                        })
+                    })
+                    .map_or(0, |frontier| frontier.committed_offset_exclusive);
+                selected_inputs.push(RelationInputBatch {
+                    relation_id: cut.relation.relation_id.clone(),
+                    relation_version: cut.relation.relation_version.clone(),
+                    stream_id: partition.stream_id.clone(),
+                    partition_id: partition.partition_id,
+                    schema_fingerprint: cut.relation.schema_fingerprint.clone(),
+                    start_offset_inclusive: frontier,
+                    end_offset_exclusive: partition.committed_offset_exclusive,
+                    event_time_watermark: watermark,
+                    encoding: RelationInputEncodingV1::SourceRelationV1,
+                    batches: vec![empty_source_batch_from_internal_catalog(catalog)?],
+                });
+            }
+        }
+    }
+    Ok(selected_inputs)
 }
 
 /// Physical-source demand holds only this view's operation lock across
@@ -1381,6 +1561,7 @@ pub(super) async fn materialize_source_demand(
             artifacts: BTreeMap::new(),
             certificates: Vec::new(),
             full_complete: false,
+            root_cuts: None,
             event_time_replay_id: None,
             event_time_output_readiness: Vec::new(),
         });
@@ -1438,86 +1619,34 @@ pub(super) async fn materialize_source_demand(
     } else {
         full_scope_hash().to_owned()
     };
-    let mut keyed = Vec::with_capacity(artifacts.len());
-    for artifact in &artifacts {
-        let key = if let Some(cache) = state.materialized_read_cache.as_ref() {
-            let cache_key = materialized_read_cache::DemandArtifactKeyCacheKey {
-                relation_id: artifact.relation.relation_id.clone(),
-                relation_version: artifact.relation.relation_version.clone(),
-                schema_fingerprint: artifact.relation.schema_fingerprint.clone(),
-                stream_id: artifact.stream_id.clone(),
-                partition_id: artifact.partition_id,
-                object_key: artifact.publication.object_key.clone(),
-                object_digest: artifact.publication.object_digest.clone(),
-                request_id: artifact.publication.request_id.clone(),
-                start_offset_inclusive: artifact.publication.start_offset_inclusive,
-                end_offset_exclusive: artifact.publication.end_offset_exclusive,
-            };
-            if let Some(hit) = cache.demand_artifact_key(&cache_key) {
-                hit
-            } else {
-                let computed = demand_source::demand_source_artifact_key_validated(artifact)?;
-                cache.insert_demand_artifact_key(cache_key, computed.clone());
-                computed
-            }
-        } else {
-            demand_source::demand_source_artifact_key_validated(artifact)?
-        };
-        let rows = artifact
-            .publication
-            .end_offset_exclusive
-            .checked_sub(artifact.publication.start_offset_inclusive)
-            .ok_or_else(|| ApiError::bad_request("invalid demand artifact offsets"))?;
-        let entry = progress.artifacts.entry(key.clone()).or_insert_with(|| {
-            let previously_applied = previous.as_ref().is_some_and(|record| {
-                record.checkpoint.input_frontiers.iter().any(|frontier| {
-                    frontier.relation_id == artifact.relation.relation_id
-                        && frontier.relation_version == artifact.relation.relation_version
-                        && frontier.stream_id == artifact.stream_id
-                        && frontier.partition_id == artifact.partition_id
-                        && frontier.committed_offset_exclusive
-                            >= artifact.publication.end_offset_exclusive
-                })
-            });
-            DemandArtifactProgress {
-                artifact_key: key.clone(),
-                artifact_hash: artifact.publication.object_digest.clone(),
-                applied: ProcessedSpans::from_prefix(
-                    rows,
-                    if previously_applied { rows } else { 0 },
-                )
-                .expect("bounded prefix"),
-                inspected: BTreeMap::new(),
-                source_watermark: None,
-            }
-        });
-        if entry.artifact_hash != artifact.publication.object_digest
-            || entry.applied.rows_total() != rows
-        {
-            return Err(ApiError::bad_request(
-                "demand artifact differs from persisted identity",
-            ));
-        }
-        if entry.applied.is_complete() {
-            entry
-                .inspected
-                .insert(scan_scope.clone(), entry.applied.clone());
-        }
-        keyed.push((key, artifact));
-    }
+    let mut keyed = reconcile_source_artifacts(
+        state,
+        &artifacts,
+        previous.as_ref(),
+        &mut progress,
+        &scan_scope,
+    )?;
     // Certificates are cache hints. Prove coverage against this authenticated
     // inventory after reconciling immutable identities and ordinal counts.
-    if progress.certificates.iter().any(|certificate| {
-        certificate.scope_hash == requested_scope && certificate.captured_cut_hash == cut_hash
-    }) && keyed.iter().all(|(key, _)| {
-        let entry = &progress.artifacts[key];
-        (entry.applied.is_complete() && (narrow || entry.source_watermark.is_some()))
-            || narrow
-                && entry
-                    .inspected
-                    .get(&scan_scope)
-                    .is_some_and(ProcessedSpans::is_complete)
-    }) {
+    let sealed_or_narrow = if progress.full_complete {
+        progress.root_cuts.as_ref() == Some(&physical_root_cuts(&cuts)?)
+    } else {
+        narrow
+    };
+    if sealed_or_narrow
+        && progress.certificates.iter().any(|certificate| {
+            certificate.scope_hash == requested_scope && certificate.captured_cut_hash == cut_hash
+        })
+        && keyed.iter().all(|(key, _)| {
+            let entry = &progress.artifacts[key];
+            (entry.applied.is_complete() && (narrow || entry.source_watermark.is_some()))
+                || narrow
+                    && entry
+                        .inspected
+                        .get(&scan_scope)
+                        .is_some_and(ProcessedSpans::is_complete)
+        })
+    {
         view_dependencies::demand_stage(
             "scope_certificate",
             scope_certificate_started.elapsed(),
@@ -1679,6 +1808,7 @@ pub(super) async fn materialize_source_demand(
         progress.artifacts.insert((*key).clone(), staged);
         // Full producer coverage is installed only by the final frontier step.
         progress.full_complete = false;
+        progress.root_cuts = None;
         processed_rows += count as u64;
         units += 1;
     }
@@ -1704,6 +1834,7 @@ pub(super) async fn materialize_source_demand(
     let remaining_rows = remaining_rows_before_commit;
     if can_coalesce {
         progress.full_complete = true;
+        progress.root_cuts = Some(physical_root_cuts(&cuts)?);
         progress
             .certificates
             .retain(|certificate| certificate.scope_hash != requested_scope);
@@ -1715,65 +1846,15 @@ pub(super) async fn materialize_source_demand(
         // Advance partition frontiers directly on the final selected batch for
         // each partition so row application, frontier advancement, and the
         // DemandCertificate land in one atomic checkpoint commit.
-        for cut in &cuts {
-            let catalog = relation_catalogs
-                .iter()
-                .find(|catalog| {
-                    catalog.relation_schema.relation_id == cut.relation.relation_id
-                        && catalog.relation_schema.relation_version == cut.relation.relation_version
-                })
-                .ok_or_else(|| ApiError::bad_request("demand source catalog missing"))?;
-            let logical_schema =
-                catalog_input_relation_schema(catalog).map_err(ApiError::bad_request)?;
-            if catalog.schema_fingerprint.as_str() != cut.relation.schema_fingerprint.as_str()
-                || !active.spec.input_relations.contains(&logical_schema)
-            {
-                return Err(ApiError::bad_request(
-                    "demand source catalog identity mismatch",
-                ));
-            }
-            for partition in &cut.cut.partitions {
-                let watermark = source_cut_watermark(
-                    &progress,
-                    &keyed,
-                    &cut.relation.relation_id,
-                    &partition.stream_id,
-                    partition.partition_id,
-                )?;
-                if let Some(last) = selected_inputs.iter_mut().rev().find(|input| {
-                    input.relation_id == cut.relation.relation_id
-                        && input.relation_version == cut.relation.relation_version
-                        && input.stream_id == partition.stream_id
-                        && input.partition_id == partition.partition_id
-                }) {
-                    last.end_offset_exclusive = partition.committed_offset_exclusive;
-                    last.event_time_watermark = watermark;
-                } else {
-                    let frontier = previous
-                        .as_ref()
-                        .and_then(|record| {
-                            record.checkpoint.input_frontiers.iter().find(|frontier| {
-                                frontier.relation_id == cut.relation.relation_id
-                                    && frontier.stream_id == partition.stream_id
-                                    && frontier.partition_id == partition.partition_id
-                            })
-                        })
-                        .map_or(0, |frontier| frontier.committed_offset_exclusive);
-                    selected_inputs.push(RelationInputBatch {
-                        relation_id: cut.relation.relation_id.clone(),
-                        relation_version: cut.relation.relation_version.clone(),
-                        stream_id: partition.stream_id.clone(),
-                        partition_id: partition.partition_id,
-                        schema_fingerprint: cut.relation.schema_fingerprint.clone(),
-                        start_offset_inclusive: frontier,
-                        end_offset_exclusive: partition.committed_offset_exclusive,
-                        event_time_watermark: watermark,
-                        encoding: RelationInputEncodingV1::SourceRelationV1,
-                        batches: vec![empty_source_batch_from_internal_catalog(catalog)?],
-                    });
-                }
-            }
-        }
+        selected_inputs = source_frontier_batches(
+            active,
+            &relation_catalogs,
+            &cuts,
+            &keyed,
+            previous.as_ref(),
+            &progress,
+            selected_inputs,
+        )?;
         operation_guard = commit_demand_unit_locked(
             state,
             active,
@@ -1826,6 +1907,11 @@ pub(super) async fn materialize_source_demand(
             progress.full_complete = keyed
                 .iter()
                 .all(|(key, _)| progress.artifacts[key].applied.is_complete());
+            if progress.full_complete {
+                progress.root_cuts = Some(physical_root_cuts(&cuts)?);
+            } else {
+                progress.root_cuts = None;
+            }
             if progress.full_complete || causal_event_time {
                 // Legacy sparse progress may have applied rows without retaining
                 // envelope watermark evidence. Reauthenticate before advancing a
@@ -1896,58 +1982,15 @@ pub(super) async fn materialize_source_demand(
                 progress.event_time_output_readiness = readiness;
             }
             let inputs = if progress.full_complete {
-                let mut inputs = Vec::new();
-                for cut in &cuts {
-                    let catalog = relation_catalogs
-                        .iter()
-                        .find(|catalog| {
-                            catalog.relation_schema.relation_id == cut.relation.relation_id
-                                && catalog.relation_schema.relation_version
-                                    == cut.relation.relation_version
-                        })
-                        .ok_or_else(|| ApiError::bad_request("demand source catalog missing"))?;
-                    let logical_schema =
-                        catalog_input_relation_schema(catalog).map_err(ApiError::bad_request)?;
-                    if catalog.schema_fingerprint.as_str()
-                        != cut.relation.schema_fingerprint.as_str()
-                        || !active.spec.input_relations.contains(&logical_schema)
-                    {
-                        return Err(ApiError::bad_request(
-                            "demand source catalog identity mismatch",
-                        ));
-                    }
-                    for partition in &cut.cut.partitions {
-                        let frontier = previous
-                            .as_ref()
-                            .and_then(|record| {
-                                record.checkpoint.input_frontiers.iter().find(|frontier| {
-                                    frontier.relation_id == cut.relation.relation_id
-                                        && frontier.stream_id == partition.stream_id
-                                        && frontier.partition_id == partition.partition_id
-                                })
-                            })
-                            .map_or(0, |frontier| frontier.committed_offset_exclusive);
-                        inputs.push(RelationInputBatch {
-                            relation_id: cut.relation.relation_id.clone(),
-                            relation_version: cut.relation.relation_version.clone(),
-                            stream_id: partition.stream_id.clone(),
-                            partition_id: partition.partition_id,
-                            schema_fingerprint: cut.relation.schema_fingerprint.clone(),
-                            start_offset_inclusive: frontier,
-                            end_offset_exclusive: partition.committed_offset_exclusive,
-                            event_time_watermark: source_cut_watermark(
-                                &progress,
-                                &keyed,
-                                &cut.relation.relation_id,
-                                &partition.stream_id,
-                                partition.partition_id,
-                            )?,
-                            encoding: RelationInputEncodingV1::SourceRelationV1,
-                            batches: vec![empty_source_batch_from_internal_catalog(catalog)?],
-                        });
-                    }
-                }
-                inputs
+                source_frontier_batches(
+                    active,
+                    &relation_catalogs,
+                    &cuts,
+                    &keyed,
+                    previous.as_ref(),
+                    &progress,
+                    Vec::new(),
+                )?
             } else {
                 Vec::new()
             };
@@ -2047,6 +2090,7 @@ pub(super) async fn set_demand_control(
             artifacts: BTreeMap::new(),
             certificates: Vec::new(),
             full_complete: false,
+            root_cuts: None,
             event_time_replay_id: None,
             event_time_output_readiness: Vec::new(),
         },
@@ -2071,12 +2115,13 @@ pub(super) async fn set_demand_control(
                 "published demand control requires an existing validated bootstrap checkpoint",
             )
         })?;
-        // An unfinished baseline intentionally has no committed causal cursor.
-        // Preserve its validated page progress without claiming consumed input.
-        let direct_inputs = if record
-            .published_input_bootstrap
-            .as_ref()
-            .is_some_and(|bootstrap| !bootstrap.is_complete())
+        // Incremental replay can be partial even after the baseline is sealed.
+        // A control-only checkpoint cannot restore or advance its causal cut.
+        let direct_inputs = if !progress.full_complete
+            || record
+                .published_input_bootstrap
+                .as_ref()
+                .is_some_and(|bootstrap| !bootstrap.is_complete())
         {
             if record.checkpoint.causal_cut.is_some() || record.checkpoint.input_coverage.is_some()
             {
@@ -2100,8 +2145,7 @@ pub(super) async fn set_demand_control(
             proofs.push(proof);
         }
         DemandPublication {
-            // A derived consumer has no physical source cut. Keep its frozen
-            // baseline, direct cursors, and validated proofs on the pointer.
+            // A control change consumes no new physical publications.
             source_cuts: None,
             bootstrap: record.published_input_bootstrap.clone(),
             direct_inputs,
@@ -2667,6 +2711,319 @@ impl DemandScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{
+        call_json, read_test_active_view, test_authoritative_api_state_with_store,
+        DurableCapabilityMetaStore,
+    };
+    use axum::http::Method;
+    use velorix_control::meta_admin::InMemoryMetaStore;
+
+    async fn mixed_create(router: &Router, path: &str, body: Value) {
+        let (status, response) = call_json(router, Method::POST, path, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{path}: {response}");
+    }
+
+    // A sealed producer and consumer, followed by one two-row direct publication.
+    async fn mixed_incremental_fixture() -> (ApiState, ActiveMaterializedView, InMemoryMetaStore) {
+        let clock = InMemoryMetaStore::default();
+        let state = test_authoritative_api_state_with_store(
+            Arc::new(object_store::memory::InMemory::new()),
+            "mixed-demand",
+            Arc::new(DurableCapabilityMetaStore::new(clock.clone())),
+        )
+        .await;
+        let router = app(state.clone());
+        for (name, measure, kind) in [
+            ("orders", "amount", "int64"),
+            ("customers", "region", "utf8"),
+        ] {
+            let columns = [("customer_id", "utf8"), (measure, kind)]
+                .into_iter()
+                .enumerate()
+                .map(|(ordinal, (field, ty))| {
+                    json!({"column_id":field, "name":field, "ordinal":ordinal, "nullable":false,
+                        "logical_type":{"kind":ty}, "physical_arrow_type":{"kind":ty}})
+                })
+                .collect::<Vec<_>>();
+            let registration = json!({"catalog":{
+                "adapter_id":velorix_core::relation::CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID,
+                "relation_schema":{"relation_id":name, "relation_name":name,
+                    "relation_version":"v1", "columns":columns,
+                    "primary_key_column_ids":["customer_id"], "allowed_operations":["insert"]}
+            }});
+            mixed_create(&router, "/v1/relations", registration).await;
+        }
+        for (name, inputs, sql) in [
+            (
+                "customer_totals",
+                vec!["orders"],
+                "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id",
+            ),
+            (
+                "region_totals",
+                vec!["customers", "customer_totals"],
+                "SELECT c.region, SUM(t.total) AS total FROM customers c JOIN customer_totals t \
+                 ON c.customer_id = t.customer_id GROUP BY c.region",
+            ),
+        ] {
+            let refs = inputs
+                .iter()
+                .map(|id| json!({"relation_id":id, "relation_version":"v1"}))
+                .collect::<Vec<_>>();
+            let declaration = json!({"view_id":name, "input_relation_refs":refs, "sql":sql});
+            mixed_create(&router, "/v1/views", declaration).await;
+        }
+        let orders = json!({"relation_version":"v1", "stream_id":"orders", "partition_id":0,
+            "start_offset_inclusive":0, "rows":[{"customer_id":"a","amount":2},
+                {"customer_id":"b","amount":3},{"customer_id":"c","amount":5}]});
+        mixed_create(&router, "/v1/relations/orders/ingest", orders).await;
+        let customers = "/v1/relations/customers/ingest";
+        let initial = json!({"relation_version":"v1", "stream_id":"customers", "partition_id":0,
+            "start_offset_inclusive":0, "rows":[{"customer_id":"a","region":"north"}]});
+        mixed_create(&router, customers, initial).await;
+        let request = json!({"materialization":{"budget":{
+            "batch_limit":16,"max_duration_ms":10000
+        }}});
+        let path = "/v1/views/region_totals/query";
+        let (status, body) = call_json(&router, Method::POST, path, request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["rows"], json!([{"region":"north","total":2}]));
+        let more = json!({"relation_version":"v1", "stream_id":"customers", "partition_id":0,
+            "start_offset_inclusive":1, "rows":[{"customer_id":"b","region":"north"},
+                {"customer_id":"c","region":"north"}]});
+        mixed_create(&router, customers, more).await;
+        let active = read_test_active_view(&state, "region_totals")
+            .await
+            .unwrap();
+        (state, active, clock)
+    }
+
+    async fn mixed_step(
+        state: &ApiState,
+        active: &ActiveMaterializedView,
+        max_bytes: usize,
+    ) -> Result<DemandOutcome, ApiError> {
+        let request = DemandRequest {
+            scope: None,
+            budget: DemandBudget {
+                max_rows: 1,
+                max_bytes,
+                max_duration_ms: 10_000,
+                ..Default::default()
+            },
+        };
+        materialize_demand_step(
+            state,
+            active,
+            &request,
+            DemandOrder::Forward,
+            true,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn mixed_shared_root_waits_for_the_same_cut_before_publishing() {
+        let (state, _, _) = mixed_incremental_fixture().await;
+        let router = app(state.clone());
+        let refs = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| {
+                    json!({
+                        "relation_id":id, "relation_version":"v1"
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        mixed_create(
+            &router,
+            "/v1/views",
+            json!({
+                "view_id":"forwarded_totals",
+                "input_relation_refs":refs(&["customer_totals"]),
+                "sql":"SELECT customer_id, total FROM customer_totals"
+            }),
+        )
+        .await;
+        mixed_create(&router, "/v1/views", json!({
+            "view_id":"shared_totals",
+            "input_relation_refs":refs(&["orders", "forwarded_totals"]),
+            "sql":"SELECT o.customer_id, t.total FROM orders o JOIN forwarded_totals t ON o.customer_id = t.customer_id"
+        })).await;
+        let path = "/v1/views/shared_totals/query";
+        let request =
+            json!({"materialization":{"budget":{"batch_limit":32,"max_duration_ms":10000}}});
+        let (status, first) = call_json(&router, Method::POST, path, request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["rows"].as_array().unwrap().len(), 3);
+        let active = read_test_active_view(&state, "shared_totals")
+            .await
+            .unwrap();
+        let identity = active_standing_runtime_identity(&active).unwrap();
+        let before =
+            read_latest_standing_runtime_checkpoint_header(&state, identity, "shared_totals")
+                .await
+                .unwrap()
+                .unwrap();
+        // Simulate an ingest after the two ancestors have finished but before
+        // the worker captures the direct source of the final consumer.
+        mixed_create(
+            &router,
+            "/v1/relations/orders/ingest",
+            json!({
+                "relation_version":"v1","stream_id":"orders","partition_id":0,
+                "start_offset_inclusive":3,"rows":[{"customer_id":"d","amount":7}]
+            }),
+        )
+        .await;
+        let step = mixed_step(&state, &active, 1 << 20).await.unwrap();
+        assert_eq!(step.status, "dependency_pending");
+        assert!(!step.complete && step.remaining_rows > 0 && step.read_bytes > 0);
+        assert_eq!((step.processed_rows, step.work_units), (0, 0));
+        let after =
+            read_latest_standing_runtime_checkpoint_header(&state, identity, "shared_totals")
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(before.manifest_hash, after.manifest_hash);
+        let (status, fresh) = call_json(&router, Method::POST, path, request).await;
+        assert_eq!(status, StatusCode::OK, "{fresh}");
+        let rows = fresh["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert!(rows.contains(&json!({"customer_id":"d","total":7})));
+    }
+
+    #[tokio::test]
+    async fn mixed_partial_pause_resume_preserves_unsealed_cut_across_restart() {
+        let (state, active, clock) = mixed_incremental_fixture().await;
+        let step = mixed_step(&state, &active, 1 << 20).await.unwrap();
+        assert!(!step.complete);
+        assert_eq!(step.processed_rows, 1);
+        let identity = active_standing_runtime_identity(&active).unwrap();
+        let header =
+            read_latest_standing_runtime_checkpoint_header(&state, identity, "region_totals")
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(header
+            .published_input_bootstrap
+            .as_ref()
+            .unwrap()
+            .is_complete());
+        let store = state.store.clone();
+        let meta = state.meta_store.clone().unwrap();
+        drop(state);
+        let state = test_authoritative_api_state_with_store(store, "mixed-demand", meta).await;
+        // Dropping a process must not release its unexpired authority. Prove
+        // fencing first, then advance the test lease, not production timers.
+        let Err(error) =
+            set_demand_control(&state, &active, true, DemandOrder::Forward, None).await
+        else {
+            panic!("new owner bypassed a live lease");
+        };
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert!(error.message.contains("owner conflict"), "{error:?}");
+        clock
+            .expire_standing_runtime_owner_for_test(
+                &identity.tenant_id,
+                &identity.program_id,
+                &active.spec.view_id,
+            )
+            .await
+            .unwrap();
+        for paused in [true, false] {
+            set_demand_control(&state, &active, paused, DemandOrder::Forward, None)
+                .await
+                .unwrap();
+            let saved =
+                read_latest_standing_runtime_checkpoint_header(&state, identity, "region_totals")
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(saved.checkpoint.causal_cut.is_none());
+            assert!(saved.checkpoint.input_coverage.is_none());
+            assert_eq!(
+                saved.checkpoint.input_frontiers,
+                header.checkpoint.input_frontiers
+            );
+            assert_eq!(
+                saved.published_input_bootstrap,
+                header.published_input_bootstrap
+            );
+            let mut expected = header.demand_materialization.clone().unwrap();
+            assert!(!expected.full_complete);
+            assert!(expected.root_cuts.is_none());
+            expected.paused = paused;
+            assert_eq!(saved.demand_materialization, Some(expected));
+        }
+        let last = mixed_step(&state, &active, 1 << 20).await.unwrap();
+        assert!(last.complete);
+        assert_eq!(last.processed_rows, 1);
+        let path = "/v1/views/region_totals/query";
+        let (status, body) = call_json(&app(state), Method::POST, path, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["rows"], json!([{"region":"north","total":10}]));
+    }
+
+    #[tokio::test]
+    async fn mixed_inventory_exact_byte_budget_rejects_without_progress() {
+        let (state, active, _) = mixed_incremental_fixture().await;
+        let (previous, auth) = migration::read_checkpoint(&state, &active, usize::MAX)
+            .await
+            .unwrap();
+        let inputs = view_dependencies::resolve_consumer_bootstrap_inputs_locked(
+            &state,
+            &active,
+            previous.as_ref(),
+        )
+        .await
+        .unwrap();
+        let binding = published_relation_binding_for_active_view(&active)
+            .unwrap()
+            .unwrap();
+        let (_, inventory) = crate::demand_published::capture_demand_published_artifacts(
+            &state,
+            &inputs,
+            usize::MAX,
+            previous.as_ref(),
+            &binding,
+        )
+        .await
+        .unwrap();
+        let limit = auth + inventory;
+        let error = mixed_step(&state, &active, limit).await.unwrap_err();
+        assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
+        let details = error.details.unwrap();
+        assert_eq!(details["code"], "DEMAND_SOURCE_BUDGET_REQUIRED");
+        assert_eq!(details["required_min_bytes"], limit + 1);
+        assert_eq!(details["required_min_bytes_is_lower_bound"], true);
+        let (after, _) = migration::read_checkpoint(&state, &active, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            after.unwrap().manifest_hash,
+            previous.unwrap().manifest_hash
+        );
+        let retry = mixed_step(&state, &active, 1 << 20).await.unwrap();
+        assert_eq!(retry.processed_rows, 1);
+    }
+
+    #[tokio::test]
+    async fn mixed_backfill_status_counts_direct_publications_through_partial_replay() {
+        let (state, active, _) = mixed_incremental_fixture().await;
+        for expected in [1, 1, 0] {
+            let status = committed_backfill_progress(&state, &active).await.unwrap();
+            assert_eq!(status.total_batches, 2);
+            assert_eq!(status.remaining_batches, expected);
+            assert_eq!(status.processed_batches, 2 - expected);
+            if expected != 0 {
+                let step = mixed_step(&state, &active, 1 << 20).await.unwrap();
+                assert_eq!(step.processed_rows, 1);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn foreground_guard_marks_priority_without_waiting_for_explicit_work() {

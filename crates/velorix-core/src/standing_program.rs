@@ -880,6 +880,12 @@ pub enum StandingProgramRuntimeError {
     IntegerRoundOverflow { data_type: String },
     #[error("integer overflow in ABS for {data_type}")]
     IntegerAbsOverflow { data_type: String },
+    #[error("integer arithmetic overflow")]
+    IntegerArithmeticOverflow,
+    #[error("integer division by zero")]
+    IntegerDivisionByZero,
+    #[error("zero raised to a negative power is undefined")]
+    ZeroToNegativePower,
     #[error("{function} requested length {target} too large for Arrow Utf8")]
     ScalarUtf8OffsetOverflow {
         function: &'static str,

@@ -158,6 +158,103 @@ async fn s3_compatible_gc_execution_denied_without_coordinator() -> TestResult {
 }
 
 #[tokio::test]
+#[ignore = "local pinned Floci only: scripts/check-sql-storage-floci.sh --checkpoint-48"]
+async fn floci_stale_marker_missing_payload() -> TestResult {
+    use velorix_storage::{
+        checkpoint_index::LatestCandidateMarker,
+        object_key::ObjectKey,
+        state::{CheckpointPublishError, OutputObjectWrite},
+    };
+
+    // Never adopt live_config's cloud endpoint, credentials or GC prefix.
+    let port = required_env("VELORIX_TEST_LOCAL_S3_ENDPOINT")
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|s| s.parse::<std::num::NonZeroU16>().ok())
+        .expect("expected the harness's loopback HTTP port");
+    let bucket = required_env("VELORIX_TEST_LOCAL_S3_BUCKET");
+    assert_eq!(bucket, "velorix-sql-storage");
+    assert_eq!(required_env("VELORIX_TEST_LOCAL_S3_PREFIX"), "checkpoint48");
+    for name in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        assert!(std::env::var_os(name).is_none(), "unexpected proxy: {name}");
+    }
+    let config = LiveConfig {
+        endpoint: format!("http://127.0.0.1:{port}"),
+        access_key_id: "local-test-access-key".into(),
+        secret_access_key: "local-test-secret-key".into(),
+        region: "us-east-1".into(),
+        bucket,
+        allow_http: true,
+        run_prefix: join_prefixes("checkpoint48", &unique_run_prefix()),
+    };
+
+    for kind in ["state", "output"] {
+        let prefix = Path::from(format!("{}/{kind}", config.run_prefix));
+        let store: Arc<dyn ObjectStore> = Arc::new(PrefixStore::new(live_store(&config)?, prefix));
+        let publisher = CheckpointPublisher::new(Arc::clone(&store));
+        let old = fault_state(0, "old");
+        let output = OutputObjectWrite::new(
+            "settlements",
+            0,
+            0,
+            0,
+            1,
+            "out",
+            Bytes::from_static(b"old-output"),
+        )?;
+        let old_ref = publisher.write_state_object(&old).await?;
+        let mut parent = gc_manifest(0, 0, 1, None, vec![old_ref]);
+        parent.output_objects = vec![publisher.write_output_object(&output).await?];
+        publisher.publish_manifest(&parent).await?;
+        let marker = Path::from(ObjectKey::checkpoint_latest_candidate_marker().as_str());
+        let stale = store.get(&marker).await?.bytes().await?;
+        let saved: LatestCandidateMarker = serde_json::from_slice(&stale)?;
+        let expected = LatestCandidateMarker::for_manifest(
+            &parent,
+            &serde_json::to_vec(&parent)?,
+            saved.updated_at.clone(),
+        );
+        assert_eq!(saved, expected);
+
+        let new = fault_state(1, "new");
+        let new_ref = publisher.write_state_object(&new).await?;
+        let child = gc_manifest(1, 0, 2, Some(0), vec![new_ref.clone()]);
+        publisher.publish_manifest(&child).await?;
+        store.put(&marker, stale.clone().into()).await?;
+        let retired = if kind == "state" {
+            old.object_key()
+        } else {
+            output.object_key()
+        };
+        let path = Path::from(retired.as_str());
+        store.delete(&path).await?;
+        assert!(matches!(
+            store.head(&path).await,
+            Err(ObjectStoreError::NotFound { .. })
+        ));
+        assert_eq!(store.get(&marker).await?.bytes().await?, stale);
+
+        let reader = CheckpointPublisher::new(Arc::clone(&store));
+        assert_eq!(reader.latest_manifest().await?, Some(child), "{kind}");
+        assert_eq!(&reader.read_state_object(&new_ref).await?, new.bytes());
+
+        // A stale marker must not hide damage to the newest checkpoint.
+        store.delete(&Path::from(new.object_key().as_str())).await?;
+        assert!(matches!(
+            reader.latest_manifest().await,
+            Err(CheckpointPublishError::MissingStateObject(key)) if key == *new.object_key()
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn s3_compatible_checkpoint_fault_matrix_writes_live_scenario_evidence() -> TestResult {
     let Some(config) = live_config() else {
         println!(

@@ -216,6 +216,7 @@ const DEFAULT_MAX_STANDING_RUNTIME_OUTPUT_DELTA_RECORDS: usize = 100_000;
 const DEFAULT_MAX_STANDING_RUNTIME_STATE_PAYLOAD_BYTES: usize =
     velorix_core::arrow_state::DEFAULT_MAX_ARROW_STATE_BYTES;
 const DEFAULT_MAX_STANDING_RUNTIME_HOT_STATE_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_STANDING_RUNTIME_EXPANSION_BYTES: usize = 16 * 1024 * 1024;
 const NATIVE_FAMILY_SPEC_PATH_ENV: &str = "VELORIX_NATIVE_FAMILY_SPEC_PATH";
 
 fn validate_native_family_spec_config(path: Option<&std::ffi::OsStr>) -> anyhow::Result<()> {
@@ -692,6 +693,98 @@ struct StandingRuntimeApplyResult {
 #[derive(Clone, Debug)]
 struct MaterializedViewRuntimeFactory;
 
+fn has_fixed_binary_input(catalogs: &[VelorixRelationCatalogV1]) -> bool {
+    catalogs.iter().any(|catalog| {
+        catalog.relation_schema.columns.iter().any(|column| {
+            matches!(
+                column.physical_arrow_type,
+                ArrowPhysicalTypeV1::FixedSizeBinary { .. }
+            )
+        })
+    })
+}
+
+// Only a terminal, unbounded sort needs an order-aware read plan. A real
+// LIMIT/FETCH stays with the Top-K planners; OVER and WITHIN GROUP are local.
+fn has_unbounded_output_order(sql: &str) -> bool {
+    use sqlparser::{ast::Statement, dialect::GenericDialect, parser::Parser};
+    matches!(
+        Parser::parse_sql(&GenericDialect {}, sql).as_deref(),
+        Ok([Statement::Query(query)])
+            if query.order_by.is_some() && query.limit_clause.is_none() && query.fetch.is_none()
+    )
+}
+
+fn typed_map_output_schema(
+    view_id: &str,
+    sql: &str,
+    catalogs: &[VelorixRelationCatalogV1],
+) -> Result<Option<Vec<RelationSchema>>, ApiError> {
+    let [catalog] = catalogs else {
+        return Ok(None);
+    };
+    let Ok(plan) = velorix_core::view_plan::validate_supported_typed_map_sql(sql, catalog) else {
+        return Ok(None);
+    };
+    bag_stage_output_schema(
+        view_id,
+        velorix_core::view_plan::supported_typed_map_output_columns(&plan),
+    )
+    .map(|schema| Some(vec![schema]))
+}
+
+// Only these specializations rank the complete visible output before paging.
+// Reconstruct the physical schema rather than accepting a caller-supplied key.
+fn ordered_keyed_output_schema(
+    view_id: &str,
+    sql: &str,
+    catalogs: &[VelorixRelationCatalogV1],
+) -> Result<Option<RelationSchema>, ApiError> {
+    if has_fixed_binary_input(catalogs) {
+        return Ok(None);
+    }
+    let schema = if let Ok(plan) = validate_supported_join_view_sql(sql, catalogs) {
+        validate_join_plan_catalog_order(&plan, catalogs)?;
+        join_sum_count_output_schema(view_id, catalogs, &plan)?
+    } else if let [catalog] = catalogs {
+        if let Ok(plan) = validate_catalog_backed_sum_count_view_sql(sql, catalog) {
+            aggregate_output_schema(view_id, catalog, &plan)?
+        } else if let Ok(plan) = validate_supported_latest_by_key_sql(sql, catalog) {
+            latest_by_key_output_schema(view_id, catalog, &plan)?
+        } else if let Ok(plan) = validate_supported_tumbling_window_sql(sql, catalog) {
+            tumbling_window_output_schema(view_id, catalog, &plan)?
+        } else if let Ok(plan) = validate_supported_filter_project_sql(sql, catalog) {
+            filter_project_output_schema(view_id, catalog, &plan)?
+        } else {
+            return Ok(None);
+        }
+    } else {
+        return Ok(None);
+    };
+    if schema.primary_key.is_empty()
+        || velorix_core::view_plan::keyed_output_order(sql, &schema)
+            .map_err(ApiError::bad_request)?
+            .is_empty()
+    {
+        return Ok(None);
+    }
+    Ok(Some(schema))
+}
+
+fn infer_remaining_output_schemas(
+    view_id: &str,
+    sql: &str,
+    catalogs: &[VelorixRelationCatalogV1],
+) -> Result<Option<Vec<RelationSchema>>, ApiError> {
+    // TypedMap has already had first refusal. Preserve the NativeDag bag
+    // whenever it binds the order; only then try a keyed specialization.
+    let outputs = infer_generic_dag_output_schema(view_id, sql, catalogs)?;
+    if outputs.is_some() || !has_unbounded_output_order(sql) {
+        return Ok(outputs);
+    }
+    Ok(ordered_keyed_output_schema(view_id, sql, catalogs)?.map(|schema| vec![schema]))
+}
+
 impl MaterializedViewRuntimeFactory {
     fn specialized_output_schemas_for_view_request(
         &self,
@@ -700,11 +793,18 @@ impl MaterializedViewRuntimeFactory {
         catalog: &VelorixRelationCatalogV1,
         _input_schema_fingerprint: &str,
     ) -> Result<Option<Vec<RelationSchema>>, ApiError> {
+        // The specialized planners don't attest fixed-width Arrow source bindings.
+        if has_fixed_binary_input(std::slice::from_ref(catalog)) {
+            return Ok(None);
+        }
+        if has_unbounded_output_order(sql) {
+            return typed_map_output_schema(view_id, sql, std::slice::from_ref(catalog));
+        }
         if let Ok(plan) = velorix_core::view_plan::validate_supported_series_sql(sql, catalog) {
             return bag_stage_output_schema(view_id, plan.output_columns)
                 .map(|schema| Some(vec![schema]));
         }
-        if let Ok(plan) =
+        let window_schema = if let Ok(plan) =
             velorix_core::view_plan::validate_supported_ordered_window_sql(sql, catalog)
         {
             let columns = velorix_core::view_plan::supported_ordered_window_output_columns(
@@ -715,6 +815,20 @@ impl MaterializedViewRuntimeFactory {
                 catalog, &plan,
             )
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            Some((columns, primary_key))
+        } else if let Ok(plan) =
+            velorix_core::view_plan::validate_supported_analytic_window_frame_sql(sql, catalog)
+        {
+            // In particular, bounded ROWS on LAG/LEAD is frame-runtime only.
+            let columns = velorix_core::view_plan::supported_analytic_window_frame_output_columns(
+                catalog, &plan,
+            )
+            .map_err(ApiError::bad_request)?;
+            Some((columns, vec![plan.output_key_column_id]))
+        } else {
+            None
+        };
+        if let Some((columns, primary_key)) = window_schema {
             let schema_fingerprint =
                 materialized_output_schema_fingerprint(view_id, "v1", &columns, &primary_key)?;
             return Ok(Some(vec![RelationSchema {
@@ -731,18 +845,11 @@ impl MaterializedViewRuntimeFactory {
                 let Ok(plan) = validate_supported_tumbling_window_sql(sql, catalog) else {
                     let Ok(plan) = validate_supported_analytic_row_number_sql(sql, catalog) else {
                         let Ok(plan) = validate_supported_filter_project_sql(sql, catalog) else {
-                            let Ok(plan) =
-                                velorix_core::view_plan::validate_supported_typed_map_sql(
-                                    sql, catalog,
-                                )
-                            else {
-                                return Ok(None);
-                            };
-                            return bag_stage_output_schema(
+                            return typed_map_output_schema(
                                 view_id,
-                                velorix_core::view_plan::supported_typed_map_output_columns(&plan),
-                            )
-                            .map(|schema| Some(vec![schema]));
+                                sql,
+                                std::slice::from_ref(catalog),
+                            );
                         };
                         return filter_project_output_schema(view_id, catalog, &plan)
                             .map(|schema| Some(vec![schema]));
@@ -766,6 +873,12 @@ impl MaterializedViewRuntimeFactory {
         catalogs: &[VelorixRelationCatalogV1],
         input_schema_fingerprint: &str,
     ) -> Result<Option<Vec<RelationSchema>>, ApiError> {
+        if has_fixed_binary_input(catalogs) {
+            return Ok(None);
+        }
+        if has_unbounded_output_order(sql) {
+            return typed_map_output_schema(view_id, sql, catalogs);
+        }
         if let Ok(plan) = velorix_core::view_plan::validate_supported_union_all_sql(sql, catalogs) {
             return bag_stage_output_schema(view_id, plan.output_columns)
                 .map(|schema| Some(vec![schema]));
@@ -778,6 +891,7 @@ impl MaterializedViewRuntimeFactory {
                 if let Some(program) = &projection.expression {
                     use velorix_core::view_plan::RuntimeScalarTypeV1;
                     let data_type = match program.root.result_type {
+                        RuntimeScalarTypeV1::Null => SqlDataType::Null,
                         RuntimeScalarTypeV1::Boolean => SqlDataType::Bool,
                         RuntimeScalarTypeV1::Int8 => SqlDataType::Int8,
                         RuntimeScalarTypeV1::Int16 => SqlDataType::Int16,
@@ -988,7 +1102,7 @@ impl StandingProgramRuntimeFactory for MaterializedViewRuntimeFactory {
             input_schema_fingerprint,
         )? {
             Some(schemas) => Ok(Some(schemas)),
-            None => infer_generic_dag_output_schema(view_id, sql, std::slice::from_ref(catalog)),
+            None => infer_remaining_output_schemas(view_id, sql, std::slice::from_ref(catalog)),
         }
     }
 
@@ -1006,7 +1120,7 @@ impl StandingProgramRuntimeFactory for MaterializedViewRuntimeFactory {
             input_schema_fingerprint,
         )? {
             Some(schemas) => Ok(Some(schemas)),
-            None => infer_generic_dag_output_schema(view_id, sql, catalogs),
+            None => infer_remaining_output_schemas(view_id, sql, catalogs),
         }
     }
 
@@ -1187,7 +1301,7 @@ impl ApiState {
                 DEFAULT_MAX_STANDING_RUNTIME_STATE_PAYLOAD_BYTES,
             max_standing_runtime_hot_state_bytes: DEFAULT_MAX_STANDING_RUNTIME_HOT_STATE_BYTES,
             max_standing_runtime_state_fragment_bytes: 4 * 1024 * 1024,
-            max_standing_runtime_expansion_bytes: 16 * 1024 * 1024,
+            max_standing_runtime_expansion_bytes: DEFAULT_MAX_STANDING_RUNTIME_EXPANSION_BYTES,
             max_standing_runtime_snapshot_bytes: 16 * 1024 * 1024,
             standing_runtime_resident_limit: runtime_residency::DEFAULT_RESIDENT_LIMIT,
             output_compaction_interval_epochs: 0,
@@ -4049,18 +4163,144 @@ fn parse_sql_identifier(sql: &str) -> Option<(String, usize)> {
 fn arrow_schema_from_incremental_relation_schema(
     schema: &RelationSchema,
 ) -> Result<Arc<Schema>, ApiError> {
+    arrow_schema_with_timestamp_units(schema, &[])
+}
+
+fn active_output_arrow_schema(
+    active: &ActiveMaterializedView,
+    schema: &RelationSchema,
+) -> Result<Arc<Schema>, ApiError> {
+    let Some(plan) = active
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.logical_plan.as_ref())
+    else {
+        return arrow_schema_from_incremental_relation_schema(schema);
+    };
+    execution_output_arrow_schema(&plan.execution, schema)
+}
+
+// Template planning and serving must see the same physical output types,
+// including when admission runs against an empty table.
+fn execution_output_arrow_schema(
+    execution: &VelorixLogicalViewExecutionV1,
+    schema: &RelationSchema,
+) -> Result<Arc<Schema>, ApiError> {
+    if !schema
+        .columns
+        .iter()
+        .any(|column| matches!(column.data_type, SqlDataType::Timestamp { timezone: None }))
+    {
+        return arrow_schema_from_incremental_relation_schema(schema);
+    }
+    let units = velorix_runtime::materialized_view_runtime::materialized_output_timestamp_units(
+        execution, schema,
+    )
+    .map_err(ApiError::bad_request)?;
+    arrow_schema_with_timestamp_units(schema, &units)
+}
+
+fn arrow_schema_with_timestamp_units(
+    schema: &RelationSchema,
+    units: &[TimeUnit],
+) -> Result<Arc<Schema>, ApiError> {
+    if !units.is_empty() && units.len() != schema.columns.len() {
+        return Err(ApiError::conflict("invalid output timestamp layout"));
+    }
     let fields = schema
         .columns
         .iter()
-        .map(|column| {
-            Ok(Field::new(
-                column.name.as_str(),
-                arrow_data_type_from_sql_data_type(&column.data_type)?,
-                column.nullable,
-            ))
+        .enumerate()
+        .map(|(index, column)| {
+            let mut ty = arrow_data_type_from_sql_data_type(&column.data_type)?;
+            if let (DataType::Timestamp(unit, None), Some(&planned)) = (&mut ty, units.get(index)) {
+                *unit = planned;
+            }
+            Ok(Field::new(column.name.as_str(), ty, column.nullable))
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
     Ok(Arc::new(Schema::new(fields)))
+}
+
+// Detached pages have no tick tag for an empty/all-null timestamp column.
+// Only that placeholder can be retyped. Never cast or relabel a stored tick.
+fn bind_output_timestamp_units(
+    batches: &mut [RecordBatch],
+    expected: &Arc<Schema>,
+) -> Result<(), ApiError> {
+    let mismatch = || ApiError::conflict("materialized page does not match the admitted schema");
+    for batch in batches {
+        let actual = batch.schema();
+        if actual == *expected {
+            continue;
+        }
+        if actual.fields().len() != expected.fields().len()
+            || actual.metadata() != expected.metadata()
+        {
+            return Err(mismatch());
+        }
+        let mut columns = batch.columns().to_vec();
+        for (index, column) in columns.iter_mut().enumerate() {
+            let field = actual.field(index);
+            let target = expected.field(index);
+            if field == target {
+                continue;
+            }
+            if field.data_type() != &DataType::Timestamp(TimeUnit::Nanosecond, None)
+                || !matches!(target.data_type(), DataType::Timestamp(_, None))
+                || field.clone().with_data_type(target.data_type().clone()) != *target
+                || column.null_count() != column.len()
+            {
+                return Err(mismatch());
+            }
+            *column = arrow::array::new_null_array(target.data_type(), column.len());
+        }
+        *batch = RecordBatch::try_new(expected.clone(), columns).map_err(ApiError::bad_request)?;
+    }
+    Ok(())
+}
+
+fn fixed_size_binary_width(length: u32) -> Result<i32, ApiError> {
+    i32::try_from(length)
+        .ok()
+        .filter(|width| *width > 0)
+        .ok_or_else(|| ApiError::bad_request("fixed binary width must be a positive Arrow i32"))
+}
+
+// FixedSizeBinary reserves every slot, including NULLs. Check the entire
+// batch before allocating its first column, not each column in isolation.
+fn checked_fixed_binary_bytes(
+    widths: impl Iterator<Item = u32>,
+    rows: usize,
+    limit: usize,
+) -> Result<usize, ApiError> {
+    let mut total = 0usize;
+    for length in widths {
+        let width = fixed_size_binary_width(length)? as usize;
+        total = width
+            .checked_mul(rows)
+            .and_then(|bytes| total.checked_add(bytes))
+            .filter(|bytes| *bytes <= limit && *bytes <= isize::MAX as usize)
+            .ok_or_else(|| {
+                ApiError::payload_too_large("fixed binary buffers exceed the expansion limit")
+            })?;
+    }
+    Ok(total)
+}
+
+fn sql_fixed_binary_bytes(
+    columns: &[ColumnSchema],
+    rows: usize,
+    limit: usize,
+) -> Result<usize, ApiError> {
+    checked_fixed_binary_bytes(
+        columns.iter().filter_map(|column| match column.data_type {
+            SqlDataType::Binary { length } => Some(length),
+            _ => None,
+        }),
+        rows,
+        limit,
+    )
 }
 
 fn arrow_data_type_from_sql_data_type(data_type: &SqlDataType) -> Result<DataType, ApiError> {
@@ -4087,7 +4327,10 @@ fn arrow_data_type_from_sql_data_type(data_type: &SqlDataType) -> Result<DataTyp
         | SqlDataType::Json
         | SqlDataType::Uuid
         | SqlDataType::Geometry => Ok(DataType::Utf8),
-        SqlDataType::Binary { .. } | SqlDataType::Varbinary => Ok(DataType::Binary),
+        SqlDataType::Binary { length } => {
+            Ok(DataType::FixedSizeBinary(fixed_size_binary_width(*length)?))
+        }
+        SqlDataType::Varbinary => Ok(DataType::Binary),
         SqlDataType::Date => Ok(DataType::Date32),
         SqlDataType::Time => Ok(DataType::Time64(TimeUnit::Nanosecond)),
         SqlDataType::Timestamp { timezone } => Ok(DataType::Timestamp(
@@ -4134,14 +4377,55 @@ fn arrow_data_type_from_sql_data_type(data_type: &SqlDataType) -> Result<DataTyp
     }
 }
 
+fn fixed_size_binary_array(
+    width: i32,
+    values: impl ExactSizeIterator<Item = Result<Option<Vec<u8>>, ApiError>>,
+    max_expansion_bytes: usize,
+) -> Result<ArrayRef, ApiError> {
+    checked_fixed_binary_bytes(
+        std::iter::once(width as u32),
+        values.len(),
+        max_expansion_bytes,
+    )?;
+    let mut builder = arrow::array::FixedSizeBinaryBuilder::with_capacity(values.len(), width);
+    for value in values {
+        match value? {
+            Some(bytes) => builder
+                .append_value(&bytes)
+                .map_err(ApiError::bad_request)?,
+            None => builder.append_null(),
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
 fn json_reader_column_to_arrow_array(
     column: &ColumnSchema,
     rows: &[Value],
+    max_expansion_bytes: usize,
 ) -> Result<ArrayRef, String> {
     let data_type =
         arrow_data_type_from_sql_data_type(&column.data_type).map_err(|error| error.to_string())?;
     if rows.is_empty() {
         return Ok(new_empty_array(&data_type));
+    }
+    // Published deltas carry hex strings, not Arrow JSON binary values.
+    if let DataType::FixedSizeBinary(width) = data_type {
+        let values = rows.iter().map(|row| {
+            let value =
+                row_column_value_for_json_reader(column, row).map_err(ApiError::bad_request)?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            let raw = value
+                .as_str()
+                .ok_or_else(|| ApiError::bad_request("expected hex string"))?;
+            parse_hex_binary(raw)
+                .map(Some)
+                .map_err(ApiError::bad_request)
+        });
+        return fixed_size_binary_array(width, values, max_expansion_bytes)
+            .map_err(|error| error.to_string());
     }
     let field = Arc::new(Field::new(
         column.name.as_str(),
@@ -4539,6 +4823,8 @@ async fn validate_query_policy_reference(
 struct ViewQueryPolicy {
     policy: QueryPolicy,
     limiter: Option<QueryExecutionLimiter>,
+    // Request-local only: never change the policy used for cache identity or admission.
+    warm_deadline: Option<tokio::time::Instant>,
 }
 
 async fn query_policy_for_view_api(
@@ -4555,11 +4841,13 @@ async fn query_policy_for_view_api(
         Ok(ViewQueryPolicy {
             policy: record.policy,
             limiter,
+            warm_deadline: None,
         })
     } else {
         Ok(ViewQueryPolicy {
             policy: QueryPolicy::default(),
             limiter: None,
+            warm_deadline: None,
         })
     }
 }
@@ -4568,6 +4856,7 @@ async fn validate_standing_runtime_create_api_metadata(
     view_id: &str,
     api: &MaterializedViewApiMetadata,
     output_schemas: &[RelationSchema],
+    execution: &VelorixLogicalViewExecutionV1,
 ) -> Result<(), ApiError> {
     validate_view_api_output_binding(view_id, api, output_schemas)?;
     let output_id = api_output_binding_id(view_id, api, output_schemas)?;
@@ -4592,7 +4881,7 @@ async fn validate_standing_runtime_create_api_metadata(
                 "standing runtime view `{view_id}` runtime metadata has no matching output schema `{output_id}`"
             ))
         })?;
-    let table_schema = arrow_schema_from_incremental_relation_schema(output_schema)?;
+    let table_schema = execution_output_arrow_schema(execution, output_schema)?;
     let bound_sql = render_view_sql_template_for_validation(sql_template, &api.request)?;
     validate_record_batch_table_query_with_bindings_and_policy(
         &output_id,
@@ -4726,7 +5015,7 @@ fn response_type_accepts_template_result(response_type: &str, data_type: &DataTy
         "float64" | "number" => matches!(data_type, DataType::Float32 | DataType::Float64),
         "bool" | "boolean" => matches!(data_type, DataType::Boolean),
         "decimal" => matches!(data_type, DataType::Decimal128(_, _) | DataType::Utf8),
-        "binary_hex" => matches!(data_type, DataType::Binary),
+        "binary_hex" => matches!(data_type, DataType::Binary | DataType::FixedSizeBinary(_)),
         "array" => matches!(data_type, DataType::List(_)),
         "object" => matches!(data_type, DataType::Struct(_) | DataType::Map(_, _)),
         // `json` deliberately accepts every Arrow value supported by the row
@@ -5042,11 +5331,23 @@ fn advance_sql_line_comment(sql: &str, offset: &mut usize) {
 }
 
 fn advance_sql_block_comment(sql: &str, offset: &mut usize) {
-    let rest = &sql[*offset..];
-    if let Some(comment_end) = rest[2..].find("*/") {
-        *offset += 2 + comment_end + 2;
-    } else {
-        *offset = sql.len();
+    let mut depth = 1;
+    *offset += 2;
+    while *offset < sql.len() {
+        match sql.as_bytes().get(*offset..*offset + 2) {
+            Some(b"/*") => {
+                depth += 1;
+                *offset += 2;
+            }
+            Some(b"*/") => {
+                *offset += 2;
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => *offset += 1,
+        }
     }
 }
 
@@ -5287,6 +5588,42 @@ struct BoundViewSql {
 
 const PREPARED_QUERY_NAME: &str = "velorix_query";
 
+// QueryBindValue's typed array variants have no validity bitmap. Membership
+// depends only on the presence of a NULL, not its position or multiplicity.
+// Keep that bit separately; never turn a NULL into a scalar sentinel.
+fn array_without_nulls(value: &Value) -> Option<Value> {
+    let elements = value.as_array()?;
+    elements
+        .iter()
+        .any(Value::is_null)
+        .then(|| Value::Array(elements.iter().filter(|v| !v.is_null()).cloned().collect()))
+}
+
+fn membership_bind_input(
+    prefix: &str,
+    value: Option<&Value>,
+    filters: &[String],
+    index: usize,
+    nullable_arrays: &mut BTreeSet<usize>,
+) -> Option<Value> {
+    if !filters.iter().any(|f| filter_name(f) == "is_array") {
+        return None;
+    }
+    // Reuse the scanner's token boundaries here: JOIN UNNEST and ordinary
+    // array parameters (notably JSON documents) must retain their own binds.
+    let function = prefix.trim_end().strip_suffix('(')?.trim_end();
+    let before_function = function
+        .get(..function.len().checked_sub("unnest".len())?)?
+        .trim_end();
+    let start = before_function.len().checked_sub("in".len())?;
+    if in_unnest_argument_start(prefix, start)? != prefix.len() {
+        return None;
+    }
+    let elements = array_without_nulls(value?)?;
+    nullable_arrays.insert(index);
+    Some(elements)
+}
+
 fn render_view_sql_template(
     template: &str,
     fields: &[MaterializedViewRequestFieldSpec],
@@ -5298,6 +5635,7 @@ fn render_view_sql_template(
         .collect::<BTreeMap<_, _>>();
     let mut output = String::with_capacity(template.len());
     let mut bind_values = Vec::new();
+    let mut nullable_arrays = BTreeSet::new();
     let mut offset = 0;
     let mut copied_until = 0;
 
@@ -5310,7 +5648,16 @@ fn render_view_sql_template(
                 "sql template references undeclared parameter `{name}`"
             ))
         })?;
-        match bind_value_for_template_parameter(name, spec, values.get(name), &filters)? {
+        let value = values.get(name);
+        let non_null = membership_bind_input(
+            &output,
+            value,
+            &filters,
+            bind_values.len() + 1,
+            &mut nullable_arrays,
+        );
+        match bind_value_for_template_parameter(name, spec, non_null.as_ref().or(value), &filters)?
+        {
             Some(value) => {
                 bind_values.push(value);
                 output.push_str(&format!("${}", bind_values.len()));
@@ -5322,10 +5669,13 @@ fn render_view_sql_template(
     }
     output.push_str(&template[copied_until..]);
 
-    Ok(BoundViewSql {
-        sql: output,
-        bind_values,
-    })
+    rewrite_unnest_with_nulls(
+        BoundViewSql {
+            sql: output,
+            bind_values,
+        },
+        &nullable_arrays,
+    )
 }
 
 fn render_caller_sql_as_bound_sql(
@@ -5333,7 +5683,6 @@ fn render_caller_sql_as_bound_sql(
     values: &BTreeMap<String, Value>,
 ) -> Result<String, ApiError> {
     let bound_sql = render_caller_sql_as_parameterized_bound_sql(sql, values)?;
-    let bound_sql = rewrite_array_unnest_placeholders(bound_sql)?;
     prepared_query_sql(bound_sql)
 }
 
@@ -5350,6 +5699,7 @@ fn render_caller_sql_as_parameterized_bound_sql(
 
     let mut output = String::with_capacity(sql.len());
     let mut bind_values = Vec::new();
+    let mut nullable_arrays = BTreeSet::new();
     let mut offset = 0;
     let mut used = BTreeSet::new();
 
@@ -5371,7 +5721,15 @@ fn render_caller_sql_as_parameterized_bound_sql(
             }
             let (name, filters) = parse_template_parameter_expression(expression)?;
             used.insert(name.to_string());
-            match caller_sql_parameter_bind_value(name, values.get(name), &filters)? {
+            let value = values.get(name);
+            let non_null = membership_bind_input(
+                &output,
+                value,
+                &filters,
+                bind_values.len() + 1,
+                &mut nullable_arrays,
+            );
+            match caller_sql_parameter_bind_value(name, non_null.as_ref().or(value), &filters)? {
                 Some(value) => {
                     bind_values.push(value);
                     output.push_str(&format!("${}", bind_values.len()));
@@ -5412,10 +5770,13 @@ fn render_caller_sql_as_parameterized_bound_sql(
         )));
     }
 
-    Ok(BoundViewSql {
-        sql: output,
-        bind_values,
-    })
+    rewrite_unnest_with_nulls(
+        BoundViewSql {
+            sql: output,
+            bind_values,
+        },
+        &nullable_arrays,
+    )
 }
 
 fn prepared_query_sql(bound_sql: BoundViewSql) -> Result<String, ApiError> {
@@ -5445,13 +5806,31 @@ fn prepared_query_sql(bound_sql: BoundViewSql) -> Result<String, ApiError> {
 }
 
 fn rewrite_array_unnest_placeholders(bound_sql: BoundViewSql) -> Result<BoundViewSql, ApiError> {
+    rewrite_unnest_with_nulls(bound_sql, &BTreeSet::new())
+}
+
+fn rewrite_unnest_with_nulls(
+    bound_sql: BoundViewSql,
+    nullable_arrays: &BTreeSet<usize>,
+) -> Result<BoundViewSql, ApiError> {
     if bound_sql.bind_values.is_empty() {
+        return Ok(bound_sql);
+    }
+    if nullable_arrays.is_empty()
+        && !bound_sql
+            .sql
+            .as_bytes()
+            .windows(6)
+            .any(|s| s.eq_ignore_ascii_case(b"unnest"))
+    {
         return Ok(bound_sql);
     }
 
     let mut output = String::with_capacity(bound_sql.sql.len());
     let mut bind_values = Vec::new();
     let mut offset = 0;
+    let mut empty_lists = 0;
+    let mut expanded_nulls = BTreeSet::new();
 
     while offset < bound_sql.sql.len() {
         let rest = &bound_sql.sql[offset..];
@@ -5479,16 +5858,24 @@ fn rewrite_array_unnest_placeholders(bound_sql: BoundViewSql) -> Result<BoundVie
                 ));
             };
             output.push_str("IN (");
-            if values.is_empty() {
-                output.push_str("NULL");
-            } else {
-                for (value_index, value) in values.into_iter().enumerate() {
-                    if value_index > 0 {
-                        output.push_str(", ");
-                    }
-                    bind_values.push(value);
-                    output.push_str(&format!("${}", bind_values.len()));
+            let has_null = nullable_arrays.contains(&index);
+            if values.is_empty() && !has_null {
+                // $0 is not a valid input bind. Mark the empty list for the
+                // AST pass, which can see the whole probe and its negation.
+                output.push_str("$0");
+                empty_lists += 1;
+            }
+            let has_values = !values.is_empty();
+            for (value_index, value) in values.into_iter().enumerate() {
+                if value_index > 0 {
+                    output.push_str(", ");
                 }
+                bind_values.push(value);
+                output.push_str(&format!("${}", bind_values.len()));
+            }
+            if has_null {
+                expanded_nulls.insert(index);
+                output.push_str(if has_values { ", NULL" } else { "NULL" });
             }
             output.push(')');
             offset = end;
@@ -5496,6 +5883,11 @@ fn rewrite_array_unnest_placeholders(bound_sql: BoundViewSql) -> Result<BoundVie
         }
         if rest.starts_with('$') {
             if let Some((end, index)) = parse_numbered_placeholder(&bound_sql.sql, offset) {
+                if nullable_arrays.contains(&index) {
+                    return Err(ApiError::bad_request(
+                        "nullable array parameters require IN UNNEST",
+                    ));
+                }
                 let value = bind_value_by_one_based_index(&bound_sql.bind_values, index)?;
                 bind_values.push(value.clone());
                 output.push_str(&format!("${}", bind_values.len()));
@@ -5512,10 +5904,74 @@ fn rewrite_array_unnest_placeholders(bound_sql: BoundViewSql) -> Result<BoundVie
         offset += ch.len_utf8();
     }
 
+    if expanded_nulls != *nullable_arrays {
+        return Err(ApiError::bad_request(
+            "nullable array parameters require IN UNNEST",
+        ));
+    }
+    if empty_lists > 0 {
+        output = lower_empty_memberships(&output, empty_lists)?;
+    } else if bind_values.is_empty()
+        && sql_has_statement_separator(trim_prepared_statement_sql(&output))
+    {
+        // All-NULL lists can consume the last bind before prepared_query_sql.
+        return Err(ApiError::bad_request(
+            "IN UNNEST requires a single SQL statement",
+        ));
+    }
     Ok(BoundViewSql {
         sql: output,
         bind_values,
     })
+}
+
+fn lower_empty_memberships(sql: &str, expected: usize) -> Result<String, ApiError> {
+    use sqlparser::ast::{visit_expressions_mut, BinaryOperator, Expr, Value as SqlValue};
+    use sqlparser::{dialect::GenericDialect, parser::Parser};
+    use std::ops::ControlFlow;
+
+    let mut statements =
+        Parser::parse_sql(&GenericDialect {}, sql).map_err(ApiError::bad_request)?;
+    let [statement] = statements.as_mut_slice() else {
+        return Err(ApiError::bad_request(
+            "IN UNNEST requires a single SQL statement",
+        ));
+    };
+    let mut replaced = 0;
+    let _ = visit_expressions_mut(statement, |expr| {
+        let Expr::InList {
+            expr: probe,
+            list,
+            negated,
+        } = expr
+        else {
+            return ControlFlow::Continue(());
+        };
+        let [Expr::Value(marker)] = list.as_slice() else {
+            return ControlFlow::Continue(());
+        };
+        if !matches!(&marker.value, SqlValue::Placeholder(p) if p == "$0") {
+            return ControlFlow::Continue(());
+        }
+        // Keep the probe in the plan for column resolution and bind
+        // numbering. IS NULL is total, even for a NULL probe. The
+        // enclosing AND FALSE / OR TRUE never yields UNKNOWN.
+        *expr = Expr::Nested(Box::new(Expr::BinaryOp {
+            left: Box::new(Expr::IsNull(probe.clone())),
+            op: if *negated {
+                BinaryOperator::Or
+            } else {
+                BinaryOperator::And
+            },
+            right: Box::new(Expr::Value(SqlValue::Boolean(*negated).into())),
+        }));
+        replaced += 1;
+        ControlFlow::<()>::Continue(())
+    });
+    if replaced != expected {
+        return Err(ApiError::bad_request("invalid empty IN UNNEST predicate"));
+    }
+    Ok(statement.to_string())
 }
 
 fn bind_value_by_one_based_index(
@@ -5594,9 +6050,15 @@ fn array_bind_value_elements(value: &QueryBindValue) -> Option<Vec<QueryBindValu
     }
 }
 
-fn parse_in_unnest_placeholder(sql: &str, offset: usize) -> Option<(usize, usize)> {
-    let mut cursor = offset;
-    cursor = parse_ascii_keyword(sql, cursor, "in")?;
+fn in_unnest_argument_start(sql: &str, offset: usize) -> Option<usize> {
+    let mut cursor = parse_ascii_keyword(sql, offset, "in")?;
+    if sql[..offset]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+    {
+        return None;
+    }
     let after_in = skip_ascii_whitespace(sql, cursor);
     if after_in == cursor {
         return None;
@@ -5604,9 +6066,13 @@ fn parse_in_unnest_placeholder(sql: &str, offset: usize) -> Option<(usize, usize
     cursor = parse_ascii_keyword(sql, after_in, "unnest")?;
     cursor = skip_ascii_whitespace(sql, cursor);
     cursor = consume_ascii_byte(sql, cursor, b'(')?;
-    cursor = skip_ascii_whitespace(sql, cursor);
-    let (after_placeholder, index) = parse_numbered_placeholder(sql, cursor)?;
-    cursor = skip_ascii_whitespace(sql, after_placeholder);
+    Some(skip_ascii_whitespace(sql, cursor))
+}
+
+fn parse_in_unnest_placeholder(sql: &str, offset: usize) -> Option<(usize, usize)> {
+    let start = in_unnest_argument_start(sql, offset)?;
+    let (after_placeholder, index) = parse_numbered_placeholder(sql, start)?;
+    let mut cursor = skip_ascii_whitespace(sql, after_placeholder);
     cursor = consume_ascii_byte(sql, cursor, b')')?;
     Some((cursor, index))
 }
@@ -5757,15 +6223,9 @@ fn copy_sql_line_comment(sql: &str, offset: &mut usize, output: &mut String) {
 }
 
 fn copy_sql_block_comment(sql: &str, offset: &mut usize, output: &mut String) {
-    let rest = &sql[*offset..];
-    if let Some(comment_end) = rest[2..].find("*/") {
-        let end = *offset + 2 + comment_end + 2;
-        output.push_str(&sql[*offset..end]);
-        *offset = end;
-    } else {
-        output.push_str(rest);
-        *offset = sql.len();
-    }
+    let start = *offset;
+    advance_sql_block_comment(sql, offset);
+    output.push_str(&sql[start..*offset]);
 }
 
 fn caller_sql_parameter_bind_value(
@@ -6018,7 +6478,7 @@ fn render_view_sql_template_for_validation(
 
     output.push_str(&template[copied_until..]);
 
-    Ok(BoundViewSql {
+    rewrite_array_unnest_placeholders(BoundViewSql {
         sql: output,
         bind_values,
     })
@@ -6335,7 +6795,9 @@ fn validate_array_filter_contract(name: &str, filter: &str) -> Result<(), ApiErr
 }
 
 fn validate_array_filter_value(name: &str, value: &Value, filter: &str) -> Result<(), ApiError> {
-    query_array_bind_value_for_json_value(name, value, filter).map(|_| ())
+    let non_null = array_without_nulls(value);
+    query_array_bind_value_for_json_value(name, non_null.as_ref().unwrap_or(value), filter)
+        .map(|_| ())
 }
 
 fn query_array_bind_value_for_json_value(
@@ -7010,7 +7472,6 @@ fn view_spec_from_request(
         .iter()
         .map(|catalog| catalog_input_relation_schema(catalog).map_err(ApiError::bad_request))
         .collect::<Result<Vec<_>, _>>()?;
-    validate_create_view_sql_source_contract(request)?;
     let source_kind = resolved_sql_source_kind_for_create_view(request);
     let output_relations = if source_kind == SqlSourceKind::StandingView && catalogs.is_empty() {
         let columns = match velorix_core::view_plan::validate_supported_constant_sql(&request.sql) {
@@ -7159,6 +7620,7 @@ fn projection_expression_output_type(
         SupportedProjectionExpr::Typed { program, .. } => {
             use velorix_core::view_plan::RuntimeScalarTypeV1;
             let ty = match program.root.result_type {
+                RuntimeScalarTypeV1::Null => SqlDataType::Null,
                 RuntimeScalarTypeV1::Boolean => SqlDataType::Bool,
                 RuntimeScalarTypeV1::Int8 => SqlDataType::Int8,
                 RuntimeScalarTypeV1::Int16 => SqlDataType::Int16,
@@ -7368,6 +7830,7 @@ fn filter_project_output_schema(
             .validate()
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
         let data_type = match projection.program.root.result_type {
+            RuntimeScalarTypeV1::Null => SqlDataType::Null,
             RuntimeScalarTypeV1::Boolean => SqlDataType::Bool,
             RuntimeScalarTypeV1::Int8 => SqlDataType::Int8,
             RuntimeScalarTypeV1::Int16 => SqlDataType::Int16,
@@ -8375,7 +8838,16 @@ fn public_business_row_matches(business_columns: &[&RelationColumnV1], row: &Val
         return false;
     }
     business_columns.iter().all(|column| {
-        relation_json_column_to_arrow_array(column, std::slice::from_ref(row)).is_ok()
+        // Shape disambiguation runs before the canonical batch allocation budget.
+        if matches!(
+            column.physical_arrow_type,
+            ArrowPhysicalTypeV1::FixedSizeBinary { .. }
+        ) {
+            return json_row_column_value(row, column)
+                .and_then(|v| v.map(|value| json_binary_value(column, value)).transpose())
+                .is_ok();
+        }
+        relation_json_column_to_arrow_array(column, std::slice::from_ref(row), 0).is_ok()
     })
 }
 
@@ -8521,6 +8993,7 @@ fn validate_public_row_fields(
 fn rows_to_record_batch(
     catalog: &VelorixRelationCatalogV1,
     rows: &[Value],
+    max_expansion_bytes: usize,
 ) -> Result<RecordBatch, ApiError> {
     if rows.is_empty() {
         return Err(ApiError::bad_request(
@@ -8531,12 +9004,23 @@ fn rows_to_record_batch(
     catalog
         .validate_ingest_adapter_scope()
         .map_err(ApiError::bad_request)?;
+    // Rows have already been normalized, including both halves of updates.
+    checked_fixed_binary_bytes(
+        catalog.relation_schema.columns.iter().filter_map(|column| {
+            match column.physical_arrow_type {
+                ArrowPhysicalTypeV1::FixedSizeBinary { length } => Some(length),
+                _ => None,
+            }
+        }),
+        rows.len(),
+        max_expansion_bytes,
+    )?;
     let schema = datafusion_schema_from_catalog(catalog).map_err(ApiError::bad_request)?;
     let arrays = catalog
         .relation_schema
         .columns
         .iter()
-        .map(|column| relation_json_column_to_arrow_array(column, rows))
+        .map(|column| relation_json_column_to_arrow_array(column, rows, max_expansion_bytes))
         .collect::<Result<Vec<_>, _>>()?;
 
     RecordBatch::try_new(schema, arrays).map_err(ApiError::bad_request)
@@ -8545,6 +9029,7 @@ fn rows_to_record_batch(
 fn relation_json_column_to_arrow_array(
     column: &RelationColumnV1,
     rows: &[Value],
+    max_expansion_bytes: usize,
 ) -> Result<ArrayRef, ApiError> {
     match &column.physical_arrow_type {
         ArrowPhysicalTypeV1::Boolean => Ok(Arc::new(BooleanArray::from(
@@ -8603,6 +9088,15 @@ fn relation_json_column_to_arrow_array(
         ArrowPhysicalTypeV1::LargeUtf8 => Ok(Arc::new(arrow::array::LargeStringArray::from(
             collect_relation_column_values(column, rows, json_string_value)?,
         ))),
+        ArrowPhysicalTypeV1::FixedSizeBinary { length } => {
+            let width = fixed_size_binary_width(*length)?;
+            let values = rows.iter().map(|row| {
+                json_row_column_value(row, column)?
+                    .map(|value| json_binary_value(column, value))
+                    .transpose()
+            });
+            fixed_size_binary_array(width, values, max_expansion_bytes)
+        }
         ArrowPhysicalTypeV1::Binary => {
             let values = collect_relation_column_values(column, rows, json_binary_value)?;
             Ok(Arc::new(BinaryArray::from_iter(
@@ -8634,7 +9128,7 @@ fn relation_json_column_to_arrow_array(
         ArrowPhysicalTypeV1::List { .. }
         | ArrowPhysicalTypeV1::Struct { .. }
         | ArrowPhysicalTypeV1::Map { .. } => {
-            relation_json_reader_column_to_arrow_array(column, rows)
+            relation_json_reader_column_to_arrow_array(column, rows, max_expansion_bytes)
         }
     }
 }
@@ -8642,6 +9136,7 @@ fn relation_json_column_to_arrow_array(
 fn relation_json_reader_column_to_arrow_array(
     column: &RelationColumnV1,
     rows: &[Value],
+    max_expansion_bytes: usize,
 ) -> Result<ArrayRef, ApiError> {
     let data_type = sql_type_from_catalog_column(column)?;
     let schema = ColumnSchema {
@@ -8649,7 +9144,8 @@ fn relation_json_reader_column_to_arrow_array(
         data_type,
         nullable: column.nullable,
     };
-    json_reader_column_to_arrow_array(&schema, rows).map_err(ApiError::bad_request)
+    json_reader_column_to_arrow_array(&schema, rows, max_expansion_bytes)
+        .map_err(ApiError::bad_request)
 }
 
 fn collect_relation_column_values<T>(
@@ -8922,11 +9418,16 @@ fn dictionary_utf8_array(
     key_type: &DictionaryKeyTypeV1,
     values: Vec<Option<String>>,
 ) -> Result<ArrayRef, ApiError> {
+    use arrow::datatypes::{UInt16Type, UInt32Type, UInt64Type, UInt8Type};
     match key_type {
         DictionaryKeyTypeV1::Int8 => dictionary_utf8_array_with_key::<Int8Type>(values),
         DictionaryKeyTypeV1::Int16 => dictionary_utf8_array_with_key::<Int16Type>(values),
         DictionaryKeyTypeV1::Int32 => dictionary_utf8_array_with_key::<Int32Type>(values),
         DictionaryKeyTypeV1::Int64 => dictionary_utf8_array_with_key::<Int64Type>(values),
+        DictionaryKeyTypeV1::UInt8 => dictionary_utf8_array_with_key::<UInt8Type>(values),
+        DictionaryKeyTypeV1::UInt16 => dictionary_utf8_array_with_key::<UInt16Type>(values),
+        DictionaryKeyTypeV1::UInt32 => dictionary_utf8_array_with_key::<UInt32Type>(values),
+        DictionaryKeyTypeV1::UInt64 => dictionary_utf8_array_with_key::<UInt64Type>(values),
     }
 }
 
@@ -9062,6 +9563,25 @@ fn validate_fixed_binary_length(
     )))
 }
 
+// REST JSON timestamps are epoch nanoseconds. Arrow IPC keeps native ticks,
+// including instants that cannot be represented in the JSON contract.
+fn timestamp_json<T: arrow::datatypes::ArrowPrimitiveType<Native = i64>>(
+    column: &ArrayRef,
+    row: usize,
+    scale: i64,
+) -> Result<Value, ApiError> {
+    column
+        .as_any()
+        .downcast_ref::<arrow::array::PrimitiveArray<T>>()
+        .ok_or_else(|| ApiError::internal("invalid timestamp Arrow column"))?
+        .value(row)
+        .checked_mul(scale)
+        .map(Value::from)
+        .ok_or_else(|| {
+            ApiError::bad_request("timestamp outside JSON nanosecond range; request Arrow")
+        })
+}
+
 fn arrow_value_to_json(column: &ArrayRef, row_index: usize) -> Result<Value, ApiError> {
     if column.is_null(row_index) {
         return Ok(Value::Null);
@@ -9148,11 +9668,33 @@ fn arrow_value_to_json(column: &ArrayRef, row_index: usize) -> Result<Value, Api
             .downcast_ref::<Time64NanosecondArray>()
             .ok_or_else(|| ApiError::internal("invalid Time64Nanosecond Arrow column"))?
             .value(row_index))),
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => Ok(json!(column
-            .as_any()
-            .downcast_ref::<TimestampNanosecondArray>()
-            .ok_or_else(|| ApiError::internal("invalid TimestampNanosecond Arrow column"))?
-            .value(row_index))),
+        DataType::Timestamp(unit, _) => {
+            use arrow::datatypes::{
+                TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+                TimestampSecondType,
+            };
+            match unit {
+                TimeUnit::Second => {
+                    timestamp_json::<TimestampSecondType>(column, row_index, 1_000_000_000)
+                }
+                TimeUnit::Millisecond => {
+                    timestamp_json::<TimestampMillisecondType>(column, row_index, 1_000_000)
+                }
+                TimeUnit::Microsecond => {
+                    timestamp_json::<TimestampMicrosecondType>(column, row_index, 1_000)
+                }
+                TimeUnit::Nanosecond => {
+                    timestamp_json::<TimestampNanosecondType>(column, row_index, 1)
+                }
+            }
+        }
+        DataType::FixedSizeBinary(_) => Ok(Value::String(format_hex_binary(
+            column
+                .as_any()
+                .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+                .ok_or_else(|| ApiError::internal("invalid FixedSizeBinary Arrow column"))?
+                .value(row_index),
+        ))),
         DataType::Binary => Ok(Value::String(format_hex_binary(
             column
                 .as_any()

@@ -30,20 +30,48 @@ struct OutputIpc {
 }
 
 pub(super) async fn demand_rows(router: &Router, view: &str, phase: &str) -> Value {
+    demand_rows_with_counters(router, view, phase, None).await
+}
+
+#[derive(Default)]
+struct DemandCounters {
+    requests: u32,
+    http_202: u32,
+    owner_pending: u32,
+    sleep_us: u128,
+}
+
+async fn demand_rows_with_counters(
+    router: &Router,
+    view: &str,
+    phase: &str,
+    mut counters: Option<&mut DemandCounters>,
+) -> Value {
     let path = format!("/v1/views/{view}/query");
     let mut last_pending = None;
     for _ in 0..64 {
         let response = call_json(router, Method::POST, &path, json!({})).await;
+        if let Some(counts) = counters.as_deref_mut() {
+            counts.requests += 1;
+        }
         if response.0 == StatusCode::OK {
             return response.1["rows"].clone();
         }
         assert_eq!(response.0, StatusCode::ACCEPTED, "{response:?}");
+        if let Some(counts) = counters.as_deref_mut() {
+            counts.http_202 += 1;
+        }
         assert_eq!(
             response.1["materialization"]["complete"], false,
             "{response:?}"
         );
         if response.1["materialization"]["status"] == "owner_unavailable_pending" {
+            let start = counters.as_ref().map(|_| std::time::Instant::now());
             tokio::time::sleep(Duration::from_millis(200)).await;
+            if let (Some(counts), Some(start)) = (counters.as_deref_mut(), start) {
+                counts.owner_pending += 1;
+                counts.sleep_us += start.elapsed().as_micros();
+            }
         }
         last_pending = Some(response);
     }
@@ -1159,6 +1187,159 @@ async fn public_ordered_projection_pages_survive_late_insert_and_recovery() {
     assert_eq!(Value::Array(rows), expected);
 }
 
+// DF56 arrow_files.slt index 63. Ingest the stream's four rows through the
+// public relation API; this exercises ordered materialization, not Arrow file I/O.
+#[tokio::test]
+async fn public_arrow_stream_ordered_boolean_counts_survive_retry_and_recovery() {
+    const VIEW: &str = "ordered_boolean_counts";
+    const INGEST: &str = "/v1/relations/arrow_stream/ingest";
+    const SQL: &str = "SELECT f2, COUNT(*) as cnt FROM arrow_stream GROUP BY f2 ORDER BY f2";
+
+    async fn post_created(router: &Router, path: &str, input: Value) {
+        let (status, body) = call_json(router, Method::POST, path, input).await;
+        assert_eq!(status, StatusCode::CREATED, "{path}: {body}");
+    }
+
+    let counts = ObjectStoreAccessCounts::default();
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(
+        Arc::new(InMemory::new()),
+        counts.clone(),
+    ));
+    let (state, raw_meta) =
+        test_api_state_with_in_memory_meta(store.clone(), "ordered-bool", false).await;
+    let meta = Arc::clone(state.meta_store.as_ref().unwrap());
+    let owner = state.owner_id.clone();
+    let router = app(state.with_experimental_advanced_view_features(false));
+    let columns = [
+        (
+            "f0",
+            VelorixLogicalTypeV1::Int32,
+            ArrowPhysicalTypeV1::Int32,
+        ),
+        ("f1", VelorixLogicalTypeV1::Utf8, ArrowPhysicalTypeV1::Utf8),
+        (
+            "f2",
+            VelorixLogicalTypeV1::Bool,
+            ArrowPhysicalTypeV1::Boolean,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(
+        |(ordinal, (name, logical_type, physical_arrow_type))| PublicRelationColumnV1 {
+            column_id: name.into(),
+            name: name.into(),
+            ordinal: ordinal as u32,
+            nullable: true,
+            logical_type,
+            physical_arrow_type,
+        },
+    )
+    .collect();
+    let catalog = PublicRelationCatalogV1 {
+        relation_schema: PublicRelationSchemaV1 {
+            relation_id: "arrow_stream".into(),
+            relation_name: "arrow_stream".into(),
+            relation_version: "v1".into(),
+            columns,
+            primary_key_column_ids: vec![],
+            allowed_operations: vec![RelationOperationV1::Insert],
+            event_time_column_id: None,
+        },
+        adapter_id: CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+    };
+    post_created(&router, "/v1/relations", json!({"catalog": catalog})).await;
+    post_created(
+        &router,
+        "/v1/views",
+        json!({
+            "view_id": VIEW, "input_relation_id": "arrow_stream",
+            "input_relation_version": "v1", "sql": SQL
+        }),
+    )
+    .await;
+    let batch = |offset: u64, rows: Value| {
+        json!({
+            "relation_version": "v1", "stream_id": "arrow_stream", "partition_id": 0,
+            "start_offset_inclusive": offset, "rows": rows
+        })
+    };
+    let seed = batch(
+        0,
+        json!([
+            {"f0": 1, "f1": "foo", "f2": true},
+            {"f0": 2, "f1": "bar", "f2": null},
+            {"f0": 3, "f1": "baz", "f2": false},
+            {"f0": 4, "f1": null, "f2": true}
+        ]),
+    );
+    post_created(&router, INGEST, seed).await;
+    assert_eq!(
+        demand_rows(&router, VIEW, "seed").await,
+        json!([{"f2": false, "cnt": 1}, {"f2": true, "cnt": 2}, {"f2": null, "cnt": 1}])
+    );
+
+    // Earlier in f0 order, not behind an event-time watermark.
+    let earlier = batch(4, json!([{"f0": 0, "f1": "earlier", "f2": false}]));
+    post_created(&router, INGEST, earlier.clone()).await;
+    let corrected =
+        json!([{"f2": false, "cnt": 2}, {"f2": true, "cnt": 2}, {"f2": null, "cnt": 1}]);
+    assert_eq!(demand_rows(&router, VIEW, "earlier").await, corrected);
+    let checkpoint = || meta.read_standing_runtime_checkpoint("default", VIEW, VIEW);
+    let published = checkpoint().await.unwrap().unwrap();
+    let (status, body) = call_json(&router, Method::POST, INGEST, earlier).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "duplicate");
+    assert_eq!(demand_rows(&router, VIEW, "retry").await, corrected);
+    assert_eq!(checkpoint().await.unwrap().unwrap(), published);
+
+    drop(router);
+    raw_meta
+        .set_partition_authority_clock_for_test(60_000)
+        .await;
+    counts.clear();
+    let restored =
+        restart_test_api_state_with_store(meta.clone(), owner, store, "ordered-bool-restart", true)
+            .await
+            .with_experimental_advanced_view_features(false);
+    assert_eq!(
+        restored
+            .restore_standing_program_runtimes_from_active_views()
+            .await
+            .unwrap(),
+        1
+    );
+    let router = app(restored);
+    assert_eq!(demand_rows(&router, VIEW, "restored").await, corrected);
+    assert_eq!(checkpoint().await.unwrap().unwrap(), published);
+    assert!(counts
+        .get_object_bytes()
+        .iter()
+        .any(|(path, bytes)| { path == &published.checkpoint_key && *bytes > 0 }));
+
+    let path = format!("/v1/views/{VIEW}/query");
+    let mut request = json!({"max_rows": 2});
+    for (page, expected) in corrected.as_array().unwrap().chunks(2).enumerate() {
+        let (status, body) = call_json(&router, Method::POST, &path, request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["rows"], json!(expected), "page {page}");
+        if page == 0 {
+            assert!(body["next_page_token"].is_string(), "{body}");
+            request["page_token"] = body["next_page_token"].clone();
+        } else {
+            assert!(body["next_page_token"].is_null(), "{body}");
+        }
+    }
+
+    let more = batch(5, json!([{"f0": 5, "f1": "after", "f2": null}]));
+    post_created(&router, INGEST, more).await;
+    assert_eq!(
+        demand_rows(&router, VIEW, "after recovery").await,
+        json!([{"f2": false, "cnt": 2}, {"f2": true, "cnt": 2}, {"f2": null, "cnt": 2}])
+    );
+    assert!(checkpoint().await.unwrap().unwrap().logical_epoch > published.logical_epoch);
+}
+
 async fn run_grouped_top_k(
     store: Arc<dyn ObjectStore>,
     meta: Arc<dyn MetaStore>,
@@ -1191,6 +1372,7 @@ async fn run_grouped_top_k(
     } else {
         None
     };
+    let interrupt_state = phases.contains(&"interrupt").then(|| state.clone());
     let router = app(state);
     let catalog = trace_bag_catalog();
     if initialize {
@@ -1283,49 +1465,68 @@ async fn run_grouped_top_k(
         }
         if phase == "interrupt" {
             let view = "grouped_top_0";
+            let state = interrupt_state.as_ref().unwrap();
+            let active = read_test_active_view(state, view).await.unwrap();
+            let identity = active_standing_runtime_identity(&active).unwrap();
+            let operation = state
+                .standing_runtime_operation_lock(identity, view)
+                .unwrap();
             let before = meta
                 .read_standing_runtime_checkpoint("default", view, view)
                 .await
                 .unwrap()
                 .unwrap();
-            failing.arm(format!(
-                "v1/standing-runtime-checkpoints/default/{view}/{view}/"
-            ));
-            let response = tokio::time::timeout(Duration::from_secs(20), async {
+            let (root, _) = before
+                .checkpoint_key
+                .rsplit_once("/epochs/")
+                .expect("seed checkpoint must identify its view's epoch namespace");
+            failing.arm_persistent(format!("{root}/epochs/"));
+            // Bound hangs only. A timed-out request may still own a detached
+            // commit, so keep rejecting writes across all pending responses.
+            let prior_failures = tokio::time::timeout(Duration::from_secs(120), async {
                 loop {
-                    let result = call_json(
+                    let prior_failures = failing.failed_put_count();
+                    let (status, _) = call_json(
                         &router,
                         Method::POST,
                         "/v1/views/grouped_top_0/query",
-                        json!({}),
+                        json!({"materialization":{"budget":{"max_duration_ms":20000}}}),
                     )
                     .await;
-                    if result.0 != StatusCode::ACCEPTED {
-                        break result;
+                    if status != StatusCode::ACCEPTED {
+                        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+                        break prior_failures;
                     }
+                    // The detached unit holds this lock through publication.
+                    // Its failed PUT must not qualify a later, unrelated 500.
+                    drop(operation.lock().await);
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             })
             .await
-            .expect("publication attempt after lease expiry");
-            assert_eq!(
-                response.0,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "{response:?}"
-            );
+            .expect("timed out waiting for the injected checkpoint failure");
+            // HTTP errors may be redacted. Require storage-side evidence instead.
             assert!(
-                failing.failing_prefix.lock().unwrap().is_none(),
-                "write failure did not fire"
+                failing.failed_put_count() > prior_failures,
+                "500 without a failed checkpoint PUT in the responding request"
             );
             let after = meta
                 .read_standing_runtime_checkpoint("default", view, view)
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(
-                before, after,
+            assert!(
+                before == after,
                 "failed checkpoint replaced the published pointer"
             );
+            for key in failing.disarm_persistent() {
+                let (_, parts) = ObjectKey::parse_standing_runtime_checkpoint(key.to_string())
+                    .expect("injected PUT must target a checkpoint record");
+                assert_eq!(parts.tenant_id, before.tenant_id);
+                assert_eq!(parts.program_id, before.program_id);
+                assert_eq!(parts.view_id, before.view_id);
+                assert_eq!(parts.logical_epoch, before.logical_epoch + 1);
+            }
             break;
         }
         if phase == "restored" {
@@ -1384,22 +1585,13 @@ async fn run_grouped_top_k(
             let mut first = None;
             for sample in 0..if profile { 4 } else { 1 } {
                 let before = counts.logical_snapshot();
+                let mut demand = DemandCounters::default();
+                let counters = profile.then_some(&mut demand);
                 let start = std::time::Instant::now();
-                let rows = demand_rows(&router, &view, phase).await;
+                let rows = demand_rows_with_counters(&router, &view, phase, counters).await;
                 let elapsed = start.elapsed().as_micros();
                 if profile {
                     let after = counts.logical_snapshot();
-                    if i == 0 && sample <= 1 {
-                        let paths = counts.get_paths();
-                        for path in paths
-                            .iter()
-                            .rev()
-                            .take((after.get_attempts - before.get_attempts) as usize)
-                            .rev()
-                        {
-                            println!("GETPATH {phase} {sample} {path}");
-                        }
-                    }
                     println!(
                         "TOPK {phase} {i} {sample} {elapsed} {} {} {} {} {} {} {} {} {}",
                         after.get_attempts - before.get_attempts,
@@ -1412,6 +1604,10 @@ async fn run_grouped_top_k(
                         after.copy_attempts - before.copy_attempts,
                         after.multipart_starts - before.multipart_starts
                     );
+                    println!(
+                        "DEMAND {phase} {i} {sample} {} {} {} {}",
+                        demand.requests, demand.http_202, demand.owner_pending, demand.sleep_us
+                    );
                 }
                 if let Some(original) = &first {
                     assert_eq!(original, &rows, "{view} {phase} repeat {sample}");
@@ -1422,6 +1618,24 @@ async fn run_grouped_top_k(
             let actual = first.unwrap();
             let actual = actual.as_array().unwrap();
             assert_eq!(actual.len(), *n, "{phase}: {sql}");
+            if !profile && phase == "restored" {
+                // Pagination must slice the global SQL order, not sort each storage page.
+                let path = format!("/v1/views/{view}/query");
+                let mut request = json!({"max_rows": 2});
+                for (page, chunk) in actual.chunks(2).enumerate() {
+                    let (status, body) =
+                        call_json(&router, Method::POST, &path, request.clone()).await;
+                    assert_eq!(status, StatusCode::OK, "{sql}: {body}");
+                    assert_eq!(body["rows"], json!(chunk), "{sql}: page {page}");
+                    let token = &body["next_page_token"];
+                    if (page + 1) * 2 < actual.len() {
+                        assert!(token.is_string(), "{sql}: {body}");
+                        request["page_token"] = token.clone();
+                    } else {
+                        assert!(token.is_null(), "{sql}: {body}");
+                    }
+                }
+            }
             for (row, want) in actual.iter().zip(expected.as_array().unwrap()) {
                 let mut fields = row.as_object().unwrap().clone();
                 assert_eq!(
@@ -2350,7 +2564,7 @@ async fn grouped_top_k_api_process_restart() {
         if profile {
             for line in stdout
                 .lines()
-                .filter(|line| line.starts_with("TOPK ") || line.starts_with("GETPATH "))
+                .filter(|line| line.starts_with("TOPK ") || line.starts_with("DEMAND "))
             {
                 println!("PROFILE {phase} {line}");
             }

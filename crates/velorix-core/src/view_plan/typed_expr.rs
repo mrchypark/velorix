@@ -129,11 +129,13 @@ pub enum RuntimeScalarTypeV1 {
     Utf8,
     Date32,
     TimestampNanosecond,
+    Null,
 }
 
 impl RuntimeScalarTypeV1 {
     pub fn canonical_tag(&self) -> &'static str {
         match self {
+            RuntimeScalarTypeV1::Null => "null",
             RuntimeScalarTypeV1::Boolean => "boolean",
             RuntimeScalarTypeV1::Int8 => "int8",
             RuntimeScalarTypeV1::Int16 => "int16",
@@ -288,10 +290,12 @@ pub enum BuiltinScalarFunctionV1 {
     GreatestTimestampNanosecond,
     LeastTimestampNanosecond,
     TryCastBoolean,
-    /// Epoch seconds to naive UTC, rounded to microseconds before nanosecond storage.
+    /// Numeric epoch seconds (including fractional seconds) or text to nanoseconds.
     TimestampFromEpochSeconds,
     ScaleIntervalNanoseconds,
-    TimestampToMicrosecondPrecision,
+    /// Default SQL TIMESTAMP cast. Keep the node so a native-unit child
+    /// is converted to checked nanoseconds before projection.
+    CastTimestampNanosecond,
     CaseBoolean,
     Int32ToInt64,
     AddInt32,
@@ -444,6 +448,8 @@ pub enum BuiltinScalarFunctionV1 {
     RoundInteger,
     #[serde(rename = "levenshtein")]
     Levenshtein,
+    /// DataFusion's width-preserving unary minus, not checked binary 0 - x.
+    NegateInteger,
 }
 
 impl TypedExprProgramV1 {
@@ -471,6 +477,11 @@ pub fn validate_typed_expr_node(node: &TypedExprNodeV1) -> Result<(), TypedExprE
     let mut pending = Vec::new();
     let mut current = Some(node);
     while let Some(node) = current {
+        if node.result_type == RuntimeScalarTypeV1::Null && !node.nullable {
+            return Err(TypedExprError::Invalid(
+                "Null expressions must be nullable".to_string(),
+            ));
+        }
         match &node.kind {
             TypedExprKindV1::Column { column_id } => {
                 if column_id.trim().is_empty() {
@@ -685,6 +696,7 @@ pub(super) fn builtin_call_result_type(
     use RuntimeScalarTypeV1::*;
     match function {
         BuiltinScalarFunctionV1::CoalesceScalar
+        | BuiltinScalarFunctionV1::NegateInteger
         | BuiltinScalarFunctionV1::AbsInteger
         | BuiltinScalarFunctionV1::RoundInteger => args[0].result_type,
         BuiltinScalarFunctionV1::CoalesceUtf8 => Utf8,
@@ -754,7 +766,7 @@ pub(super) fn builtin_call_result_type(
         | BuiltinScalarFunctionV1::ToTimestampNanos
         | BuiltinScalarFunctionV1::CaseTimestampNanosecond
         | BuiltinScalarFunctionV1::TimestampFromEpochSeconds
-        | BuiltinScalarFunctionV1::TimestampToMicrosecondPrecision
+        | BuiltinScalarFunctionV1::CastTimestampNanosecond
         | BuiltinScalarFunctionV1::GreatestTimestampNanosecond
         | BuiltinScalarFunctionV1::LeastTimestampNanosecond
         | BuiltinScalarFunctionV1::DateTruncHour
@@ -820,13 +832,8 @@ pub(super) fn builtin_call_result_type(
         | BuiltinScalarFunctionV1::Atan2Float64
         | BuiltinScalarFunctionV1::DegreesFloat64
         | BuiltinScalarFunctionV1::RadiansFloat64 => {
-            let operands = if function == BuiltinScalarFunctionV1::LogFloat64 {
-                // LOG(base, value) follows the value width, not the base.
-                args.last().map(std::slice::from_ref).unwrap_or_default()
-            } else {
-                args
-            };
-            if !operands.is_empty() && operands.iter().all(|arg| arg.result_type == Float32) {
+            // DataFusion 56 coerces both LOG operands to a common float width.
+            if !args.is_empty() && args.iter().all(|arg| arg.result_type == Float32) {
                 Float32
             } else {
                 Float64
@@ -891,8 +898,7 @@ pub(super) fn allowed_call_argument_types(
         BuiltinScalarFunctionV1::Int64ToUtf8 => &[Int32, Int64],
         BuiltinScalarFunctionV1::CaseBoolean => &[Boolean],
         BuiltinScalarFunctionV1::TryCastBoolean => &[Utf8, Boolean, Int64, Float64],
-        BuiltinScalarFunctionV1::TimestampFromEpochSeconds => &[Int64, Float64, Utf8],
-        BuiltinScalarFunctionV1::TimestampToMicrosecondPrecision => &[TimestampNanosecond],
+        BuiltinScalarFunctionV1::CastTimestampNanosecond => &[TimestampNanosecond],
         BuiltinScalarFunctionV1::ScaleIntervalNanoseconds => {
             if idx == 0 {
                 &[Int64]
@@ -939,6 +945,7 @@ pub(super) fn allowed_call_argument_types(
         | BuiltinScalarFunctionV1::OrBoolean
         | BuiltinScalarFunctionV1::NotBoolean => &[Boolean],
         BuiltinScalarFunctionV1::IsNullScalar => &[
+            Null,
             Boolean,
             Int8,
             Int16,
@@ -981,10 +988,6 @@ pub(super) fn allowed_call_argument_types(
             0 => &[Int64],
             _ => &[TimestampNanosecond],
         },
-        BuiltinScalarFunctionV1::ToTimestampSeconds
-        | BuiltinScalarFunctionV1::ToTimestampMillis
-        | BuiltinScalarFunctionV1::ToTimestampMicros
-        | BuiltinScalarFunctionV1::ToTimestampNanos => &[Int32, Int64],
         BuiltinScalarFunctionV1::JsonValid | BuiltinScalarFunctionV1::JsonExtractString => &[Utf8],
         BuiltinScalarFunctionV1::NullIfInt64 | BuiltinScalarFunctionV1::CoalesceInt64 => &[Int64],
         BuiltinScalarFunctionV1::CoalesceUtf8 | BuiltinScalarFunctionV1::NullIfUtf8 => &[Utf8],
@@ -1046,6 +1049,16 @@ pub(super) fn allowed_call_argument_types(
         }
         BuiltinScalarFunctionV1::ToDate => &[
             Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64, Utf8,
+        ],
+        // An all-NULL expression such as COALESCE(NULL, NULL) folds to Arrow Null.
+        BuiltinScalarFunctionV1::TimestampFromEpochSeconds => &[
+            Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64, Utf8, Null,
+        ],
+        BuiltinScalarFunctionV1::ToTimestampSeconds
+        | BuiltinScalarFunctionV1::ToTimestampMillis
+        | BuiltinScalarFunctionV1::ToTimestampMicros
+        | BuiltinScalarFunctionV1::ToTimestampNanos => &[
+            Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64, Null,
         ],
         BuiltinScalarFunctionV1::IsNan | BuiltinScalarFunctionV1::IsZero => &[
             Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64,
@@ -1128,6 +1141,7 @@ pub(super) fn allowed_call_argument_types(
         | BuiltinScalarFunctionV1::FloorFloat64
         | BuiltinScalarFunctionV1::GreatestFloat64
         | BuiltinScalarFunctionV1::LeastFloat64 => &[Float64, Int64],
+        BuiltinScalarFunctionV1::NegateInteger => &[Int32, Int64],
         BuiltinScalarFunctionV1::AbsInteger | BuiltinScalarFunctionV1::RoundInteger => {
             &[Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64]
         }
@@ -1344,7 +1358,7 @@ fn validate_temporal_unit_literal(
     Ok(())
 }
 
-fn validate_call_arity(
+pub(super) fn validate_call_arity(
     function: BuiltinScalarFunctionV1,
     args: &[TypedExprNodeV1],
 ) -> Result<(), TypedExprError> {
@@ -1382,7 +1396,7 @@ fn validate_call_arity(
         | BuiltinScalarFunctionV1::Int64ToUtf8
         | BuiltinScalarFunctionV1::TryCastBoolean
         | BuiltinScalarFunctionV1::TimestampFromEpochSeconds
-        | BuiltinScalarFunctionV1::TimestampToMicrosecondPrecision
+        | BuiltinScalarFunctionV1::CastTimestampNanosecond
         | BuiltinScalarFunctionV1::NotBoolean
         | BuiltinScalarFunctionV1::EpochSeconds => 1..=1,
         BuiltinScalarFunctionV1::GreatestTimestampNanosecond
@@ -1496,6 +1510,7 @@ fn validate_call_arity(
         | BuiltinScalarFunctionV1::TimestampSubtractNanoseconds => 2..=2,
         BuiltinScalarFunctionV1::DateAddDays => 2..=2,
         BuiltinScalarFunctionV1::AbsInteger
+        | BuiltinScalarFunctionV1::NegateInteger
         | BuiltinScalarFunctionV1::AbsFloat64
         | BuiltinScalarFunctionV1::CeilFloat64
         | BuiltinScalarFunctionV1::FloorFloat64 => 1..=1,

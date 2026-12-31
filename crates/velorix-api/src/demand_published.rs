@@ -58,6 +58,18 @@ pub(super) struct PositiveBaselinePageGroup {
 }
 
 impl DemandPublishedArtifact {
+    /// Use the selected commit, not a later (possibly partial) lineage head.
+    pub(super) fn completed_root_cuts(&self) -> Result<&BTreeMap<String, String>, ApiError> {
+        self.proof
+            .lineage
+            .get(self.header_index)
+            .filter(|header| header.checkpoint.logical_epoch == self.cursor.output_epoch)
+            .and_then(|header| header.demand_materialization.as_ref())
+            .filter(|progress| progress.full_complete)
+            .and_then(|progress| progress.root_cuts.as_ref())
+            .ok_or_else(|| invalid("published producer lacks a sealed physical source cut"))
+    }
+
     pub(super) fn is_baseline(&self) -> bool {
         !matches!(&self.payload, ArtifactPayload::Delta { .. })
     }
@@ -672,7 +684,11 @@ async fn load_page(
         return Err(invalid("published page binding mismatch"));
     }
     if materialized_output_pages::is_materialized_codec(&manifest.output_encoding) {
-        materialized_output_pages::validate_page_binding(manifest, &page)
+        materialized_output_pages::validate_page_binding_with_limit(
+            manifest,
+            &page,
+            state.max_standing_runtime_expansion_bytes,
+        )
     } else {
         // Current aggregate/ordered codec is one whole snapshot page. It must
         // equal the manifest payload; no hydration or assumed small page size.
@@ -799,17 +815,11 @@ pub(super) async fn load_demand_published_artifact(
     };
     // Convert all rows into a single vectorized RecordBatch while preserving
     // sparse artifact ordinals and original weights without bag consolidation.
-    let batches = if delta.records().is_empty() {
-        vec![published_delta_to_record_batch(
-            &artifact.binding,
-            &DeltaBatch::from_records([]),
-        )?]
-    } else {
-        vec![super::view_dependencies::published_rows_to_record_batch(
-            &artifact.binding,
-            delta.records(),
-        )?]
-    };
+    let batches = vec![super::view_dependencies::published_rows_to_record_batch(
+        &artifact.binding,
+        delta.records(),
+        state.max_standing_runtime_expansion_bytes,
+    )?];
     let binding = &artifact.binding;
     Ok((
         RelationInputBatch {
@@ -1203,6 +1213,7 @@ mod tests {
                     captured_cut_hash: "cut".into(),
                 }],
                 full_complete: false,
+                root_cuts: None,
                 event_time_replay_id: None,
                 event_time_output_readiness: Vec::new(),
             }),

@@ -371,6 +371,11 @@ fn checkpoint_publication_batched(
     // aggregate values and composite keys exactly as the public runtime query does.
     for chunk in canonical.chunks(normalization_rows.clamp(1, PAGE_ROWS)) {
         {
+            sql_fixed_binary_bytes(
+                &schema.columns,
+                chunk.len(),
+                GENERAL_CODEC_SPEC.max_page_state_bytes,
+            )?;
             let parts = chunk.iter().cloned().map(|mut row| {
                 row.weight = 1;
                 row
@@ -475,7 +480,7 @@ fn compact_batch_with_payload(
     output_encoding: &str,
     payload: &PageRows,
 ) -> Result<RecordBatch, ApiError> {
-    codec_spec(output_encoding).ok_or_else(invalid)?;
+    let spec = codec_spec(output_encoding).ok_or_else(invalid)?;
     use arrow::array::BinaryArray;
     use arrow::datatypes::{DataType, Field, Schema};
     let schema = payload.schema.as_ref().ok_or_else(invalid)?;
@@ -483,6 +488,8 @@ fn compact_batch_with_payload(
         return Err(invalid());
     }
     let rows = payload.rows.records();
+    // The compact IPC page stores one value per record, not per copy.
+    sql_fixed_binary_bytes(&schema.columns, rows.len(), spec.max_page_state_bytes)?;
     let single = DeltaBatch::from_records(rows.iter().map(|r| {
         let mut r = r.clone();
         r.weight = 1;
@@ -490,7 +497,7 @@ fn compact_batch_with_payload(
     }));
     // The bag codec extracts columns from the key first, the general
     // materialized codec from the value first.
-    let batch = if let Some(spec) = codec_spec(output_encoding).filter(|spec| spec.bag) {
+    let batch = if spec.bag {
         velorix_runtime::materialized_view_runtime::materialized_bag_canonical_batch_with_limit(
             schema,
             &single,
@@ -502,11 +509,9 @@ fn compact_batch_with_payload(
         )
     }
     .map_err(ApiError::bad_request)?;
-    let max_state_bytes =
-        codec_spec(output_encoding).map_or(MAX_INDEX_BYTES, |spec| spec.max_page_state_bytes);
     let state = velorix_core::arrow_state::ArrowState::from_serializable_bounded(
         &payload.rows,
-        max_state_bytes,
+        spec.max_page_state_bytes,
     )
     .map_err(ApiError::bad_request)?;
     let mut row_states = vec![None; batch.num_rows()];
@@ -615,6 +620,41 @@ fn decode_ipc_bounded(
     Ok((record, batch))
 }
 
+// Only a BAG can carry tagged timestamp ticks. Use the physical unit for
+// those fields, but still check every name, type, timezone and nullability
+// against the logical relation. Hidden proof state is not a SQL column.
+fn compact_output_schema(
+    schema: &RelationSchema,
+    batch: &RecordBatch,
+    bag: bool,
+) -> Result<(Arc<Schema>, bool), ApiError> {
+    let n = schema.columns.len();
+    if batch.num_columns() != n + 1 || batch.schema().field(n).name() != ROW_STATE_FIELD {
+        return Err(invalid());
+    }
+    let mut units = Vec::new();
+    if bag {
+        for (index, column) in batch.columns()[..n].iter().enumerate() {
+            if let DataType::Timestamp(unit, None) = column.data_type() {
+                if *unit != TimeUnit::Nanosecond {
+                    if column.null_count() == column.len() {
+                        return Err(invalid());
+                    }
+                    if units.is_empty() {
+                        units.resize(n, TimeUnit::Nanosecond);
+                    }
+                    units[index] = *unit;
+                }
+            }
+        }
+    }
+    let output = arrow_schema_with_timestamp_units(schema, &units)?;
+    if batch.schema().fields()[..n] != output.fields()[..] {
+        return Err(invalid());
+    }
+    Ok((output, !units.is_empty()))
+}
+
 fn decode_ipc_bounded_with_expansion(
     bytes: &[u8],
     max_expanded_bytes: usize,
@@ -691,17 +731,8 @@ fn decode_ipc_bounded_with_expansion(
     {
         return Err(invalid());
     }
-    let output_schema = arrow_schema_from_incremental_relation_schema(schema)?;
     let n = schema.columns.len();
-    if batch.num_columns() < n + 1 {
-        return Err(invalid());
-    }
-    if batch.schema().fields()[..n] != output_schema.fields()[..] {
-        return Err(invalid());
-    }
-    if batch.num_columns() != n + 1 || batch.schema().field(n).name() != ROW_STATE_FIELD {
-        return Err(invalid());
-    }
+    let (output_schema, tagged_timestamps) = compact_output_schema(schema, &batch, spec.bag)?;
     let row_states = batch
         .column(n)
         .as_any()
@@ -727,7 +758,7 @@ fn decode_ipc_bounded_with_expansion(
         return Err(invalid());
     }
     record.published_output = serde_json::to_value(payload).map_err(ApiError::internal)?;
-    if verify_canonical_reencode {
+    if verify_canonical_reencode || tagged_timestamps {
         // Proof rows and SQL columns must describe the same BAG, including nulls and
         // scalar normalization. Rebuild only for validation, never for SQL execution.
         let expected = compact_batch(&record)?;
@@ -1064,6 +1095,47 @@ fn validate_filtered_page_memory_budget(
     Ok(())
 }
 
+// The single-page reader expands the entire consolidated input before SQL
+// or result pagination. Bound that expansion independently of the wire limits.
+pub(super) fn pinned_input_rows(
+    rows: &DeltaBatch,
+    columns: &[ColumnSchema],
+    limits: velorix_runtime::materialized_view_runtime::RuntimeResourceLimits,
+    policy: QueryPolicy,
+) -> Result<usize, ApiError> {
+    let total = canonical_count_with_limit(rows, usize::MAX)?;
+    if total > limits.max_expansion_rows {
+        return Err(ApiError::bad_request(
+            "pinned input exceeds expansion row limit",
+        ));
+    }
+    let cap = limits.max_expansion_bytes.min(limits.max_snapshot_bytes);
+    let fixed = sql_fixed_binary_bytes(columns, total, cap)? as u64;
+    let expanded = expanded_page_json_bytes(rows)?;
+    if expanded.checked_add(fixed).is_none_or(|n| n > cap as u64) {
+        return Err(ApiError::bad_request(
+            "pinned input exceeds expansion byte limit",
+        ));
+    }
+    let required = filtered_page_memory_required(expanded, 0, fixed)?;
+    validate_filtered_page_memory_budget(required, policy)?;
+    Ok(total)
+}
+
+fn validate_page_selection_budget(
+    columns: &[ColumnSchema],
+    selected_rows: usize,
+    max_expansion_bytes: usize,
+    retained_bytes: u64,
+    policy: QueryPolicy,
+) -> Result<(), ApiError> {
+    let fixed_bytes = sql_fixed_binary_bytes(columns, selected_rows, max_expansion_bytes)?;
+    let required = retained_bytes
+        .checked_add(fixed_bytes as u64)
+        .ok_or_else(invalid)?;
+    validate_filtered_page_memory_budget(required, policy)
+}
+
 fn query_page_cache_key(
     state: &ApiState,
     manifest: &StandingRuntimeOutputManifestRecord,
@@ -1167,6 +1239,15 @@ async fn read_decoded_query_page_with_decoder(
         .into_inner()
         .map_err(|_| invalid())?
         .ok_or_else(invalid)?;
+    if batch.is_none() {
+        // Canonical validation rebuilds the full page, even for a partial read.
+        // Its weighted count is checked against the reference before conversion.
+        sql_fixed_binary_bytes(
+            &index.schema.columns,
+            reference.row_count,
+            max_expanded_bytes,
+        )?;
+    }
     let binding_started = std::time::Instant::now();
     validate_cached_page_binding_parts(
         CachedPageBindingInput {
@@ -1291,6 +1372,22 @@ fn canonical_count_with_limit(rows: &DeltaBatch, page_rows: usize) -> Result<usi
     Ok(count)
 }
 
+fn nanos_per_tick(unit: TimeUnit) -> i64 {
+    match unit {
+        TimeUnit::Second => 1_000_000_000,
+        TimeUnit::Millisecond => 1_000_000,
+        TimeUnit::Microsecond => 1_000,
+        TimeUnit::Nanosecond => 1,
+    }
+}
+
+// Match the runtime's timestamp_delta_value encoding. Page predicates use
+// epoch nanoseconds, even when BAG rows retain a coarser physical unit.
+fn timestamp_stat_nanos(value: &Value) -> Option<i64> {
+    let (unit, ticks) = crate::view_dependencies::published_timestamp_ticks(value)?;
+    ticks.checked_mul(nanos_per_tick(unit))
+}
+
 fn scalar(value: &Value, data_type: &SqlDataType) -> Option<PageScalar> {
     match data_type {
         SqlDataType::Utf8 => value.as_str().map(|s| PageScalar::Utf8(s.into())),
@@ -1307,7 +1404,9 @@ fn scalar(value: &Value, data_type: &SqlDataType) -> Option<PageScalar> {
             .as_f64()
             .filter(|n| n.is_finite())
             .map(PageScalar::Float),
-        SqlDataType::Timestamp { timezone: None } => value.as_i64().map(PageScalar::Timestamp),
+        SqlDataType::Timestamp { timezone: None } => {
+            timestamp_stat_nanos(value).map(PageScalar::Timestamp)
+        }
         // shortcut: timezone, decimals and Float32 bounds remain unknown until exact SQL coercions are verified.
         _ => None,
     }
@@ -1392,7 +1491,7 @@ fn page_statistics(
 
 fn may_match(
     predicate: &PagePredicate,
-    schema: &RelationSchema,
+    schema: &Schema,
     stats: &[ColumnStats],
     count: usize,
 ) -> bool {
@@ -1406,9 +1505,8 @@ fn may_match(
             may_match(a, schema, stats, count) || may_match(b, schema, stats, count)
         }
         PagePredicate::Null { column, negated } => schema
-            .columns
-            .iter()
-            .position(|c| c.name == *column)
+            .index_of(column)
+            .ok()
             .and_then(|i| stats.get(i))
             .is_none_or(|s| {
                 if *negated {
@@ -1418,16 +1516,25 @@ fn may_match(
                 }
             }),
         PagePredicate::Compare { column, op, value } => {
-            let Some(s) = schema
-                .columns
-                .iter()
-                .position(|c| c.name == *column)
-                .and_then(|i| stats.get(i))
-            else {
+            let Ok(index) = schema.index_of(column) else {
+                return true;
+            };
+            let Some(s) = stats.get(index) else {
                 return true;
             };
             if s.nulls == count {
                 return false;
+            }
+            // The residual SQL runs on native ticks. In particular, a UTF-8
+            // timestamp bind can be coerced to the column's precision. Never
+            // exclude a page on a boundary between two representable ticks.
+            if let PageScalar::Timestamp(ns) = value {
+                let DataType::Timestamp(unit, None) = schema.field(index).data_type() else {
+                    return true;
+                };
+                if *ns % nanos_per_tick(*unit) != 0 {
+                    return true;
+                }
             }
             let Some((lo, hi)) = s
                 .min
@@ -1512,7 +1619,7 @@ fn encode_bag_page_chunk(
     let (page, encoded, decoded_page) = if encode_bytes {
         let expanded_json_bytes = expanded_page_json_bytes(&page_rows.rows)?;
         let n = meta.schema.columns.len();
-        let output_schema = arrow_schema_from_incremental_relation_schema(meta.schema)?;
+        let (output_schema, _) = compact_output_schema(meta.schema, &batch, meta.spec.bag)?;
         let typed = RecordBatch::try_new(output_schema, batch.columns()[..n].to_vec())
             .map_err(ApiError::bad_request)?;
         let decoded = DecodedOutputPage {
@@ -2216,14 +2323,26 @@ pub(super) fn validate_page(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn validate_page_binding(
     manifest: &StandingRuntimeOutputManifestRecord,
     page: &StandingRuntimeOutputPageRecord,
 ) -> Result<DeltaBatch, ApiError> {
+    validate_page_binding_with_limit(manifest, page, DEFAULT_MAX_STANDING_RUNTIME_EXPANSION_BYTES)
+}
+
+pub(super) fn validate_page_binding_with_limit(
+    manifest: &StandingRuntimeOutputManifestRecord,
+    page: &StandingRuntimeOutputPageRecord,
+    max_expansion_bytes: usize,
+) -> Result<DeltaBatch, ApiError> {
     let rows = validate_page_binding_metadata(manifest, page)?;
     let index: PageIndex =
         serde_json::from_value(manifest.published_output.clone()).map_err(ApiError::bad_request)?;
-    if let Some(spec) = codec_spec(&page.output_encoding).filter(|spec| spec.bag) {
+    let spec = codec_spec(&page.output_encoding);
+    let expanded_rows = canonical_count_with_limit(&rows, spec.map_or(PAGE_ROWS, |s| s.page_rows))?;
+    sql_fixed_binary_bytes(&index.schema.columns, expanded_rows, max_expansion_bytes)?;
+    if let Some(spec) = spec.filter(|spec| spec.bag) {
         velorix_runtime::materialized_view_runtime::materialized_bag_canonical_batch_with_limit(
             &index.schema,
             &rows,
@@ -2462,10 +2581,35 @@ fn output_read_order(
     else {
         return Ok(None);
     };
-    if let velorix_core::view_plan::VelorixLogicalViewExecutionV1::TypedMap { plan } =
-        &plan.execution
-    {
-        return Ok((!plan.output_order.is_empty()).then(|| ReadOrder(plan.output_order.clone())));
+    match &plan.execution {
+        VelorixLogicalViewExecutionV1::TypedMap { plan } => {
+            let keys = &plan.output_order;
+            return Ok((!keys.is_empty()).then(|| ReadOrder(keys.clone())));
+        }
+        VelorixLogicalViewExecutionV1::NativeDag { plan, .. } => {
+            // Only the final output contract orders a DAG. Window, aggregate
+            // and intermediate ranking keys do not order the published bag.
+            if plan.output_order.is_empty() {
+                return Ok(None);
+            }
+            if &plan.output_schema != schema || schema.relation_id != output_id {
+                return Err(invalid());
+            }
+            if plan.output_order.iter().any(|key| {
+                schema
+                    .columns
+                    .iter()
+                    .filter(|column| column.name == key.column)
+                    .count()
+                    != 1
+            }) {
+                return Err(ApiError::bad_request(
+                    "native DAG output sort key must identify exactly one output column",
+                ));
+            }
+            return Ok(Some(ReadOrder(plan.output_order.clone())));
+        }
+        _ => {}
     }
     let mut top_k = plan.nodes.iter().filter_map(|node| match node {
         velorix_core::view_plan::VelorixLogicalViewPlanNodeV1::TopK {
@@ -2476,6 +2620,18 @@ fn output_read_order(
         _ => None,
     });
     let Some((column, descending)) = top_k.next() else {
+        if matches!(
+            &plan.execution,
+            VelorixLogicalViewExecutionV1::SingleKeySumCount { .. }
+                | VelorixLogicalViewExecutionV1::TwoInputJoinSumCount { .. }
+                | VelorixLogicalViewExecutionV1::FilterProject { .. }
+                | VelorixLogicalViewExecutionV1::LatestByKey { .. }
+                | VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { .. }
+        ) {
+            let keys = velorix_core::view_plan::keyed_output_order(&plan.view_sql, schema)
+                .map_err(|_| invalid())?;
+            return Ok((!keys.is_empty()).then_some(ReadOrder(keys)));
+        }
         return Ok(None);
     };
     if top_k.next().is_some() {
@@ -2528,6 +2684,7 @@ pub(super) async fn query_with_policy(
         request,
         None,
         read_order.as_ref(),
+        active_output_arrow_schema(active, schema)?,
         policy,
     );
     match policy.execution_timeout_ms {
@@ -2567,6 +2724,7 @@ pub(super) async fn query_filtered(
         request,
         Some((predicate, policy)),
         read_order.as_ref(),
+        active_output_arrow_schema(active, schema)?,
         policy,
     );
     match policy.execution_timeout_ms {
@@ -2666,6 +2824,7 @@ pub(super) async fn query_filtered_record(
         Some(record),
         row_range.map(|(offset, _)| offset),
         read_order.as_ref(),
+        active_output_arrow_schema(active, schema)?,
     );
     match policy.execution_timeout_ms {
         Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), query)
@@ -2691,7 +2850,17 @@ async fn query_bound_selected_policy(
     policy: QueryPolicy,
 ) -> Result<Option<MaterializedViewPage>, ApiError> {
     query_bound_selected_policy_with_order(
-        state, view_id, identity, output_id, family, schema, request, filter, None, policy,
+        state,
+        view_id,
+        identity,
+        output_id,
+        family,
+        schema,
+        request,
+        filter,
+        None,
+        arrow_schema_from_incremental_relation_schema(schema)?,
+        policy,
     )
     .await
 }
@@ -2707,11 +2876,24 @@ async fn query_bound_selected_policy_with_order(
     request: SnapshotPageRequest,
     filter: Option<(&PagePredicate, QueryPolicy)>,
     read_order: Option<&ReadOrder>,
+    expected_schema: Arc<Schema>,
     policy: QueryPolicy,
 ) -> Result<Option<MaterializedViewPage>, ApiError> {
     query_bound_selected_policy_at_pointer(
-        state, view_id, identity, output_id, family, schema, request, filter, policy, None, None,
-        None, read_order,
+        state,
+        view_id,
+        identity,
+        output_id,
+        family,
+        schema,
+        request,
+        filter,
+        policy,
+        None,
+        None,
+        None,
+        read_order,
+        expected_schema,
     )
     .await
 }
@@ -2731,8 +2913,28 @@ async fn query_bound_selected_policy_at_pointer(
     pinned_record: Option<&StandingRuntimeCheckpointRecord>,
     selected_row_offset: Option<usize>,
     read_order: Option<&ReadOrder>,
+    expected_schema: Arc<Schema>,
 ) -> Result<Option<MaterializedViewPage>, ApiError> {
     let pinned = captured_pointer.is_some();
+    // Neither the eager nor the pinned legacy reader can rank the complete
+    // output before slicing. This includes keyed and TypedMap reads.
+    let check_legacy_read = || {
+        if read_order.is_some() {
+            return Err(ApiError::service_unavailable(
+                "MATERIALIZATION_LAG: ordered reads require persisted materialized pages",
+            ));
+        }
+        Ok(())
+    };
+    let bind_legacy_page = |mut page: MaterializedViewPage| {
+        bind_output_timestamp_units(&mut page.batches, &expected_schema)?;
+        Ok(Some(page))
+    };
+    if read_order.is_some() && filter.is_some() && selected_row_offset.is_some() {
+        return Err(ApiError::bad_request(
+            "ordered reads cannot slice before exact SQL filtering",
+        ));
+    }
     let mut discovery_requests = 0;
     let mut discovered_bytes = None;
     let pointer = match captured_pointer {
@@ -2756,6 +2958,7 @@ async fn query_bound_selected_policy_at_pointer(
                 )
                 .await?
                 else {
+                    check_legacy_read()?;
                     return Ok(None);
                 };
                 charge_request(policy, &mut discovery_requests)?;
@@ -2786,6 +2989,7 @@ async fn query_bound_selected_policy_at_pointer(
         },
     };
     let Some(pointer) = pointer else {
+        check_legacy_read()?;
         return Ok(None);
     };
     if policy.max_object_requests.is_some_and(|max| max < 2) {
@@ -2899,6 +3103,7 @@ async fn query_bound_selected_policy_at_pointer(
         // The already-consumed metadata budget travels with the delegation so
         // the legacy reader cannot re-spend the same allowance.
         let Some(path) = matching.next() else {
+            check_legacy_read()?;
             if pinned {
                 return Ok(None);
             }
@@ -2915,7 +3120,7 @@ async fn query_bound_selected_policy_at_pointer(
                 metadata_requests,
             )
             .await
-            .map(Some);
+            .and_then(bind_legacy_page);
         };
         if matching.next().is_some() {
             return Err(invalid());
@@ -2964,6 +3169,7 @@ async fn query_bound_selected_policy_at_pointer(
         }
     };
     if !is_materialized_codec(&manifest.output_encoding) {
+        check_legacy_read()?;
         // A signed continuation must use the supplied immutable record, never
         // the legacy reader that resolves the latest head again.
         if pinned {
@@ -2982,7 +3188,7 @@ async fn query_bound_selected_policy_at_pointer(
             metadata_requests,
         )
         .await
-        .map(Some);
+        .and_then(bind_legacy_page);
     } // Explicit legacy reader remains responsible for v1.
     if manifest.checkpoint_key != pointer.checkpoint_key
         || manifest.logical_epoch != pointer.logical_epoch
@@ -3014,10 +3220,9 @@ async fn query_bound_selected_policy_at_pointer(
         .enumerate()
         .map(|(i, p)| {
             filter.is_none_or(|(predicate, _)| {
-                index
-                    .page_stats
-                    .as_ref()
-                    .is_none_or(|stats| may_match(predicate, schema, &stats[i], p.row_count))
+                index.page_stats.as_ref().is_none_or(|stats| {
+                    may_match(predicate, &expected_schema, &stats[i], p.row_count)
+                })
             })
         })
         .collect::<Vec<_>>();
@@ -3087,6 +3292,15 @@ async fn query_bound_selected_policy_at_pointer(
     let mut start = 0usize;
     let mut scan_bytes = metadata_bytes;
     let mut retained_bytes = metadata_bytes.saturating_mul(16);
+    // Page row counts include multiplicity. Preflight the whole selected range
+    // before taking any arrays, even when all values share a single NULL row.
+    validate_page_selection_budget(
+        &schema.columns,
+        end - offset,
+        state.max_standing_runtime_expansion_bytes,
+        retained_bytes,
+        policy,
+    )?;
     let mut candidate_start = 0usize;
     let mut files = 0usize;
     for (page, candidate) in manifest.pages.iter().zip(&candidates) {
@@ -3164,7 +3378,14 @@ async fn query_bound_selected_policy_at_pointer(
                     byte_count,
                     retained_bytes,
                 )?;
-                validate_filtered_page_memory_budget(required, policy)?;
+                let selected_rows = stop.min(end).saturating_sub(start.max(offset));
+                validate_page_selection_budget(
+                    &schema.columns,
+                    selected_rows,
+                    state.max_standing_runtime_expansion_bytes,
+                    required,
+                    policy,
+                )?;
             }
             let selection_started = std::time::Instant::now();
             let batch = if let Some(batch) = typed {
@@ -3258,6 +3479,7 @@ async fn query_bound_selected_policy_at_pointer(
         batches
             .push(canonical_batch(schema, &DeltaBatch::default()).map_err(ApiError::bad_request)?);
     }
+    bind_output_timestamp_units(&mut batches, &expected_schema)?;
     if let Some(read_order) = read_order {
         let range = if filter.is_none() || selected_row_offset.is_some() {
             let take = request
@@ -3268,6 +3490,13 @@ async fn query_bound_selected_policy_at_pointer(
         } else {
             0..selected_count
         };
+        validate_page_selection_budget(
+            &schema.columns,
+            range.len(),
+            state.max_standing_runtime_expansion_bytes,
+            retained_bytes,
+            policy,
+        )?;
         let sorted = velorix_core::view_plan::ordered_output_page(&batches, &read_order.0, range)
             .map_err(ApiError::bad_request)?;
         retained_bytes = retained_bytes
@@ -3458,6 +3687,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fixed_binary_page_budget_counts_null_copies_and_retained_memory() {
+        let columns = ["x", "y"].map(|name| ColumnSchema {
+            name: name.into(),
+            data_type: SqlDataType::Binary { length: 3 },
+            nullable: true,
+        });
+        let rows = DeltaBatch::from_records([DeltaRecord::new(
+            DeltaKey::from_json(json!({"x":null,"y":null})),
+            DeltaValue::from_json(Value::Null),
+            4,
+        )]);
+        let copies = canonical_count_with_limit(&rows, PAGE_ROWS).unwrap();
+        let policy = QueryPolicy {
+            memory_limit_bytes: Some(32),
+            ..QueryPolicy::default()
+        };
+        validate_page_selection_budget(&columns, copies, 24, 8, policy).unwrap();
+        assert!(validate_page_selection_budget(&columns, copies, 23, 8, policy).is_err());
+        assert!(validate_page_selection_budget(&columns, copies, 24, 9, policy).is_err());
+        assert!(validate_page_selection_budget(&columns, copies, 24, u64::MAX, policy).is_err());
+    }
+
+    #[test]
+    fn pinned_input_charges_weighted_expansion_not_result_limits() {
+        let rows = DeltaBatch::from_records([DeltaRecord::new(
+            DeltaKey::from_json(json!({"x":null})),
+            DeltaValue::from_json(Value::Null),
+            3,
+        )]);
+        let columns = [ColumnSchema {
+            name: "x".into(),
+            data_type: SqlDataType::Binary { length: 8 },
+            nullable: true,
+        }];
+        let mut limits =
+            velorix_runtime::materialized_view_runtime::RuntimeResourceLimits::default();
+        let mut policy = QueryPolicy {
+            max_output_rows: Some(1),
+            max_output_bytes: Some(16),
+            ..QueryPolicy::default()
+        };
+        let count = |limits, policy| pinned_input_rows(&rows, &columns, limits, policy);
+        assert_eq!(count(limits, policy).unwrap(), 3);
+        limits.max_expansion_rows = 2;
+        assert!(count(limits, policy).is_err());
+        limits.max_expansion_rows = 3;
+        limits.max_expansion_bytes = 24;
+        assert!(count(limits, policy).is_err());
+        limits.max_expansion_bytes += expanded_page_json_bytes(&rows).unwrap() as usize;
+        assert_eq!(count(limits, policy).unwrap(), 3);
+        policy.memory_limit_bytes = Some(24);
+        assert!(count(limits, policy).is_err());
+    }
+
+    #[test]
     fn expanded_page_cost_preserves_weighted_json_bytes_and_rechecks_policy() {
         let rows = DeltaBatch::from_records([
             DeltaRecord::new(
@@ -3500,6 +3784,7 @@ pub(crate) mod tests {
         });
         let rows =
             DeltaBatch::from_records([row(json!(2.), 5), row(json!(4.), 7), row(Value::Null, 3)]);
+        let physical = arrow_schema_from_incremental_relation_schema(&schema).unwrap();
         let stats = page_statistics(&fixture().1, &rows).unwrap();
         assert_eq!(stats[1].nulls, 3);
         for (predicate, expected) in [
@@ -3522,7 +3807,7 @@ pub(crate) mod tests {
             let filter =
                 velorix_core::query::materialized_page_predicate(&sql, &schema, &[]).unwrap();
             assert_eq!(
-                may_match(&filter, &schema, &stats, 15),
+                may_match(&filter, &physical, &stats, 15),
                 expected,
                 "{predicate}"
             );
@@ -3541,7 +3826,7 @@ pub(crate) mod tests {
             assert_eq!(
                 may_match(
                     &velorix_core::query::materialized_page_predicate(&sql, &schema, &[]).unwrap(),
-                    &schema,
+                    &physical,
                     &stats,
                     15
                 ),
@@ -4787,6 +5072,38 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn ordered_keyed_read_cannot_fall_back_to_canonical_checkpoint_order() {
+        let (checkpoint, schema) = fixture();
+        let state = crate::tests::test_api_state_with_store(
+            Arc::new(object_store::memory::InMemory::new()),
+            "ordered-keyed-read",
+            false,
+        )
+        .await;
+        let order = ReadOrder(vec![OutputSortKey {
+            column: "power".into(),
+            descending: true,
+            nulls_first: false,
+        }]);
+        let error = query_bound_selected_policy_with_order(
+            &state,
+            &schema.relation_id,
+            &checkpoint.identity,
+            &schema.relation_id,
+            GENERIC_FAMILY,
+            &schema,
+            SnapshotPageRequest::default(),
+            None,
+            Some(&order),
+            arrow_schema_from_incremental_relation_schema(&schema).unwrap(),
+            QueryPolicy::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.message.contains("MATERIALIZATION_LAG"), "{error:?}");
+    }
+
+    #[tokio::test]
     async fn native_legacy_without_stats_reads_all_rows_with_normal_bindings() {
         let (checkpoint, schema) = fixture();
         let (state, checkpoint, schema, _, _) = install_checkpoint_with_stats(
@@ -4884,6 +5201,93 @@ pub(crate) mod tests {
             record_batches_to_json_rows(&result).unwrap(),
             vec![json!({"n":1})]
         );
+    }
+
+    #[test]
+    fn tagged_timestamp_bounds_use_predicate_nanos_and_respect_physical_ticks() {
+        use velorix_core::query::materialized_page_predicate;
+
+        let (_, mut schema) = fixture();
+        schema.columns[1].data_type = SqlDataType::Timestamp { timezone: None };
+        for (tag, unit, scale) in [
+            ("timestamp_seconds", TimeUnit::Second, 1_000_000_000_i64),
+            ("timestamp_millis", TimeUnit::Millisecond, 1_000_000),
+            ("timestamp_micros", TimeUnit::Microsecond, 1_000),
+        ] {
+            let physical =
+                arrow_schema_with_timestamp_units(&schema, &[TimeUnit::Nanosecond, unit]).unwrap();
+            let rows = DeltaBatch::from_records([
+                row(json!({(tag): -1}), 1),
+                row(json!({(tag): 0}), 1),
+                row(Value::Null, 2),
+            ]);
+            let stats = page_statistics(&schema, &rows).unwrap();
+            assert_eq!(stats[1].min, Some(PageScalar::Timestamp(-scale)));
+            assert_eq!(stats[1].max, Some(PageScalar::Timestamp(0)));
+            assert_eq!(stats[1].nulls, 2);
+
+            let predicate = materialized_page_predicate(
+                "SELECT * FROM purchases_by_user WHERE power > TIMESTAMP '1970-01-01 00:00:00'",
+                &schema,
+                &[],
+            )
+            .unwrap();
+            assert!(!may_match(&predicate, &physical, &stats, 4));
+            for (text, expected) in [
+                ("1970-01-01T00:00:00", true),
+                ("1970-01-01T00:00:01", false),
+                ("1970-01-01T00:00:00.000000001", true),
+            ] {
+                let bound = materialized_page_predicate(
+                    "SELECT * FROM purchases_by_user WHERE power = $1",
+                    &schema,
+                    &[QueryBindValue::Timestamp(text.into())],
+                )
+                .unwrap();
+                assert_eq!(
+                    may_match(&bound, &physical, &stats, 4),
+                    expected,
+                    "{tag} {text}"
+                );
+            }
+
+            let last = i64::MAX / scale;
+            assert_eq!(
+                timestamp_stat_nanos(&json!({(tag): last})),
+                Some(last * scale)
+            );
+            for ticks in [last + 1, -last - 1] {
+                let rows = DeltaBatch::from_records([
+                    row(json!({(tag): ticks}), 1),
+                    row(json!({(tag): 0}), 1),
+                    row(Value::Null, 2),
+                ]);
+                let unknown = page_statistics(&schema, &rows).unwrap();
+                assert_eq!(unknown[1].nulls, 2);
+                assert!(unknown[1].min.is_none() && unknown[1].max.is_none());
+                assert!(may_match(&predicate, &physical, &unknown, 4));
+            }
+        }
+    }
+
+    #[test]
+    fn timestamp_bounds_reject_ambiguous_tags_and_zoned_columns() {
+        let ty = SqlDataType::Timestamp { timezone: None };
+        assert_eq!(scalar(&json!(-1), &ty), Some(PageScalar::Timestamp(-1)));
+        for invalid in [
+            json!({}),
+            json!({"timestamp_nanos": 1}),
+            json!({"timestamp_micros": 1, "timestamp_millis": 1}),
+            json!({"timestamp_seconds": "1"}),
+            json!({"timestamp_millis": 1.5}),
+            json!({"timestamp_micros": null}),
+        ] {
+            assert_eq!(scalar(&invalid, &ty), None);
+        }
+        let zoned = SqlDataType::Timestamp {
+            timezone: Some("UTC".into()),
+        };
+        assert_eq!(scalar(&json!({"timestamp_seconds": 1}), &zoned), None);
     }
 
     #[tokio::test]

@@ -3,13 +3,14 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, DictionaryArray, Float32Array,
-    Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, StringArray,
-    Time64NanosecondArray, TimestampNanosecondArray, UInt16Array, UInt32Array, UInt64Array,
-    UInt8Array,
+    Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, DictionaryArray,
+    FixedSizeBinaryArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array,
+    Int8Array, StringArray, Time64NanosecondArray, TimestampNanosecondArray, UInt16Array,
+    UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow::datatypes::{
-    DataType, Field, Int16Type, Int32Type, Int64Type, Int8Type, Schema, TimeUnit,
+    DataType, Field, Int16Type, Int32Type, Int64Type, Int8Type, Schema, TimeUnit, UInt16Type,
+    UInt32Type, UInt64Type, UInt8Type,
 };
 use arrow::record_batch::RecordBatch;
 use serde::{Deserialize, Serialize};
@@ -472,6 +473,9 @@ pub enum ArrowPhysicalTypeV1 {
     LargeUtf8,
     Utf8View,
     Binary,
+    FixedSizeBinary {
+        length: u32,
+    },
     Date32,
     Time64Nanosecond,
     TimestampNanosecond {
@@ -494,6 +498,16 @@ pub enum ArrowPhysicalTypeV1 {
     },
 }
 
+// Catalog and SQL lengths are unsigned, but Arrow encodes the width as i32.
+// Check the conversion even when constructing a schema without any rows.
+pub(crate) fn fixed_size_binary_width(length: u32) -> Result<i32, RelationSchemaError> {
+    i32::try_from(length).ok().filter(|width| *width > 0).ok_or(
+        RelationSchemaError::InvalidRelationSchema {
+            field: "binary_length",
+        },
+    )
+}
+
 impl ArrowPhysicalTypeV1 {
     fn validate(&self) -> Result<(), RelationSchemaError> {
         self.validate_with_depth(0)
@@ -507,6 +521,7 @@ impl ArrowPhysicalTypeV1 {
         }
         match self {
             Self::Decimal128 { precision, scale } => validate_decimal(*precision, *scale),
+            Self::FixedSizeBinary { length } => fixed_size_binary_width(*length).map(|_| ()),
             Self::TimestampNanosecond { timezone } => validate_timezone(timezone.as_deref()),
             Self::List { element_type } => element_type.validate_with_depth(depth + 1),
             Self::Struct { fields } => validate_arrow_struct_fields(fields, depth),
@@ -555,6 +570,10 @@ pub enum DictionaryKeyTypeV1 {
     Int16,
     Int32,
     Int64,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1348,6 +1367,9 @@ fn data_type_for_arrow_physical_type(
         ArrowPhysicalTypeV1::LargeUtf8 => DataType::LargeUtf8,
         ArrowPhysicalTypeV1::Utf8View => DataType::Utf8View,
         ArrowPhysicalTypeV1::Binary => DataType::Binary,
+        ArrowPhysicalTypeV1::FixedSizeBinary { length } => {
+            DataType::FixedSizeBinary(fixed_size_binary_width(*length)?)
+        }
         ArrowPhysicalTypeV1::Date32 => DataType::Date32,
         ArrowPhysicalTypeV1::Time64Nanosecond => DataType::Time64(TimeUnit::Nanosecond),
         ArrowPhysicalTypeV1::TimestampNanosecond { timezone } => {
@@ -1405,6 +1427,10 @@ fn dictionary_key_data_type(key_type: &DictionaryKeyTypeV1) -> DataType {
         DictionaryKeyTypeV1::Int16 => DataType::Int16,
         DictionaryKeyTypeV1::Int32 => DataType::Int32,
         DictionaryKeyTypeV1::Int64 => DataType::Int64,
+        DictionaryKeyTypeV1::UInt8 => DataType::UInt8,
+        DictionaryKeyTypeV1::UInt16 => DataType::UInt16,
+        DictionaryKeyTypeV1::UInt32 => DataType::UInt32,
+        DictionaryKeyTypeV1::UInt64 => DataType::UInt64,
     }
 }
 
@@ -1617,14 +1643,12 @@ enum IncrementalKeyColumn<'a> {
     Float32(&'a Float32Array),
     Float64(&'a Float64Array),
     Binary(&'a BinaryArray),
+    FixedSizeBinary(&'a FixedSizeBinaryArray),
     Decimal128(&'a Decimal128Array, u8, u8),
     Date32(&'a Date32Array),
     Time64Nanosecond(&'a Time64NanosecondArray),
     TimestampNanosecond(&'a TimestampNanosecondArray),
-    DictionaryUtf8Int8(&'a DictionaryArray<Int8Type>, &'a StringArray),
-    DictionaryUtf8Int16(&'a DictionaryArray<Int16Type>, &'a StringArray),
-    DictionaryUtf8Int32(&'a DictionaryArray<Int32Type>, &'a StringArray),
-    DictionaryUtf8Int64(&'a DictionaryArray<Int64Type>, &'a StringArray),
+    DictionaryUtf8(&'a dyn DictionaryKeys, &'a StringArray),
 }
 
 enum IncrementalValueColumn<'a> {
@@ -1655,21 +1679,13 @@ impl IncrementalKeyColumn<'_> {
             Self::Float32(column) => column.is_null(row),
             Self::Float64(column) => column.is_null(row),
             Self::Binary(column) => column.is_null(row),
+            Self::FixedSizeBinary(column) => column.is_null(row),
             Self::Decimal128(column, _, _) => column.is_null(row),
             Self::Date32(column) => column.is_null(row),
             Self::Time64Nanosecond(column) => column.is_null(row),
             Self::TimestampNanosecond(column) => column.is_null(row),
-            Self::DictionaryUtf8Int8(column, values) => {
-                dictionary_utf8_is_null(column, values, row)
-            }
-            Self::DictionaryUtf8Int16(column, values) => {
-                dictionary_utf8_is_null(column, values, row)
-            }
-            Self::DictionaryUtf8Int32(column, values) => {
-                dictionary_utf8_is_null(column, values, row)
-            }
-            Self::DictionaryUtf8Int64(column, values) => {
-                dictionary_utf8_is_null(column, values, row)
+            Self::DictionaryUtf8(column, values) => {
+                column.key_index(row).is_none_or(|key| values.is_null(key))
             }
         }
     }
@@ -1723,20 +1739,15 @@ impl IncrementalKeyColumn<'_> {
                 *scale
             )?)),
             Self::Binary(column) => Ok(json!(format_hex_binary(column.value(row)))),
+            Self::FixedSizeBinary(column) => Ok(json!(format_hex_binary(column.value(row)))),
             Self::Date32(column) => Ok(json!(column.value(row))),
             Self::Time64Nanosecond(column) => Ok(json!(column.value(row))),
             Self::TimestampNanosecond(column) => Ok(json!(column.value(row))),
-            Self::DictionaryUtf8Int8(column, values) => {
-                Ok(json!(dictionary_utf8_value(column, values, row)))
-            }
-            Self::DictionaryUtf8Int16(column, values) => {
-                Ok(json!(dictionary_utf8_value(column, values, row)))
-            }
-            Self::DictionaryUtf8Int32(column, values) => {
-                Ok(json!(dictionary_utf8_value(column, values, row)))
-            }
-            Self::DictionaryUtf8Int64(column, values) => {
-                Ok(json!(dictionary_utf8_value(column, values, row)))
+            Self::DictionaryUtf8(column, values) => {
+                let key = column
+                    .key_index(row)
+                    .expect("caller checked dictionary key is non-null");
+                Ok(json!(values.value(key)))
             }
         }
     }
@@ -1831,6 +1842,9 @@ fn incremental_key_column<'a>(
         }
         ArrowPhysicalTypeV1::Binary => {
             binary_column(batch, column.name.as_str()).map(IncrementalKeyColumn::Binary)
+        }
+        ArrowPhysicalTypeV1::FixedSizeBinary { .. } => {
+            fixed_size_binary_column(batch, &column.name).map(IncrementalKeyColumn::FixedSizeBinary)
         }
         ArrowPhysicalTypeV1::Decimal128 { precision, scale } => {
             decimal128_column(batch, column.name.as_str())
@@ -1934,10 +1948,27 @@ primitive_column_reader!(uint64_column, UInt64Array, "UInt64");
 primitive_column_reader!(float32_column, Float32Array, "Float32");
 primitive_column_reader!(binary_column, BinaryArray, "Binary");
 primitive_column_reader!(
+    fixed_size_binary_column,
+    FixedSizeBinaryArray,
+    "FixedSizeBinary"
+);
+primitive_column_reader!(
     time64_nanosecond_column,
     Time64NanosecondArray,
     "Time64(Nanosecond)"
 );
+
+// Bind the exact Arrow key type once per batch. Dictionary indices are
+// batch-local; only the referenced string is a logical incremental key.
+trait DictionaryKeys {
+    fn key_index(&self, row: usize) -> Option<usize>;
+}
+
+impl<K: arrow::array::types::ArrowDictionaryKeyType> DictionaryKeys for DictionaryArray<K> {
+    fn key_index(&self, row: usize) -> Option<usize> {
+        self.key(row)
+    }
+}
 
 fn dictionary_utf8_column<'a>(
     batch: &'a RecordBatch,
@@ -1945,7 +1976,7 @@ fn dictionary_utf8_column<'a>(
     key_type: &DictionaryKeyTypeV1,
 ) -> Result<IncrementalKeyColumn<'a>, IncrementalInputAdapterError> {
     macro_rules! downcast_dictionary {
-        ($arrow_key_type:ty, $variant:ident) => {{
+        ($arrow_key_type:ty) => {{
             let column = batch
                 .column_by_name(name)
                 .ok_or_else(|| IncrementalInputAdapterError::MalformedArrowInput {
@@ -1963,40 +1994,19 @@ fn dictionary_utf8_column<'a>(
                 .ok_or_else(|| IncrementalInputAdapterError::MalformedArrowInput {
                     reason: format!("`{name}` dictionary values must be DictionaryUtf8"),
                 })?;
-            Ok(IncrementalKeyColumn::$variant(column, values))
+            Ok(IncrementalKeyColumn::DictionaryUtf8(column, values))
         }};
     }
 
     match key_type {
-        DictionaryKeyTypeV1::Int8 => downcast_dictionary!(Int8Type, DictionaryUtf8Int8),
-        DictionaryKeyTypeV1::Int16 => downcast_dictionary!(Int16Type, DictionaryUtf8Int16),
-        DictionaryKeyTypeV1::Int32 => downcast_dictionary!(Int32Type, DictionaryUtf8Int32),
-        DictionaryKeyTypeV1::Int64 => downcast_dictionary!(Int64Type, DictionaryUtf8Int64),
-    }
-}
-
-fn dictionary_utf8_value<'a, K>(
-    column: &'a DictionaryArray<K>,
-    values: &'a StringArray,
-    row: usize,
-) -> &'a str
-where
-    K: arrow::array::types::ArrowDictionaryKeyType,
-{
-    values.value(
-        column
-            .key(row)
-            .expect("caller checked dictionary key is non-null"),
-    )
-}
-
-fn dictionary_utf8_is_null<K>(column: &DictionaryArray<K>, values: &StringArray, row: usize) -> bool
-where
-    K: arrow::array::types::ArrowDictionaryKeyType,
-{
-    match column.key(row) {
-        Some(key) => values.is_null(key),
-        None => true,
+        DictionaryKeyTypeV1::Int8 => downcast_dictionary!(Int8Type),
+        DictionaryKeyTypeV1::Int16 => downcast_dictionary!(Int16Type),
+        DictionaryKeyTypeV1::Int32 => downcast_dictionary!(Int32Type),
+        DictionaryKeyTypeV1::Int64 => downcast_dictionary!(Int64Type),
+        DictionaryKeyTypeV1::UInt8 => downcast_dictionary!(UInt8Type),
+        DictionaryKeyTypeV1::UInt16 => downcast_dictionary!(UInt16Type),
+        DictionaryKeyTypeV1::UInt32 => downcast_dictionary!(UInt32Type),
+        DictionaryKeyTypeV1::UInt64 => downcast_dictionary!(UInt64Type),
     }
 }
 
@@ -2165,6 +2175,10 @@ fn validate_logical_physical_type_pair(
         (VelorixLogicalTypeV1::Char { .. }, ArrowPhysicalTypeV1::DictionaryUtf8 { .. }) => true,
         (VelorixLogicalTypeV1::Uuid, ArrowPhysicalTypeV1::Utf8) => true,
         (VelorixLogicalTypeV1::Binary { .. }, ArrowPhysicalTypeV1::Binary) => true,
+        (
+            VelorixLogicalTypeV1::Binary { length: logical },
+            ArrowPhysicalTypeV1::FixedSizeBinary { length: physical },
+        ) => logical == physical,
         (VelorixLogicalTypeV1::Varbinary, ArrowPhysicalTypeV1::Binary) => true,
         (VelorixLogicalTypeV1::Date, ArrowPhysicalTypeV1::Date32) => true,
         (VelorixLogicalTypeV1::Time, ArrowPhysicalTypeV1::Time64Nanosecond) => true,

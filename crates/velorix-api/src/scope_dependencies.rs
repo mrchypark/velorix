@@ -232,7 +232,11 @@ impl ScopeDependencies {
         // (canceling duplicates, zero weights) fall back per record.
         let canonical = net.len() == records.len() && net.iter().eq(records.iter());
         let batches: Vec<RecordBatch> = if canonical {
-            let batch = published_delta_to_record_batch(published_relation, &delta)?;
+            let batch = published_delta_to_record_batch(
+                published_relation,
+                &delta,
+                DEFAULT_MAX_STANDING_RUNTIME_EXPANSION_BYTES,
+            )?;
             if batch.num_rows() != records.len() {
                 return Err(ApiError::bad_request(
                     "published delta batch row count does not match the input records",
@@ -245,6 +249,7 @@ impl ScopeDependencies {
                 batches.push(published_delta_to_record_batch(
                     published_relation,
                     &DeltaBatch::from_records(std::iter::once(record.clone())),
+                    DEFAULT_MAX_STANDING_RUNTIME_EXPANSION_BYTES,
                 )?);
             }
             batches

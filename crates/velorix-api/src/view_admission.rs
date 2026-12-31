@@ -12,6 +12,10 @@ async fn plan_view_sql(
     request: CreateViewRequest,
     catalogs: Vec<VelorixRelationCatalogV1>,
 ) -> Result<PlannedView, ApiError> {
+    let _planning_timer =
+        checkpoint_publication::CursorPhaseTimer::new(&request.view_id, 0, "admission_plan_sql");
+    // Request constraints apply before either SQL planner can admit the view.
+    validate_create_view_sql_source_contract(&request)?;
     let (spec, datafusion_planned) = match view_spec_from_request(&state, &request, &catalogs) {
         Ok(spec) => (spec, None),
         Err(original_err)
@@ -55,6 +59,11 @@ async fn plan_view_sql(
                         },
                     };
                     (spec, Some(Box::new(logical_plan)))
+                }
+                // Don't hide the physical planner's diagnostic behind the
+                // specialized planner's generic "unsupported" error.
+                Err(error) if catalogs.is_empty() || has_fixed_binary_input(&catalogs) => {
+                    return Err(ApiError::bad_request(error));
                 }
                 Ok(None) | Err(_) => {
                     if request.correction_horizon_ns.is_some()
@@ -286,20 +295,30 @@ pub(super) async fn create_view(
             .await?
         }
     };
-    validate_public_runtime_plan_admission(
-        &state,
-        runtime_binding.logical_plan.as_ref().ok_or_else(|| {
-            ApiError::bad_request("materialized view runtime binding is missing a logical plan")
-        })?,
-    )?;
-    if let Some(VelorixLogicalViewPlanV1 {
-        execution:
-            VelorixLogicalViewExecutionV1::NativeDag {
-                plan,
-                catalogs: embedded,
-            },
-        ..
-    }) = runtime_binding.logical_plan.as_ref()
+    if spec.input_relations.is_empty() && !is_verified_source_free_binding(&spec, &runtime_binding)
+    {
+        return Err(ApiError::bad_request(
+            "source-free logical plan does not match the submitted SQL and output schema",
+        ));
+    }
+    let logical_plan = runtime_binding.logical_plan.as_ref().ok_or_else(|| {
+        ApiError::bad_request("materialized view runtime binding is missing a logical plan")
+    })?;
+    if has_fixed_binary_input(&catalogs)
+        && !matches!(
+            &logical_plan.execution,
+            VelorixLogicalViewExecutionV1::NativeDag { .. }
+        )
+    {
+        return Err(ApiError::bad_request(
+            "fixed binary input requires native DAG execution",
+        ));
+    }
+    validate_public_runtime_plan_admission(&state, logical_plan)?;
+    if let VelorixLogicalViewExecutionV1::NativeDag {
+        plan,
+        catalogs: embedded,
+    } = &logical_plan.execution
     {
         if embedded != &catalogs
             || &plan.output_schema != only_output_relation_for_runtime_binding(&spec)?
@@ -307,6 +326,20 @@ pub(super) async fn create_view(
             return Err(ApiError::bad_request(
                 "native DAG catalog or output binding mismatch",
             ));
+        }
+        // The verified source-free binding above attests the entire DAG:
+        // one private VALUES row, a closed DF projection and its output.
+        // A forwarding node leaves evaluation to the declaring worker.
+        if state.allows_local_materialization()
+            && spec.input_relations.is_empty()
+            && plan.nodes.iter().any(|node| {
+                matches!(
+                    node.kind,
+                    velorix_core::view_plan::generic_dag::GenericDagNodeKindV1::DataFusionProject { .. }
+                )
+            })
+        {
+            preflight_source_free_projection(&state, &spec, &runtime_binding, logical_plan)?;
         }
     }
     let api_metadata = api_metadata_from_create_view_request(&request);
@@ -317,6 +350,7 @@ pub(super) async fn create_view(
         &spec.view_id,
         &api_metadata,
         &spec.output_relations,
+        &logical_plan.execution,
     )
     .await?;
     if !state.allows_local_materialization() {
@@ -734,7 +768,6 @@ pub(super) fn validate_public_view_feature_admission(
     let policy = state.public_view_feature_policy;
     let sql = request.sql.to_ascii_lowercase();
     let event_time_enabled = policy.event_time_windows == FeatureAdmissionModeV1::Enabled;
-    let analytic_enabled = policy.analytic_windows == FeatureAdmissionModeV1::Enabled;
     if !event_time_enabled
         && (contains_sql_function_call(&sql, "tumble")
             || contains_sql_function_call(&sql, "hop")
@@ -745,16 +778,84 @@ pub(super) fn validate_public_view_feature_admission(
             "event-time window SQL is experimental and disabled for the public 1.0 API",
         ));
     }
-    if !analytic_enabled
-        && (contains_sql_function_call(&sql, "row_number")
-            || contains_sql_function_call(&sql, "rank")
-            || contains_sql_function_call(&sql, "dense_rank")
-            || contains_sql_keyword(&sql, "over"))
-    {
+    validate_analytic_window_sql(policy, &request.sql)
+}
+
+fn validate_analytic_window_sql(
+    policy: PublicViewFeaturePolicyV1,
+    sql: &str,
+) -> Result<(), ApiError> {
+    use sqlparser::ast::{visit_expressions, Expr};
+    use sqlparser::dialect::GenericDialect;
+    use sqlparser::parser::Parser;
+    use std::ops::ControlFlow;
+
+    if policy.analytic_windows == FeatureAdmissionModeV1::Enabled {
+        return Ok(());
+    }
+    // Leave syntax errors and dialect extensions to the planner. The runtime
+    // plan gate independently enforces the policy after lowering.
+    if let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) {
+        let window = visit_expressions(&statements, |expr| match expr {
+            Expr::Function(function) if function.over.is_some() => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        });
+        if window.is_break() {
+            return Err(ApiError::bad_request(
+                "analytic window SQL is experimental and disabled for the public 1.0 API",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn registered_runtime_factory(
+    state: &ApiState,
+    binding: &MaterializedViewRuntimeBinding,
+) -> Result<Arc<dyn StandingProgramRuntimeFactory>, ApiError> {
+    state
+        .standing_runtime_factory(&binding.runtime_kind)?
+        .ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "standing runtime factory is not registered for runtime `{}`",
+                binding.runtime_kind
+            ))
+        })
+}
+
+// Use the same factory as demand, but never reuse or install a resident runtime.
+// Some immutable expressions fail only when applied to the private seed.
+fn preflight_source_free_projection(
+    state: &ApiState,
+    spec: &StandingViewSpec,
+    binding: &MaterializedViewRuntimeBinding,
+    plan: &VelorixLogicalViewPlanV1,
+) -> Result<(), ApiError> {
+    let identity = &binding.standing_program_identity;
+    let mut runtime = registered_runtime_factory(state, binding)?
+        .create_with_resource_limits(
+            identity,
+            &[],
+            plan,
+            spec,
+            &[],
+            &spec.output_relations,
+            state.runtime_resource_limits(),
+        )
+        .map_err(ApiError::bad_request)?;
+    if runtime.program_identity() != identity {
         return Err(ApiError::bad_request(
-            "analytic window SQL is experimental and disabled for the public 1.0 API",
+            StandingProgramRuntimeError::ProgramIdentityMismatch {
+                expected_program_id: identity.program_id.clone(),
+                actual_program_id: runtime.program_identity().program_id.clone(),
+            },
         ));
     }
+    validate_runtime_schemas(runtime.as_ref(), &[], &spec.output_relations)?;
+    let key = EpochIdempotencyKey::new("projection-preflight").map_err(ApiError::internal)?;
+    runtime
+        .apply_changes_delta_only(1, key, Vec::new())
+        .map_err(ApiError::bad_request)?;
     Ok(())
 }
 
@@ -818,20 +919,23 @@ pub(super) fn validate_public_runtime_plan_admission(
         VelorixLogicalViewExecutionV1::Constant { .. } => {
             velorix_core::view_plan::validate_logical_view_plan(plan).map_err(ApiError::bad_request)
         }
-        VelorixLogicalViewExecutionV1::AnalyticRowNumber { .. } if !analytic_enabled => {
-            Err(ApiError::bad_request(
-                "analytic window execution is experimental and disabled for the public 1.0 API",
-            ))
+        VelorixLogicalViewExecutionV1::AnalyticRowNumber { .. }
+        | VelorixLogicalViewExecutionV1::AnalyticWindowFrames { .. }
+        | VelorixLogicalViewExecutionV1::OrderedWindows { .. } => {
+            if !analytic_enabled {
+                return Err(ApiError::bad_request(
+                    "analytic window execution is experimental and disabled for the public 1.0 API",
+                ));
+            }
+            Ok(())
         }
         VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { .. } if !event_time_enabled => {
             Err(ApiError::bad_request(
                 "event-time window execution is experimental and disabled for the public 1.0 API",
             ))
         }
-        VelorixLogicalViewExecutionV1::AnalyticRowNumber { .. }
-        | VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { .. }
-        | VelorixLogicalViewExecutionV1::ScalarAggregateFilter { .. }
-        | VelorixLogicalViewExecutionV1::AnalyticWindowFrames { .. } => Ok(()),
+        VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { .. }
+        | VelorixLogicalViewExecutionV1::ScalarAggregateFilter { .. } => Ok(()),
         VelorixLogicalViewExecutionV1::SingleKeySumCount { plan } => {
             validate_public_top_k_limit(plan.top_k.as_ref())
         }
@@ -850,7 +954,6 @@ pub(super) fn validate_public_runtime_plan_admission(
         VelorixLogicalViewExecutionV1::RecursiveFixpointV1 { .. } => Ok(()),
         VelorixLogicalViewExecutionV1::CrossJoin { .. } => Ok(()),
         VelorixLogicalViewExecutionV1::TemporalJoin { .. }
-        | VelorixLogicalViewExecutionV1::OrderedWindows { .. }
         | VelorixLogicalViewExecutionV1::Series { .. }
         | VelorixLogicalViewExecutionV1::UnionAll { .. }
         | VelorixLogicalViewExecutionV1::TypedMap { .. }
@@ -896,7 +999,7 @@ fn is_verified_source_free_binding(
     };
     source_free
         && validate_materialized_standing_view_spec(spec).is_ok()
-        && lower_supported_sql_to_logical_plan(&spec.sql, &[], output)
+        && velorix_core::view_plan::reconstruct_source_free_plan(&spec.sql, output)
             .is_ok_and(|expected| expected == *plan)
 }
 
@@ -928,16 +1031,6 @@ pub(super) fn contains_sql_function_call(sql: &str, function_name: &str) -> bool
             next += 1;
         }
         next < bytes.len() && bytes[next] == b'('
-    })
-}
-
-pub(super) fn contains_sql_keyword(sql: &str, keyword: &str) -> bool {
-    sql.match_indices(keyword).any(|(index, _)| {
-        let bytes = sql.as_bytes();
-        let before_is_identifier = index > 0 && is_sql_identifier_byte(bytes[index - 1]);
-        let after = index + keyword.len();
-        let after_is_identifier = after < bytes.len() && is_sql_identifier_byte(bytes[after]);
-        !before_is_identifier && !after_is_identifier
     })
 }
 
@@ -1054,7 +1147,8 @@ pub(super) fn materialized_view_runtime_binding_for_spec(
         let [catalog] = catalogs else { return None };
         let plan = validate_supported_tumbling_window_sql(&spec.sql, catalog).ok()?;
         (plan.window_kind != velorix_core::view_plan::SupportedEventTimeWindowKind::Session
-            && plan.top_k.is_none())
+            && plan.top_k.is_none()
+            && (!has_unbounded_output_order(&spec.sql) || !output_schema.primary_key.is_empty()))
         .then_some(plan.window_size_ns)
     });
     let logical_plan = if let Some(horizon_ns) = correction_horizon_ns {
@@ -1073,6 +1167,9 @@ pub(super) fn materialized_view_runtime_binding_for_spec(
                 ))
             })?
         } else if let [catalog] = catalogs {
+            if has_unbounded_output_order(&spec.sql) {
+                validate_ordered_keyed_schema(&spec.sql, catalogs, output_schema)?;
+            }
             lower_supported_tumbling_window_sql_to_logical_plan_with_policy(
                 &spec.sql,
                 catalog,
@@ -1220,11 +1317,67 @@ pub(super) fn only_output_relation_for_runtime_binding(
     Ok(output_schema)
 }
 
+fn validate_ordered_keyed_schema(
+    sql: &str,
+    catalogs: &[VelorixRelationCatalogV1],
+    output_schema: &RelationSchema,
+) -> Result<(), ApiError> {
+    let expected = ordered_keyed_output_schema(&output_schema.relation_id, sql, catalogs)?;
+    if expected.as_ref() != Some(output_schema) {
+        return Err(ApiError::bad_request(
+            "ordered keyed output must match the validated SQL output schema",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn lower_materialized_view_runtime_sql_to_logical_plan(
     sql: &str,
     catalogs: &[VelorixRelationCatalogV1],
     output_schema: &RelationSchema,
 ) -> Result<VelorixLogicalViewPlanV1, ApiError> {
+    if catalogs.is_empty() {
+        return velorix_core::view_plan::reconstruct_source_free_plan(sql, output_schema)
+            .map_err(ApiError::bad_request);
+    }
+    let fixed_binary = has_fixed_binary_input(catalogs);
+    if fixed_binary || has_unbounded_output_order(sql) {
+        if !fixed_binary && !output_schema.primary_key.is_empty() {
+            validate_ordered_keyed_schema(sql, catalogs, output_schema)?;
+            let plan = lower_supported_sql_to_logical_plan(sql, catalogs, output_schema)
+                .map_err(ApiError::bad_request)?;
+            if !matches!(
+                &plan.execution,
+                VelorixLogicalViewExecutionV1::SingleKeySumCount { .. }
+                    | VelorixLogicalViewExecutionV1::TwoInputJoinSumCount { .. }
+                    | VelorixLogicalViewExecutionV1::FilterProject { .. }
+                    | VelorixLogicalViewExecutionV1::LatestByKey { .. }
+                    | VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { .. }
+            ) {
+                return Err(ApiError::bad_request("unsupported ordered keyed execution"));
+            }
+            return Ok(plan);
+        }
+        // A bag must retain its own binding, even if a keyed family also parses the SQL.
+        if let [catalog] = catalogs {
+            if !fixed_binary
+                && velorix_core::view_plan::validate_supported_typed_map_sql(sql, catalog).is_ok()
+            {
+                return velorix_core::view_plan::lower_supported_typed_map_sql_to_logical_plan(
+                    sql,
+                    catalog,
+                    output_schema,
+                )
+                .map_err(ApiError::bad_request);
+            }
+        }
+        return velorix_core::view_plan::generic_dag::lower_native_dag_to_logical_plan(
+            sql,
+            catalogs,
+            output_schema,
+        )
+        .map_err(ApiError::bad_request);
+    }
     if let [catalog] = catalogs {
         match lower_supported_analytic_row_number_sql_to_logical_plan(sql, catalog, output_schema) {
             Ok(plan) => return Ok(plan),
@@ -1365,12 +1518,7 @@ pub(super) fn build_standing_runtime_for_runtime_binding(
     if state.standing_runtime(identity, &spec.view_id)?.is_some() {
         return Ok(None);
     }
-    let Some(factory) = state.standing_runtime_factory(&runtime_binding.runtime_kind)? else {
-        return Err(ApiError::bad_request(format!(
-            "standing runtime factory is not registered for runtime `{}`",
-            runtime_binding.runtime_kind
-        )));
-    };
+    let factory = registered_runtime_factory(state, runtime_binding)?;
     let logical_plan = runtime_binding
         .logical_plan
         .as_ref()
@@ -1472,12 +1620,7 @@ pub(super) async fn restore_or_build_standing_runtime_for_runtime_binding(
     if state.standing_runtime(identity, &spec.view_id)?.is_some() {
         return Ok(None);
     }
-    let Some(factory) = state.standing_runtime_factory(&runtime_binding.runtime_kind)? else {
-        return Err(ApiError::bad_request(format!(
-            "standing runtime factory is not registered for runtime `{}`",
-            runtime_binding.runtime_kind
-        )));
-    };
+    let factory = registered_runtime_factory(state, runtime_binding)?;
     let logical_plan = runtime_binding
         .logical_plan
         .as_ref()
@@ -1492,6 +1635,23 @@ pub(super) async fn restore_or_build_standing_runtime_for_runtime_binding(
         catalogs_for_input_bindings(state, runtime_binding).await?
     };
 
+    // The logical Binary(n) alone cannot distinguish Binary from FixedSizeBinary.
+    // Rebind against the actual catalogs before restoring or replaying a checkpoint.
+    if has_fixed_binary_input(&catalogs)
+        || matches!(&logical_plan.execution, VelorixLogicalViewExecutionV1::NativeDag { catalogs: embedded, .. } if has_fixed_binary_input(embedded))
+    {
+        if logical_plan.view_sql != spec.sql {
+            return Err(ApiError::bad_request(
+                "fixed binary view SQL binding mismatch",
+            ));
+        }
+        velorix_core::view_plan::generic_dag::validate_native_dag_runtime_binding(
+            logical_plan,
+            &catalogs,
+            only_output_relation_for_runtime_binding(spec)?,
+        )
+        .map_err(ApiError::bad_request)?;
+    }
     let resource_limits = state.runtime_resource_limits();
     let (runtime, replay_plan) = if let Some(record) =
         read_latest_standing_runtime_checkpoint(state, identity, &spec.view_id).await?
@@ -1847,4 +2007,146 @@ fn only_registration_maps_the_rhiza_preflight_to_413() {
         view_registration_meta_error(opaque).status,
         StatusCode::INTERNAL_SERVER_ERROR
     );
+}
+
+#[cfg(test)]
+mod analytic_window_policy_tests {
+    use super::*;
+
+    fn scores_plan(sql: &str) -> VelorixLogicalViewPlanV1 {
+        let catalog = crate::tests::test_scores_catalog();
+        let outputs = MaterializedViewRuntimeFactory
+            .output_schemas_for_view_request(
+                "scores_view",
+                sql,
+                &catalog,
+                catalog.schema_fingerprint.as_str(),
+            )
+            .unwrap()
+            .expect("scores output schema");
+        lower_materialized_view_runtime_sql_to_logical_plan(sql, &[catalog], &outputs[0]).unwrap()
+    }
+
+    async fn public_state() -> ApiState {
+        crate::tests::test_api_state_with_store(
+            Arc::new(object_store::memory::InMemory::new()),
+            "window-policy",
+            false,
+        )
+        .await
+        .with_experimental_advanced_view_features(false)
+    }
+
+    #[tokio::test]
+    async fn runtime_gates_each_specialized_analytic_plan() {
+        use VelorixLogicalViewExecutionV1 as Execution;
+
+        let row_number = scores_plan(
+            "SELECT user_id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY score DESC, user_id ASC) AS rn FROM scores",
+        );
+        let frame = scores_plan(
+            "SELECT user_id, LAG(score, 1) OVER (PARTITION BY user_id ORDER BY score) AS prev FROM scores",
+        );
+        let ordered =
+            scores_plan("SELECT user_id, LAG(score) OVER (ORDER BY score) AS prev FROM scores");
+        assert!(matches!(
+            row_number.execution,
+            Execution::AnalyticRowNumber { .. }
+        ));
+        assert!(matches!(
+            frame.execution,
+            Execution::AnalyticWindowFrames { .. }
+        ));
+        assert!(matches!(
+            ordered.execution,
+            Execution::OrderedWindows { .. }
+        ));
+
+        let explicit_offset = scores_plan(
+            "SELECT user_id, LEAD(score, 1) OVER (PARTITION BY score ORDER BY score ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS next_score FROM scores",
+        );
+        assert!(matches!(
+            explicit_offset.execution,
+            Execution::AnalyticWindowFrames { .. }
+        ));
+        let filtered = scores_plan(
+            "SELECT user_id, FIRST_VALUE(score) OVER (PARTITION BY score ORDER BY score ROWS 1 PRECEDING) AS v FROM scores WHERE score >= 20 QUALIFY v = 20",
+        );
+        assert!(
+            matches!(&filtered.execution, Execution::OrderedWindows { plan }
+            if plan.predicate_expr.is_some() && plan.qualify_expr.is_some())
+        );
+        let peers = scores_plan(
+            "SELECT user_id, LAST_VALUE(user_id) OVER (PARTITION BY score ORDER BY score) AS v FROM scores",
+        );
+        assert!(matches!(peers.execution, Execution::OrderedWindows { .. }));
+
+        let mut state = public_state().await;
+        let plans = [
+            &row_number,
+            &frame,
+            &ordered,
+            &explicit_offset,
+            &filtered,
+            &peers,
+        ];
+        for plan in plans {
+            let error = validate_public_runtime_plan_admission(&state, plan).unwrap_err();
+            assert!(
+                error.message.contains("analytic window execution"),
+                "{error:?}"
+            );
+        }
+        state.public_view_feature_policy.analytic_windows = FeatureAdmissionModeV1::Enabled;
+        for plan in plans {
+            validate_public_runtime_plan_admission(&state, plan).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_order_by_keeps_its_top_k_policy() {
+        let state = public_state().await;
+        let sql = "SELECT user_id, score FROM scores ORDER BY score DESC";
+        validate_analytic_window_sql(state.public_view_feature_policy, sql).unwrap();
+        validate_public_runtime_plan_admission(&state, &scores_plan(sql)).unwrap();
+
+        let plan = scores_plan(&format!("{sql} LIMIT 2"));
+        assert!(matches!(
+            &plan.execution,
+            VelorixLogicalViewExecutionV1::FilterProject { plan } if plan.top_k.is_some()
+        ));
+        validate_public_runtime_plan_admission(&state, &plan).unwrap();
+
+        let oversized = scores_plan(&format!("{sql} LIMIT {}", PUBLIC_1_0_MAX_TOP_K_LIMIT + 1));
+        let error = validate_public_runtime_plan_admission(&state, &oversized).unwrap_err();
+        assert!(error.message.contains("top-k limit"), "{error:?}");
+    }
+
+    #[test]
+    fn analytic_windows_require_explicit_enablement() {
+        for sql in [
+            "SELECT row_number() OVER (ORDER BY score) FROM scores",
+            "SELECT sum(score) /* gap */ OVER (ORDER BY score ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM scores",
+            "SELECT * FROM (SELECT rank() OVER w FROM scores WINDOW w AS (ORDER BY score)) AS ranked",
+        ] {
+            assert!(
+                validate_analytic_window_sql(PublicViewFeaturePolicyV1::default(), sql).is_err(),
+                "{sql}"
+            );
+            validate_analytic_window_sql(PublicViewFeaturePolicyV1::from(true), sql).unwrap();
+        }
+    }
+
+    #[test]
+    fn non_window_text_does_not_require_analytic_enablement() {
+        for sql in [
+            "SELECT 'OVER'",
+            "SELECT 'row_number() OVER ()'",
+            "SELECT 1 /* rank() OVER () */",
+            "SELECT 1 -- dense_rank() OVER ()",
+            "SELECT score AS \"over\" FROM scores",
+        ] {
+            validate_analytic_window_sql(PublicViewFeaturePolicyV1::default(), sql).unwrap();
+        }
+    }
 }

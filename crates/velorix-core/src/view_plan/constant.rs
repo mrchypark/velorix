@@ -101,30 +101,46 @@ fn decimal_projection(
 
 use super::*;
 
-// Fixed intervals are lowered to integer offsets, so preserve their SQL
-// provenance before inferring a type from the internal representation.
-fn interval_expression(expr: &Expr) -> Result<bool, ViewPlanError> {
-    use sqlparser::ast::BinaryOperator::{Minus, Plus};
-    match expr {
-        Expr::Interval(_) => Ok(true),
-        Expr::Nested(inner) => interval_expression(inner),
-        Expr::BinaryOp {
-            left,
-            op: Plus | Minus,
-            right,
-        } => {
-            let l = interval_expression(left)?;
-            let r = interval_expression(right)?;
-            if l != r {
+// Fixed intervals lower to integer offsets; dividing by a double lowers
+// to Float64. Recover SQL provenance only for validated type inspection.
+fn interval_expression(expr: &Expr, node: &TypedExprNodeV1) -> Result<bool, ViewPlanError> {
+    use sqlparser::ast::BinaryOperator::{Divide, Minus, Plus};
+    use RuntimeScalarTypeV1 as T;
+    match (expr, &node.kind) {
+        (Expr::Interval(_), _) => Ok(true),
+        (Expr::Nested(inner), _) => interval_expression(inner, node),
+        (
+            Expr::BinaryOp {
+                left,
+                op: op @ (Plus | Minus | Divide),
+                right,
+            },
+            TypedExprKindV1::Call { function, args },
+        ) if args.len() == 2 && matches!(node.result_type, T::Int64 | T::Float64) => {
+            let l = interval_expression(left, &args[0])?;
+            let r = interval_expression(right, &args[1])?;
+            if !l && !r {
+                return Ok(false);
+            }
+            if *op == Divide {
+                if r || *function != BuiltinScalarFunctionV1::DivideFloat64
+                    || args[1].result_type != T::Float64
+                {
+                    return unsupported("interval division requires a Float64 divisor");
+                }
+            } else if l != r {
                 return unsupported("ambiguous mixed interval type");
             }
-            Ok(l)
+            Ok(true)
         }
         _ => Ok(false),
     }
 }
 
-fn timestamp_type(expr: &Expr, zone: Option<&str>) -> arrow::datatypes::DataType {
+fn timestamp_type(
+    expr: &Expr,
+    zone: Option<&str>,
+) -> Result<arrow::datatypes::DataType, ViewPlanError> {
     use arrow::datatypes::{DataType, TimeUnit::*};
     let mut expr = expr;
     loop {
@@ -148,12 +164,15 @@ fn timestamp_type(expr: &Expr, zone: Option<&str>) -> arrow::datatypes::DataType
                     "to_timestamp_nanos" | "to_timestamp" => Nanosecond,
                     _ => break,
                 };
-                return DataType::Timestamp(unit, zone.map(Into::into));
+                return Ok(DataType::Timestamp(unit, zone.map(Into::into)));
             }
             _ => break,
         }
     }
-    DataType::Timestamp(Nanosecond, None)
+    if zone.is_some() && uses_session_timestamp(expr)? {
+        return unsupported("cannot infer nested session timestamp type");
+    }
+    Ok(DataType::Timestamp(Nanosecond, None))
 }
 
 pub(super) fn arrow_type_literal(
@@ -172,11 +191,12 @@ pub(super) fn arrow_type_literal(
             }
         })?;
         match node.result_type {
+            T::Null => A::Null,
             T::Boolean => A::Boolean,
             T::Int8 => A::Int8,
             T::Int16 => A::Int16,
             T::Int32 => A::Int32,
-            T::Int64 if interval_expression(expr)? => {
+            T::Int64 | T::Float64 if interval_expression(expr, &node)? => {
                 A::Interval(arrow::datatypes::IntervalUnit::MonthDayNano)
             }
             T::Int64 if matches!(&node.kind, TypedExprKindV1::Call{function:BuiltinScalarFunctionV1::SubtractInt64,args} if args.iter().all(|arg|arg.result_type==T::TimestampNanosecond)) => {
@@ -192,7 +212,7 @@ pub(super) fn arrow_type_literal(
             T::Decimal128 { precision, scale } => A::Decimal128(precision, scale),
             T::Utf8 => A::Utf8,
             T::Date32 => A::Date32,
-            T::TimestampNanosecond => timestamp_type(expr, zone),
+            T::TimestampNanosecond => timestamp_type(expr, zone)?,
         }
     } else {
         A::Null
@@ -373,7 +393,7 @@ pub(super) fn decimal_literal_cast(
 pub struct SupportedConstantPlanV1 {
     pub schema_version: u32,
     pub parse_float_as_decimal: bool,
-    /// Session timezone for timestamp type introspection, not wall-clock conversion.
+    /// Session zone for timestamp type inspection and constant expressions.
     pub type_zone: Option<String>,
     pub rows: Vec<Vec<TypedExprProgramV1>>,
     pub output_columns: Vec<ColumnSchema>,
@@ -395,11 +415,10 @@ pub fn validate_constant_sql_with_decimal_mode(
     validate_constant_sql_with_options(sql, parse_float_as_decimal, None)
 }
 
-pub fn validate_constant_sql_with_options(
-    sql: &str,
+fn validate_constant_options(
     parse_float_as_decimal: bool,
     type_zone: Option<&str>,
-) -> Result<SupportedConstantPlanV1, ViewPlanError> {
+) -> Result<(), ViewPlanError> {
     if let Some(zone) = type_zone {
         if zone.len() > 128 || zone.parse::<arrow::array::timezone::Tz>().is_err() {
             return unsupported("invalid session timezone");
@@ -408,6 +427,326 @@ pub fn validate_constant_sql_with_options(
             return unsupported("combined decimal and timezone mode is not supported");
         }
     }
+    Ok(())
+}
+
+// The typed IR shares TimestampFromEpochSeconds between to_timestamp and
+// naive constructors. Check provenance before walking it: lowering can
+// duplicate operands (BETWEEN) or rebalance them (AND/OR).
+fn uses_session_timestamp(expr: &Expr) -> Result<bool, ViewPlanError> {
+    use std::ops::ControlFlow;
+    let mut zoned = false;
+    let mut ambiguous = false;
+    let _ = sqlparser::ast::visit_expressions(expr, |part| {
+        match part {
+            Expr::Function(f) => match f.name.to_string().to_ascii_lowercase().as_str() {
+                "to_timestamp"
+                | "to_timestamp_seconds"
+                | "to_timestamp_millis"
+                | "to_timestamp_micros"
+                | "to_timestamp_nanos" => zoned = true,
+                "arrow_cast" | "date_bin" => ambiguous = true,
+                _ => {}
+            },
+            Expr::Cast {
+                data_type: sqlparser::ast::DataType::Timestamp(..),
+                ..
+            } => ambiguous = true,
+            Expr::TypedString(s)
+                if matches!(s.data_type, sqlparser::ast::DataType::Timestamp(..)) =>
+            {
+                ambiguous = true;
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    if zoned && ambiguous {
+        return unsupported("mixed session and naive timestamp constructors are unsupported");
+    }
+    Ok(zoned)
+}
+
+// An integer to_timestamp argument is a Unix second, not local calendar
+// text. At fixed UTC, dropping the zone preserves its wall time and the
+// default nanosecond cast loses no precision. Only prove the whole cast:
+// never exempt a subtree from the mixed-constructor check in its parent.
+fn utc_epoch_cast(mut expr: &Expr, zone: &str) -> bool {
+    if !matches!(zone, "+00:00" | "UTC") {
+        return false;
+    }
+    while let Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    let Expr::Cast {
+        kind: CastKind::Cast | CastKind::DoubleColon,
+        expr: input,
+        data_type: DataType::Timestamp(None, sqlparser::ast::TimezoneInfo::None),
+        format: None,
+        ..
+    } = expr
+    else {
+        return false;
+    };
+    let Expr::Function(call) = input.as_ref() else {
+        return false;
+    };
+    let FunctionArguments::List(list) = &call.args else {
+        return false;
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] = list.args.as_slice() else {
+        return false;
+    };
+    let magnitude = match arg {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => expr.as_ref(),
+        other => other,
+    };
+    matches!(magnitude, Expr::Value(ValueWithSpan {
+        value: SqlValue::Number(text, false), ..
+    }) if call.name.to_string().eq_ignore_ascii_case("to_timestamp")
+        && text.parse::<i64>().ok().and_then(|s| s.checked_mul(1_000_000_000)).is_some())
+}
+
+fn compile_session_constant(
+    expr: &Expr,
+    budget: &mut ScalarExpressionBudget,
+    zone: Option<&str>,
+) -> Result<TypedExprProgramV1, ViewPlanError> {
+    let mut program = compile_constant_with_type_zone(expr, budget, zone)?;
+    if let Some(zone) = zone {
+        if !utc_epoch_cast(expr, zone) && uses_session_timestamp(expr)? {
+            fold_session_timestamps(&mut program.root, zone)?;
+        }
+    }
+    Ok(program)
+}
+
+// Fold only after charging and validating the original expression. Operations
+// on instants are safe; calendar operations would evaluate in naive UTC.
+#[recursive::recursive]
+fn fold_session_timestamps(root: &mut TypedExprNodeV1, zone: &str) -> Result<(), ViewPlanError> {
+    use BuiltinScalarFunctionV1 as F;
+    let (function, args) = match &mut root.kind {
+        TypedExprKindV1::Call { function, args } => (Some(*function), args),
+        TypedExprKindV1::UdfCall { args, .. } => (None, args),
+        _ => return Ok(()),
+    };
+    for arg in args.iter_mut() {
+        fold_session_timestamps(arg, zone)?;
+    }
+    if function == Some(F::TimestampFromEpochSeconds) {
+        return fold_session_timestamp(root, zone);
+    }
+    let timestamp = RuntimeScalarTypeV1::TimestampNanosecond;
+    if root.result_type != timestamp && !args.iter().any(|a| a.result_type == timestamp) {
+        return Ok(());
+    }
+    match function {
+        Some(
+            F::EqualScalar
+            | F::NotEqualScalar
+            | F::LessScalar
+            | F::LessEqualScalar
+            | F::GreaterScalar
+            | F::GreaterEqualScalar
+            | F::InListScalar
+            | F::IsNullScalar
+            | F::CaseTimestampNanosecond
+            | F::CoalesceTimestampNanosecond
+            | F::GreatestTimestampNanosecond
+            | F::LeastTimestampNanosecond,
+        ) => Ok(()),
+        _ => unsupported("unsupported operation on a session timestamp"),
+    }
+}
+
+// Arrow interprets naive text in the session zone and preserves explicit instants.
+fn fold_session_timestamp(root: &mut TypedExprNodeV1, zone: &str) -> Result<(), ViewPlanError> {
+    use arrow::array::{Array, StringArray, TimestampNanosecondArray};
+    use arrow::compute::{cast_with_options, CastOptions};
+    use arrow::datatypes::{DataType, TimeUnit};
+
+    let TypedExprKindV1::Call {
+        function: BuiltinScalarFunctionV1::TimestampFromEpochSeconds,
+        args,
+    } = &root.kind
+    else {
+        return unsupported("expected a typed to_timestamp call");
+    };
+    let [TypedExprNodeV1 {
+        kind:
+            TypedExprKindV1::Literal {
+                value: ScalarLiteralV1::Utf8 { value },
+            },
+        ..
+    }] = args.as_slice()
+    else {
+        return unsupported("session to_timestamp requires a single string literal");
+    };
+    let converted = cast_with_options(
+        &StringArray::from(vec![value.as_str()]),
+        &DataType::Timestamp(TimeUnit::Nanosecond, Some(zone.into())),
+        &CastOptions {
+            safe: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| ViewPlanError::UnsupportedShape {
+        reason: "invalid or out-of-range session timestamp".into(),
+    })?;
+    let Some(values) = converted
+        .as_any()
+        .downcast_ref::<TimestampNanosecondArray>()
+    else {
+        return unsupported("session timestamp cast did not produce nanoseconds");
+    };
+    if values.is_null(0) {
+        return unsupported("session timestamp cast lost a non-null value");
+    }
+    root.kind = TypedExprKindV1::Literal {
+        value: ScalarLiteralV1::TimestampNanosecond(values.value(0)),
+    };
+    Ok(())
+}
+
+fn constant_output_type(
+    root: &TypedExprNodeV1,
+    zone: Option<&str>,
+) -> Result<SqlDataType, ViewPlanError> {
+    // Follow only timestamp-valued branches, never a CASE condition. Naive
+    // constructors remain calls; only the session fold emits instant literals.
+    if let Some(zone) = zone {
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if node.result_type != RuntimeScalarTypeV1::TimestampNanosecond {
+                continue;
+            }
+            match &node.kind {
+                TypedExprKindV1::Literal {
+                    value: ScalarLiteralV1::TimestampNanosecond(_),
+                } => {
+                    return Ok(SqlDataType::Timestamp {
+                        timezone: Some(zone.into()),
+                    })
+                }
+                TypedExprKindV1::Call { args, .. } => pending.extend(args),
+                _ => {}
+            }
+        }
+    }
+    set_ops::scalar_sql_type(&root.result_type)
+}
+
+// Only a projection of a plain no-FROM SELECT has the implicit singleton
+// required here. This is a global aggregate reduction, not a scalar function:
+// its one untyped NULL sample contributes no values, and DF56 preserves the
+// Null result type. Never install this fold in WHERE, VALUES or scalar calls.
+fn fold_implicit_null_percentile(
+    expr: &Expr,
+    budget: &mut ScalarExpressionBudget,
+    zone: Option<&str>,
+) -> Result<Option<TypedExprProgramV1>, ViewPlanError> {
+    fn named_call<'a>(
+        mut expr: &'a Expr,
+        name: &str,
+    ) -> Option<(&'a Function, &'a FunctionArgumentList)> {
+        while let Expr::Nested(inner) = expr {
+            expr = inner;
+        }
+        let Expr::Function(call) = expr else {
+            return None;
+        };
+        let [part] = call.name.0.as_slice() else {
+            return None;
+        };
+        let ident = part.as_ident()?;
+        if ident.quote_style.is_some() || !ident.value.eq_ignore_ascii_case(name) {
+            return None;
+        }
+        let FunctionArguments::List(args) = &call.args else {
+            return None;
+        };
+        Some((call, args))
+    }
+
+    let wrapper = named_call(expr, "arrow_typeof");
+    let aggregate = if let Some((_, args)) = wrapper {
+        let [FunctionArg::Unnamed(FunctionArgExpr::Expr(inner))] = args.args.as_slice() else {
+            return Ok(None);
+        };
+        inner
+    } else {
+        expr
+    };
+    let Some((call, args)) = named_call(aggregate, "percentile_cont") else {
+        return Ok(None);
+    };
+    // Charge the original tree, including any type inspection, before erasing it.
+    budget.charge(expr)?;
+    validate_aggregate_modifiers(call, args, false)?;
+    if let Some((outer, arguments)) = wrapper {
+        validate_aggregate_modifiers(outer, arguments, false)?;
+    }
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(sample)), FunctionArg::Unnamed(FunctionArgExpr::Expr(probability))] =
+        args.args.as_slice()
+    else {
+        return unsupported("implicit percentile_cont requires two positional arguments");
+    };
+    if !is_untyped_null(sample) {
+        return unsupported("implicit percentile fold requires an untyped NULL sample");
+    }
+    let mut literal = probability;
+    while let Expr::Nested(inner)
+    | Expr::UnaryOp {
+        op: UnaryOperator::Plus,
+        expr: inner,
+    } = literal
+    {
+        literal = inner;
+    }
+    let Expr::Value(ValueWithSpan {
+        value: SqlValue::Number(text, false),
+        ..
+    }) = literal
+    else {
+        return unsupported("implicit percentile requires a numeric literal");
+    };
+    if !text
+        .parse::<f64>()
+        .is_ok_and(|p| p.is_finite() && (0.0..=1.0).contains(&p))
+    {
+        return unsupported("implicit percentile must be finite and in [0, 1]");
+    }
+    let null = TypedExprNodeV1 {
+        result_type: RuntimeScalarTypeV1::Null,
+        nullable: true,
+        kind: TypedExprKindV1::Literal {
+            value: ScalarLiteralV1::Null {
+                data_type: RuntimeScalarTypeV1::Null,
+            },
+        },
+    };
+    let root = if wrapper.is_some() {
+        arrow_type_literal(aggregate, Some(null), zone)?
+    } else {
+        null
+    };
+    budget.charge_typed(&root)?;
+    Ok(Some(TypedExprProgramV1 {
+        encoding_version: TYPED_EXPR_PROGRAM_SCHEMA_VERSION_V1,
+        root,
+    }))
+}
+
+pub fn validate_constant_sql_with_options(
+    sql: &str,
+    parse_float_as_decimal: bool,
+    type_zone: Option<&str>,
+) -> Result<SupportedConstantPlanV1, ViewPlanError> {
+    validate_constant_options(parse_float_as_decimal, type_zone)?;
     let query = parse_single_query(sql)?;
     validate_query_level_clauses(&query, false)?;
     if type_zone.is_some() && !matches!(query.body.as_ref(),SetExpr::Select(s) if s.from.is_empty())
@@ -489,6 +828,7 @@ pub fn validate_constant_sql_with_options(
             }
             let mut row = Vec::new();
             let mut columns = Vec::new();
+            let mut implicit_aggregate = false;
             for item in &select.projection {
                 let (expr, name) = match item {
                     SelectItem::UnnamedExpr(expr) => (expr, expr.to_string()),
@@ -500,21 +840,39 @@ pub fn validate_constant_sql_with_options(
                 }
                 let program = if parse_float_as_decimal {
                     decimal_projection(expr, &mut budget)?
+                } else if let Some(program) =
+                    fold_implicit_null_percentile(expr, &mut budget, type_zone)?
+                {
+                    if select.selection.is_some() {
+                        return unsupported("implicit percentile requires an unfiltered singleton");
+                    }
+                    implicit_aggregate = true;
+                    program
                 } else {
-                    compile_constant_with_type_zone(expr, &mut budget, type_zone)?
+                    compile_session_constant(expr, &mut budget, type_zone)?
                 };
                 columns.push(ColumnSchema {
                     name,
-                    data_type: set_ops::scalar_sql_type(&program.root.result_type)?,
+                    data_type: constant_output_type(&program.root, type_zone)?,
                     nullable: program.root.nullable,
                 });
                 row.push(program);
+            }
+            if implicit_aggregate {
+                // Apply SQL identifier folding to the entire aggregate output,
+                // including scalar siblings, before checking for collisions.
+                for (item, column) in select.projection.iter().zip(&mut columns) {
+                    if matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias.quote_style.is_none())
+                    {
+                        column.name.make_ascii_lowercase();
+                    }
+                }
             }
             validate_column_names(&columns)?;
             let predicate = select
                 .selection
                 .as_ref()
-                .map(|expr| compile_constant_with_type_zone(expr, &mut budget, type_zone))
+                .map(|expr| compile_session_constant(expr, &mut budget, type_zone))
                 .transpose()?;
             if predicate
                 .as_ref()
@@ -568,6 +926,7 @@ pub fn validate_constant_sql_with_options(
 pub fn validate_supported_constant_plan(
     plan: &SupportedConstantPlanV1,
 ) -> Result<(), ViewPlanError> {
+    validate_constant_options(plan.parse_float_as_decimal, plan.type_zone.as_deref())?;
     if plan.schema_version != 1 || plan.rows.is_empty() {
         return unsupported("invalid constant plan version or empty rows");
     }
@@ -602,7 +961,7 @@ pub fn validate_supported_constant_plan(
         for row in &plan.rows {
             let program = &row[index];
             validate_constant_program(program)?;
-            if set_ops::scalar_sql_type(&program.root.result_type)? != column.data_type {
+            if constant_output_type(&program.root, plan.type_zone.as_deref())? != column.data_type {
                 return unsupported("constant plan output type differs from expression");
             }
             nullable |= program.root.nullable;
@@ -1147,6 +1506,349 @@ mod tests {
     }
 
     #[test]
+    fn all_null_common_type_preserves_null_and_explicit_type_context() {
+        for expr in [
+            "coalesce(NULL, NULL)",
+            "greatest(NULL, NULL, NULL)",
+            "least(NULL, NULL, NULL)",
+            "coalesce((NULL), greatest(NULL, least(NULL, NULL)), NULL)",
+        ] {
+            let sql = format!("SELECT {expr} AS n, arrow_typeof({expr}) AS t");
+            let mut plan = validate_supported_constant_sql(&sql).unwrap();
+            validate_supported_constant_binding(&sql, &plan).unwrap();
+            assert_eq!(plan.output_columns[0].data_type, SqlDataType::Null);
+            assert!(plan.output_columns[0].nullable);
+            assert_eq!(plan.rows[0][0].root.result_type, RuntimeScalarTypeV1::Null);
+            assert!(matches!(
+                &plan.rows[0][1].root.kind,
+                TypedExprKindV1::Literal { value: ScalarLiteralV1::Utf8 { value } }
+                    if value == "Null"
+            ));
+            plan.rows[0][0].root.nullable = false;
+            assert!(plan.rows[0][0].validate().is_err());
+        }
+        for (expr, expected) in [
+            ("coalesce(NULL, NULL::DOUBLE)", SqlDataType::Float64),
+            ("greatest(NULL::BIGINT, NULL)", SqlDataType::Int64),
+            ("least(NULL, NULL::INTEGER)", SqlDataType::Int32),
+            ("coalesce(least(NULL, NULL), 'text')", SqlDataType::Utf8),
+            ("greatest(coalesce(NULL, NULL), 1)", SqlDataType::Int64),
+        ] {
+            let sql = format!("SELECT {expr}");
+            let plan = validate_supported_constant_sql(&sql).unwrap();
+            assert_eq!(plan.output_columns[0].data_type, expected, "{expr}");
+        }
+    }
+
+    #[test]
+    fn implicit_null_percentile_is_one_native_null_not_a_nullable_float() {
+        for p in ["0.0", "0.25", "(0.5)", "7.5e-1", "1.0"] {
+            let sql = format!(
+                "SELECT (PERCENTILE_CONT((NULL), {p})) AS P, \
+                 arrow_typeof((percentile_cont(NULL, {p}))) AS \"P\", 1 AS marker"
+            );
+            let plan = validate_supported_constant_sql(&sql).unwrap();
+            validate_supported_constant_binding(&sql, &plan).unwrap();
+            assert_eq!(plan.rows.len(), 1);
+            assert!(plan.predicate.is_none());
+            assert_eq!(plan.output_columns[0].name, "p");
+            assert_eq!(plan.output_columns[0].data_type, SqlDataType::Null);
+            assert!(plan.output_columns[0].nullable);
+            assert!(matches!(
+                &plan.rows[0][0].root.kind,
+                TypedExprKindV1::Literal {
+                    value: ScalarLiteralV1::Null {
+                        data_type: RuntimeScalarTypeV1::Null
+                    }
+                }
+            ));
+            assert_eq!(plan.output_columns[1].name, "P");
+            assert_eq!(plan.output_columns[1].data_type, SqlDataType::Utf8);
+            assert!(!plan.output_columns[1].nullable);
+            assert!(matches!(
+                &plan.rows[0][1].root.kind,
+                TypedExprKindV1::Literal { value: ScalarLiteralV1::Utf8 { value } }
+                    if value == "Null"
+            ));
+            assert_eq!(plan.output_columns[2].data_type, SqlDataType::Int64);
+        }
+        for sql in [
+            "select percentile_cont(null, 0.5);",
+            "select arrow_typeof(percentile_cont(null, 0.5));",
+            "select percentile_cont(null, 0.5), arrow_typeof(percentile_cont(null, 0.5));",
+        ] {
+            let plan = validate_supported_constant_sql(sql).unwrap();
+            validate_supported_constant_binding(sql, &plan).unwrap();
+            assert!(
+                validate_supported_constant_binding(&sql.replace("0.5", "1.5"), &plan).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn implicit_null_percentile_checks_arguments_even_under_type_inspection() {
+        for expr in [
+            "percentile_cont(NULL)",
+            "percentile_cont(NULL, 0.5, 1)",
+            "percentile_cont(NULL, -0.01)",
+            "percentile_cont(NULL, 1.01)",
+            "percentile_cont(NULL, 1e999)",
+            "percentile_cont(NULL, NULL)",
+            "percentile_cont(NULL, '0.5')",
+            "percentile_cont(NULL, (1 / 0))",
+            "percentile_cont(NULL, percentile_cont(NULL, 0.5))",
+            "percentile_cont(percentile_cont(NULL, 0.5), 0.5)",
+            "percentile_cont(CAST(NULL AS DOUBLE), 0.5)",
+            "percentile_cont(NULL::FLOAT, 0.5)",
+            "percentile_cont(42, 0.5)",
+            "percentile_cont(DISTINCT NULL, 0.5)",
+            "percentile_cont(NULL, 0.5 ORDER BY 1)",
+            "percentile_cont(NULL, 0.5) FILTER (WHERE true)",
+            "percentile_cont(NULL, 0.5) OVER ()",
+            "percentile_cont(0.5) WITHIN GROUP (ORDER BY NULL)",
+            "other.percentile_cont(NULL, 0.5)",
+            "\"PERCENTILE_CONT\"(NULL, 0.5)",
+        ] {
+            for sql in [
+                format!("SELECT {expr}"),
+                format!("SELECT arrow_typeof({expr})"),
+            ] {
+                assert!(validate_supported_constant_sql(&sql).is_err(), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn implicit_null_percentile_is_not_a_general_scalar() {
+        for sql in [
+            "SELECT percentile_cont(NULL, 0.5) WHERE false",
+            "SELECT percentile_cont(NULL, 0.5) FROM t",
+            "SELECT percentile_cont(NULL, 0.5) FROM (VALUES (1)) AS t(x)",
+            "SELECT percentile_cont(NULL, 0.5) GROUP BY 1",
+            "SELECT percentile_cont(NULL, 0.5) HAVING true",
+            "SELECT 1 WHERE percentile_cont(NULL, 0.5) IS NULL",
+            "VALUES (percentile_cont(NULL, 0.5))",
+            "SELECT coalesce(percentile_cont(NULL, 0.5), 1)",
+            "SELECT arrow_typeof(DISTINCT percentile_cont(NULL, 0.5))",
+            "SELECT arrow_typeof(percentile_cont(NULL, 0.5)) OVER ()",
+            "SELECT arrow_typeof(percentile_cont(NULL, 0.5), 1)",
+            "SELECT percentile_cont(NULL, 0.5), arrow_typeof(percentile_cont(NULL, 1.1))",
+            "SELECT percentile_cont(NULL, 0.5) AS p, percentile_cont(NULL, 0.25) AS p",
+            "SELECT percentile_cont(NULL, 0.5) AS P, 1 AS p",
+            "SELECT percentile_cont(NULL, 0.5) AS p, 1 AS \"p\"",
+            "SELECT percentile_cont(NULL, 0.5), percentile_cont(NULL, 0.5)",
+        ] {
+            assert!(validate_supported_constant_sql(sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn all_null_folding_cannot_bypass_function_validation() {
+        for function in ["coalesce", "greatest", "least"] {
+            for args in ["", "NULL", "NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL"] {
+                let sql = format!("SELECT arrow_typeof({function}({args}))");
+                assert!(validate_supported_constant_sql(&sql).is_err(), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn log_width_and_arrow_typeof_follow_common_float_coercion() {
+        use SqlDataType::{Float32, Float64};
+        for (expr, expected, physical, nullable) in [
+            ("log(2.5, 10.9::float)", Float64, "Float64", false),
+            ("log(4, 100.0::float)", Float64, "Float64", false),
+            ("log(2.5::float, 10.9)", Float64, "Float64", false),
+            ("log(2.5::float, 10.9::float)", Float32, "Float32", false),
+            ("log(10.9::float)", Float32, "Float32", false),
+            ("log(4, NULL::float)", Float64, "Float64", true),
+            ("log(NULL::float, 10.9::float)", Float32, "Float32", true),
+            ("log(NULL::double, 2.0::float)", Float64, "Float64", true),
+            ("log(NULL, 2.0::float)", Float32, "Float32", true),
+            ("log(2.5::float, NULL)", Float64, "Float64", true),
+            ("log(NULL, NULL)", Float64, "Float64", true),
+            (
+                "log(coalesce(NULL, NULL), 2.0::float)",
+                Float32,
+                "Float32",
+                true,
+            ),
+            (
+                "log(2.5::float, least(NULL, NULL))",
+                Float64,
+                "Float64",
+                true,
+            ),
+        ] {
+            let sql = format!("SELECT {expr} AS v, arrow_typeof({expr}) AS t");
+            let plan = validate_supported_constant_sql(&sql).unwrap();
+            validate_supported_constant_binding(&sql, &plan).unwrap();
+            assert_eq!(plan.output_columns[0].data_type, expected, "{expr}");
+            assert_eq!(plan.output_columns[0].nullable, nullable, "{expr}");
+            assert!(
+                matches!(
+                    &plan.rows[0][1].root.kind,
+                    TypedExprKindV1::Literal { value: ScalarLiteralV1::Utf8 { value } }
+                        if value == physical
+                ),
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_to_timestamp_binds_the_instant_and_zone_to_the_original_sql() {
+        let utc = 1_599_572_549_i64; // 2020-09-08T13:42:29Z
+        for (zone, suffix, seconds) in [
+            ("America/New_York", "", utc + 4 * 3600),
+            ("America/New_York", "Z", utc),
+            ("America/New_York", "+05:00", utc - 5 * 3600),
+            ("+05:30", "", utc - 19_800),
+        ] {
+            let sql = format!(
+                "SELECT (to_timestamp('2020-09-08T13:42:29{suffix}')) AS zoned, \
+                 TIMESTAMP '2020-09-08 13:42:29' AS plain"
+            );
+            let mut plan = validate_constant_sql_with_options(&sql, false, Some(zone)).unwrap();
+            assert_eq!(
+                plan.output_columns[0].data_type,
+                SqlDataType::Timestamp {
+                    timezone: Some(zone.into())
+                }
+            );
+            assert_eq!(
+                plan.output_columns[1].data_type,
+                SqlDataType::Timestamp { timezone: None }
+            );
+            assert_eq!(
+                plan.rows[0][0].root.kind,
+                TypedExprKindV1::Literal {
+                    value: ScalarLiteralV1::TimestampNanosecond(seconds * 1_000_000_000),
+                }
+            );
+            validate_supported_constant_binding(&sql, &plan).unwrap();
+            plan.output_columns[0].data_type = SqlDataType::Timestamp { timezone: None };
+            assert!(validate_supported_constant_plan(&plan).is_err());
+            plan.type_zone = None;
+            assert!(validate_supported_constant_binding(&sql, &plan).is_err());
+        }
+        assert!(validate_constant_sql_with_options(
+            "SELECT to_timestamp('not a timestamp')",
+            false,
+            Some("America/New_York"),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn session_instants_bind_inside_projections_and_where() {
+        let sql = "SELECT coalesce(NULL, to_timestamp('1970-01-01T00:00:00')) AS local_ts, \
+                   to_timestamp('1970-01-01T00:00:00') = to_timestamp('1970-01-01T05:00:00Z') AS eq \
+                   WHERE (to_timestamp('1970-01-01T00:00:00') = to_timestamp('1970-01-01T05:00:00Z'))";
+        let zone = "America/New_York";
+        let mut plan = validate_constant_sql_with_options(sql, false, Some(zone)).unwrap();
+        assert_eq!(
+            plan.output_columns[0].data_type,
+            SqlDataType::Timestamp {
+                timezone: Some(zone.into())
+            }
+        );
+        let instant = TypedExprKindV1::Literal {
+            value: ScalarLiteralV1::TimestampNanosecond(18_000_000_000_000),
+        };
+        let TypedExprKindV1::Call { args, .. } = &plan.rows[0][0].root.kind else {
+            panic!("expected COALESCE");
+        };
+        assert_eq!(args[1].kind, instant);
+        let predicate = plan.predicate.as_ref().unwrap();
+        assert_eq!(predicate, &plan.rows[0][1]);
+        let TypedExprKindV1::Call {
+            function: BuiltinScalarFunctionV1::EqualScalar,
+            args,
+        } = &predicate.root.kind
+        else {
+            panic!("expected equality");
+        };
+        assert_eq!(args[0].kind, instant);
+        assert_eq!(args[1].kind, instant);
+        validate_supported_constant_binding(sql, &plan).unwrap();
+        plan.type_zone = Some("UTC".into());
+        plan.output_columns[0].data_type = SqlDataType::Timestamp {
+            timezone: plan.type_zone.clone(),
+        };
+        assert!(validate_supported_constant_binding(sql, &plan).is_err());
+    }
+
+    #[test]
+    fn utc_integer_epoch_cast_retains_naive_type_and_session_binding() {
+        for (zone, sql) in [
+            ("+00:00", "SELECT to_timestamp(1719792000)::timestamp"),
+            ("+00:00", "SELECT to_timestamp(0)::timestamp"),
+            ("UTC", "SELECT CAST(to_timestamp(-1) AS TIMESTAMP) AS t"),
+            ("UTC", "SELECT (TO_TIMESTAMP(9223372036)::TIMESTAMP)"),
+        ] {
+            let mut plan = validate_constant_sql_with_options(sql, false, Some(zone)).unwrap();
+            assert_eq!(plan.type_zone.as_deref(), Some(zone));
+            assert_eq!(
+                plan.output_columns[0].data_type,
+                SqlDataType::Timestamp { timezone: None }
+            );
+            assert_eq!(
+                plan.rows[0][0].root.result_type,
+                RuntimeScalarTypeV1::TimestampNanosecond
+            );
+            validate_supported_constant_binding(sql, &plan).unwrap();
+            plan.type_zone = Some("America/New_York".into());
+            assert!(validate_supported_constant_binding(sql, &plan).is_err());
+        }
+    }
+
+    #[test]
+    fn epoch_cast_does_not_relax_session_timestamp_guards() {
+        for zone in ["+05:30", "America/Denver", "Europe/London"] {
+            assert!(validate_constant_sql_with_options(
+                "SELECT to_timestamp(1719792000)::timestamp",
+                false,
+                Some(zone),
+            )
+            .is_err());
+        }
+        for sql in [
+            "SELECT to_timestamp(0)",
+            "SELECT to_timestamp('2024-07-01T00:00:00Z')::timestamp",
+            "SELECT to_timestamp(1.25)::timestamp",
+            "SELECT to_timestamp(9223372037)::timestamp",
+            "SELECT to_timestamp(-9223372037)::timestamp",
+            "SELECT to_timestamp_millis(1)::timestamp",
+            "SELECT to_timestamp(0)::timestamptz",
+            "SELECT to_timestamp(0)::timestamp = to_timestamp('1970-01-01')",
+        ] {
+            assert!(
+                validate_constant_sql_with_options(sql, false, Some("+00:00")).is_err(),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_timestamp_operations_without_safe_lowering_are_rejected() {
+        for sql in [
+            "SELECT date_trunc('day', to_timestamp('2024-07-01T12:00:00Z'))",
+            "SELECT 1 WHERE to_timestamp('bad') IS NOT NULL",
+            "SELECT 1 WHERE to_timestamp('2024-01-01') = TIMESTAMP '2024-01-01'",
+            "SELECT to_timestamp('2024-01-01') = '2024-01-01'::timestamp",
+            "SELECT to_timestamp_millis(61)",
+            "SELECT 1 WHERE to_timestamp_seconds(61) IS NOT NULL",
+            "SELECT arrow_typeof(coalesce(NULL, to_timestamp('2024-01-01')))",
+        ] {
+            assert!(
+                validate_constant_sql_with_options(sql, false, Some("+05:30")).is_err(),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
     fn timestamp_type_metadata_is_bound_to_the_session() {
         let sql = "SELECT arrow_typeof(date_trunc('minute', to_timestamp_seconds(61))) AS t";
         let mut plan =
@@ -1168,6 +1870,39 @@ mod tests {
             validate_constant_sql_with_options(sql, false, Some("bad/zone")),
             Err(ViewPlanError::UnsupportedShape { ref reason }) if reason.contains("timezone")
         ));
+    }
+
+    #[test]
+    fn arrow_typeof_preserves_fixed_interval_division() {
+        let interval = "Interval(MonthDayNano)";
+        for (expr, expected) in [
+            ("interval '1 hour' / 1.5", interval),
+            ("((interval '1 day' - interval '1 hour') / (1.5))", interval),
+            ("(interval '1 hour' / 1.5) + interval '1 minute'", interval),
+            ("3600000000000 / 1.5", "Float64"),
+            ("12 / 2", "Int64"),
+        ] {
+            let sql = format!("SELECT arrow_typeof({expr})");
+            let plan = validate_supported_constant_sql(&sql).unwrap();
+            validate_supported_constant_binding(&sql, &plan).unwrap();
+            assert!(
+                matches!(
+                    &plan.rows[0][0].root.kind,
+                    TypedExprKindV1::Literal { value: ScalarLiteralV1::Utf8 { value } }
+                        if value == expected
+                ),
+                "{expr}"
+            );
+        }
+        for expr in [
+            "1.5 / interval '1 hour'",
+            "interval '1 hour' / interval '1 minute'",
+            "interval '1 hour' / (interval '1 minute' / 1.5)",
+            "(interval '1 hour' / 1.5) + 1.0",
+        ] {
+            let sql = format!("SELECT arrow_typeof({expr})");
+            assert!(validate_supported_constant_sql(&sql).is_err(), "{expr}");
+        }
     }
 
     #[test]
@@ -1380,10 +2115,16 @@ mod tests {
         .unwrap();
         assert!(validate_supported_constant_sql("SELECT -1 AS n").is_ok());
         assert!(validate_supported_constant_sql("SELECT -1.0 AS n").is_ok());
+        let signed = "VALUES (-(1 + 2))";
+        let computed = validate_supported_constant_sql(signed).unwrap();
+        assert_eq!(
+            computed.rows[0][0].root.result_type,
+            RuntimeScalarTypeV1::Int64
+        );
+        validate_supported_constant_binding(signed, &computed).unwrap();
         for sql in [
             "VALUES (-9223372036854775809)",
             "VALUES (9223372036854775808)",
-            "VALUES (-(1 + 2))",
         ] {
             assert!(
                 matches!(

@@ -1,5 +1,6 @@
 //! Exact dyadic linear interpolation for weighted continuous percentiles.
 use super::expression_eval::RuntimeScalarValue as V;
+use arrow::array::ArrowNativeTypeOp;
 use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, ToPrimitive, Zero};
 use velorix_core::view_plan::RuntimeScalarTypeV1 as T;
@@ -34,8 +35,10 @@ pub(super) fn value_bits(value: V) -> Result<u64, String> {
         V::UInt16(v) => u64::from(v),
         V::UInt32(v) => u64::from(v),
         V::UInt64(v) => v,
-        V::Float32(v) if v.is_finite() => u64::from(v.to_bits()),
-        V::Float64(v) if v.is_finite() => v.to_bits(),
+        // Preserve NaN sign and payload for Arrow's total order. SQL NULLs
+        // are excluded by the accumulator before counting or encoding.
+        V::Float32(v) if !v.is_infinite() => u64::from(v.to_bits()),
+        V::Float64(v) if !v.is_infinite() => v.to_bits(),
         V::Float32(_) | V::Float64(_) => return Err("non-finite percentile input".into()),
         _ => return Err("invalid percentile input type".into()),
     })
@@ -167,8 +170,8 @@ pub(super) fn percentile(
         return Ok(V::Null(output));
     }
     values.sort_unstable_by(|a, b| match ty {
-        T::Float32 => f32::from_bits(a.0 as u32).total_cmp(&f32::from_bits(b.0 as u32)),
-        T::Float64 => f64::from_bits(a.0).total_cmp(&f64::from_bits(b.0)),
+        T::Float32 => f32::from_bits(a.0 as u32).compare(f32::from_bits(b.0 as u32)),
+        T::Float64 => f64::from_bits(a.0).compare(f64::from_bits(b.0)),
         T::Int8 | T::Int16 | T::Int32 | T::Int64 => (a.0 as i64).cmp(&(b.0 as i64)),
         _ => a.0.cmp(&b.0),
     });
@@ -214,6 +217,17 @@ pub(super) fn percentile(
             T::Float64 => return Ok(V::Float64(f64::from_bits(lo))),
             _ => {}
         }
+    }
+    // Only the selected ranks contribute. A NaN endpoint propagates through
+    // interpolation, but its exponent must never be decoded as a finite dyadic.
+    match ty {
+        T::Float32 if f32::from_bits(lo as u32).is_nan() || f32::from_bits(hi as u32).is_nan() => {
+            return Ok(V::Float32(f32::NAN));
+        }
+        T::Float64 if f64::from_bits(lo).is_nan() || f64::from_bits(hi).is_nan() => {
+            return Ok(V::Float64(f64::NAN));
+        }
+        _ => {}
     }
     let (a, ae) = as_dyadic(lo, ty)?;
     let (b, be) = as_dyadic(hi, ty)?;
@@ -416,6 +430,72 @@ mod tests {
     }
 
     #[test]
+    fn nan_ranks_are_ordered_samples_not_missing_values() {
+        let nan = value_bits(V::Float64(f64::from_bits(0x7ff8_0000_0000_0042))).unwrap();
+        // DataFusion 56 aggregate.slt:879: 1.1 and three NaNs.
+        let mut majority = [(nan, 3), (1.1_f64.to_bits(), 1)];
+        assert!(matches!(
+            percentile(&mut majority, 4, T::Float64, 0.5_f64.to_bits(), false),
+            Ok(V::Float64(v)) if v.is_nan()
+        ));
+
+        let mut values = [(nan, 1), (3.0_f64.to_bits(), 1), (1.0_f64.to_bits(), 1)];
+        let mut at =
+            |p: f64, desc| percentile(&mut values, 3, T::Float64, p.to_bits(), desc).unwrap();
+        assert_eq!(at(0.0, false), V::Float64(1.0));
+        assert_eq!(at(0.25, false), V::Float64(2.0));
+        assert_eq!(at(0.5, false), V::Float64(3.0));
+        assert_eq!(at(0.75, true), V::Float64(2.0));
+        assert!(matches!(at(0.75, false), V::Float64(v) if v.is_nan()));
+        assert!(matches!(at(0.25, true), V::Float64(v) if v.is_nan()));
+        assert!(matches!(at(0.0, true), V::Float64(v) if v.to_bits() == nan));
+
+        for ty in [T::Float32, T::Float64] {
+            assert!(value_bits(V::Null(ty)).is_err());
+            assert_eq!(
+                percentile(&mut [], 0, ty, 0.5_f64.to_bits(), false).unwrap(),
+                V::Null(ty)
+            );
+            assert_eq!(
+                percentile(&mut [], 1, ty, 0.5_f64.to_bits(), false).unwrap_err(),
+                "percentile count mismatch"
+            );
+        }
+        // A NaN result must not mask corrupt multiplicities or missing samples.
+        for weight in [0, 1] {
+            assert!(percentile(
+                &mut [(nan, weight)],
+                2,
+                T::Float64,
+                0.5_f64.to_bits(),
+                false
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn float32_signed_nan_endpoints_do_not_enter_dyadic_interpolation() {
+        let negative = 0xffc0_0042;
+        let positive = 0x7fc0_0021;
+        let mut values = [positive, 1.0_f32.to_bits(), negative]
+            .map(|bits| (value_bits(V::Float32(f32::from_bits(bits))).unwrap(), 1));
+        let mut at = |p: f64| {
+            let V::Float32(value) =
+                percentile(&mut values, 3, T::Float32, p.to_bits(), false).unwrap()
+            else {
+                panic!("expected Float32");
+            };
+            value
+        };
+        assert_eq!(at(0.0).to_bits(), negative);
+        assert!(at(0.25).is_nan());
+        assert_eq!(at(0.5), 1.0);
+        assert!(at(0.75).is_nan());
+        assert_eq!(at(1.0).to_bits(), positive);
+    }
+
+    #[test]
     fn invalid_percentile_and_invalid_weights_fail_closed() {
         for p in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
             assert_eq!(
@@ -431,9 +511,16 @@ mod tests {
             percentile(&mut [(1, 1)], 2, T::Int64, 0.5f64.to_bits(), false).unwrap_err(),
             "percentile count mismatch"
         );
-        assert_eq!(
-            value_bits(V::Float64(f64::NAN)).unwrap_err(),
-            "non-finite percentile input"
-        );
+        for input in [
+            V::Float32(f32::INFINITY),
+            V::Float32(f32::NEG_INFINITY),
+            V::Float64(f64::INFINITY),
+            V::Float64(f64::NEG_INFINITY),
+        ] {
+            assert_eq!(
+                value_bits(input).unwrap_err(),
+                "non-finite percentile input"
+            );
+        }
     }
 }

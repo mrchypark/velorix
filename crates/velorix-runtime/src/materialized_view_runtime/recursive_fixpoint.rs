@@ -272,40 +272,27 @@ impl RecursiveFixpointRuntime {
         Ok(derived)
     }
 
+    // Both sets are already indexed by canonical row JSON. Commit updates
+    // derived_set and published_output together, and restore checks both
+    // against the recomputed closure. Never re-serialize old rows per removal.
     fn output_delta_for_derived(
-        &self,
+        previous: &BTreeMap<String, Value>,
         derived: &BTreeMap<String, Value>,
-    ) -> Result<DeltaBatch, StandingProgramRuntimeError> {
-        let previous = self
-            .published_output
-            .net_rows()
-            .map_err(|_| invalid_runtime_state())?;
-        let mut previous_map = BTreeMap::new();
-        for record in &previous {
-            previous_map.insert(canonical_json(record.key.as_json()), record);
-        }
+    ) -> DeltaBatch {
         let mut records = Vec::new();
-        for (key, row) in derived {
-            if previous_map.contains_key(key) {
-                continue;
+        // Preserve canonical insert order followed by canonical retract order.
+        for (source, other, weight) in [(derived, previous, 1), (previous, derived, -1)] {
+            for (key, row) in source {
+                if !other.contains_key(key) {
+                    records.push(DeltaRecord::new(
+                        DeltaKey::from_json(row.clone()),
+                        DeltaValue::from_json(Value::Object(serde_json::Map::new())),
+                        weight,
+                    ));
+                }
             }
-            records.push(DeltaRecord::new(
-                DeltaKey::from_json(row.clone()),
-                DeltaValue::from_json(Value::Object(serde_json::Map::new())),
-                1,
-            ));
         }
-        for (key, row) in &previous_map {
-            if derived.contains_key(key) {
-                continue;
-            }
-            records.push(DeltaRecord::new(
-                DeltaKey::from_json(row.key.as_json().clone()),
-                DeltaValue::from_json(Value::Object(serde_json::Map::new())),
-                -1,
-            ));
-        }
-        Ok(DeltaBatch::from_records(records))
+        DeltaBatch::from_records(records)
     }
 }
 
@@ -411,7 +398,7 @@ impl StandingProgramRuntime for RecursiveFixpointRuntime {
                 })
                 .collect::<Vec<_>>(),
         );
-        let output_delta = self.output_delta_for_derived(&next_derived)?;
+        let output_delta = Self::output_delta_for_derived(&self.derived_set, &next_derived);
         // Validate output before commit
         let output_batches = vec![ViewOutputBatch {
             view_id: self.identity.view_ids[0].clone(),
@@ -805,5 +792,37 @@ impl RecursiveFixpointRuntime {
 
     fn plan_primary_key_column_id(&self) -> String {
         self.catalog.relation_schema.primary_key_column_ids[0].clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn indexed_diff_retracts_each_distinct_row_once_in_canonical_order() {
+        let index = |n| {
+            let row = json!({"n": n});
+            (canonical_json(&row), row)
+        };
+        let previous: BTreeMap<_, _> = (0..4096).rev().flat_map(|n| [index(n), index(n)]).collect();
+        let delta = RecursiveFixpointRuntime::output_delta_for_derived(&previous, &BTreeMap::new());
+        assert_eq!(delta.records().len(), 4096);
+        for (record, expected) in delta.records().iter().zip(previous.values()) {
+            assert_eq!(record.key.as_json(), expected);
+            assert_eq!(record.value.as_json(), &json!({}));
+            assert_eq!(record.weight, -1);
+        }
+
+        let previous = BTreeMap::from([index(3), index(2), index(1)]);
+        let derived = BTreeMap::from([index(4), index(2), index(10), index(4)]);
+        let delta = RecursiveFixpointRuntime::output_delta_for_derived(&previous, &derived);
+        let changes: Vec<_> = delta
+            .records()
+            .iter()
+            .map(|r| (r.key.as_json()["n"].as_i64().unwrap(), r.weight))
+            .collect();
+        assert_eq!(changes, [(10, 1), (4, 1), (1, -1), (3, -1)]);
     }
 }

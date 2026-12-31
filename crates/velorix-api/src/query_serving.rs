@@ -58,6 +58,66 @@ fn uses_demand_query(epoch: Option<u64>, token: Option<&str>) -> bool {
     token.map_or(epoch.is_none(), demand_pagination::is_continuation)
 }
 
+// Route EXPLAIN before demand work, including comments, empty statements and
+// multi-statement attempts. The runtime's statement validator, not this routing
+// check, decides whether the entire SQL string is one read-only EXPLAIN.
+fn routes_to_explain(sql: &str, policy: QueryPolicy) -> Result<bool, ApiError> {
+    use sqlparser::dialect::GenericDialect;
+    use sqlparser::tokenizer::{Token, Tokenizer};
+
+    if !sql
+        .as_bytes()
+        .windows(7)
+        .any(|w| w.eq_ignore_ascii_case(b"explain"))
+    {
+        return Ok(false);
+    }
+    if policy.max_sql_bytes.is_some_and(|max| sql.len() > max) {
+        return Err(ApiError::bad_request("SQL text exceeds query policy"));
+    }
+    let mut start = true;
+    for token in Tokenizer::new(&GenericDialect {}, sql)
+        .tokenize()
+        .map_err(ApiError::bad_request)?
+    {
+        match token {
+            Token::Whitespace(_) => continue,
+            Token::SemiColon => start = true,
+            Token::Word(word)
+                if start
+                    && word.quote_style.is_none()
+                    && word.value.eq_ignore_ascii_case("explain") =>
+            {
+                return Ok(true);
+            }
+            _ => start = false,
+        }
+    }
+    Ok(false)
+}
+
+fn bind_view_query_template(
+    template: &str,
+    output: &str,
+    api: &MaterializedViewApiMetadata,
+    parameters: &BTreeMap<String, Value>,
+    policy: QueryPolicy,
+) -> Result<BoundViewSql, ApiError> {
+    let bound = render_view_sql_template(
+        &normalize_view_query_sql(template, output),
+        &api.request,
+        parameters,
+    )?;
+    // Only direct SQL can enter the published-only EXPLAIN path. Check before
+    // demand scoping can wrap the selector in a WITH clause.
+    if routes_to_explain(&bound.sql, policy)? {
+        return Err(ApiError::bad_request(
+            "EXPLAIN is not supported in view SQL templates",
+        ));
+    }
+    Ok(bound)
+}
+
 async fn validate_explicit_materialization(
     _state: &ApiState,
     _active: &ActiveMaterializedView,
@@ -146,28 +206,6 @@ async fn execute_view_query(
         allow_certified_page_token,
         apply_api_response_schema,
     } = invocation;
-    let warm_key = (request.sql.is_none()
-        && request.epoch.is_none()
-        && request.page_token.is_none()
-        && !explicit_materialization
-        && request.parameters.is_empty())
-    .then(|| materialized_read_cache::WarmResponseKey {
-        view_id: view_id.clone(),
-        output_id: output_id.clone(),
-        page_token: request.page_token.clone(),
-        max_rows: request.max_rows,
-        format: format.cache_tag(),
-    });
-    if let (Some(cache), Some(key)) = (state.materialized_read_cache.as_ref(), warm_key.as_ref()) {
-        if let Some((meta, body)) = cache.get_warm_response(key).await {
-            return query_response::build_http_response(
-                meta.content_type,
-                meta.logical_epoch.unwrap_or(0),
-                meta.next_page_token,
-                body,
-            );
-        }
-    }
     let pre_read_gen = state
         .materialized_read_cache
         .as_ref()
@@ -188,7 +226,7 @@ async fn execute_view_query(
         resolve_view_query_output_id(&active, Some(out_id))?;
     }
     let query_policy_started = std::time::Instant::now();
-    let query_policy =
+    let mut query_policy =
         query_policy_for_view_api(&state, &active.api.clone().unwrap_or_default()).await?;
     view_dependencies::demand_stage("query_policy", query_policy_started.elapsed(), 0, 0, 0);
     let permit_started = std::time::Instant::now();
@@ -203,6 +241,89 @@ async fn execute_view_query(
         return Err(ApiError::bad_request(
             "native SQL read exceeds descriptor/manifest request budget",
         ));
+    }
+    // Even a watch-current response must pass the active view's admission.
+    let warm_key = (pre_read_gen.is_some()
+        && request.sql.is_none()
+        && request.epoch.is_none()
+        && request.page_token.is_none()
+        && !explicit_materialization
+        && request.parameters.is_empty())
+    .then(|| materialized_read_cache::WarmResponseKey {
+        view_id: view_id.clone(),
+        output_id: output_id.clone(),
+        query_policy_id: active
+            .api
+            .as_ref()
+            .and_then(|api| api.query_policy_id.clone()),
+        page_token: request.page_token.clone(),
+        max_rows: request.max_rows,
+        format: format.cache_tag(),
+    });
+    if let (Some(cache), Some(key)) = (state.materialized_read_cache.as_ref(), warm_key.as_ref()) {
+        let deadline = query_execution_deadline(query_policy.policy);
+        let hit =
+            with_query_deadline(deadline, async { Ok(cache.get_warm_response(key).await) }).await?;
+        // A miss (including a generation change) also spent execution time.
+        remaining_query_execution_policy(query_policy.policy, deadline)?;
+        query_policy.warm_deadline = deadline;
+        if let Some((meta, body)) =
+            hit.filter(|(meta, _)| Some(meta.watch_generation) == pre_read_gen)
+        {
+            return query_response::build_http_response(
+                meta.content_type,
+                meta.logical_epoch.unwrap_or(0),
+                meta.next_page_token,
+                body,
+            );
+        }
+    }
+    if let Some(sql) = request.sql.as_deref() {
+        if routes_to_explain(sql, query_policy.policy)? {
+            if explicit_materialization
+                || request.page_token.is_some()
+                || request.max_rows.is_some()
+                || !request.parameters.is_empty()
+            {
+                return Err(ApiError::bad_request(
+                    "EXPLAIN does not accept materialization, pagination or parameters",
+                ));
+            }
+            let output = resolve_view_query_output_id(&active, output_id.as_deref())?;
+            let tables = extract_sql_referenced_tables(sql, query_policy.policy)
+                .map_err(ApiError::bad_request)?;
+            if !matches!(tables.as_slice(), [name] if name.eq_ignore_ascii_case(&output)) {
+                return Err(ApiError::bad_request(
+                    "EXPLAIN must query only the requested materialized output",
+                ));
+            }
+            let policy = query_policy.policy;
+            let deadline = query_execution_deadline(policy);
+            let (batches, epoch) = with_query_deadline(deadline, async {
+                let page = published_explain_page(
+                    &state,
+                    &active,
+                    &registry_snapshot,
+                    &output,
+                    &request,
+                    remaining_query_execution_policy(policy, deadline)?,
+                )
+                .await?;
+                let batches = query_record_batches_table_with_bindings_and_policy_and_permit(
+                    &output,
+                    page.batches,
+                    sql,
+                    &[],
+                    remaining_query_execution_policy(policy, deadline)?,
+                    &permit,
+                )
+                .await
+                .map_err(ApiError::bad_request)?;
+                Ok((batches, page.logical_epoch))
+            })
+            .await?;
+            return sql_query_response(batches, epoch, policy, permit, format);
+        }
     }
     if (explicit_materialization
         || ingest_epoch::is_demand_managed_view_with_snapshot(
@@ -525,6 +646,76 @@ pub(super) struct MultiViewQueryRequest {
     query_policy_id: Option<String>,
 }
 
+// Pin a complete publication. In particular, never run demand materialization
+// to manufacture an input for the planner, even when no epoch was requested.
+async fn published_explain_page(
+    state: &ApiState,
+    active: &ActiveMaterializedView,
+    snapshot: &ActiveViewReadSnapshot,
+    output: &str,
+    request: &QueryViewRequest,
+    policy: QueryPolicy,
+) -> Result<MaterializedViewPage, ApiError> {
+    if active.lifecycle.admission_status != MaterializedViewAdmissionStatus::Admitted {
+        return Err(ApiError::service_unavailable("view is not admitted"));
+    }
+    let identity = active_standing_runtime_identity(active)
+        .ok_or_else(|| materialization_lag_error(active))?;
+    let record = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+        state,
+        identity,
+        &active.spec.view_id,
+    )
+    .await?
+    .ok_or_else(|| materialization_lag_error(active))?;
+    let epoch = record.checkpoint.logical_epoch;
+    if request.epoch.is_some_and(|requested| requested != epoch) {
+        return Err(ApiError::conflict("EXPLAIN requires the published epoch"));
+    }
+    let page = if let Some(progress) = &record.demand_materialization {
+        if !progress.full_complete {
+            return Err(materialization_lag_error(active));
+        }
+        let prepared = demand_pagination::prepare_page(
+            state,
+            active,
+            output,
+            request,
+            None,
+            Some(record),
+            (policy, snapshot),
+        )
+        .await?;
+        demand_pagination::read_output_record(
+            state,
+            active,
+            &prepared.record,
+            output,
+            None,
+            None,
+            policy,
+        )
+        .await?
+        .0
+    } else {
+        let ready = ensure_view_query_ready(state, active.clone()).await?;
+        ensure_view_execution_allowed(&ready)?;
+        standing_runtime_page(
+            state,
+            &ready,
+            output,
+            SnapshotPageRequest {
+                committed_epoch: Some(epoch),
+                ..Default::default()
+            },
+            policy,
+        )
+        .await?
+    };
+    validate_standing_runtime_full_snapshot_page(active, output, &page, Some(epoch))?;
+    Ok(page)
+}
+
 /// Executes arbitrary read-only analytical SQL across one or more admitted
 /// materialized views via DataFusion without ever scanning raw source relations.
 pub(super) async fn query_multi_view_post(
@@ -544,7 +735,113 @@ pub(super) async fn query_multi_view_post(
     .await?;
     let permit = acquire_query_permit(query_policy.policy, query_policy.limiter.as_ref())
         .map_err(ApiError::bad_request)?;
+    let explain = routes_to_explain(&request.sql, query_policy.policy)?;
+    if explain && !request.parameters.is_empty() {
+        return Err(ApiError::bad_request("EXPLAIN does not accept parameters"));
+    }
     let bound = render_caller_sql_as_parameterized_bound_sql(&request.sql, &request.parameters)?;
+    // All published inputs and the planner share one budget. Ordinary queries
+    // retain their existing demand-materialization timeout semantics.
+    let deadline = if explain {
+        query_execution_deadline(query_policy.policy)
+    } else {
+        None
+    };
+    with_query_deadline(
+        deadline,
+        execute_multi_view_query(
+            state,
+            format,
+            query_policy,
+            permit,
+            bound,
+            explain,
+            deadline,
+        ),
+    )
+    .await
+}
+
+// Local demand may already hold the immutable record. Remote outcomes carry
+// only its epoch: a later head cannot stand in for the completed checkpoint.
+async fn pin_completed_demand_checkpoint(
+    state: &ApiState,
+    active: &ActiveMaterializedView,
+    outcome: &demand_materialization::DemandOutcome,
+) -> Result<StandingRuntimeCheckpointRecord, ApiError> {
+    let record = if let Some(record) = &outcome.checkpoint_record {
+        record.as_ref().clone()
+    } else {
+        let identity = active_standing_runtime_identity(active)
+            .ok_or_else(|| ApiError::bad_request("demand runtime identity unavailable"))?;
+        let _timer = DemandStageTimer::start("checkpoint_pin");
+        checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+            state,
+            identity,
+            &active.spec.view_id,
+        )
+        .await?
+        .ok_or_else(|| ApiError::conflict("completed demand checkpoint unavailable"))?
+    };
+    if outcome.checkpoint_epoch != Some(record.checkpoint.logical_epoch) {
+        return Err(ApiError::conflict(
+            "demand checkpoint changed before query pinning",
+        ));
+    }
+    Ok(record)
+}
+
+// Epochs are local to a view. Compare the physical roots of the exact
+// checkpoints being read, including roots reached through published inputs.
+// A proven source-free view contributes an empty map, not a missing proof.
+fn check_multi_demand_cut(
+    roots: &mut BTreeMap<String, String>,
+    progress: &demand_materialization::DemandCheckpoint,
+    outcome: demand_materialization::DemandOutcome,
+) -> Result<Option<Response>, ApiError> {
+    if progress.full_complete {
+        let cuts = progress.root_cuts.as_ref().ok_or_else(|| {
+            ApiError::conflict("completed demand checkpoint lacks sealed source cuts")
+        })?;
+        if cuts
+            .iter()
+            .all(|(root, cut)| roots.get(root).is_none_or(|prior| prior == cut))
+        {
+            for (root, cut) in cuts {
+                roots.entry(root.clone()).or_insert_with(|| cut.clone());
+            }
+            return Ok(None);
+        }
+    }
+    // Multi-view SQL requests full inputs, never a narrow physical scope.
+    // Retry the whole query rather than mixing cuts or serving a partial join.
+    let pending = demand_materialization::DemandOutcome {
+        checkpoint_epoch: None,
+        status: "dependency_pending".into(),
+        complete: false,
+        remaining_rows: 1,
+        dependency_mode: "full_closure".into(),
+        checkpoint_record: None,
+        ..outcome
+    };
+    Ok(Some(
+        (
+            StatusCode::ACCEPTED,
+            Json(json!({"materialization": pending})),
+        )
+            .into_response(),
+    ))
+}
+
+async fn execute_multi_view_query(
+    state: ApiState,
+    format: QueryResponseFormat,
+    query_policy: ViewQueryPolicy,
+    permit: QueryExecutionPermit,
+    bound: BoundViewSql,
+    explain: bool,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Response, ApiError> {
     let table_names = extract_sql_referenced_tables(&bound.sql, query_policy.policy)
         .map_err(ApiError::bad_request)?;
     if table_names.is_empty() {
@@ -554,6 +851,7 @@ pub(super) async fn query_multi_view_post(
     }
 
     let mut registered_tables = Vec::with_capacity(table_names.len());
+    let mut demand_roots = BTreeMap::new();
     let mut max_epoch = 0u64;
     for view_name in &table_names {
         let (active, registry_snapshot) = ActiveViewReadSnapshot::load_one(&state, view_name)
@@ -577,13 +875,33 @@ pub(super) async fn query_multi_view_post(
             )));
         }
         let output_id = resolve_view_query_output_id(&active, None)?;
+        if explain {
+            let page = published_explain_page(
+                &state,
+                &active,
+                &registry_snapshot,
+                &output_id,
+                &QueryViewRequest {
+                    sql: Some(bound.sql.clone()),
+                    parameters: BTreeMap::new(),
+                    epoch: None,
+                    page_token: None,
+                    max_rows: None,
+                },
+                remaining_query_execution_policy(query_policy.policy, deadline)?,
+            )
+            .await?;
+            max_epoch = max_epoch.max(page.logical_epoch);
+            registered_tables.push((view_name.clone(), page.batches));
+            continue;
+        }
         let is_demand = ingest_epoch::is_demand_managed_view_with_snapshot(
             &state,
             &active,
             Some(&registry_snapshot),
         )
         .await?;
-        let (active, page) = if is_demand {
+        let (active, page, pinned_epoch) = if is_demand {
             let outcome = demand_materialization::materialize_demand_with_snapshot(
                 &state,
                 &active,
@@ -600,15 +918,7 @@ pub(super) async fn query_multi_view_post(
                 )
                     .into_response());
             }
-            let identity = active_standing_runtime_identity(&active)
-                .ok_or_else(|| ApiError::bad_request("demand runtime identity unavailable"))?;
-            let record = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
-                &state,
-                identity,
-                &active.spec.view_id,
-            )
-            .await?
-            .ok_or_else(|| ApiError::conflict("completed demand checkpoint unavailable"))?;
+            let record = pin_completed_demand_checkpoint(&state, &active, &outcome).await?;
             let prepared = demand_pagination::prepare_page(
                 &state,
                 &active,
@@ -625,6 +935,17 @@ pub(super) async fn query_multi_view_post(
                 (query_policy.policy, &registry_snapshot),
             )
             .await?;
+            if table_names.len() > 1 {
+                let progress = prepared
+                    .record
+                    .demand_materialization
+                    .as_ref()
+                    .ok_or_else(|| ApiError::conflict("pinned demand evidence missing"))?;
+                let pending = check_multi_demand_cut(&mut demand_roots, progress, outcome)?;
+                if let Some(pending) = pending {
+                    return Ok(pending);
+                }
+            }
             let (page, _) = demand_pagination::read_output_record(
                 &state,
                 &active,
@@ -635,7 +956,7 @@ pub(super) async fn query_multi_view_post(
                 query_policy.policy,
             )
             .await?;
-            (active, page)
+            (active, page, Some(prepared.record.checkpoint.logical_epoch))
         } else {
             let active = ensure_view_query_ready(&state, active).await?;
             ensure_view_execution_allowed(&active)?;
@@ -647,9 +968,9 @@ pub(super) async fn query_multi_view_post(
                 query_policy.policy,
             )
             .await?;
-            (active, page)
+            (active, page, None)
         };
-        validate_standing_runtime_full_snapshot_page(&active, &output_id, &page, None)?;
+        validate_standing_runtime_full_snapshot_page(&active, &output_id, &page, pinned_epoch)?;
         max_epoch = max_epoch.max(page.logical_epoch);
         registered_tables.push((view_name.clone(), page.batches));
     }
@@ -658,11 +979,21 @@ pub(super) async fn query_multi_view_post(
         registered_tables,
         &bound.sql,
         &bound.bind_values,
-        query_policy.policy,
+        remaining_query_execution_policy(query_policy.policy, deadline)?,
         &permit,
     )
     .await
     .map_err(ApiError::bad_request)?;
+    sql_query_response(batches, max_epoch, query_policy.policy, permit, format)
+}
+
+fn sql_query_response(
+    batches: Vec<RecordBatch>,
+    logical_epoch: u64,
+    policy: QueryPolicy,
+    permit: QueryExecutionPermit,
+    format: QueryResponseFormat,
+) -> Result<Response, ApiError> {
     let schema = batches
         .first()
         .map(RecordBatch::schema)
@@ -671,10 +1002,10 @@ pub(super) async fn query_multi_view_post(
         response: QueryBatchResponse {
             schema,
             batches,
-            logical_epoch: max_epoch,
+            logical_epoch,
             next_page_token: None,
         },
-        policy: query_policy.policy,
+        policy,
         json_view_schema: None,
         response_schema: None,
         permit,
@@ -722,7 +1053,7 @@ async fn query_physical_demand(
     registry_snapshot: ActiveViewReadSnapshot,
     warm_key: Option<materialized_read_cache::WarmResponseKey>,
     pre_read_gen: Option<u64>,
-    query_policy: ViewQueryPolicy,
+    mut query_policy: ViewQueryPolicy,
     permit: QueryExecutionPermit,
 ) -> Result<Response, ApiError> {
     if active.lifecycle.admission_status != MaterializedViewAdmissionStatus::Admitted {
@@ -754,11 +1085,8 @@ async fn query_physical_demand(
         let bound = render_caller_sql_as_parameterized_bound_sql(sql, &parameters)?;
         (bound.sql, bound.bind_values)
     } else if let Some(template) = &api.sql_template {
-        let bound = render_view_sql_template(
-            &normalize_view_query_sql(template, &output),
-            &api.request,
-            &parameters,
-        )?;
+        let bound =
+            bind_view_query_template(template, &output, &api, &parameters, query_policy.policy)?;
         (bound.sql, bound.bind_values)
     } else {
         (
@@ -836,7 +1164,7 @@ async fn query_physical_demand(
             let sql_validation_started = std::time::Instant::now();
             validate_record_batch_table_query_with_bindings_and_policy(
                 &output,
-                arrow_schema_from_incremental_relation_schema(schema)?,
+                active_output_arrow_schema(&active, schema)?,
                 &scoped_sql,
                 &binds,
                 query_policy.policy,
@@ -868,6 +1196,9 @@ async fn query_physical_demand(
         let foreground = state.demand_scheduler.foreground_guard();
         let foreground_timer = DemandStageTimer::start("foreground_hold");
         let materialization_timer = DemandStageTimer::start("demand_materialization");
+        // Demand work has its own budget. Pause, but do not reset, a warm miss deadline.
+        remaining_query_execution_policy(query_policy.policy, query_policy.warm_deadline)?;
+        let started = tokio::time::Instant::now();
         let outcome = Box::pin(demand_materialization::materialize_demand_with_snapshot(
             &state,
             &active,
@@ -877,6 +1208,9 @@ async fn query_physical_demand(
             Some(registry_snapshot.clone()),
         ))
         .await?;
+        query_policy.warm_deadline = query_policy
+            .warm_deadline
+            .map(|end| end + started.elapsed());
         drop(materialization_timer);
         if !outcome.complete {
             drop(foreground);
@@ -887,37 +1221,7 @@ async fn query_physical_demand(
             )
                 .into_response());
         }
-        let record = match outcome.checkpoint_record {
-            Some(record) if outcome.checkpoint_epoch == Some(record.checkpoint.logical_epoch) => {
-                record.as_ref().clone()
-            }
-            _ => {
-                let identity = active_standing_runtime_identity(&active)
-                    .ok_or_else(|| ApiError::bad_request("demand runtime identity unavailable"))?;
-                let checkpoint_pin_started = std::time::Instant::now();
-                let record =
-                    checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
-                        &state,
-                        identity,
-                        &active.spec.view_id,
-                    )
-                    .await?
-                    .ok_or_else(|| ApiError::conflict("completed demand checkpoint unavailable"))?;
-                view_dependencies::demand_stage(
-                    "checkpoint_pin",
-                    checkpoint_pin_started.elapsed(),
-                    0,
-                    0,
-                    0,
-                );
-                if outcome.checkpoint_epoch != Some(record.checkpoint.logical_epoch) {
-                    return Err(ApiError::conflict(
-                        "demand checkpoint changed before query pinning",
-                    ));
-                }
-                record
-            }
-        };
+        let record = pin_completed_demand_checkpoint(&state, &active, &outcome).await?;
         drop(foreground);
         drop(foreground_timer);
         Some(record)
@@ -947,12 +1251,8 @@ async fn query_physical_demand(
             logical_epoch: prepared.record.checkpoint.logical_epoch,
             checkpoint_manifest_hash: prepared.record.manifest_hash.clone(),
             query_policy_hash: policy_hash,
-            sql: request.sql.clone().or_else(|| {
-                demand
-                    .scope
-                    .as_ref()
-                    .map(|scope| format!("__scope__:{}", scope.predicate))
-            }),
+            sql: request.sql.clone(),
+            scope_sql: demand.scope.as_ref().map(|scope| scope.predicate.clone()),
             parameters_json: String::from_utf8_lossy(&params_bytes).into_owned(),
             page_token: request.page_token.clone(),
             max_rows: request.max_rows,
@@ -960,11 +1260,13 @@ async fn query_physical_demand(
             apply_api_response_schema: false,
         })
     });
+    let deadline = query_policy.execution_deadline();
     if let (Some(cache), Some(key)) = (
         state.materialized_read_cache.as_ref(),
         epoch_warm_key.as_ref(),
     ) {
         if let Some(hit) = cache.get_epoch_warm_response(key) {
+            remaining_query_execution_policy(query_policy.policy, deadline)?;
             return query_response::build_http_response(
                 hit.content_type,
                 hit.logical_epoch
@@ -974,10 +1276,6 @@ async fn query_physical_demand(
             );
         }
     }
-    let deadline = query_policy
-        .policy
-        .execution_timeout_ms
-        .map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms));
     let exec_future = async {
         let output_read_started = std::time::Instant::now();
         let (page, native_page) = demand_pagination::read_output_record(
@@ -993,10 +1291,11 @@ async fn query_physical_demand(
         view_dependencies::demand_stage("output_read", output_read_started.elapsed(), 0, 0, 0);
         let has_more_native_pages = page.next_page_token.is_some();
         let batches = if source_pageable {
+            remaining_query_execution_policy(query_policy.policy, deadline)?;
             if page.batches.is_empty() {
-                vec![RecordBatch::new_empty(
-                    arrow_schema_from_incremental_relation_schema(schema)?,
-                )]
+                vec![RecordBatch::new_empty(active_output_arrow_schema(
+                    &active, schema,
+                )?)]
             } else {
                 page.batches
             }
@@ -1324,8 +1623,6 @@ async fn query_active_view_output_batches_certified(
                     sql: normalize_view_query_sql(&sql, &output_id),
                     bind_values: Vec::new(),
                 };
-                let page_request =
-                    page_request_with_query_policy_limit(page_request, query_policy.policy);
                 query_standing_runtime_batches_with_sql(
                     &state,
                     &active,
@@ -1337,11 +1634,8 @@ async fn query_active_view_output_batches_certified(
                 )
                 .await?
             } else if let Some(sql_template) = api.sql_template.as_deref() {
-                let bound_sql = render_view_sql_template(
-                    &normalize_view_query_sql(sql_template, &output_id),
-                    &api.request,
-                    &parameters,
-                )?;
+                let bound_sql =
+                    bind_view_query_template(sql_template, &output_id, &api, &parameters, policy)?;
                 query_standing_runtime_batches_with_sql(
                     &state,
                     &active,
@@ -1633,6 +1927,31 @@ pub(super) async fn activate_authoritative_view_bootstrap(
     }
 }
 
+impl ViewQueryPolicy {
+    fn execution_deadline(&self) -> Option<tokio::time::Instant> {
+        self.warm_deadline
+            .or_else(|| query_execution_deadline(self.policy))
+    }
+}
+
+fn query_execution_deadline(policy: QueryPolicy) -> Option<tokio::time::Instant> {
+    policy
+        .execution_timeout_ms
+        .map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms))
+}
+
+async fn with_query_deadline<T>(
+    deadline: Option<tokio::time::Instant>,
+    query: impl std::future::Future<Output = Result<T, ApiError>>,
+) -> Result<T, ApiError> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, query)
+            .await
+            .map_err(|_| ApiError::bad_request("query execution timeout exceeded"))?,
+        None => query.await,
+    }
+}
+
 pub(super) fn remaining_query_execution_policy(
     mut policy: QueryPolicy,
     deadline: Option<tokio::time::Instant>,
@@ -1658,9 +1977,7 @@ async fn query_standing_runtime_batches_with_sql(
     permit: &QueryExecutionPermit,
 ) -> Result<(Vec<RecordBatch>, u64, Option<String>), ApiError> {
     let policy = query_policy.policy;
-    let deadline = policy
-        .execution_timeout_ms
-        .map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms));
+    let deadline = query_policy.execution_deadline();
     let requested_epoch = page_request.committed_epoch;
     let predicate =
         materialized_sql_predicate(active, output_id, &bound_sql.sql, &bound_sql.bind_values);
@@ -1688,12 +2005,7 @@ async fn query_standing_runtime_batches_with_sql(
 
         Ok((batches, page.logical_epoch, None))
     };
-    match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline, query)
-            .await
-            .map_err(|_| ApiError::bad_request("query execution timeout exceeded"))?,
-        None => query.await,
-    }
+    with_query_deadline(deadline, query).await
 }
 
 pub(super) async fn standing_runtime_sql_page(
@@ -1810,7 +2122,7 @@ pub(super) fn validate_standing_runtime_full_snapshot_page(
             active.spec.view_id, page.schema_fingerprint, output_schema.schema_fingerprint
         )));
     }
-    let expected_arrow_schema = arrow_schema_from_incremental_relation_schema(output_schema)?;
+    let expected_arrow_schema = active_output_arrow_schema(active, output_schema)?;
     if page.batches.is_empty() {
         return Err(ApiError::conflict(format!(
             "standing runtime view `{}` returned no record batches",
@@ -1843,26 +2155,16 @@ async fn query_standing_runtime_batches(
                 .map_or(max_rows, |requested| requested.min(max_rows)),
         );
     }
-    let page =
-        standing_runtime_page(state, active, output_id, page_request, query_policy.policy).await?;
+    let deadline = query_policy.execution_deadline();
+    let policy = remaining_query_execution_policy(query_policy.policy, deadline)?;
+    let page = with_query_deadline(
+        deadline,
+        standing_runtime_page(state, active, output_id, page_request, policy),
+    )
+    .await?;
+    // A synchronous decode can finish the final poll after timeout_at's deadline.
+    remaining_query_execution_policy(policy, deadline)?;
     Ok((page.batches, page.logical_epoch, page.next_page_token))
-}
-
-pub(super) fn page_request_with_query_policy_limit(
-    mut page_request: SnapshotPageRequest,
-    policy: QueryPolicy,
-) -> SnapshotPageRequest {
-    let Some(policy_fetch_rows) = policy
-        .max_output_rows
-        .and_then(|max_rows| max_rows.checked_add(1))
-    else {
-        return page_request;
-    };
-    page_request.max_rows = Some(match page_request.max_rows {
-        Some(requested_rows) => requested_rows.min(policy_fetch_rows),
-        None => policy_fetch_rows,
-    });
-    page_request
 }
 
 pub(super) async fn standing_runtime_page(
@@ -1929,7 +2231,7 @@ pub(super) async fn standing_runtime_page_from_output_manifest(
         .iter()
         .find(|s| s.relation_id == output_id)
         .ok_or_else(|| ApiError::conflict("materialized output schema is unavailable"))?;
-    legacy_materialized_page(
+    let mut page = legacy_materialized_page(
         state,
         &active.spec.view_id,
         identity,
@@ -1941,8 +2243,12 @@ pub(super) async fn standing_runtime_page_from_output_manifest(
         0,
         0,
     )
-    .await
-    .map(Some)
+    .await?;
+    bind_output_timestamp_units(
+        &mut page.batches,
+        &active_output_arrow_schema(active, schema)?,
+    )?;
+    Ok(Some(page))
 }
 pub(super) async fn standing_runtime_checkpoint_output_manifest(
     state: &ApiState,
@@ -1997,6 +2303,26 @@ pub(super) async fn standing_runtime_checkpoint_output_manifest(
         .map(|record| record.map(|(_key, manifest)| manifest))
 }
 
+fn fixed_binary_delta_bytes(
+    schema: &RelationSchema,
+    delta: &DeltaBatch,
+    limit: usize,
+) -> Result<u64, ApiError> {
+    if !schema
+        .columns
+        .iter()
+        .any(|c| matches!(c.data_type, SqlDataType::Binary { .. }))
+    {
+        return Ok(0);
+    }
+    let copies = delta.records().iter().try_fold(0usize, |n, row| {
+        let weight = usize::try_from(row.weight.max(0)).map_err(ApiError::bad_request)?;
+        n.checked_add(weight)
+            .ok_or_else(|| ApiError::bad_request("legacy expansion size overflow"))
+    })?;
+    Ok(sql_fixed_binary_bytes(&schema.columns, copies, limit)? as u64)
+}
+
 pub(super) async fn standing_runtime_page_from_checkpoint_published_output(
     state: &ApiState,
     active: &ActiveMaterializedView,
@@ -2033,6 +2359,11 @@ pub(super) async fn standing_runtime_page_from_checkpoint_published_output(
         })?;
     let published_output: DeltaBatch = serde_json::from_value(published_output)
         .map_err(|source| ApiError::bad_request(source.to_string()))?;
+    fixed_binary_delta_bytes(
+        output_schema,
+        &published_output,
+        state.max_standing_runtime_expansion_bytes,
+    )?;
     let aggregate_outputs =
         standing_runtime_output_aggregate_outputs_for_checkpoint(&record.checkpoint)?;
     let scoped_view = ScopedViewId {
@@ -2065,7 +2396,11 @@ pub(super) async fn standing_runtime_published_output_from_manifest_page(
         for page in &manifest.pages {
             let (_, record) =
                 read_standing_runtime_output_page_record(state, page, &manifest.view_id).await?;
-            let rows = materialized_output_pages::validate_page_binding(manifest, &record)?;
+            let rows = materialized_output_pages::validate_page_binding_with_limit(
+                manifest,
+                &record,
+                state.max_standing_runtime_expansion_bytes,
+            )?;
             output = output.combine(&rows);
         }
         return Ok(output);
@@ -2690,6 +3025,7 @@ pub(super) async fn legacy_materialized_page(
         let aggregates =
             standing_runtime_output_aggregate_outputs_for_checkpoint(&record.checkpoint)?;
         // Reject BAG expansion before the runtime allocates repeated Arrow rows.
+        let fixed_bytes = fixed_binary_delta_bytes(schema, &published, state.max_standing_runtime_expansion_bytes)?;
         let expanded = published.records().iter().try_fold(0u64, |n, row| {
             let bytes = serde_json::to_vec(row)
                 .map_err(ApiError::bad_request)?
@@ -2701,7 +3037,7 @@ pub(super) async fn legacy_materialized_page(
         let retained = store.usage.lock().unwrap().bytes.saturating_mul(16);
         if policy
             .memory_limit_bytes
-            .is_some_and(|n| retained.saturating_add(expanded.saturating_mul(16)) > n)
+            .is_some_and(|n| retained.saturating_add(expanded.saturating_mul(16)).saturating_add(fixed_bytes) > n)
         {
             return Err(ApiError::bad_request(
                 "legacy materialized expansion exceeds query memory budget",
@@ -2786,4 +3122,108 @@ pub(super) async fn legacy_materialized_page(
         ));
     }
     result
+}
+
+#[cfg(test)]
+mod multi_demand_cut_tests {
+    use super::*;
+    use demand_materialization::{DemandCheckpoint, DemandOrder, DemandOutcome};
+
+    fn sealed(cuts: &[(&str, &str)]) -> DemandCheckpoint {
+        DemandCheckpoint {
+            schema_version: 1,
+            spec_hash: "spec".into(),
+            plan_hash: "plan".into(),
+            output_schema_hash: "schema".into(),
+            paused: false,
+            order: DemandOrder::Forward,
+            artifacts: BTreeMap::new(),
+            certificates: Vec::new(),
+            full_complete: true,
+            root_cuts: Some(
+                cuts.iter()
+                    .map(|(id, cut)| ((*id).to_owned(), stable_bytes_hash(cut.as_bytes())))
+                    .collect(),
+            ),
+            event_time_replay_id: None,
+            event_time_output_readiness: Vec::new(),
+        }
+    }
+
+    fn completed(epoch: u64) -> DemandOutcome {
+        DemandOutcome {
+            checkpoint_epoch: Some(epoch),
+            work_units: 1,
+            status: "complete".into(),
+            complete: true,
+            processed_rows: 2,
+            read_bytes: 100,
+            remaining_rows: 0,
+            dependency_mode: "full_closure".into(),
+            checkpoint_record: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_root_advance_between_pins_returns_202_without_rows() {
+        let mut roots = BTreeMap::new();
+        let first = sealed(&[("orders", "before")]);
+        let unrelated = sealed(&[("customers", "stable")]);
+        let later = sealed(&[("customers", "stable"), ("orders", "after")]);
+        for progress in [&first, &unrelated] {
+            assert!(check_multi_demand_cut(&mut roots, progress, completed(7))
+                .unwrap()
+                .is_none());
+        }
+        // Even equal view-local epochs cannot make these physical cuts agree.
+        let response = check_multi_demand_cut(&mut roots, &later, completed(7))
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body.get("rows").is_none());
+        let pending = &body["materialization"];
+        assert_eq!(pending["status"], "dependency_pending");
+        assert_eq!(pending["complete"], false);
+        assert!(pending["checkpoint_epoch"].is_null());
+        assert_eq!(pending["read_bytes"], 100);
+
+        // A fresh request can succeed at different epochs after catch-up.
+        let mut retry = BTreeMap::new();
+        let caught_up = sealed(&[("orders", "after")]);
+        for (progress, epoch) in [(&caught_up, 8), (&later, 7)] {
+            assert!(
+                check_multi_demand_cut(&mut retry, progress, completed(epoch))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn partial_and_missing_proofs_are_not_source_free() {
+        let mut roots = BTreeMap::new();
+        let mut progress = sealed(&[]);
+        assert!(check_multi_demand_cut(&mut roots, &progress, completed(1))
+            .unwrap()
+            .is_none());
+        progress.root_cuts = None;
+        let error = check_multi_demand_cut(&mut roots, &progress, completed(2)).unwrap_err();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        progress.full_complete = false;
+        let pending = check_multi_demand_cut(&mut roots, &progress, completed(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.status(), StatusCode::ACCEPTED);
+        // Even a retained map from a previous seal cannot certify partial work.
+        progress.root_cuts = sealed(&[("orders", "old")]).root_cuts;
+        let pending = check_multi_demand_cut(&mut roots, &progress, completed(4))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.status(), StatusCode::ACCEPTED);
+        assert!(roots.is_empty());
+    }
 }

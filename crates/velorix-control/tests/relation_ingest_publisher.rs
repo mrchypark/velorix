@@ -841,3 +841,318 @@ async fn current_authority_cannot_reserve_or_publish_with_old_writer_epoch() {
         Some(current)
     );
 }
+
+mod staging_races {
+    use super::*;
+    use futures::{stream::BoxStream, FutureExt};
+    use object_store::{
+        path::Path, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+        Result as ObjectStoreResult,
+    };
+    use tokio::sync::Barrier;
+    use velorix_control::relation_ingest_publisher::PublishedRelationIngest;
+
+    const PAYLOAD: &[u8] = b"paused-stage";
+
+    #[derive(Debug)]
+    struct PausedStore {
+        inner: InMemory,
+        armed: AtomicBool,
+        fail_put: AtomicBool,
+        gate: Barrier,
+    }
+
+    impl std::fmt::Display for PausedStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("paused-staging")
+        }
+    }
+
+    impl PausedStore {
+        async fn pause_once(&self, path: &Path) {
+            if path.as_ref().starts_with("v1/ingest-staging/")
+                && self.armed.swap(false, Ordering::SeqCst)
+            {
+                self.gate.wait().await;
+                self.gate.wait().await;
+            }
+        }
+
+        async fn publish_during(
+            &self,
+            publisher: &RelationIngestPublisher,
+            during: impl std::future::Future<Output = ()>,
+        ) -> Result<PublishedRelationIngest, RelationIngestPublisherError> {
+            self.armed.store(true, Ordering::SeqCst);
+            // The two rendezvous, not the watchdog, determine the ordering.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let (result, ()) = tokio::join!(
+                    publisher.publish(0, 10, Bytes::from_static(PAYLOAD)),
+                    async {
+                        self.gate.wait().await;
+                        during.await;
+                        self.gate.wait().await;
+                    }
+                );
+                result
+            })
+            .await
+            .expect("staging or renewal deadlocked")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for PausedStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> ObjectStoreResult<PutResult> {
+            self.pause_once(location).await;
+            if self.fail_put.swap(false, Ordering::SeqCst) {
+                return Err(object_store::Error::NotSupported {
+                    source: "injected staging failure".into(),
+                });
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> ObjectStoreResult<GetResult> {
+            self.pause_once(location).await;
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> ObjectStoreResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, ObjectStoreResult<Path>>,
+        ) -> BoxStream<'static, ObjectStoreResult<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> ObjectStoreResult<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: RenameOptions,
+        ) -> ObjectStoreResult<()> {
+            self.inner.rename_opts(from, to, options).await
+        }
+    }
+
+    async fn setup(
+        mode: FaultMode,
+    ) -> (
+        Arc<FaultMeta>,
+        Arc<PausedStore>,
+        OperatorAuthorityStartupComponents,
+    ) {
+        let meta = Arc::new(FaultMeta::new(mode));
+        let store = Arc::new(PausedStore {
+            inner: InMemory::new(),
+            armed: AtomicBool::new(false),
+            fail_put: AtomicBool::new(false),
+            gate: Barrier::new(2),
+        });
+        let validated = validate_operator_authority(
+            ObjectStoreAuthorityRef {
+                store_id: "test-store".into(),
+                namespace: "default".into(),
+            },
+            store.clone(),
+            "in-memory-test",
+            "v1/test-capability-probes",
+        )
+        .await
+        .unwrap();
+        let startup = OperatorAuthorityStartupComponents::from_validated_authority(validated);
+        (meta, store, startup)
+    }
+
+    #[tokio::test]
+    async fn renewal_during_put_and_committed_get_keeps_exact_publication() {
+        let (meta, store, startup) = setup(FaultMode::AbsentThenRetry).await;
+        let writer = RelationIngestPublisher::new(meta.clone(), &startup, config("a")).unwrap();
+        let first = writer.start().await.unwrap();
+        let other = writer.clone();
+        let committed = store
+            .publish_during(&writer, async {
+                // Another publish must still queue, even across clones.
+                assert!(other
+                    .publish(10, 20, Bytes::from_static(b"next"))
+                    .now_or_never()
+                    .is_none());
+                meta.inner.set_partition_authority_clock_for_test(75).await;
+                let renewed = other.renew().await.unwrap();
+                assert_eq!(renewed.owner_epoch, first.owner_epoch);
+                assert!(renewed.expires_at_unix_ms > first.expires_at_unix_ms);
+                meta.inner
+                    .set_partition_authority_clock_for_test(first.expires_at_unix_ms)
+                    .await;
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            committed.outcome,
+            PublishIngestReservationOutcome::Committed
+        );
+        assert_eq!(meta.calls(), 2); // First publish was lost before Meta.
+
+        let next = RelationIngestPublisher::new(meta.clone(), &startup, config("a")).unwrap();
+        let restarted = next.start_after_restart().await.unwrap();
+        assert!(restarted.owner_epoch > first.owner_epoch);
+        let duplicate = store
+            .publish_during(&next, async {
+                meta.inner.set_partition_authority_clock_for_test(150).await;
+                let renewed = next.renew().await.unwrap();
+                assert!(renewed.expires_at_unix_ms > restarted.expires_at_unix_ms);
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            duplicate.outcome,
+            PublishIngestReservationOutcome::Duplicate
+        );
+        assert_eq!(duplicate.request_id, committed.request_id);
+        assert_eq!(duplicate.reservation, committed.reservation);
+        assert_eq!(meta.calls(), 2);
+        let records = meta
+            .inner
+            .list_relation_authoritative_ingest_publications(&first.key)
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].reservation, committed.reservation);
+    }
+
+    #[tokio::test]
+    async fn failed_stage_preserves_renewed_authority_for_exact_retry() {
+        let (meta, store, startup) = setup(FaultMode::PassThrough).await;
+        let writer = RelationIngestPublisher::new(meta.clone(), &startup, config("a")).unwrap();
+        let first = writer.start().await.unwrap();
+        let mut refreshed = None;
+        let result = store
+            .publish_during(&writer, async {
+                meta.inner.set_partition_authority_clock_for_test(50).await;
+                refreshed = Some(writer.renew().await.unwrap());
+                store.fail_put.store(true, Ordering::SeqCst);
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(RelationIngestPublisherError::Storage(_))
+        ));
+        assert_eq!(meta.calls(), 0);
+        assert_eq!(writer.session().token().await, refreshed);
+        meta.inner
+            .set_partition_authority_clock_for_test(first.expires_at_unix_ms)
+            .await;
+        let retry = writer
+            .publish(0, 10, Bytes::from_static(PAYLOAD))
+            .await
+            .unwrap();
+        assert_eq!(retry.outcome, PublishIngestReservationOutcome::Committed);
+        assert_eq!(meta.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn remote_takeover_during_put_rejects_stale_commit_and_allows_adoption() {
+        let (meta, store, startup) = setup(FaultMode::PassThrough).await;
+        let old = RelationIngestPublisher::new(meta.clone(), &startup, config("a")).unwrap();
+        let next = RelationIngestPublisher::new(meta.clone(), &startup, config("b")).unwrap();
+        let first = old.start().await.unwrap();
+        let result = store
+            .publish_during(&old, async {
+                meta.inner
+                    .set_partition_authority_clock_for_test(first.expires_at_unix_ms)
+                    .await;
+                let successor = next.start().await.unwrap();
+                assert!(successor.owner_epoch > first.owner_epoch);
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(RelationIngestPublisherError::AuthorityLost { .. })
+        ));
+        assert!(old.session().token().await.is_none());
+        assert!(meta
+            .inner
+            .list_relation_authoritative_ingest_publications(&first.key)
+            .await
+            .unwrap()
+            .is_empty());
+        let adopted = next
+            .publish(0, 10, Bytes::from_static(PAYLOAD))
+            .await
+            .unwrap();
+        assert_eq!(adopted.outcome, PublishIngestReservationOutcome::Committed);
+        assert!(adopted.reservation.writer_epoch > first.owner_epoch);
+    }
+
+    #[tokio::test]
+    async fn failed_renewal_or_new_local_epoch_aborts_before_publish_without_clearing_successor() {
+        for fail in [true, false] {
+            let (meta, store, startup) = setup(FaultMode::PassThrough).await;
+            let writer = RelationIngestPublisher::new(meta.clone(), &startup, config("a")).unwrap();
+            let first = writer.start().await.unwrap();
+            let mut expected = None;
+            let result = store
+                .publish_during(&writer, async {
+                    if fail {
+                        // Meta's checked clock + TTL overflows.
+                        meta.inner
+                            .set_partition_authority_clock_for_test(u64::MAX)
+                            .await;
+                        assert!(matches!(
+                            writer.renew().await,
+                            Err(RelationIngestPublisherError::AuthorityLost { .. })
+                        ));
+                    } else {
+                        let next = writer.start_after_restart().await.unwrap();
+                        assert!(next.owner_epoch > first.owner_epoch);
+                        expected = Some(next);
+                    }
+                })
+                .await;
+            assert!(matches!(
+                result,
+                Err(RelationIngestPublisherError::AuthorityLost { .. })
+            ));
+            assert_eq!(meta.calls(), 0);
+            assert_eq!(writer.session().token().await, expected);
+        }
+    }
+}

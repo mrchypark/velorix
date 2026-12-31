@@ -190,19 +190,10 @@ async fn read_legacy_output_record(
     }
     let delta: DeltaBatch =
         serde_json::from_value(page.published_output).map_err(ApiError::bad_request)?;
-    let rows = delta.net_rows().map_err(ApiError::bad_request)?;
-    let total = rows.iter().try_fold(0usize, |total, row| {
-        let count = usize::try_from(row.weight)
-            .ok()
-            .filter(|count| *count > 0)
-            .ok_or_else(invalid)?;
-        total.checked_add(count).ok_or_else(invalid)
-    })?;
-    if policy.max_output_rows.is_some_and(|limit| total > limit) {
-        return Err(ApiError::bad_request(
-            "pinned materialized snapshot exceeds bounded query row limit",
-        ));
-    }
+    let rows = DeltaBatch::from_records(delta.net_rows().map_err(ApiError::bad_request)?);
+    let limits = state.runtime_resource_limits();
+    let total =
+        materialized_output_pages::pinned_input_rows(&rows, &schema.columns, limits, policy)?;
     let view = ScopedViewId {
         tenant_id: identity.tenant_id.clone(),
         program_id: identity.program_id.clone(),
@@ -210,7 +201,7 @@ async fn read_legacy_output_record(
     };
     let result = if bag {
         let mut batches = Vec::new();
-        for row in rows {
+        for row in rows.records() {
             let mut remaining = row.weight;
             while remaining > 0 {
                 let mut piece = row.clone();
@@ -225,11 +216,11 @@ async fn read_legacy_output_record(
                 );
             }
         }
+        let expected = active_output_arrow_schema(active, schema)?;
         if batches.is_empty() {
-            batches.push(RecordBatch::new_empty(
-                arrow_schema_from_incremental_relation_schema(schema)?,
-            ));
+            batches.push(RecordBatch::new_empty(expected.clone()));
         }
+        bind_output_timestamp_units(&mut batches, &expected)?;
         MaterializedViewPage {
             view,
             logical_epoch: record.checkpoint.logical_epoch,
@@ -278,7 +269,7 @@ async fn read_legacy_output_record(
     if policy
         .memory_limit_bytes
         .is_some_and(|limit| memory > limit)
-        || policy.max_output_bytes.is_some_and(|limit| memory > limit)
+        || memory > limits.max_snapshot_bytes as u64
     {
         return Err(ApiError::bad_request(
             "pinned materialized snapshot exceeds query byte limit",
@@ -541,6 +532,18 @@ pub(super) async fn prepare_page(
         .runtime
         .as_ref()
         .is_some_and(view_admission::view_has_published_view_inputs);
+    // Published replay can retain the previous cut's exact-scope certificate
+    // while applying a new cut. Check the resolved record (not today's head):
+    // historical pages stay pinned, and physical-only scopes may be narrow.
+    if has_published_inputs
+        && (!progress.full_complete
+            || record
+                .published_input_bootstrap
+                .as_ref()
+                .is_none_or(|bootstrap| !bootstrap.is_complete()))
+    {
+        return Err(invalid());
+    }
     let certified_scope = progress.certificates.iter().any(|certificate| {
         certificate.scope_hash == cursor.scope_hash
             || (!has_published_inputs
@@ -701,6 +704,186 @@ pub(super) fn finish_native_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_partial_head_cannot_retarget_a_completed_demand_query() {
+        use crate::tests::{call_json, call_query_until_ok, test_api_state_with_store};
+        use axum::http::Method;
+        use object_store::memory::InMemory;
+
+        let state = test_api_state_with_store(Arc::new(InMemory::new()), "pin-owner", false)
+            .await
+            .with_experimental_advanced_view_features(false);
+        let router = app(state.clone());
+        for body in [
+            json!({"view_id":"pin_leaf", "sql":"VALUES (1), (1)"}),
+            json!({"view_id":"pin_output", "input_relation_id":"pin_leaf",
+                   "input_relation_version":"v1", "sql":"SELECT column1 FROM pin_leaf"}),
+        ] {
+            let (status, response) = call_json(&router, Method::POST, "/v1/views", body).await;
+            assert_eq!(status, StatusCode::CREATED, "{response}");
+        }
+        let path = "/v1/views/pin_output/query";
+        let sql = "SELECT * FROM pin_output";
+        let body = json!({"sql":sql, "max_rows":1});
+        let (status, first) = call_query_until_ok(&router, path, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let token = first["next_page_token"].as_str().unwrap();
+        let snapshot = ActiveViewReadSnapshot::load_demand_closure(&state, "pin_output")
+            .await
+            .unwrap();
+        let active = snapshot.view("pin_output").unwrap();
+        let identity = active_standing_runtime_identity(active).unwrap();
+        let previous = checkpoint_publication::read_latest_standing_runtime_checkpoint(
+            &state,
+            identity,
+            "pin_output",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut outcome = demand_materialization::completed_published_preflight(
+            &state,
+            active,
+            None,
+            &snapshot,
+            Some(&previous),
+            true,
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let epoch = previous.checkpoint.logical_epoch;
+        assert_eq!(first["logical_epoch"], epoch);
+
+        // Deterministically interleave a fenced replay commit between demand
+        // completion and pinning. The old full-scope certificate survives.
+        let mut progress = previous.demand_materialization.clone().unwrap();
+        assert!(progress.full_complete);
+        progress.full_complete = false;
+        let guard = state
+            .standing_runtime_operation_lock(identity, "pin_output")
+            .unwrap()
+            .lock_owned()
+            .await;
+        let lease = owner_lease::BackfillOwnerLease::start(&state, identity, "pin_output")
+            .await
+            .unwrap();
+        let guard = demand_materialization::commit_demand_unit_locked(
+            &state,
+            active,
+            Some(previous),
+            progress,
+            Vec::new(),
+            demand_materialization::DemandPublication::default(),
+            lease,
+            guard,
+        )
+        .await
+        .unwrap();
+        drop(guard);
+
+        let pinned = pin_completed_demand_checkpoint(&state, active, &outcome)
+            .await
+            .unwrap();
+        assert_eq!(pinned.checkpoint.logical_epoch, epoch);
+        // Worker/RPC outcomes carry an epoch but no in-process record.
+        outcome.checkpoint_record = None;
+        let error = pin_completed_demand_checkpoint(&state, active, &outcome)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+
+        let head = read_latest_standing_runtime_checkpoint_header(&state, identity, "pin_output")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(head.checkpoint.logical_epoch > epoch);
+        let progress = head.demand_materialization.as_ref().unwrap();
+        assert!(!progress.full_complete);
+        assert!(progress.certificates.iter().any(|c| c.scope_sql.is_none()));
+        let request = serde_json::from_value(body).unwrap();
+        let mut incomplete_bootstrap = pinned.clone();
+        let input = &mut incomplete_bootstrap
+            .published_input_bootstrap
+            .as_mut()
+            .unwrap()
+            .inputs[0];
+        input.next_page_index = 0;
+        input.applied_rows = 0;
+        for (record, allowed) in [(pinned, true), (head, false), (incomplete_bootstrap, false)] {
+            let result = prepare_page(
+                &state,
+                active,
+                "pin_output",
+                &request,
+                None,
+                Some(record),
+                (QueryPolicy::default(), &snapshot),
+            )
+            .await;
+            assert_eq!(result.is_ok(), allowed);
+        }
+        let (status, next) = call_json(
+            &router,
+            Method::POST,
+            path,
+            json!({"sql":sql, "max_rows":1, "page_token":token}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{next}");
+        assert_eq!(next["logical_epoch"], epoch);
+        assert_eq!(next["rows"], json!([{"column1":1}]));
+        assert!(next["next_page_token"].is_null());
+    }
+
+    #[tokio::test]
+    async fn physical_only_partial_checkpoint_still_serves_its_certified_scope() {
+        let (state, active) = materialized_output_pages::tests::public_native_fixture().await;
+        let view = &active.spec.view_id;
+        let (_, snapshot) = ActiveViewReadSnapshot::load_one(&state, view)
+            .await
+            .unwrap();
+        let identity = active_standing_runtime_identity(&active).unwrap();
+        let mut record = read_latest_standing_runtime_checkpoint_header(&state, identity, view)
+            .await
+            .unwrap()
+            .unwrap();
+        let scope = "id = 'm'";
+        record.demand_materialization = Some(demand_materialization::DemandCheckpoint {
+            schema_version: 1,
+            spec_hash: active.spec_hash.clone(),
+            plan_hash: "sha256:query-fixture".into(),
+            output_schema_hash: identity.output_schema_hash.clone(),
+            paused: false,
+            order: demand_materialization::DemandOrder::Forward,
+            artifacts: BTreeMap::new(),
+            certificates: vec![demand_materialization::DemandCertificate {
+                scope_sql: Some(scope.into()),
+                scope_hash: demand_materialization::scope_hash(Some(scope)).unwrap(),
+                captured_cut_hash: stable_bytes_hash(b"physical-cut"),
+            }],
+            full_complete: false,
+            root_cuts: None,
+            event_time_replay_id: None,
+            event_time_output_readiness: Vec::new(),
+        });
+        let request = serde_json::from_value(json!({"max_rows":1})).unwrap();
+        for predicate in [Some(scope), Some("id = 'z'"), None] {
+            let result = prepare_page(
+                &state,
+                &active,
+                view,
+                &request,
+                predicate,
+                Some(record.clone()),
+                (QueryPolicy::default(), &snapshot),
+            )
+            .await;
+            assert_eq!(result.is_ok(), predicate == Some(scope));
+        }
+    }
 
     #[test]
     fn missing_output_manifest_is_not_a_token_error() {
