@@ -21961,6 +21961,162 @@ async fn authoritative_correction_configuration_survives_activation_and_checkpoi
     correction_restart_regression(true).await;
 }
 
+#[cfg(unix)]
+#[test]
+fn rest_nested_lag_sum_on_default_worker_stack() {
+    const CHILD: &str = "VELORIX_ISSUE_98_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        // block_on alone would poll the request on the test thread, not a Tokio worker.
+        let task = runtime.spawn(nested_lag_sum_regression());
+        runtime.block_on(task).unwrap();
+        return;
+    }
+
+    // A worker stack overflow aborts the process. Disable core dumps only in the
+    // child, and don't inherit a larger stack from the developer's test runner.
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"ulimit -c 0 && exec "$@""#, "issue-98"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::rest_nested_lag_sum_on_default_worker_stack",
+            "--nocapture",
+        ])
+        .env_remove("RUST_MIN_STACK")
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("1 passed"),
+        "default-stack child failed or did not run: {}\n{stdout}\n{}",
+        child.status,
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+#[cfg(unix)]
+async fn nested_lag_sum_regression() {
+    // #98 uses the nested CASE expression, not the wider projection from #97.
+    const SQL: &str = r#"SELECT asset_id, floor(unix_ns / 300000000000) AS bucket_id,
+       sum((p + prev_p) * 1.0 * (unix_ns - prev_ns) / 7200000000000000.0) AS value_wh
+FROM (
+  SELECT event_id, asset_id, unix_ns, p,
+         lag(p) OVER (PARTITION BY asset_id ORDER BY unix_ns) AS prev_p,
+         lag(unix_ns) OVER (PARTITION BY asset_id ORDER BY unix_ns) AS prev_ns
+  FROM (
+    SELECT event_id, asset_id, unix_ns,
+           cast(round((CASE WHEN a > 0 THEN c * 0.03 *
+                (CASE WHEN channel = 1 THEN a * 0.03 - b * 0.02 ELSE b * 0.02 END)
+                / (a * 0.03) ELSE 0.0 END) * (d * 0.005 + 0.05) * 1000)
+                AS bigint) AS p
+    FROM readings
+  ) AS calculated
+) AS pairs
+WHERE prev_ns IS NOT NULL
+GROUP BY asset_id, floor(unix_ns / 300000000000)"#;
+    const QUERY: &str = "/v1/views/reading_energy/query";
+
+    fn assert_buckets(body: &Value, expected: [f64; 2]) {
+        assert!(body.get("next_page_token").is_none(), "{body}");
+        let rows = body["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{body}");
+        for (bucket, wh) in [0.0, 1.0].into_iter().zip(expected) {
+            let row = rows
+                .iter()
+                .find(|row| row["bucket_id"].as_f64() == Some(bucket))
+                .unwrap_or_else(|| panic!("missing bucket {bucket}: {body}"));
+            assert_eq!(row["asset_id"], "A", "{body}");
+            assert_eq!(row["value_wh"].as_f64(), Some(wh), "{body}");
+        }
+    }
+
+    let router = app(test_api_state().await);
+    let mut catalog = public_catalog_fixture(&test_relation_catalog_for_e2e(
+        "readings",
+        &[
+            ("event_id", VelorixLogicalTypeV1::Utf8, false),
+            ("asset_id", VelorixLogicalTypeV1::Utf8, false),
+            ("unix_ns", VelorixLogicalTypeV1::Int64, false),
+            ("channel", VelorixLogicalTypeV1::Int64, false),
+            ("a", VelorixLogicalTypeV1::Int64, false),
+            ("b", VelorixLogicalTypeV1::Int64, false),
+            ("c", VelorixLogicalTypeV1::Int64, false),
+            ("d", VelorixLogicalTypeV1::Int64, false),
+        ],
+    ));
+    catalog.relation_schema.relation_version = "v1".into();
+    catalog.relation_schema.allowed_operations = vec![RelationOperationV1::Insert];
+    let (status, body) = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({"catalog": catalog}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "register readings: {body}");
+    let (status, body) = call_json(
+        &router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id": "reading_energy", "urlPath": "/reading-energy",
+            "source_kind": "standing_view", "input_relation_id": "readings",
+            "input_relation_version": "v1", "response_formats": ["json"], "sql": SQL
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "register view: {body}");
+
+    let row = |id: &str, asset: &str, seconds: i64, channel: i64, a: i64| {
+        json!({
+            "event_id": id, "asset_id": asset, "unix_ns": seconds * 1_000_000_000,
+            "channel": channel, "a": a, "b": 50, "c": 360, "d": 190
+        })
+    };
+    // A's (seconds, p) pairs start at (0, 0), (125, 7200), (375, 3600).
+    // B has no predecessor. Inserting (250, 3600) adds 0.1875 Wh to bucket
+    // zero and replaces the entire 125 -> 375 contribution in bucket one.
+    let initial = [
+        row("a0", "A", 0, 1, 0),
+        row("a1", "A", 125, 1, 100),
+        row("b0", "B", 200, 1, 100),
+        row("a3", "A", 375, 2, 100),
+    ];
+    let late = row("a2", "A", 250, 2, 100);
+    let corrected = [0.3125, 0.125];
+    for (offset, rows, expected) in [
+        (0, json!(initial), [0.125, 0.375]),
+        (4, json!([late]), corrected),
+    ] {
+        let (status, body) = call_json(
+            &router,
+            Method::POST,
+            "/v1/relations/readings/ingest",
+            json!({
+                "relation_version": "v1", "stream_id": "readings-stream",
+                "partition_id": 0, "start_offset_inclusive": offset, "rows": rows
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "ingest at {offset}: {body}");
+
+        let (status, body) = call_query_until_ok(&router, QUERY, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "query at {offset}: {body}");
+        assert_buckets(&body, expected);
+    }
+
+    // Once materialized, a fresh request must succeed without polling or restarting.
+    let (status, body) = call_json(&router, Method::POST, QUERY, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "subsequent query: {body}");
+    assert_buckets(&body, corrected);
+}
+
 #[test]
 fn authoritative_correction_checkpoint_restart_on_two_mib_stack() {
     const CHILD: &str = "VELORIX_CORRECTION_TWO_MIB_STACK_CHILD";

@@ -1,19 +1,17 @@
 use super::*;
 
-pub(super) async fn create_view(
-    State(state): State<ApiState>,
-    Json(request): Json<CreateViewRequest>,
-) -> Result<Response, ApiError> {
-    initialize_empty_active_view_registry_for_admission(&state).await?;
-    let _admission_timer =
-        checkpoint_publication::CursorPhaseTimer::new(&request.view_id, 0, "admission_total");
-    let resolved_inputs = resolve_standing_inputs_for_view_request(&state, &request).await?;
-    validate_resolved_input_scope(&resolved_inputs)?;
-    let catalogs = resolved_inputs
-        .iter()
-        .map(|input| input.catalog())
-        .collect::<Result<Vec<_>, ApiError>>()?;
-    validate_public_view_feature_admission(&state, &request)?;
+struct PlannedView {
+    request: CreateViewRequest,
+    catalogs: Vec<VelorixRelationCatalogV1>,
+    spec: StandingViewSpec,
+    datafusion_planned: Option<Box<VelorixLogicalViewPlanV1>>,
+}
+
+async fn plan_view_sql(
+    state: ApiState,
+    request: CreateViewRequest,
+    catalogs: Vec<VelorixRelationCatalogV1>,
+) -> Result<PlannedView, ApiError> {
     let (spec, datafusion_planned) = match view_spec_from_request(&state, &request, &catalogs) {
         Ok(spec) => (spec, None),
         Err(original_err)
@@ -73,6 +71,83 @@ pub(super) async fn create_view(
         }
         Err(original_err) => return Err(original_err),
     };
+    Ok(PlannedView {
+        request,
+        catalogs,
+        spec,
+        datafusion_planned,
+    })
+}
+
+// Boxing alone cannot bound the synchronous call depth of a planner poll.
+// Isolate SQL planning, not the handler, its locks or its metadata writes.
+async fn plan_on_admission_workers<T, F>(
+    plan: impl FnOnce() -> F + Send + 'static,
+) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+{
+    const WORKERS: usize = 2;
+    const SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(WORKERS);
+    static PLANNER: std::sync::LazyLock<std::io::Result<tokio::runtime::Runtime>> =
+        std::sync::LazyLock::new(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .thread_name("velorix-view-planner")
+                .worker_threads(WORKERS)
+                .max_blocking_threads(WORKERS)
+                .thread_stack_size(16 * 1024 * 1024)
+                .enable_all()
+                .build()
+        });
+    let runtime = PLANNER.as_ref().map_err(|error| {
+        ApiError::service_unavailable(format!("cannot start view planner: {error}"))
+    })?;
+
+    // Wait before spawning. Dropping the JoinSet requests cancellation, but
+    // a synchronous poll can keep running, so the task must own the slot.
+    let slot = tokio::time::timeout(SLOT_WAIT, SLOTS.acquire())
+        .await
+        .map_err(|_| ApiError::service_unavailable("view planner busy"))?
+        .map_err(ApiError::service_unavailable)?;
+    let mut planning = tokio::task::JoinSet::new();
+    planning.spawn_on(
+        async move {
+            let _slot = slot;
+            // Construct the planner future on the large stack, too.
+            Box::pin(plan()).await
+        },
+        runtime.handle(),
+    );
+    planning
+        .join_next()
+        .await
+        .ok_or_else(|| ApiError::internal("view planner returned no task"))?
+        .map_err(|_| ApiError::internal("view planner task failed"))?
+}
+
+pub(super) async fn create_view(
+    State(state): State<ApiState>,
+    Json(request): Json<CreateViewRequest>,
+) -> Result<Response, ApiError> {
+    initialize_empty_active_view_registry_for_admission(&state).await?;
+    let _admission_timer =
+        checkpoint_publication::CursorPhaseTimer::new(&request.view_id, 0, "admission_total");
+    let resolved_inputs = resolve_standing_inputs_for_view_request(&state, &request).await?;
+    validate_resolved_input_scope(&resolved_inputs)?;
+    let catalogs = resolved_inputs
+        .iter()
+        .map(|input| input.catalog())
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    validate_public_view_feature_admission(&state, &request)?;
+    let planner_state = state.clone();
+    let PlannedView {
+        request,
+        catalogs,
+        spec,
+        datafusion_planned,
+    } = plan_on_admission_workers(move || plan_view_sql(planner_state, request, catalogs)).await?;
     let has_published_inputs = resolved_inputs
         .iter()
         .any(ResolvedAdmissionInputV1::is_published_view);
@@ -114,7 +189,7 @@ pub(super) async fn create_view(
             worker_role::validate_compute_view(&state, existing).await?;
         }
     }
-    let mut input_bindings = if let Some(runtime) =
+    let input_bindings = if let Some(runtime) =
         existing.as_ref().and_then(|active| active.runtime.as_ref())
     {
         // An interrupted declaration owns its original immutable baseline.
@@ -136,7 +211,7 @@ pub(super) async fn create_view(
         // output cursor is payload work and waits for the consumer's lease.
         input_bindings_for_resolved_inputs(&state, "default", &resolved_inputs, false).await?
     };
-    let mut runtime_binding = if let Some(logical_plan) = datafusion_planned {
+    let (catalogs, spec, mut runtime_binding) = if let Some(logical_plan) = datafusion_planned {
         let mut identity = standing_program_identity_from_materialized_view_runtime(
             &catalogs,
             &spec,
@@ -149,21 +224,27 @@ pub(super) async fn create_view(
             identity.runtime_compatibility =
                 format!("{}:{plan_hash}", identity.runtime_compatibility);
         }
-        MaterializedViewRuntimeBinding {
+        let binding = MaterializedViewRuntimeBinding {
             runtime_kind: MATERIALIZED_VIEW_RUNTIME_NAME.to_string(),
             runtime_version: "builtin-v1".to_string(),
             standing_program_identity: identity,
             logical_plan: Some(*logical_plan),
             published_relations: Vec::new(),
-            input_bindings: input_bindings.clone(),
-        }
+            input_bindings,
+        };
+        (catalogs, spec, binding)
     } else {
-        materialized_view_runtime_binding_for_spec(
-            &catalogs,
-            &spec,
-            &input_bindings,
-            request.correction_horizon_ns,
-        )?
+        let horizon = request.correction_horizon_ns;
+        *plan_on_admission_workers(move || async move {
+            let binding = materialized_view_runtime_binding_for_spec(
+                &catalogs,
+                &spec,
+                &input_bindings,
+                horizon,
+            )?;
+            Ok(Box::new((catalogs, spec, binding)))
+        })
+        .await?
     };
     validate_public_runtime_plan_admission(
         &state,
@@ -223,7 +304,8 @@ pub(super) async fn create_view(
             .await?;
     }
     if existing.is_none() {
-        input_bindings = admission_lease
+        // A baseline cursor is not part of the immutable input identity hash.
+        runtime_binding.input_bindings = admission_lease
             .while_owned(input_bindings_for_resolved_inputs(
                 &state,
                 "default",
@@ -231,8 +313,6 @@ pub(super) async fn create_view(
                 true,
             ))
             .await?;
-        // A baseline cursor is not part of the immutable input identity hash.
-        runtime_binding.input_bindings = input_bindings.clone();
     }
     // Serialize view-on-view admissions in-process so concurrent creates
     // cannot both pass the acyclic check against the same graph snapshot; the
@@ -245,7 +325,7 @@ pub(super) async fn create_view(
         &runtime_binding.standing_program_identity.tenant_id,
         &runtime_binding.standing_program_identity.program_id,
         &spec.view_id,
-        &input_bindings,
+        &runtime_binding.input_bindings,
     )?;
     let existing_edges = admission_lease
         .while_owned(view_dependency_edges_from_active_views(&state))
@@ -261,7 +341,7 @@ pub(super) async fn create_view(
             &state,
             &spec,
             &runtime_binding,
-            &input_bindings,
+            &runtime_binding.input_bindings,
         ))
         .await?;
     runtime_binding.published_relations = published_relation_bindings_for_spec(
@@ -269,7 +349,6 @@ pub(super) async fn create_view(
         &runtime_binding,
         bootstrap.bootstrap_generation,
     )?;
-    runtime_binding.input_bindings = input_bindings;
     // Declaration establishes bindings, not checkpoint coverage, even for empty input.
     let deferred_lifecycle = MaterializedViewLifecycleStatus::standing_runtime_deploying(Some(
         "backfill_required: materialization is deferred until a query or explicit backfill"
