@@ -778,6 +778,67 @@ fn typed_join_projects_narrow_and_unsigned_scalars_without_enabling_arithmetic()
 }
 
 #[test]
+fn typed_join_and_aggregate_join_admit_unqualified_on_and_inner_residuals_fail_closed_outer() {
+    use velorix_core::view_plan::{
+        validate_supported_join_view_sql, validate_supported_typed_join_project_sql,
+    };
+    let catalogs = vec![scores_catalog(), accounts_catalog()];
+    for sql in [
+        "select s.user_id, a.tier from scores s join accounts a on user_id = account_id",
+        "select s.user_id, a.tier from scores s join accounts a on account_id = user_id",
+        "select s.user_id, a.tier from scores s left join accounts a on user_id = account_id",
+        "select s.user_id, a.tier from scores s right join accounts a on user_id = account_id",
+        "select s.user_id, a.tier from scores s full outer join accounts a on user_id = account_id",
+        "select s.user_id, a.tier from scores s join accounts a on user_id is not distinct from account_id",
+        "select s.user_id, a.tier from scores s join accounts a on user_id = account_id and tier <> 'free'",
+        "select s.user_id, a.tier from scores s join accounts a on user_id = account_id and score > limit where tier <> 'free'",
+    ] {
+        validate_supported_typed_join_project_sql(sql, &catalogs)
+            .unwrap_or_else(|error| panic!("expected admitted typed join for `{sql}`: {error}"));
+    }
+
+    let inner_residual = validate_supported_typed_join_project_sql(
+        "select s.user_id, a.tier from scores s join accounts a on user_id = account_id and score > limit where tier <> 'free'",
+        &catalogs,
+    )
+    .unwrap();
+    assert!(inner_residual.predicate.is_some());
+
+    let same_key_catalogs = vec![scores_catalog(), accounts_catalog_with_user_id_key()];
+    for rejected in [
+        "select s.user_id, a.tier from scores s join accounts a on bogus.user_id = a.account_id",
+        "select s.user_id, a.tier from scores s left join accounts a on user_id = account_id and tier <> 'free'",
+        "select s.user_id, a.tier from scores s right join accounts a on user_id = account_id and score > 0",
+        "select s.user_id, a.tier from scores s full outer join accounts a on user_id = account_id and tier <> 'free'",
+        "select s.user_id, a.tier from scores s join accounts a on user_id = account_id and bogus_col > 0",
+        "select s.user_id, a.tier from scores s join accounts a on s.user_id = a.account_id where bogus_col > 0",
+    ] {
+        assert!(
+            matches!(
+                validate_supported_typed_join_project_sql(rejected, &catalogs),
+                Err(ViewPlanError::UnsupportedShape { .. })
+            ),
+            "expected fail-closed rejection for `{rejected}`"
+        );
+    }
+    assert!(matches!(
+        validate_supported_typed_join_project_sql(
+            "select s.user_id, a.tier from scores s join accounts a on user_id = user_id",
+            &same_key_catalogs,
+        ),
+        Err(ViewPlanError::UnsupportedShape { .. })
+    ));
+
+    let agg_join = validate_supported_join_view_sql(
+        "select s.user_id, sum(s.score) as total, count(*) as cnt from scores s join accounts a on user_id = account_id group by s.user_id",
+        &catalogs,
+    )
+    .unwrap();
+    assert_eq!(agg_join.left_join_key_column_id, "user_id");
+    assert_eq!(agg_join.right_join_key_column_id, "account_id");
+}
+
+#[test]
 fn correlated_exists_and_not_exists_lower_to_generic_semi_anti_join_nodes() {
     let catalogs = vec![scores_catalog(), accounts_catalog()];
     let output = scores_projection_output_schema();

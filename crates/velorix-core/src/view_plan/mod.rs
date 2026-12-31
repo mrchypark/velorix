@@ -8852,13 +8852,14 @@ fn validate_two_input_join<'a>(
             let mut join_key_pairs: Vec<(&RelationColumnV1, &RelationColumnV1)> = Vec::new();
             let mut residuals = Vec::new();
             for conjunct in join_on_conjuncts(expr) {
-                if let Some((left_join_ref, right_join_ref)) =
-                    join_on_equality_refs(conjunct, &sql_left_table.alias, &sql_right_table.alias)?
-                {
-                    let next_left_column =
-                        qualified_ref_catalog_column(&left_join_ref, sql_left_catalog)?;
-                    let next_right_column =
-                        qualified_ref_catalog_column(&right_join_ref, sql_right_catalog)?;
+                if let Some((next_left_column, next_right_column, _)) = join_on_equality_columns(
+                    conjunct,
+                    sql_left_catalog,
+                    sql_right_catalog,
+                    &sql_left_table.alias,
+                    &sql_right_table.alias,
+                    false,
+                )? {
                     if join_key_pairs.iter().any(|(left_column, right_column)| {
                         left_column.column_id == next_left_column.column_id
                             && right_column.column_id == next_right_column.column_id
@@ -8943,6 +8944,112 @@ fn join_on_conjuncts(expr: &Expr) -> Vec<&Expr> {
             conjuncts
         }
         _ => vec![expr],
+    }
+}
+
+fn resolve_join_side_column<'a>(
+    expr: &Expr,
+    left: &'a VelorixRelationCatalogV1,
+    right: &'a VelorixRelationCatalogV1,
+    left_alias: &str,
+    right_alias: &str,
+) -> Result<Option<(SupportedAggregateInputRelationSide, &'a RelationColumnV1)>, ViewPlanError> {
+    let mut current = expr;
+    while let Expr::Nested(inner) = current {
+        current = inner.as_ref();
+    }
+    match current {
+        Expr::CompoundIdentifier(parts) => {
+            let [qualifier, column] = parts.as_slice() else {
+                return Ok(None);
+            };
+            let matches_side = |alias: &str, catalog: &VelorixRelationCatalogV1| {
+                identifier_eq(&qualifier.value, alias)
+                    || identifier_eq(&qualifier.value, &catalog.relation_schema.relation_id)
+                    || identifier_eq(&qualifier.value, &catalog.relation_schema.relation_name)
+            };
+            let matches_left = matches_side(left_alias, left);
+            let matches_right = matches_side(right_alias, right);
+            match (matches_left, matches_right) {
+                (true, true) => unsupported("ambiguous JOIN ON qualifier"),
+                (true, false) => Ok(Some((
+                    SupportedAggregateInputRelationSide::Left,
+                    qualified_ref_catalog_column(
+                        &QualifiedColumnRef {
+                            qualifier: qualifier.value.clone(),
+                            column: column.value.clone(),
+                        },
+                        left,
+                    )?,
+                ))),
+                (false, true) => Ok(Some((
+                    SupportedAggregateInputRelationSide::Right,
+                    qualified_ref_catalog_column(
+                        &QualifiedColumnRef {
+                            qualifier: qualifier.value.clone(),
+                            column: column.value.clone(),
+                        },
+                        right,
+                    )?,
+                ))),
+                (false, false) => {
+                    unsupported("qualified JOIN ON reference does not match joined inputs")
+                }
+            }
+        }
+        Expr::Identifier(ident) => {
+            let find_column = |catalog: &'a VelorixRelationCatalogV1| {
+                catalog.relation_schema.columns.iter().find(|col| {
+                    col.column_id != catalog.relation_schema.weight_column_id
+                        && column_identifier_eq(col, &ident.value)
+                })
+            };
+            match (find_column(left), find_column(right)) {
+                (Some(col), None) => Ok(Some((SupportedAggregateInputRelationSide::Left, col))),
+                (None, Some(col)) => Ok(Some((SupportedAggregateInputRelationSide::Right, col))),
+                (Some(_), Some(_)) => unsupported("ambiguous JOIN ON column must be qualified"),
+                (None, None) => Ok(None),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn join_on_equality_columns<'a>(
+    expr: &Expr,
+    left: &'a VelorixRelationCatalogV1,
+    right: &'a VelorixRelationCatalogV1,
+    left_alias: &str,
+    right_alias: &str,
+    allow_is_not_distinct_from: bool,
+) -> Result<Option<(&'a RelationColumnV1, &'a RelationColumnV1, bool)>, ViewPlanError> {
+    let mut current = expr;
+    while let Expr::Nested(inner) = current {
+        current = inner.as_ref();
+    }
+    let (a, b, null_safe) = match current {
+        Expr::BinaryOp {
+            left: a,
+            op: BinaryOperator::Eq,
+            right: b,
+        } => (a.as_ref(), b.as_ref(), false),
+        Expr::IsNotDistinctFrom(a, b) if allow_is_not_distinct_from => {
+            (a.as_ref(), b.as_ref(), true)
+        }
+        _ => return Ok(None),
+    };
+    let lhs = resolve_join_side_column(a, left, right, left_alias, right_alias)?;
+    let rhs = resolve_join_side_column(b, left, right, left_alias, right_alias)?;
+    match (lhs, rhs) {
+        (
+            Some((SupportedAggregateInputRelationSide::Left, l)),
+            Some((SupportedAggregateInputRelationSide::Right, r)),
+        )
+        | (
+            Some((SupportedAggregateInputRelationSide::Right, r)),
+            Some((SupportedAggregateInputRelationSide::Left, l)),
+        ) => Ok(Some((l, r, null_safe))),
+        _ => Ok(None),
     }
 }
 
@@ -22921,7 +23028,8 @@ pub fn validate_supported_typed_join_project_sql(
     };
     let (expression_catalog, mut bound_columns) =
         typed_join_expression_catalog(left, right, join_kind)?;
-    let mut null_safe_left = BTreeSet::new();
+    let mut null_safe_left: BTreeSet<&str> = BTreeSet::new();
+    let mut on_residuals: Vec<Expr> = Vec::new();
     let pairs = match constraint {
         JoinConstraint::Using(columns) => columns
             .iter()
@@ -22937,35 +23045,49 @@ pub fn validate_supported_typed_join_project_sql(
                 ))
             })
             .collect::<Result<Vec<_>, ViewPlanError>>()?,
-        JoinConstraint::On(expr) => join_on_conjuncts(expr)
-            .into_iter()
-            .map(|expr| {
-                let refs = match expr {
-                    Expr::IsNotDistinctFrom(a, b) => {
-                        match (maybe_qualified_column_ref(a), maybe_qualified_column_ref(b)) {
-                            (Some(a), Some(b)) => Some(orient_join_refs(
-                                a,
-                                b,
-                                &left_table.alias,
-                                &right_table.alias,
-                            )?),
-                            _ => None,
+        JoinConstraint::On(expr) => {
+            let mut key_columns: Vec<(&RelationColumnV1, &RelationColumnV1)> = Vec::new();
+            for conjunct in join_on_conjuncts(expr) {
+                if let Some((left_key, right_key, null_safe)) = join_on_equality_columns(
+                    conjunct,
+                    left,
+                    right,
+                    &left_table.alias,
+                    &right_table.alias,
+                    true,
+                )? {
+                    if let Some((existing_l, existing_r)) = key_columns.iter().find(|(l, r)| {
+                        l.column_id == left_key.column_id || r.column_id == right_key.column_id
+                    }) {
+                        let same_pair = existing_l.column_id == left_key.column_id
+                            && existing_r.column_id == right_key.column_id;
+                        if same_pair
+                            && null_safe_left.contains(left_key.column_id.as_str()) == null_safe
+                        {
+                            continue;
                         }
+                        if join_kind == SupportedJoinKind::Inner {
+                            on_residuals.push(conjunct.clone());
+                            continue;
+                        }
+                        return unsupported(
+                            "typed JOIN ON requires only cross-input column equalities",
+                        );
                     }
-                    _ => join_on_equality_refs(expr, &left_table.alias, &right_table.alias)?,
-                };
-                let Some((l, r)) = refs else {
+                    if null_safe {
+                        null_safe_left.insert(left_key.column_id.as_str());
+                    }
+                    key_columns.push((left_key, right_key));
+                } else if join_kind == SupportedJoinKind::Inner {
+                    on_residuals.push(conjunct.clone());
+                } else {
                     return unsupported(
                         "typed JOIN ON requires only cross-input column equalities",
                     );
-                };
-                let left_key = qualified_ref_catalog_column(&l, left)?;
-                if matches!(expr, Expr::IsNotDistinctFrom(..)) {
-                    null_safe_left.insert(&left_key.column_id);
                 }
-                Ok((left_key, qualified_ref_catalog_column(&r, right)?))
-            })
-            .collect::<Result<Vec<_>, ViewPlanError>>()?,
+            }
+            key_columns
+        }
         _ => return unsupported("typed join requires ON equalities or USING columns"),
     };
     if pairs.is_empty() {
@@ -23001,8 +23123,12 @@ pub fn validate_supported_typed_join_project_sql(
             .iter()
             .map(|pair| (&pair.left_column_id, &pair.right_column_id)),
     )?;
-    let predicate = select
-        .selection
+    let mut filter_exprs = on_residuals;
+    if let Some(selection) = &select.selection {
+        filter_exprs.push(selection.clone());
+    }
+    let combined_selection = combine_join_on_residuals(filter_exprs);
+    let predicate = combined_selection
         .as_ref()
         .map(|selection| {
             let mut expression = selection.clone();
@@ -23326,7 +23452,7 @@ pub fn validate_supported_typed_join_project_sql(
         join_kind,
         nulls_equal: key_pairs
             .iter()
-            .map(|p| null_safe_left.contains(&p.left_column_id))
+            .map(|p| null_safe_left.contains(p.left_column_id.as_str()))
             .collect(),
         key_pairs,
         projection,

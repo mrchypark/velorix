@@ -1714,3 +1714,153 @@ fn null_safe_key_flags_are_bound_to_canonical_pairs_and_qualified_names() {
         Err(velorix_core::view_plan::ViewPlanError::UnsupportedShape { .. })
     ));
 }
+
+#[test]
+fn typed_join_unqualified_on_and_inner_residual_on_retract_and_restore() {
+    let read_rows = |runtime: &dyn StandingProgramRuntime| -> Vec<Value> {
+        let page = runtime
+            .materialized_view_page(
+                ScopedViewId {
+                    tenant_id: "tenant".into(),
+                    program_id: "join".into(),
+                    view_id: "item_fact".into(),
+                },
+                SnapshotPageRequest {
+                    committed_epoch: Some(runtime.logical_epoch()),
+                    page_token: None,
+                    max_rows: None,
+                },
+            )
+            .unwrap();
+        let mut rows = Vec::new();
+        for batch in &page.batches {
+            let items = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let floats = (1..batch.num_columns())
+                .map(|idx| {
+                    batch
+                        .column(idx)
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            for row in 0..batch.num_rows() {
+                let mut vals = vec![json!(items.is_valid(row).then(|| items.value(row)))];
+                for col in &floats {
+                    vals.push(json!(col.is_valid(row).then(|| col.value(row))));
+                }
+                rows.push(Value::Array(vals));
+            }
+        }
+        rows
+    };
+
+    let catalogs = vec![catalog("samples", false), catalog("measurement", true)];
+    let inner_sql = "SELECT s.item, s.metric AS l_metric, e.metric AS r_metric FROM samples s JOIN measurement e ON item = key_r AND bucket = bucket_r AND s.metric <> e.metric".to_string();
+    let mut inner_output = output_schema();
+    inner_output.columns = vec![
+        ColumnSchema {
+            name: "item".into(),
+            data_type: SqlDataType::Utf8,
+            nullable: false,
+        },
+        ColumnSchema {
+            name: "l_metric".into(),
+            data_type: SqlDataType::Float64,
+            nullable: true,
+        },
+        ColumnSchema {
+            name: "r_metric".into(),
+            data_type: SqlDataType::Float64,
+            nullable: true,
+        },
+    ];
+    let (mut runtime, catalogs) = runtime_for_sql(inner_sql, inner_output, catalogs);
+
+    // Seed matching keys where one row satisfies s.metric <> e.metric and one is equal.
+    let epoch1 = vec![
+        input(
+            &catalogs[0],
+            false,
+            0,
+            &[
+                ("k1", 1, Some(10.0), None, 1),
+                ("k2", 1, Some(20.0), None, 1),
+            ],
+        ),
+        input(
+            &catalogs[1],
+            true,
+            0,
+            &[
+                ("k1", 1, Some(15.0), None, 1),
+                ("k2", 1, Some(20.0), None, 1),
+            ],
+        ),
+    ];
+    runtime.apply_changes(1, key(1), epoch1).unwrap();
+    assert_eq!(read_rows(runtime.as_ref()), vec![json!(["k1", 10.0, 15.0])]);
+
+    // Checkpoint/restore parity, then retract the matching right row.
+    let checkpoint = runtime.checkpoint().unwrap();
+    let mut restored = restore_standing_runtime(checkpoint).unwrap();
+    assert_eq!(
+        read_rows(restored.as_ref()),
+        vec![json!(["k1", 10.0, 15.0])]
+    );
+    let retract = vec![input(
+        &catalogs[1],
+        true,
+        2,
+        &[("k1", 1, Some(15.0), None, -1)],
+    )];
+    restored.apply_changes(2, key(2), retract.clone()).unwrap();
+    runtime.apply_changes(2, key(2), retract).unwrap();
+    assert!(read_rows(restored.as_ref()).is_empty());
+    assert!(read_rows(runtime.as_ref()).is_empty());
+
+    // LEFT JOIN accepts unqualified ON equality and rejects residual ON.
+    let left_sql = "SELECT s.item, e.metric AS r_metric FROM samples s LEFT JOIN measurement e ON item = key_r AND bucket = bucket_r".to_string();
+    let mut left_output = output_schema();
+    left_output.columns = vec![
+        ColumnSchema {
+            name: "item".into(),
+            data_type: SqlDataType::Utf8,
+            nullable: false,
+        },
+        ColumnSchema {
+            name: "r_metric".into(),
+            data_type: SqlDataType::Float64,
+            nullable: true,
+        },
+    ];
+    let (mut left_rt, catalogs) = runtime_for_sql(left_sql, left_output, catalogs);
+    left_rt
+        .apply_changes(
+            1,
+            key(1),
+            vec![
+                input(
+                    &catalogs[0],
+                    false,
+                    0,
+                    &[
+                        ("matched", 1, Some(1.0), None, 1),
+                        ("unmatched", 2, Some(2.0), None, 1),
+                    ],
+                ),
+                input(&catalogs[1], true, 0, &[("matched", 1, Some(9.0), None, 1)]),
+            ],
+        )
+        .unwrap();
+    let mut rows = read_rows(left_rt.as_ref());
+    rows.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+    assert_eq!(
+        rows,
+        vec![json!(["matched", 9.0]), json!(["unmatched", null])]
+    );
+}
