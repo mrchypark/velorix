@@ -795,6 +795,124 @@ async fn stale_partition_token_is_rejected_without_publishing_checkpoint() {
 }
 
 #[tokio::test]
+async fn rhiza_partition_authority_reacquire_with_identical_inputs_after_conflict_and_expiry_issues_fresh_epoch(
+) {
+    let directory = tempdir().unwrap();
+    let kv = RhizaKvStore::open(directory.path().display().to_string(), "reacquire-fresh")
+        .await
+        .unwrap();
+    let store = RhizaKvMetaStore::new(kv);
+    let key = PartitionAuthorityKey {
+        namespace: "ns".into(),
+        view_id: "view".into(),
+        stream_id: "stream".into(),
+        partition_id: 0,
+    };
+
+    // Acquire for worker-a with ttl_ms=2 (operation-driven logical clock).
+    let token_a = match store
+        .acquire_partition_authority(AcquirePartitionAuthorityRequest {
+            key: key.clone(),
+            owner_id: "worker-a".into(),
+            current_token: None,
+            ttl_ms: 2,
+        })
+        .await
+        .unwrap()
+    {
+        AcquirePartitionAuthorityOutcome::Acquired(token) => token,
+        other => panic!("unexpected outcome: {other:?}"),
+    };
+
+    // Identical acquisition request for worker-b conflicts while worker-a holds the lease.
+    let worker_b_request = AcquirePartitionAuthorityRequest {
+        key: key.clone(),
+        owner_id: "worker-b".into(),
+        current_token: None,
+        ttl_ms: 2,
+    };
+    let conflict = store
+        .acquire_partition_authority(worker_b_request.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        conflict,
+        AcquirePartitionAuthorityOutcome::Conflict(_)
+    ));
+
+    // Reopen Rhiza store to confirm no stale deterministic request result persists across restart.
+    drop(store);
+    let kv = RhizaKvStore::open(directory.path().display().to_string(), "reacquire-fresh")
+        .await
+        .unwrap();
+    let store = RhizaKvMetaStore::new(kv);
+
+    // Worker-a's ttl_ms=2 expired after the 2nd tick; exact same worker-b request must succeed with a higher epoch.
+    let token_b1 = match store
+        .acquire_partition_authority(worker_b_request.clone())
+        .await
+        .unwrap()
+    {
+        AcquirePartitionAuthorityOutcome::Acquired(token) => token,
+        other => panic!("expected fresh acquisition after conflict, got: {other:?}"),
+    };
+    assert!(token_b1.owner_epoch > token_a.owner_epoch);
+
+    // Expire worker-b's lease (ttl_ms=2) via two unrelated lease ticks on another partition.
+    let other_key = PartitionAuthorityKey {
+        namespace: "ns".into(),
+        view_id: "view".into(),
+        stream_id: "stream".into(),
+        partition_id: 1,
+    };
+    for _ in 0..2 {
+        let _ = store
+            .acquire_partition_authority(AcquirePartitionAuthorityRequest {
+                key: other_key.clone(),
+                owner_id: "ticker".into(),
+                current_token: None,
+                ttl_ms: 1,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Exact same worker-b request after prior success and expiry must issue an even higher epoch.
+    let token_b2 = match store
+        .acquire_partition_authority(worker_b_request)
+        .await
+        .unwrap()
+    {
+        AcquirePartitionAuthorityOutcome::Acquired(token) => token,
+        other => panic!("expected fresh acquisition after expiry, got: {other:?}"),
+    };
+    assert!(token_b2.owner_epoch > token_b1.owner_epoch);
+    assert_ne!(token_b2, token_b1);
+
+    // Previous expired token must be rejected on publish.
+    let err = store
+        .publish_partition_checkpoint_pointer(PublishPartitionCheckpointPointerRequest {
+            expected_previous: None,
+            candidate: PartitionCheckpointPointer {
+                key: key.clone(),
+                checkpoint_key: "stale-attempt".into(),
+            },
+            authority: token_b1,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        velorix_meta::MetaStoreError::PartitionAuthorityInvalidToken
+    ));
+    assert!(store
+        .read_partition_checkpoint_pointer(&key)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
 async fn relation_reservation_takeover_is_fenced_and_preserves_committed_ranges() {
     let directory = tempdir().unwrap();
     let store = RhizaKvMetaStore::open_config(

@@ -1201,10 +1201,17 @@ fn published_aggregate_aliases_cannot_shadow_group_key_case_insensitively() {
         ("select user_id as customer_key, sum(amount) filter (where amount > 0) as total from published_scores group by user_id", "FILTER"),
         ("select user_id as customer_key, sum(amount) as total from wrong_source group by user_id", "FROM relation does not match"),
         ("select wrong.user_id as customer_key, sum(amount) as total from published_scores p group by p.user_id", "first projection must reference"),
+        ("select amount as customer_key, sum(amount) as total from published_scores group by user_id", "first projection must reference"),
+        ("select user_id || '_x' as customer_key, sum(amount) as total from published_scores group by user_id", "first projection must reference"),
         ("select p.user_id as customer_key, sum(amount) as total from published_scores p group by wrong.user_id", "group key must reference"),
         ("select p.user_id as customer_key, sum(wrong.amount) as total from published_scores p group by p.user_id", "SUM argument must reference"),
         ("select p.user_id as customer_key, count(wrong.amount) as total from published_scores p group by p.user_id", "COUNT argument must reference"),
     ] {
+        let inferred = infer_single_key_sum_count_output_schema(sql, &input, "scores_by_user");
+        assert!(
+            matches!(&inferred, Err(ViewPlanError::UnsupportedShape { reason }) if reason.contains(expected_reason)),
+            "unexpected schema inference result for {sql}: {inferred:?}"
+        );
         let result = lower_published_single_key_sum_count_sql(
             sql,
             &input,
