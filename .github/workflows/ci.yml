@@ -165,6 +165,20 @@ jobs:
       - name: Test Rhiza backend
         run: cargo test -p velorix-meta --features 'rhiza-backend' --tests
 
+      - name: Test Rhiza API registration and reopen for issues 97 and 98
+        shell: sh
+        run: |
+          unset RUST_MIN_STACK
+          status=0
+          result=$(cargo test --locked -p velorix-api --features rhiza-backend \
+            --test rhiza_meta_integration -- --exact --color never --test-threads=1 \
+            issue_97::nested_lag_sum_survives_rhiza_reopen \
+            issue_97::wide_lag_sum_survives_rhiza_reopen \
+            issue_97::issue_98_narrow_lag_sum_on_default_worker) || status=$?
+          printf '%s\n' "$result"
+          [ "$status" -eq 0 ] || exit "$status"
+          printf '%s\n' "$result" | grep -q '^test result: ok[.] 3 passed; 0 failed; 0 ignored;'
+
       - name: Verify three-node KV WAL continuity and retained-state recovery
         run: sh scripts/check-rhiza-recovery.sh
 

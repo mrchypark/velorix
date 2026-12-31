@@ -8,9 +8,12 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-/// The consensus layer rejects any replicated mutation whose encoded command
-/// exceeds this bound (`MaxReplicatedValueBytes = 128 << 10`).
+/// Rhiza consensus bound (MaxReplicatedValueBytes), not a managed SQL batch budget.
 pub const MAX_REPLICATED_MUTATION_BYTES: usize = 128 * 1024;
+
+/// Velorix's conservative preflight limit for estimated managed SQL batch bytes,
+/// including envelope headroom. This is not a native Rhiza maximum.
+pub(crate) const SQL_BATCH_PREFLIGHT_LIMIT_BYTES: usize = 79 * 1024;
 
 /// Conservative JSON framing headroom added when estimating a SQL batch command.
 const SQL_COMMAND_ENVELOPE_HEADROOM_BYTES: usize = 1024;
@@ -24,7 +27,7 @@ pub enum RhizaKvError {
     #[error("Rhiza KV database still has {0} outstanding references")]
     OutstandingReferences(usize),
     #[error(
-        "Rhiza SQL batch {request_id} would encode to ~{encoded_bytes} bytes, over the {limit}-byte replicated-mutation bound ({statement_count} statements)"
+        "Rhiza SQL batch {request_id} ({statement_count} statements): estimated size of {encoded_bytes} bytes exceeds Velorix's conservative SQL preflight limit of {limit} bytes; batch not submitted"
     )]
     RequestTooLarge {
         request_id: String,
@@ -614,8 +617,8 @@ fn operation(e: rhizadb::Error) -> RhizaKvError {
     }
 }
 
-/// Reject an oversized replicated SQL batch up front so callers receive an
-/// actionable error rather than Rhiza's opaque `invalid_request`.
+/// Check the serialized statements, request ID and envelope headroom against
+/// Velorix's estimated SQL batch budget before submitting to Rhiza.
 fn check_sql_batch_size(
     request_id: &str,
     statements: &[rhizadb::ManagedSqlStatement],
@@ -626,11 +629,11 @@ fn check_sql_batch_size(
     })?;
     let encoded_bytes =
         payload_bytes.len() + request_id.len() + SQL_COMMAND_ENVELOPE_HEADROOM_BYTES;
-    if encoded_bytes > MAX_REPLICATED_MUTATION_BYTES {
+    if encoded_bytes > SQL_BATCH_PREFLIGHT_LIMIT_BYTES {
         return Err(RhizaKvError::RequestTooLarge {
             request_id: request_id.to_string(),
             encoded_bytes,
-            limit: MAX_REPLICATED_MUTATION_BYTES,
+            limit: SQL_BATCH_PREFLIGHT_LIMIT_BYTES,
             statement_count: statements.len(),
         });
     }
@@ -729,11 +732,67 @@ mod tests {
             }) => {
                 assert_eq!(request_id, "req-big");
                 assert!(encoded_bytes > MAX_REPLICATED_MUTATION_BYTES);
-                assert_eq!(limit, MAX_REPLICATED_MUTATION_BYTES);
+                assert_eq!(limit, SQL_BATCH_PREFLIGHT_LIMIT_BYTES);
                 assert_eq!(statement_count, 1);
             }
             other => panic!("expected RequestTooLarge, got {other:?}"),
         }
+    }
+
+    fn sql_batch_with_value(value: &str) -> [rhizadb::ManagedSqlStatement; 2] {
+        [("a", "{}"), ("b", value)].map(|(key, text)| {
+            let mut stmt = rhizadb::ManagedSqlStatement::new(
+                "INSERT OR IGNORE INTO velorix_meta_entries \
+                 (section, entry_key, value_json, scope_key, rev) VALUES (?, ?, ?, ?, 1)",
+            );
+            stmt.args = vec![json!("s"), json!(key), json!(text), json!("")];
+            stmt.expected_rows_affected = Some(1);
+            stmt
+        })
+    }
+
+    #[test]
+    fn sql_preflight_accepts_estimates_through_79_kib_including_headroom() {
+        let id = "req-boundary";
+        let base = serde_json::to_vec(&sql_batch_with_value("")).unwrap().len() + id.len() + 1024;
+        // Each unescaped ASCII byte adds exactly one byte to the estimate.
+        let padding = 79 * 1024 - base;
+        for size in [padding - 1, padding] {
+            check_sql_batch_size(id, &sql_batch_with_value(&"x".repeat(size))).unwrap();
+        }
+        let batch = sql_batch_with_value(&"x".repeat(padding + 1));
+        assert!(matches!(
+            check_sql_batch_size(id, &batch),
+            Err(RhizaKvError::RequestTooLarge {
+                encoded_bytes: 80_897,
+                limit: 80_896,
+                statement_count: 2,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn sql_preflight_rejects_81920_byte_payload_below_consensus_bound() {
+        // Reproduce the escaped JSON value from the local managed SQL probe.
+        let id = "00000000-0000-4000-8000-000000000001";
+        let quotes = "\"".repeat(64);
+        let padding = 81_920 - r#"{"v":""}"#.len() - 2 * quotes.len();
+        let value = json!({"v": quotes + &"x".repeat(padding)}).to_string();
+        assert_eq!(value.len(), 81_920);
+
+        let batch = sql_batch_with_value(&value);
+        let estimate = serde_json::to_vec(&batch).unwrap().len() + id.len() + 1024;
+        assert!(estimate < MAX_REPLICATED_MUTATION_BYTES);
+        assert!(matches!(
+            check_sql_batch_size(id, &batch),
+            Err(RhizaKvError::RequestTooLarge {
+                encoded_bytes,
+                limit: 80_896,
+                statement_count: 2,
+                ..
+            }) if encoded_bytes == estimate
+        ));
     }
 
     #[tokio::test]

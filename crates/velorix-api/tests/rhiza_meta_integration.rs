@@ -424,3 +424,6 @@ async fn rhiza_backed_api_supports_four_views_join_tumble_and_restart() {
     let _ = server.await;
     rhiza.close().await.unwrap();
 }
+
+#[path = "rhiza_meta_integration/issue_97.rs"]
+mod issue_97;

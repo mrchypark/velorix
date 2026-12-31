@@ -895,6 +895,18 @@ pub enum MetaStoreError {
     NonMonotonicCheckpointEpoch { previous: u64, candidate: u64 },
     #[error("rhiza metadata store error: {0}")]
     Rhiza(String),
+    #[error("Rhiza SQL preflight rejected {operation}: estimated_bytes={estimated_bytes} exceeds preflight_limit_bytes={preflight_limit_bytes} (statements={statement_count}); batch not submitted")]
+    RhizaMutationTooLarge {
+        operation: &'static str,
+        estimated_bytes: usize,
+        preflight_limit_bytes: usize,
+        statement_count: usize,
+    },
+    #[error("Rhiza SQL invalid_request: op={operation} {context}; backend constraint unknown")]
+    RhizaInvalidRequest {
+        operation: &'static str,
+        context: String,
+    },
     #[error("rhiza metadata mutation {request_id} has indeterminate commit state: {detail}")]
     RhizaIndeterminate { request_id: String, detail: String },
     #[error("rhiza metadata CAS contention after {attempts} attempts")]
@@ -6314,8 +6326,69 @@ fn standing_runtime_checkpoint_pointer_to_proto(
     }
 }
 
+// The 8 MiB RPC envelope and unrelated quotas also use ResourceExhausted.
+// Only a tagged detail for this RPC identifies a local Rhiza batch preflight.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum MutationStatusDetail {
+    RhizaSqlPreflightV1 {
+        operation: String,
+        estimated_bytes: usize,
+        preflight_limit_bytes: usize,
+        statement_count: usize,
+    },
+}
+
+fn view_mutation_error(operation: &'static str, status: Status) -> MetaStoreError {
+    if status.code() == tonic::Code::ResourceExhausted {
+        if let Ok(MutationStatusDetail::RhizaSqlPreflightV1 {
+            operation: reported,
+            estimated_bytes,
+            preflight_limit_bytes,
+            statement_count,
+        }) = serde_json::from_slice(status.details())
+        {
+            if reported == operation
+                && preflight_limit_bytes > 0
+                && estimated_bytes > preflight_limit_bytes
+                && statement_count > 0
+            {
+                return MetaStoreError::RhizaMutationTooLarge {
+                    operation,
+                    estimated_bytes,
+                    preflight_limit_bytes,
+                    statement_count,
+                };
+            }
+        }
+    }
+    MetaStoreError::Remote(status.to_string())
+}
+
 fn meta_status(error: MetaStoreError) -> Status {
     match error {
+        MetaStoreError::RhizaMutationTooLarge {
+            operation,
+            estimated_bytes,
+            preflight_limit_bytes,
+            statement_count,
+        } => {
+            let detail = MutationStatusDetail::RhizaSqlPreflightV1 {
+                operation: operation.to_owned(),
+                estimated_bytes,
+                preflight_limit_bytes,
+                statement_count,
+            };
+            match serde_json::to_vec(&detail) {
+                Ok(bytes) => Status::with_details(
+                    tonic::Code::ResourceExhausted,
+                    error.to_string(),
+                    bytes.into(),
+                ),
+                Err(_) => Status::internal("could not encode Rhiza SQL preflight detail"),
+            }
+        }
+        MetaStoreError::RhizaInvalidRequest { .. } => Status::internal(error.to_string()),
         MetaStoreError::SnapshotTooLarge => Status::resource_exhausted(error.to_string()),
         MetaStoreError::ActiveViewRegistryTooLarge => Status::resource_exhausted(error.to_string()),
         MetaStoreError::RelationCatalogNotFound { .. } => Status::not_found(error.to_string()),
@@ -6356,6 +6429,8 @@ fn meta_status(error: MetaStoreError) -> Status {
 
 fn partition_authority_status(error: MetaStoreError) -> Status {
     match error {
+        MetaStoreError::RhizaMutationTooLarge { .. }
+        | MetaStoreError::RhizaInvalidRequest { .. } => meta_status(error),
         MetaStoreError::SnapshotTooLarge => Status::resource_exhausted(error.to_string()),
         MetaStoreError::ActiveViewRegistryTooLarge => Status::resource_exhausted(error.to_string()),
         MetaStoreError::EmptyField { .. }
@@ -6593,7 +6668,7 @@ impl MetaStore for GrpcMetaStore {
                 self.request(proto::ActiveViewRecordMutationRequest { request_json }),
             )
             .await
-            .map_err(|error| MetaStoreError::Remote(error.to_string()))?
+            .map_err(|status| view_mutation_error("create_active_view_record", status))?
             .into_inner();
         serde_json::from_slice(&response.response_json)
             .map_err(|error| MetaStoreError::Serialization(error.to_string()))
@@ -6611,7 +6686,7 @@ impl MetaStore for GrpcMetaStore {
                 self.request(proto::ActiveViewRecordMutationRequest { request_json }),
             )
             .await
-            .map_err(|error| MetaStoreError::Remote(error.to_string()))?
+            .map_err(|status| view_mutation_error("compare_exchange_active_view_record", status))?
             .into_inner();
         serde_json::from_slice(&response.response_json)
             .map_err(|error| MetaStoreError::Serialization(error.to_string()))
@@ -6629,7 +6704,7 @@ impl MetaStore for GrpcMetaStore {
                 self.request(proto::ActiveViewRecordMutationRequest { request_json }),
             )
             .await
-            .map_err(|error| MetaStoreError::Remote(error.to_string()))?
+            .map_err(|status| view_mutation_error("import_active_view_registry", status))?
             .into_inner();
         serde_json::from_slice(&response.response_json)
             .map_err(|error| MetaStoreError::Serialization(error.to_string()))
@@ -6647,7 +6722,9 @@ impl MetaStore for GrpcMetaStore {
                 self.request(proto::ActiveViewRecordMutationRequest { request_json }),
             )
             .await
-            .map_err(|error| MetaStoreError::Remote(error.to_string()))?
+            .map_err(|status| {
+                view_mutation_error("promote_view_bootstrap_with_active_view_record", status)
+            })?
             .into_inner();
         serde_json::from_slice(&response.response_json)
             .map_err(|error| MetaStoreError::Serialization(error.to_string()))
@@ -7126,7 +7203,7 @@ impl MetaStore for GrpcMetaStore {
             .client()
             .begin_view_bootstrap(self.request(proto::BeginViewBootstrapRequest { request_json }))
             .await
-            .map_err(|error| MetaStoreError::Remote(error.to_string()))?
+            .map_err(|status| view_mutation_error("begin_view_bootstrap", status))?
             .into_inner();
         match response.outcome.as_str() {
             "created" | "duplicate" => {
@@ -7631,6 +7708,50 @@ impl MetaStore for GrpcMetaStore {
             }
         });
         Ok(rx)
+    }
+}
+
+#[test]
+fn view_mutation_limit_requires_typed_details_for_this_rpc() {
+    let operation = "create_active_view_record";
+    let status = meta_status(MetaStoreError::RhizaMutationTooLarge {
+        operation,
+        estimated_bytes: 132_000,
+        preflight_limit_bytes: 131_072,
+        statement_count: 3,
+    });
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    let details = status.details().to_vec();
+    let text = status.message().to_owned();
+    assert!(matches!(
+        view_mutation_error(operation, status),
+        MetaStoreError::RhizaMutationTooLarge {
+            operation: "create_active_view_record",
+            estimated_bytes: 132_000,
+            preflight_limit_bytes: 131_072,
+            statement_count: 3,
+        }
+    ));
+    for unrelated in [
+        Status::resource_exhausted(text),
+        meta_status(MetaStoreError::ActiveViewRegistryTooLarge),
+        Status::with_details(tonic::Code::Internal, "other", details.clone().into()),
+        Status::with_details(
+            tonic::Code::ResourceExhausted,
+            "other",
+            b"{}".to_vec().into(),
+        ),
+        meta_status(MetaStoreError::RhizaMutationTooLarge {
+            operation: "import_active_view_registry",
+            estimated_bytes: 132_000,
+            preflight_limit_bytes: 131_072,
+            statement_count: 3,
+        }),
+    ] {
+        assert!(matches!(
+            view_mutation_error(operation, unrelated),
+            MetaStoreError::Remote(_)
+        ));
     }
 }
 

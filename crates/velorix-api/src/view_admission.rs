@@ -1,19 +1,17 @@
 use super::*;
 
-pub(super) async fn create_view(
-    State(state): State<ApiState>,
-    Json(request): Json<CreateViewRequest>,
-) -> Result<Response, ApiError> {
-    initialize_empty_active_view_registry_for_admission(&state).await?;
-    let _admission_timer =
-        checkpoint_publication::CursorPhaseTimer::new(&request.view_id, 0, "admission_total");
-    let resolved_inputs = resolve_standing_inputs_for_view_request(&state, &request).await?;
-    validate_resolved_input_scope(&resolved_inputs)?;
-    let catalogs = resolved_inputs
-        .iter()
-        .map(|input| input.catalog())
-        .collect::<Result<Vec<_>, ApiError>>()?;
-    validate_public_view_feature_admission(&state, &request)?;
+struct PlannedView {
+    request: CreateViewRequest,
+    catalogs: Vec<VelorixRelationCatalogV1>,
+    spec: StandingViewSpec,
+    datafusion_planned: Option<Box<VelorixLogicalViewPlanV1>>,
+}
+
+async fn plan_view_sql(
+    state: ApiState,
+    request: CreateViewRequest,
+    catalogs: Vec<VelorixRelationCatalogV1>,
+) -> Result<PlannedView, ApiError> {
     let (spec, datafusion_planned) = match view_spec_from_request(&state, &request, &catalogs) {
         Ok(spec) => (spec, None),
         Err(original_err)
@@ -73,6 +71,96 @@ pub(super) async fn create_view(
         }
         Err(original_err) => return Err(original_err),
     };
+    Ok(PlannedView {
+        request,
+        catalogs,
+        spec,
+        datafusion_planned,
+    })
+}
+
+const PLANNER_WORKERS: usize = 2;
+static PLANNING_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PLANNER_WORKERS);
+static LOWERING_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PLANNER_WORKERS);
+
+async fn acquire_planner_slot(
+    slots: &'static tokio::sync::Semaphore,
+) -> Result<tokio::sync::SemaphorePermit<'static>, ApiError> {
+    const SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    tokio::time::timeout(SLOT_WAIT, slots.acquire())
+        .await
+        .map_err(|_| ApiError::service_unavailable("view planner busy"))?
+        .map_err(ApiError::service_unavailable)
+}
+
+// Boxing alone cannot bound the synchronous call depth of a planner poll.
+// Isolate SQL planning, not the handler, its locks or its metadata writes.
+async fn plan_on_admission_workers<T, F>(
+    slot: tokio::sync::SemaphorePermit<'static>,
+    plan: impl FnOnce() -> F + Send + 'static,
+) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+{
+    static PLANNER: tokio::sync::OnceCell<tokio::runtime::Runtime> =
+        tokio::sync::OnceCell::const_new();
+    let runtime = PLANNER
+        .get_or_try_init(|| async {
+            tokio::runtime::Builder::new_multi_thread()
+                .thread_name("velorix-view-planner")
+                .worker_threads(PLANNER_WORKERS)
+                .max_blocking_threads(PLANNER_WORKERS)
+                .thread_stack_size(16 * 1024 * 1024)
+                .enable_all()
+                .build()
+        })
+        .await
+        .map_err(|error| {
+            ApiError::service_unavailable(format!("cannot start view planner: {error}"))
+        })?;
+
+    // Dropping the JoinSet requests cancellation, but a synchronous poll can
+    // keep running, so the task must own the slot.
+    let mut planning = tokio::task::JoinSet::new();
+    planning.spawn_on(
+        async move {
+            let _slot = slot;
+            // Construct the planner future on the large stack, too.
+            Box::pin(plan()).await
+        },
+        runtime.handle(),
+    );
+    planning
+        .join_next()
+        .await
+        .ok_or_else(|| ApiError::internal("view planner returned no task"))?
+        .map_err(|_| ApiError::internal("view planner task failed"))?
+}
+
+pub(super) async fn create_view(
+    State(state): State<ApiState>,
+    Json(request): Json<CreateViewRequest>,
+) -> Result<Response, ApiError> {
+    initialize_empty_active_view_registry_for_admission(&state).await?;
+    let _admission_timer =
+        checkpoint_publication::CursorPhaseTimer::new(&request.view_id, 0, "admission_total");
+    let resolved_inputs = resolve_standing_inputs_for_view_request(&state, &request).await?;
+    validate_resolved_input_scope(&resolved_inputs)?;
+    let catalogs = resolved_inputs
+        .iter()
+        .map(|input| input.catalog())
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    validate_public_view_feature_admission(&state, &request)?;
+    let slot = acquire_planner_slot(&PLANNING_SLOTS).await?;
+    let planner_state = state.clone();
+    let plan = move || plan_view_sql(planner_state, request, catalogs);
+    let PlannedView {
+        request,
+        catalogs,
+        spec,
+        datafusion_planned,
+    } = plan_on_admission_workers(slot, plan).await?;
     let has_published_inputs = resolved_inputs
         .iter()
         .any(ResolvedAdmissionInputV1::is_published_view);
@@ -86,15 +174,37 @@ pub(super) async fn create_view(
         .iter()
         .map(|input| (input.relation_id.as_str(), input.relation_version.as_str()))
         .collect::<BTreeSet<_>>();
-    let mut _relation_guards = Vec::new();
-    for (relation_id, relation_version) in relations {
-        _relation_guards.push(
-            state
-                .relation_operation_lock(relation_id, relation_version)?
-                .lock_owned()
-                .await,
-        );
+    enum BindingPlan {
+        DataFusion(Box<VelorixLogicalViewPlanV1>),
+        Lower(tokio::sync::SemaphorePermit<'static>),
     }
+    // Never wait for a relation with a lowering slot, or for a slot with locks.
+    // Retry in the same relation order, before reading any protected state.
+    let mut queued_slot = None;
+    let (_relation_guards, binding_plan) = 'retry: loop {
+        let mut guards = Vec::new();
+        for &(relation_id, relation_version) in &relations {
+            let lock = state.relation_operation_lock(relation_id, relation_version)?;
+            let guard = if queued_slot.is_some() {
+                let Ok(guard) = lock.try_lock_owned() else {
+                    queued_slot = None;
+                    continue 'retry;
+                };
+                guard
+            } else {
+                lock.lock_owned().await
+            };
+            guards.push(guard);
+        }
+        if let Some(plan) = datafusion_planned {
+            break (guards, BindingPlan::DataFusion(plan));
+        }
+        if let Some(slot) = queued_slot.or_else(|| LOWERING_SLOTS.try_acquire().ok()) {
+            break (guards, BindingPlan::Lower(slot));
+        }
+        drop(guards);
+        queued_slot = Some(acquire_planner_slot(&LOWERING_SLOTS).await?);
+    };
     let source_free_published = has_published_inputs && history_spec.input_relations.is_empty();
     let metadata_only = !has_published_inputs || source_free_published;
     validate_materialized_runtime_spec_admission(&spec)?;
@@ -114,7 +224,7 @@ pub(super) async fn create_view(
             worker_role::validate_compute_view(&state, existing).await?;
         }
     }
-    let mut input_bindings = if let Some(runtime) =
+    let input_bindings = if let Some(runtime) =
         existing.as_ref().and_then(|active| active.runtime.as_ref())
     {
         // An interrupted declaration owns its original immutable baseline.
@@ -136,34 +246,43 @@ pub(super) async fn create_view(
         // output cursor is payload work and waits for the consumer's lease.
         input_bindings_for_resolved_inputs(&state, "default", &resolved_inputs, false).await?
     };
-    let mut runtime_binding = if let Some(logical_plan) = datafusion_planned {
-        let mut identity = standing_program_identity_from_materialized_view_runtime(
-            &catalogs,
-            &spec,
-            &input_bindings,
-        )?;
-        if request.correction_horizon_ns.is_some() {
-            let plan_hash = logical_plan.plan_hash.as_deref().ok_or_else(|| {
-                ApiError::bad_request("correction logical plan is missing plan_hash")
-            })?;
-            identity.runtime_compatibility =
-                format!("{}:{plan_hash}", identity.runtime_compatibility);
+    let (catalogs, spec, mut runtime_binding) = match binding_plan {
+        BindingPlan::DataFusion(logical_plan) => {
+            let mut identity = standing_program_identity_from_materialized_view_runtime(
+                &catalogs,
+                &spec,
+                &input_bindings,
+            )?;
+            if request.correction_horizon_ns.is_some() {
+                let plan_hash = logical_plan.plan_hash.as_deref().ok_or_else(|| {
+                    ApiError::bad_request("correction logical plan is missing plan_hash")
+                })?;
+                identity.runtime_compatibility =
+                    format!("{}:{plan_hash}", identity.runtime_compatibility);
+            }
+            let binding = MaterializedViewRuntimeBinding {
+                runtime_kind: MATERIALIZED_VIEW_RUNTIME_NAME.to_string(),
+                runtime_version: "builtin-v1".to_string(),
+                standing_program_identity: identity,
+                logical_plan: Some(*logical_plan),
+                published_relations: Vec::new(),
+                input_bindings,
+            };
+            (catalogs, spec, binding)
         }
-        MaterializedViewRuntimeBinding {
-            runtime_kind: MATERIALIZED_VIEW_RUNTIME_NAME.to_string(),
-            runtime_version: "builtin-v1".to_string(),
-            standing_program_identity: identity,
-            logical_plan: Some(*logical_plan),
-            published_relations: Vec::new(),
-            input_bindings: input_bindings.clone(),
+        BindingPlan::Lower(slot) => {
+            let horizon = request.correction_horizon_ns;
+            *plan_on_admission_workers(slot, move || async move {
+                let binding = materialized_view_runtime_binding_for_spec(
+                    &catalogs,
+                    &spec,
+                    &input_bindings,
+                    horizon,
+                )?;
+                Ok(Box::new((catalogs, spec, binding)))
+            })
+            .await?
         }
-    } else {
-        materialized_view_runtime_binding_for_spec(
-            &catalogs,
-            &spec,
-            &input_bindings,
-            request.correction_horizon_ns,
-        )?
     };
     validate_public_runtime_plan_admission(
         &state,
@@ -223,7 +342,8 @@ pub(super) async fn create_view(
             .await?;
     }
     if existing.is_none() {
-        input_bindings = admission_lease
+        // A baseline cursor is not part of the immutable input identity hash.
+        runtime_binding.input_bindings = admission_lease
             .while_owned(input_bindings_for_resolved_inputs(
                 &state,
                 "default",
@@ -231,8 +351,6 @@ pub(super) async fn create_view(
                 true,
             ))
             .await?;
-        // A baseline cursor is not part of the immutable input identity hash.
-        runtime_binding.input_bindings = input_bindings.clone();
     }
     // Serialize view-on-view admissions in-process so concurrent creates
     // cannot both pass the acyclic check against the same graph snapshot; the
@@ -245,7 +363,7 @@ pub(super) async fn create_view(
         &runtime_binding.standing_program_identity.tenant_id,
         &runtime_binding.standing_program_identity.program_id,
         &spec.view_id,
-        &input_bindings,
+        &runtime_binding.input_bindings,
     )?;
     let existing_edges = admission_lease
         .while_owned(view_dependency_edges_from_active_views(&state))
@@ -261,7 +379,7 @@ pub(super) async fn create_view(
             &state,
             &spec,
             &runtime_binding,
-            &input_bindings,
+            &runtime_binding.input_bindings,
         ))
         .await?;
     runtime_binding.published_relations = published_relation_bindings_for_spec(
@@ -269,7 +387,6 @@ pub(super) async fn create_view(
         &runtime_binding,
         bootstrap.bootstrap_generation,
     )?;
-    runtime_binding.input_bindings = input_bindings;
     // Declaration establishes bindings, not checkpoint coverage, even for empty input.
     let deferred_lifecycle = MaterializedViewLifecycleStatus::standing_runtime_deploying(Some(
         "backfill_required: materialization is deferred until a query or explicit backfill"
@@ -436,6 +553,36 @@ pub(super) fn view_has_published_view_inputs(runtime: &MaterializedViewRuntimeBi
         .any(|binding| matches!(binding, StandingInputBindingV1::PublishedView { .. }))
 }
 
+// Only the mutations carrying the submitted view spec or active record can
+// attribute this preflight failure to the registration. Not registry reads,
+// empty initialization, admin imports or later lifecycle changes.
+fn view_registration_meta_error(error: MetaStoreError) -> ApiError {
+    let MetaStoreError::RhizaMutationTooLarge {
+        operation,
+        estimated_bytes,
+        preflight_limit_bytes,
+        statement_count,
+    } = error
+    else {
+        return meta_error_to_api(error);
+    };
+    let guidance = if operation == "create_active_view_record" {
+        "bootstrap already recorded. Use a fresh view ID if the SQL changes or a published \
+         input's producer baseline changes. To reduce only API metadata, retry with the \
+         same view ID and the same SQL only if the producer baseline is unchanged"
+    } else {
+        "simplify the view definition before retrying"
+    };
+    let mut response = ApiError::payload_too_large(format!("{error}; {guidance}"));
+    response.details = Some(json!({
+        "operation": operation,
+        "estimated_bytes": estimated_bytes,
+        "preflight_limit_bytes": preflight_limit_bytes,
+        "statement_count": statement_count,
+    }));
+    response
+}
+
 async fn begin_authoritative_view_bootstrap(
     state: &ApiState,
     spec: &StandingViewSpec,
@@ -518,7 +665,7 @@ async fn begin_authoritative_view_bootstrap(
     match meta_store
         .begin_view_bootstrap(request)
         .await
-        .map_err(meta_error_to_api)?
+        .map_err(view_registration_meta_error)?
     {
         BeginViewBootstrapOutcome::Created(control)
         | BeginViewBootstrapOutcome::Duplicate(control) => Ok(control),
@@ -866,7 +1013,7 @@ pub(super) async fn register_materialized_view_execution(
             record: record.clone(),
         })
         .await
-        .map_err(meta_error_to_api)?;
+        .map_err(view_registration_meta_error)?;
     match outcome {
         CreateActiveViewRecordOutcomeV1::Created(versioned) => {
             if versioned.record != record {
@@ -1613,4 +1760,45 @@ pub(super) fn process_incarnation_owner_id(operator_id: String) -> Result<String
         "{operator_id}/pid-{}/boot-{boot_nanos}",
         std::process::id()
     ))
+}
+
+#[test]
+fn only_registration_maps_the_rhiza_preflight_to_413() {
+    let limit = |operation| MetaStoreError::RhizaMutationTooLarge {
+        operation,
+        estimated_bytes: 132_000,
+        preflight_limit_bytes: 131_072,
+        statement_count: 2,
+    };
+    let rejected = view_registration_meta_error(limit("begin_view_bootstrap"));
+    assert_eq!(rejected.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(rejected.message.contains("simplify the view definition"));
+    assert!(!rejected.message.contains("fresh view ID"));
+    let details = rejected.details.unwrap();
+    assert_eq!(details["operation"], "begin_view_bootstrap");
+    assert_eq!(details["estimated_bytes"], 132_000);
+    assert_eq!(details["preflight_limit_bytes"], 131_072);
+    let active = view_registration_meta_error(limit("create_active_view_record"));
+    assert_eq!(active.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let details = active.details.unwrap();
+    assert_eq!(details["operation"], "create_active_view_record");
+    let message = active.message;
+    assert!(message.contains("bootstrap already recorded"));
+    assert!(message.contains("Use a fresh view ID if the SQL changes"));
+    assert!(message.contains("or a published input's producer baseline changes"));
+    assert!(message.contains("reduce only API metadata"));
+    assert!(message.contains("same view ID and the same SQL"));
+    assert!(message.contains("only if the producer baseline is unchanged"));
+    assert_eq!(
+        meta_error_to_api(limit("begin_view_bootstrap")).status,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let opaque = MetaStoreError::RhizaInvalidRequest {
+        operation: "create_active_view_record",
+        context: "stage=commit_scoped_diff".into(),
+    };
+    assert_eq!(
+        view_registration_meta_error(opaque).status,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
 }

@@ -13,9 +13,11 @@ use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use serde::de::DeserializeOwned;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -56,9 +58,24 @@ const MAX_SQL_FILTER_PARAMS: usize = 400;
 const CLOCK_SENTINEL_SECTION: &str = "__velorix_clock__";
 /// Maximum retries when a multi-chunk `load_scoped` observes clock drift.
 const MAX_LOAD_CLOCK_RETRIES: usize = 8;
-/// Maximum estimated JSON bytes per legacy `scope_key` backfill batch
-/// (comfortably below Rhiza's 128 KiB replicated command limit).
+/// Target for backfill chunks, leaving room for statement framing and
+/// envelope headroom within Velorix's 79 KiB SQL preflight budget.
 const MAX_BACKFILL_BATCH_BYTES: usize = 64 * 1024;
+
+// SQL TEXT only. '@' cannot start a JSON value, including a JSON string.
+// V1: tag || base64(SHA-256(frame)) || ':' || base64(one sized zstd frame).
+// Keep RowMap, scoped snapshots, hashes and equality independent of the codec.
+const COMPACT_TAG: &str = "@velorix:zstd:v1:";
+const MIN_COMPACT_BYTES: usize = 4 * 1024;
+const MAX_VALUE_BYTES: usize = crate::MAX_META_GRPC_MESSAGE_BYTES;
+// Activation resends the expanded record alongside the registry scope,
+// bootstrap identity, checkpoint and owner. Each is independently stored
+// under Velorix's 79 KiB SQL preflight. Budget 128 KiB each for their
+// escaped JSON and framing, in addition to the RPC's 256-byte margin.
+// This is a write-side admission estimate, not a native Rhiza limit or a
+// reduction in the size of previously stored values we can read.
+const ACTIVATION_RPC_RESERVE_BYTES: usize = 4 * 128 * 1024;
+const MAX_COMPACT_WRITE_BYTES: usize = MAX_VALUE_BYTES - 256 - ACTIVATION_RPC_RESERVE_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MetaClockRow {
@@ -77,8 +94,89 @@ pub enum SqlCommitOutcome {
 pub enum SqlStoreError {
     #[error(transparent)]
     Rhiza(#[from] RhizaKvError),
+    // Only the final atomic row batch, never schema initialization or migration.
+    #[error("{source}")]
+    Commit {
+        source: RhizaKvError,
+        statement_count: usize,
+        changed_value_json_bytes: usize,
+    },
     #[error("invalid Rhiza SQL metadata state: {0}")]
     Invalid(String),
+}
+
+fn compact_envelope(frame: &[u8]) -> String {
+    let checksum = STANDARD.encode(Sha256::digest(frame));
+    format!("{COMPACT_TAG}{checksum}:{}", STANDARD.encode(frame))
+}
+
+pub(crate) fn sql_value_arg(section: &str, raw: &str) -> Result<Value, SqlStoreError> {
+    // Keep oversized values uncompressed so the SQL batch preflight returns
+    // RequestTooLarge rather than committing a value too large for its RPC.
+    if raw.len() > MAX_COMPACT_WRITE_BYTES {
+        return Ok(Value::String(raw.to_owned()));
+    }
+    // Validate only values being written, without building a JSON tree or
+    // changing the bytes used for equality and hashing.
+    serde_json::from_str::<IgnoredAny>(raw)
+        .map_err(|_| SqlStoreError::Invalid("invalid logical value_json".into()))?;
+    // Only active records have an aggregate registry size check. Bootstraps
+    // grow during activation, and catalogs can share one demand RPC.
+    if section == ACTIVE_VIEW_RECORDS_SECTION && raw.len() >= MIN_COMPACT_BYTES {
+        let frame = zstd::bulk::compress(raw.as_bytes(), 3)
+            .map_err(|_| SqlStoreError::Invalid("value_json compression failed".into()))?;
+        if frame.len() < crate::rhiza_kv::MAX_REPLICATED_MUTATION_BYTES {
+            let envelope = compact_envelope(&frame);
+            if envelope.len() < raw.len()
+                && envelope.len() <= crate::rhiza_kv::MAX_REPLICATED_MUTATION_BYTES
+            {
+                return Ok(Value::String(envelope));
+            }
+        }
+    }
+    Ok(Value::String(raw.to_owned()))
+}
+
+fn read_sql_value(section: &str, value: &Value) -> Result<String, SqlStoreError> {
+    let invalid = || SqlStoreError::Invalid("invalid SQL value_json encoding".into());
+    let stored = value
+        .as_str()
+        .filter(|s| s.len() <= MAX_VALUE_BYTES)
+        .ok_or_else(invalid)?;
+    let raw = if let Some(payload) = stored.strip_prefix(COMPACT_TAG) {
+        // Bound base64 allocation before decoding. No valid SQL batch could
+        // have stored a single envelope larger than the entire command.
+        if section != ACTIVE_VIEW_RECORDS_SECTION
+            || stored.len() > crate::rhiza_kv::MAX_REPLICATED_MUTATION_BYTES
+        {
+            return Err(invalid());
+        }
+        let (checksum, encoded) = payload.split_once(':').ok_or_else(invalid)?;
+        let frame = STANDARD.decode(encoded).map_err(|_| invalid())?;
+        if STANDARD.encode(Sha256::digest(&frame)) != checksum
+            || zstd::zstd_safe::find_frame_compressed_size(&frame).ok() != Some(frame.len())
+        {
+            return Err(invalid());
+        }
+        // Bulk decoding uses a caller-bounded output buffer, not a streaming
+        // window sized by the frame. Reject unknown sizes and trailing frames.
+        let size = zstd::zstd_safe::get_frame_content_size(&frame)
+            .map_err(|_| invalid())?
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n <= MAX_VALUE_BYTES && n > stored.len())
+            .ok_or_else(invalid)?;
+        let bytes = zstd::bulk::decompress(&frame, size).map_err(|_| invalid())?;
+        if bytes.len() != size {
+            return Err(invalid());
+        }
+        String::from_utf8(bytes).map_err(|_| invalid())?
+    } else {
+        stored.to_owned()
+    };
+    // A damaged tag must not silently become a plain row, even for sections
+    // whose consumers use only the key. Never reserialize the logical JSON.
+    serde_json::from_str::<IgnoredAny>(&raw).map_err(|_| invalid())?;
+    Ok(raw)
 }
 
 #[derive(Clone)]
@@ -260,7 +358,7 @@ impl RhizaSqlStateStore {
             }
             let section = parse_str(&row[0], "section")?;
             let entry_key = parse_str(&row[1], "entry_key")?;
-            let value_json = parse_str(&row[2], "value_json")?;
+            let value_json = read_sql_value(&section, &row[2])?;
             let scope_key = scope_key_for_entry(&section, &entry_key, &value_json)?;
             if !scope_key.is_empty() {
                 let mut stmt = rhizadb::ManagedSqlStatement::new(
@@ -308,8 +406,8 @@ impl RhizaSqlStateStore {
         }
 
         // Migrate legacy monolithic `active_view_registries` rows into
-        // normalized head + per-view rows so multi-view namespaces stay far
-        // below Rhiza's 128 KiB replicated mutation limit.
+        // normalized head + per-view rows. Chunk the writes for Velorix's
+        // 79 KiB SQL preflight budget, just like the scope backfill above.
         let legacy_registries = self
             .kv
             .sql_query(
@@ -327,7 +425,7 @@ impl RhizaSqlStateStore {
                 )));
             }
             let scope_key_json = parse_str(&row[0], "entry_key")?;
-            let val_json = parse_str(&row[1], "value_json")?;
+            let val_json = read_sql_value("active_view_registries", &row[1])?;
             let scope: ActiveViewRegistryScopeV1 = serde_json::from_str(&scope_key_json)
                 .map_err(|e| SqlStoreError::Invalid(format!("invalid legacy scope key: {e}")))?;
             let registry: ActiveViewRegistryStateV1 = serde_json::from_str(&val_json)
@@ -348,7 +446,7 @@ impl RhizaSqlStateStore {
             head_stmt.args = vec![
                 json!(ACTIVE_VIEW_REGISTRY_HEADS_SECTION),
                 json!(scope_key_json),
-                json!(head_json),
+                sql_value_arg(ACTIVE_VIEW_REGISTRY_HEADS_SECTION, &head_json)?,
             ];
             mig_stmts.push(head_stmt);
 
@@ -364,7 +462,7 @@ impl RhizaSqlStateStore {
                 rec_stmt.args = vec![
                     json!(ACTIVE_VIEW_RECORDS_SECTION),
                     json!(rec_key_json),
-                    json!(rec_val_json),
+                    sql_value_arg(ACTIVE_VIEW_RECORDS_SECTION, &rec_val_json)?,
                     json!(idx_scope),
                 ];
                 mig_stmts.push(rec_stmt);
@@ -614,7 +712,7 @@ impl RhizaSqlStateStore {
                                 continue;
                             }
                             let entry_key = parse_str(&row[1], "entry_key")?;
-                            let value_json = parse_str(&row[2], "value_json")?;
+                            let value_json = read_sql_value(&section, &row[2])?;
                             let scope_key = parse_str(&row[3], "scope_key")?;
                             let rev = parse_u64(&row[4], "rev")?;
                             rows.insert(
@@ -790,9 +888,11 @@ impl RhizaSqlStateStore {
             }
         }
 
+        // Diagnostics count logical bytes, before compression or SQL escaping.
+        let mut changed_value_json_bytes = 0;
         for (key, after_val) in after_rows {
             match before_rows.get(key) {
-                Some(before) if before.value_json == *after_val => {}
+                Some(before) if before.value_json == *after_val => continue,
                 Some(before) => {
                     let rev_i64 = i64::try_from(before.rev)
                         .map_err(|_| SqlStoreError::Invalid("rev exceeds i64".into()))?;
@@ -803,7 +903,7 @@ impl RhizaSqlStateStore {
                          WHERE section = ? AND entry_key = ? AND rev = ?",
                     );
                     stmt.args = vec![
-                        json!(after_val),
+                        sql_value_arg(&key.0, after_val)?,
                         json!(scope_key),
                         json!(key.0),
                         json!(key.1),
@@ -822,13 +922,14 @@ impl RhizaSqlStateStore {
                     stmt.args = vec![
                         json!(key.0),
                         json!(key.1),
-                        json!(after_val),
+                        sql_value_arg(&key.0, after_val)?,
                         json!(scope_key),
                     ];
                     stmt.expected_rows_affected = Some(1);
                     statements.push(stmt);
                 }
             }
+            changed_value_json_bytes += after_val.len();
         }
         for (key, before) in before_rows {
             if !after_rows.contains_key(key) {
@@ -844,10 +945,16 @@ impl RhizaSqlStateStore {
             }
         }
 
+        let statement_count = statements.len();
         let applied = self
             .kv
             .sql_execute_batch(request_id, statements, None)
-            .await?;
+            .await
+            .map_err(|source| SqlStoreError::Commit {
+                source,
+                statement_count,
+                changed_value_json_bytes,
+            })?;
         if applied {
             Ok(SqlCommitOutcome::Applied(MetaClockRow {
                 generation: next_generation,
@@ -1241,4 +1348,405 @@ fn decode_section_entry(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sql_writer_rejects_malformed_json_before_storing_or_compacting() {
+        let truncated = format!("{{\"v\":\"{}", "x".repeat(MIN_COMPACT_BYTES));
+        for raw in [COMPACT_TAG, "{}[]", truncated.as_str()] {
+            assert!(matches!(
+                sql_value_arg(ACTIVE_VIEW_RECORDS_SECTION, raw),
+                Err(SqlStoreError::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn compact_writes_reserve_activation_rpc_inputs() {
+        let limit = crate::MAX_META_GRPC_MESSAGE_BYTES - 256 - 4 * 128 * 1024;
+        let mut raw = format!(r#""{}""#, "x".repeat(limit - 2));
+        let stored = sql_value_arg(ACTIVE_VIEW_RECORDS_SECTION, &raw).unwrap();
+        assert!(stored.as_str().unwrap().starts_with(COMPACT_TAG));
+
+        // One more byte of valid JSON must reach SQL preflight uncompressed.
+        raw.push(' ');
+        let plain = sql_value_arg(ACTIVE_VIEW_RECORDS_SECTION, &raw).unwrap();
+        assert_eq!(plain.as_str(), Some(raw.as_str()));
+
+        // The new write policy must not strand a previously compacted record.
+        let frame = zstd::bulk::compress(raw.as_bytes(), 3).unwrap();
+        let previous = Value::String(compact_envelope(&frame));
+        assert_eq!(
+            read_sql_value(ACTIVE_VIEW_RECORDS_SECTION, &previous).unwrap(),
+            raw
+        );
+    }
+
+    #[test]
+    fn compact_values_preserve_json_bytes_and_only_shrink_large_rows() {
+        let section = ACTIVE_VIEW_RECORDS_SECTION;
+        let small = json!({"literal": COMPACT_TAG}).to_string();
+        let mut noise = Vec::new();
+        for i in 0..256_u32 {
+            noise.extend_from_slice(&Sha256::digest(i.to_le_bytes()));
+        }
+        let dense = json!(STANDARD.encode(noise)).to_string();
+        for raw in [small, dense] {
+            let stored = sql_value_arg(section, &raw).unwrap();
+            assert_eq!(stored.as_str(), Some(raw.as_str()));
+            assert_eq!(read_sql_value(section, &stored).unwrap(), raw);
+        }
+        let raw = format!(r#"{{ "z": "{}", "a": 1.00 }}"#, "한글".repeat(20_000));
+        let stored = sql_value_arg(section, &raw).unwrap();
+        let text = stored.as_str().unwrap();
+        assert!(text.starts_with(COMPACT_TAG) && text.len() < raw.len());
+        assert_eq!(read_sql_value(section, &stored).unwrap(), raw);
+        // Previously written, uncompressed rows remain identical on load.
+        assert_eq!(read_sql_value(section, &json!(raw)).unwrap(), raw);
+        for other in [
+            ACTIVE_VIEW_REGISTRY_HEADS_SECTION,
+            "view_bootstraps",
+            "relation_catalogs",
+            "standing_runtime_checkpoints",
+            "active_view_registries",
+        ] {
+            let plain = sql_value_arg(other, &raw).unwrap();
+            assert_eq!(plain.as_str(), Some(raw.as_str()));
+            assert_eq!(read_sql_value(other, &plain).unwrap(), raw);
+            assert!(matches!(
+                read_sql_value(other, &stored),
+                Err(SqlStoreError::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn compact_values_reject_corruption_truncation_and_excess_expansion() {
+        let raw = json!("x".repeat(MIN_COMPACT_BYTES)).to_string();
+        let frame = zstd::bulk::compress(raw.as_bytes(), 3).unwrap();
+        let good = compact_envelope(&frame);
+        let mut damaged = frame.clone();
+        damaged[0] ^= 1;
+        let bad_checksum = format!(
+            "{COMPACT_TAG}{}:{}",
+            STANDARD.encode([0; 32]),
+            STANDARD.encode(&frame)
+        );
+        let invalid_content =
+            |bytes: &[u8]| compact_envelope(&zstd::bulk::compress(bytes, 3).unwrap());
+        for bad in [
+            good.replace("v1:", "v2:"),
+            good[1..].to_owned(),
+            format!("{good}!"),
+            good[..good.len() - 1].to_owned(),
+            bad_checksum,
+            compact_envelope(&damaged),
+            compact_envelope(&frame[..frame.len() - 1]),
+            compact_envelope(&[frame.as_slice(), &frame].concat()),
+            compact_envelope(&[frame.as_slice(), &[0]].concat()),
+            invalid_content(&vec![0xff; MIN_COMPACT_BYTES]),
+            invalid_content(&vec![b'x'; MIN_COMPACT_BYTES]),
+            invalid_content(json!("x".repeat(MAX_VALUE_BYTES)).to_string().as_bytes()),
+            format!(
+                "{COMPACT_TAG}{}",
+                "A".repeat(crate::rhiza_kv::MAX_REPLICATED_MUTATION_BYTES)
+            ),
+        ] {
+            assert!(matches!(
+                read_sql_value(ACTIVE_VIEW_RECORDS_SECTION, &Value::String(bad)),
+                Err(SqlStoreError::Invalid(_))
+            ));
+        }
+    }
+
+    fn state_with_bootstrap(sql_bytes: usize) -> InMemoryMetaState {
+        let mut state = InMemoryMetaState::default();
+        state.view_bootstraps.insert(
+            ("tenant".into(), "program".into(), "view".into()),
+            crate::ViewBootstrapControlV1 {
+                schema_version: crate::VIEW_BOOTSTRAP_CONTROL_SCHEMA_VERSION_V1,
+                tenant_id: "tenant".into(),
+                program_id: "program".into(),
+                view_id: "view".into(),
+                bootstrap_generation: crate::INITIAL_VIEW_BOOTSTRAP_GENERATION,
+                plan_hash: "plan".into(),
+                view_spec_json: serde_json::to_vec(&json!({"sql": "x".repeat(sql_bytes)})).unwrap(),
+                lifecycle: crate::ViewBootstrapLifecycleV1::Bootstrapping,
+                bootstrap_cut: crate::IngestSourceCutV1 {
+                    schema_version: crate::INGEST_SOURCE_CUT_SCHEMA_VERSION_V1,
+                    input_catalog_epoch: 1,
+                    relations: Vec::new(),
+                },
+                activation_cut: None,
+                active_checkpoint: None,
+                view_inputs: Vec::new(),
+            },
+        );
+        state
+    }
+
+    #[tokio::test]
+    async fn compressible_bootstrap_and_catalog_fail_preflight_without_persistence() {
+        use velorix_core::relation::{
+            ArrowPhysicalTypeV1, RelationColumnV1, RelationOperationV1, RelationSemanticRoleV1,
+            VelorixLogicalTypeV1, VelorixRelationCatalogV1, VelorixRelationSchemaV1,
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID,
+        };
+
+        let mut state = state_with_bootstrap(64 * 1024);
+        let catalog = VelorixRelationCatalogV1::from_relation_schema(
+            VelorixRelationSchemaV1 {
+                relation_id: "orders".into(),
+                relation_name: "orders".into(),
+                relation_version: "v1".into(),
+                columns: vec![RelationColumnV1 {
+                    column_id: "weight".into(),
+                    name: "w".repeat(160 * 1024),
+                    logical_type: VelorixLogicalTypeV1::Int64,
+                    physical_arrow_type: ArrowPhysicalTypeV1::Int64,
+                    nullable: false,
+                    ordinal: 0,
+                    semantic_role: RelationSemanticRoleV1::Weight,
+                }],
+                primary_key_column_ids: vec![],
+                weight_column_id: "weight".into(),
+                allowed_operations: vec![RelationOperationV1::Insert],
+                event_time_column_id: None,
+            },
+            CATALOG_GENERIC_INCREMENTAL_ADAPTER_ID.into(),
+        )
+        .unwrap();
+        state
+            .relation_catalogs
+            .insert(("orders".into(), "v1".into()), catalog);
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = || {
+            rhizadb::Config::new(dir.path())
+                .node_id("plain-test")
+                .local()
+        };
+        let store = RhizaSqlStateStore::new(RhizaKvStore::open_config(config()).await.unwrap());
+        // Submit each row alone: one rejection must not mask the other.
+        let rows = state_to_rows(&state).unwrap();
+        assert_eq!(rows.len(), 2);
+        for (key, raw) in rows {
+            assert!(raw.len() > crate::rhiza_kv::MAX_REPLICATED_MUTATION_BYTES);
+            // The codec alone would shrink either value well below preflight.
+            let compact = sql_value_arg(ACTIVE_VIEW_RECORDS_SECTION, &raw).unwrap();
+            assert!(compact.as_str().unwrap().len() < MIN_COMPACT_BYTES);
+            let id = key.0.clone();
+            let after = RowMap::from([(key, raw)]);
+            let result = store
+                .commit_scoped_diff(None, true, 1, 1, &ScopedRowMap::new(), &after, &[], id)
+                .await;
+            assert!(matches!(
+                result,
+                Err(SqlStoreError::Commit {
+                    source: RhizaKvError::RequestTooLarge { .. },
+                    ..
+                })
+            ));
+            assert_eq!(store.clock().await.unwrap(), None);
+        }
+        store.close().await.unwrap();
+
+        let store = RhizaSqlStateStore::new(RhizaKvStore::open_config(config()).await.unwrap());
+        assert_eq!(store.clock().await.unwrap(), None);
+        // A scoped read with no clock would hide orphaned entries.
+        let entries = store
+            .kv()
+            .sql_query("SELECT section FROM velorix_meta_entries", json!([]), true)
+            .await
+            .unwrap();
+        assert!(entries.rows.is_empty());
+        store.close().await.unwrap();
+        dir.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn compact_active_record_reopen_plain_bootstrap_and_guarded_noop_cas() {
+        use velorix_storage::materialized_view_registry::{
+            ActiveMaterializedViewRecord, MaterializedViewApiMetadata,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = || {
+            rhizadb::Config::new(dir.path())
+                .node_id("compact-test")
+                .local()
+        };
+        let store = RhizaSqlStateStore::new(RhizaKvStore::open_config(config()).await.unwrap());
+        let mut state = state_with_bootstrap(2 * 1024);
+        let scope = ActiveViewRegistryScopeV1 {
+            authority_store_id: "store".into(),
+            namespace: "ns".into(),
+        };
+        let version = ActiveViewRecordVersionV1 {
+            generation: 1,
+            record: ActiveMaterializedViewRecord {
+                schema_version: 3,
+                view_id: "view".into(),
+                spec_hash: format!("velorix-view-spec-sha256-v1:{}", "a".repeat(64)),
+                execution_mode: None,
+                api: Some(MaterializedViewApiMetadata {
+                    description: Some("y".repeat(160 * 1024)),
+                    ..Default::default()
+                }),
+                artifact: None,
+                runtime: None,
+                lifecycle: None,
+            },
+        };
+        state.active_view_registries.insert(
+            scope.clone(),
+            ActiveViewRegistryStateV1 {
+                initialized: true,
+                snapshot_revision: 1,
+                records: HashMap::from([("view".into(), version)]),
+            },
+        );
+        let mut rows = state_to_rows(&state).unwrap();
+        let bootstrap = (
+            "view_bootstraps".to_owned(),
+            entry_key(&("tenant", "program", "view")).unwrap(),
+        );
+        let head = (
+            ACTIVE_VIEW_REGISTRY_HEADS_SECTION.to_owned(),
+            entry_key(&scope).unwrap(),
+        );
+        let key = (
+            ACTIVE_VIEW_RECORDS_SECTION.to_owned(),
+            entry_key(&(&scope, "view")).unwrap(),
+        );
+        assert!(rows[&key].len() > crate::rhiza_kv::MAX_REPLICATED_MUTATION_BYTES);
+        assert!(rows[&bootstrap].len() >= MIN_COMPACT_BYTES);
+        let section = "relation_authoritative_ingest_publications";
+        let pub_key = (section.to_owned(), r#""publication""#.to_owned());
+        let publication = |relation: &str| {
+            json!({
+                "authority_key": {"namespace": "ns", "relation_id": relation},
+                "payload": "y".repeat(8 * 1024)
+            })
+            .to_string()
+        };
+        rows.insert(pub_key.clone(), publication("orders"));
+        let outcome = store
+            .commit_scoped_diff(None, true, 1, 1, &ScopedRowMap::new(), &rows, &[], "insert")
+            .await
+            .unwrap();
+        assert!(matches!(outcome, SqlCommitOutcome::Applied(_)));
+        let stored = store
+            .kv()
+            .sql_query(
+                "SELECT section, entry_key, value_json FROM velorix_meta_entries",
+                json!([]),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored.rows.len(), rows.len());
+        for row in stored.rows {
+            let section = row[0].as_str().unwrap();
+            let entry = row[1].as_str().unwrap();
+            let value = row[2].as_str().unwrap();
+            if section == ACTIVE_VIEW_RECORDS_SECTION {
+                assert!(value.starts_with(COMPACT_TAG));
+            } else {
+                assert_eq!(value, rows[&(section.to_owned(), entry.to_owned())]);
+            }
+        }
+        // Exercise startup backfill for both compact and plain indexed rows.
+        store
+            .kv()
+            .sql_execute(
+                "clear-scope",
+                "UPDATE velorix_meta_entries SET scope_key = '' WHERE section IN (?, ?)",
+                json!([ACTIVE_VIEW_RECORDS_SECTION, section]),
+                None,
+            )
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+
+        let store = RhizaSqlStateStore::new(RhizaKvStore::open_config(config()).await.unwrap());
+        let exact = [bootstrap.clone(), head];
+        let scopes = [
+            (
+                ACTIVE_VIEW_RECORDS_SECTION.to_owned(),
+                active_view_scope_key(&scope),
+            ),
+            (section.to_owned(), relation_pub_scope("ns", "orders")),
+        ];
+        let (clock, before) = store.load_scoped(&exact, &scopes, &[]).await.unwrap();
+        assert_eq!(before.len(), rows.len());
+        assert_eq!(before[&key].value_json, rows[&key]);
+        assert_eq!(before[&key].scope_key, scopes[0].1);
+        assert_eq!(before[&key].rev, 1);
+        let (_, views) = store.load_scoped(&exact, &scopes[..1], &[]).await.unwrap();
+        let restored = scoped_rows_to_state(clock.unwrap(), &views).unwrap();
+        assert_eq!(
+            restored.active_view_registries,
+            state.active_view_registries
+        );
+        assert_eq!(restored.view_bootstraps, state.view_bootstraps);
+        assert_eq!(before[&bootstrap].value_json, rows[&bootstrap]);
+
+        let guard = std::slice::from_ref(&key);
+        let noop = store
+            .commit_scoped_diff(clock, false, 2, 1, &before, &rows, guard, "noop")
+            .await
+            .unwrap();
+        let (next, unchanged) = store.load_scoped(&exact, &scopes, &[]).await.unwrap();
+        assert_eq!(noop, SqlCommitOutcome::Applied(next.unwrap()));
+        assert_eq!(next.unwrap().generation, 2);
+        assert_eq!(unchanged, before);
+
+        let registry = state.active_view_registries.get_mut(&scope).unwrap();
+        registry.snapshot_revision += 1;
+        registry.records.get_mut("view").unwrap().generation += 1;
+        let mut changed = state_to_rows(&state).unwrap();
+        changed.insert(pub_key.clone(), publication("orders_v2"));
+        let updated = store
+            .commit_scoped_diff(next, false, 3, 1, &before, &changed, guard, "update")
+            .await
+            .unwrap();
+        // Even a logically unchanged guarded write must detect a stale row
+        // revision, independently of strict clock CAS, and roll back its tick.
+        let stale = store
+            .commit_scoped_diff(next, false, 4, 1, &before, &rows, guard, "stale")
+            .await
+            .unwrap();
+        assert_eq!(stale, SqlCommitOutcome::Conflict);
+        let moved = [
+            scopes[0].clone(),
+            (section.to_owned(), relation_pub_scope("ns", "orders_v2")),
+        ];
+        let (last, final_rows) = store.load_scoped(&exact, &moved, &[]).await.unwrap();
+        assert_eq!(updated, SqlCommitOutcome::Applied(last.unwrap()));
+        assert_eq!(final_rows[&key].rev, 2);
+        assert_eq!(final_rows[&key].value_json, changed[&key]);
+        assert_eq!(final_rows[&pub_key].value_json, changed[&pub_key]);
+        assert_eq!(final_rows[&bootstrap], before[&bootstrap]);
+        store
+            .kv()
+            .sql_execute(
+                "corrupt-record",
+                "UPDATE velorix_meta_entries SET value_json = ? WHERE section = ?",
+                json!([COMPACT_TAG, ACTIVE_VIEW_RECORDS_SECTION]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.load_scoped(&exact, &moved, &[]).await,
+            Err(SqlStoreError::Invalid(_))
+        ));
+        store.close().await.unwrap();
+        dir.close().unwrap();
+    }
 }
