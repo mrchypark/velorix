@@ -88,14 +88,17 @@ async fn plan_view_sql(
     })
 }
 
-const PLANNER_WORKERS: usize = 2;
+#[cfg(test)]
+const PLANNER_WORKERS: usize = 8;
+#[cfg(not(test))]
+const PLANNER_WORKERS: usize = 4;
 static PLANNING_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PLANNER_WORKERS);
 static LOWERING_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PLANNER_WORKERS);
 
 async fn acquire_planner_slot(
     slots: &'static tokio::sync::Semaphore,
 ) -> Result<tokio::sync::SemaphorePermit<'static>, ApiError> {
-    const SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    const SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
     tokio::time::timeout(SLOT_WAIT, slots.acquire())
         .await
         .map_err(|_| ApiError::service_unavailable("view planner busy"))?

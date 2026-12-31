@@ -27294,7 +27294,7 @@ async fn advance_full_scope_proof_epoch(
     let lease = owner_lease::BackfillOwnerLease::start(state, identity, view)
         .await
         .unwrap();
-    let guard = demand_materialization::commit_demand_unit_locked(
+    let guard = Box::pin(demand_materialization::commit_demand_unit_locked(
         state,
         &active,
         Some(previous),
@@ -27308,7 +27308,7 @@ async fn advance_full_scope_proof_epoch(
         },
         lease.clone(),
         guard,
-    )
+    ))
     .await
     .unwrap();
     drop(guard);
@@ -27323,7 +27323,7 @@ async fn advance_full_scope_proof_epoch(
 
 #[tokio::test]
 async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
-    let (state, meta) = full_scope_proof_fixture().await;
+    let (state, meta) = Box::pin(full_scope_proof_fixture()).await;
     let snapshot =
         view_dependencies::ActiveViewReadSnapshot::load_demand_closure(&state, "proof_output")
             .await
@@ -27337,7 +27337,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
     .await
     .unwrap()
     .unwrap();
-    let baseline = demand_materialization::completed_published_preflight(
+    let baseline = Box::pin(demand_materialization::completed_published_preflight(
         &state,
         active,
         Some("column1 = 1"),
@@ -27345,7 +27345,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
         Some(&record),
         true,
         true,
-    )
+    ))
     .await
     .unwrap()
     .expect("valid full-scope cut must admit a new predicate");
@@ -27391,7 +27391,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
         ("partial bootstrap", partial_bootstrap),
         ("wrong cut digest", mismatched_cut),
     ] {
-        let result = demand_materialization::completed_published_preflight(
+        let result = Box::pin(demand_materialization::completed_published_preflight(
             &state,
             active,
             Some("column1 = 1"),
@@ -27399,7 +27399,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
             Some(&invalid),
             true,
             true,
-        )
+        ))
         .await;
         assert!(
             !matches!(result, Ok(Some(_))),
@@ -27408,7 +27408,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
     }
     for mode in [1, 2, 3] {
         meta.full_scope_control_fault.store(mode, Ordering::SeqCst);
-        let result = demand_materialization::completed_published_preflight(
+        let result = Box::pin(demand_materialization::completed_published_preflight(
             &state,
             active,
             Some("column1 = 1"),
@@ -27416,7 +27416,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
             Some(&record),
             true,
             true,
-        )
+        ))
         .await;
         meta.full_scope_control_fault.store(0, Ordering::SeqCst);
         assert!(
@@ -27430,7 +27430,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
         relation_generation: 1,
     };
     assert!(
-        demand_materialization::completed_published_preflight(
+        Box::pin(demand_materialization::completed_published_preflight(
             &state,
             &physical,
             Some("column1 = 1"),
@@ -27438,7 +27438,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
             Some(&record),
             true,
             true,
-        )
+        ))
         .await
         .unwrap()
         .is_none(),
@@ -27447,10 +27447,10 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
 
     // Use a genuine newly published producer head to test freshness, rather
     // than merely fabricating a digest that never existed.
-    let head = advance_full_scope_proof_epoch(&state, "proof_leaf").await;
+    let head = Box::pin(advance_full_scope_proof_epoch(&state, "proof_leaf")).await;
     assert!(head.checkpoint.logical_epoch > 1);
     assert!(
-        demand_materialization::completed_published_preflight(
+        Box::pin(demand_materialization::completed_published_preflight(
             &state,
             active,
             Some("column1 = 1"),
@@ -27458,7 +27458,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
             Some(&record),
             true,
             true,
-        )
+        ))
         .await
         .unwrap()
         .is_none(),
@@ -27468,7 +27468,7 @@ async fn full_scope_published_proof_rejects_incomplete_or_unbound_cuts() {
 
 #[tokio::test]
 async fn full_scope_old_token_survives_same_generation_heads_but_rejects_new_generation() {
-    let (state, meta) = full_scope_proof_fixture().await;
+    let (state, meta) = Box::pin(full_scope_proof_fixture()).await;
     let initial = sourcefree_scope_reuse_snapshot(&state, "proof_output").await;
     let original_owner = meta
         .read_standing_runtime_owner("default", "proof_output", "proof_output")
@@ -27517,8 +27517,8 @@ async fn full_scope_old_token_survives_same_generation_heads_but_rejects_new_gen
         initial["pointer"]["manifest_hash"]
     );
 
-    advance_full_scope_proof_epoch(&state, "proof_leaf").await;
-    let latest = advance_full_scope_proof_epoch(&state, "proof_output").await;
+    Box::pin(advance_full_scope_proof_epoch(&state, "proof_leaf")).await;
+    let latest = Box::pin(advance_full_scope_proof_epoch(&state, "proof_output")).await;
     assert!(latest.checkpoint.logical_epoch > pinned_epoch);
     assert_ne!(
         latest.checkpoint_key,

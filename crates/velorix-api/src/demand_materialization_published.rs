@@ -250,15 +250,16 @@ pub(crate) async fn completed_published_preflight(
         }
         let mut producer_checkpoint_stage =
             DemandQueryStageTimer::new("checkpoint_foyer_lookup_decode_validate");
-        let mut producer =
+        let mut producer = Box::pin(
             checkpoint_publication::read_standing_runtime_checkpoint_header_from_pointer_shared(
                 state,
                 &producer_identity.tenant_id,
                 &producer_identity.program_id,
                 &input.binding.producer_view_id,
                 &pointer,
-            )
-            .await?;
+            ),
+        )
+        .await?;
         drop(producer_checkpoint_stage);
         let mut hops = 0usize;
         const MAX_PREFLIGHT_LINEAGE_HOPS: usize = 4_096;
@@ -290,15 +291,16 @@ pub(crate) async fn completed_published_preflight(
             }
             producer_checkpoint_stage =
                 DemandQueryStageTimer::new("checkpoint_foyer_lookup_decode_validate");
-            producer =
+            producer = Box::pin(
                 checkpoint_publication::read_standing_runtime_checkpoint_header_from_pointer_shared(
                     state,
                     &producer_identity.tenant_id,
                     &producer_identity.program_id,
                     &input.binding.producer_view_id,
                     &previous,
-                )
-                .await?;
+                ),
+            )
+            .await?;
             drop(producer_checkpoint_stage);
         }
         let Some(roots) = producer
@@ -332,7 +334,10 @@ pub(crate) async fn completed_published_preflight(
     }
     drop(_lineage_stage);
     let _coverage_stage = DemandQueryStageTimer::new("demand_coverage_scope_validation");
-    let (cuts, _) = demand_source::capture_demand_source_artifacts(state, active).await?;
+    let (cuts, _) = Box::pin(demand_source::capture_demand_source_artifacts(
+        state, active,
+    ))
+    .await?;
     for (relation, digest) in physical_root_cuts(&cuts)? {
         if sealed_roots.get(&relation) != Some(&digest) {
             return Ok(None);
@@ -631,7 +636,7 @@ async fn flush_positive_baseline_group(
     if inputs.is_empty() {
         return Ok(guard);
     }
-    let guard = commit_demand_unit_locked(
+    let guard = Box::pin(commit_demand_unit_locked(
         context.state,
         context.active,
         previous.take(),
@@ -644,7 +649,7 @@ async fn flush_positive_baseline_group(
         },
         Arc::clone(&context.lease),
         guard,
-    )
+    ))
     .await?;
     *previous = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
         context.state,
@@ -1094,7 +1099,7 @@ pub(super) async fn materialize_published_demand(
             pending_group = Some(group);
             pending_inputs.push(selected);
         } else {
-            guard = commit_demand_unit_locked(
+            guard = Box::pin(commit_demand_unit_locked(
                 state,
                 active,
                 previous.take(),
@@ -1107,7 +1112,7 @@ pub(super) async fn materialize_published_demand(
                 },
                 Arc::clone(&lease),
                 guard,
-            )
+            ))
             .await?;
             previous = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
                 state,
@@ -1234,7 +1239,7 @@ pub(super) async fn materialize_published_demand(
     let complete = remaining_rows == 0;
     if !complete && !selected_sources.is_empty() {
         pending_inputs.append(&mut selected_sources);
-        guard = commit_demand_unit_locked(
+        guard = Box::pin(commit_demand_unit_locked(
             state,
             active,
             previous.take(),
@@ -1249,7 +1254,7 @@ pub(super) async fn materialize_published_demand(
             },
             Arc::clone(&lease),
             guard,
-        )
+        ))
         .await?;
         previous = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
             state,
@@ -1395,7 +1400,7 @@ pub(super) async fn materialize_published_demand(
             });
         }
         relation_inputs.extend(pending_to_merge);
-        guard = commit_demand_unit_locked(
+        guard = Box::pin(commit_demand_unit_locked(
             state,
             active,
             previous,
@@ -1411,7 +1416,7 @@ pub(super) async fn materialize_published_demand(
             },
             Arc::clone(&lease),
             guard,
-        )
+        ))
         .await?;
         checkpoint_epoch = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
             state,

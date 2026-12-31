@@ -3932,7 +3932,7 @@ checks["public 1.0 gate split: event-time public, analytic experimental, partial
     and "contains_sql_function_call(&sql, \"tumble\")" in api
     and "contains_sql_function_call(&sql, \"hop\")" in api
     and "contains_sql_function_call(&sql, \"session\")" in api
-    and "contains_sql_keyword(&sql, \"over\")" in api
+    and "fn validate_analytic_window_sql" in api
     and "mode: Option<String>" not in api.split("struct BackfillViewRequest", 1)[1].split("struct BackfillRangeRequest", 1)[0]
     and "range: Option<BackfillRangeRequest>" not in api.split("struct BackfillViewRequest", 1)[1].split("struct BackfillRangeRequest", 1)[0]
     and "scope: Option<BackfillScopeRequest>" not in api.split("struct BackfillViewRequest", 1)[1].split("struct BackfillRangeRequest", 1)[0]

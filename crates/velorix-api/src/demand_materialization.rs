@@ -1057,17 +1057,17 @@ async fn materialize_demand_step_inner(
         .as_ref()
         .is_some_and(view_has_published_view_inputs)
     {
-        published::materialize_published_demand(
+        Box::pin(published::materialize_published_demand(
             state,
             active,
             request,
             query_priority,
             lease,
             compute_slot,
-        )
+        ))
         .await
     } else {
-        materialize_source_demand(
+        Box::pin(materialize_source_demand(
             state,
             active,
             request,
@@ -1075,7 +1075,7 @@ async fn materialize_demand_step_inner(
             query_priority,
             lease,
             compute_slot,
-        )
+        ))
         .await
     }
 }
@@ -1158,7 +1158,7 @@ async fn materialize_no_input_demand(
         event_time_replay_id: None,
         event_time_output_readiness: Vec::new(),
     };
-    let guard = commit_demand_unit_locked(
+    let guard = Box::pin(commit_demand_unit_locked(
         state,
         active,
         None,
@@ -1170,7 +1170,7 @@ async fn materialize_no_input_demand(
         },
         lease,
         guard,
-    )
+    ))
     .await?;
     drop(guard);
     activate_authoritative_view_bootstrap(state, identity, &active.spec.view_id).await?;
@@ -1855,7 +1855,7 @@ pub(super) async fn materialize_source_demand(
             &progress,
             selected_inputs,
         )?;
-        operation_guard = commit_demand_unit_locked(
+        operation_guard = Box::pin(commit_demand_unit_locked(
             state,
             active,
             previous,
@@ -1869,7 +1869,7 @@ pub(super) async fn materialize_source_demand(
             },
             Arc::clone(&lease),
             operation_guard,
-        )
+        ))
         .await?;
         checkpoint_epoch = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
             state,
@@ -1880,7 +1880,7 @@ pub(super) async fn materialize_source_demand(
         .map(|record| record.checkpoint.logical_epoch);
     } else {
         if units > 0 {
-            operation_guard = commit_demand_unit_locked(
+            operation_guard = Box::pin(commit_demand_unit_locked(
                 state,
                 active,
                 previous.take(),
@@ -1894,7 +1894,7 @@ pub(super) async fn materialize_source_demand(
                 },
                 Arc::clone(&lease),
                 operation_guard,
-            )
+            ))
             .await?;
             previous = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
                 state,
@@ -1994,7 +1994,7 @@ pub(super) async fn materialize_source_demand(
             } else {
                 Vec::new()
             };
-            operation_guard = commit_demand_unit_locked(
+            operation_guard = Box::pin(commit_demand_unit_locked(
                 state,
                 active,
                 previous,
@@ -2008,7 +2008,7 @@ pub(super) async fn materialize_source_demand(
                 },
                 Arc::clone(&lease),
                 operation_guard,
-            )
+            ))
             .await?;
             checkpoint_epoch =
                 checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
@@ -2159,7 +2159,7 @@ pub(super) async fn set_demand_control(
         cuts.into()
     };
     publication.compute_slot = compute_slot;
-    commit_demand_unit_locked(
+    Box::pin(commit_demand_unit_locked(
         state,
         active,
         previous,
@@ -2168,7 +2168,7 @@ pub(super) async fn set_demand_control(
         publication,
         lease,
         operation_guard,
-    )
+    ))
     .await
     .map(|_| ())
 }

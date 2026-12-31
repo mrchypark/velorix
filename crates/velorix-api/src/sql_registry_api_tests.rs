@@ -407,7 +407,7 @@ async fn registry_sql_combinations_public_lifecycle() {
         case, sql_sha256, ..
     } in verified_registry_cases("sql_combination", 214)
     {
-        case.lifecycle().await;
+        Box::pin(case.lifecycle()).await;
         let case_id = case.case_id;
         eprintln!("API_REGISTRY_OK {case_id} {sql_sha256}");
     }
@@ -426,9 +426,9 @@ async fn registry_sql_windows_public_lifecycle() {
         // but never issue evidence for failed cases or accept a partial suite.
         let result = std::panic::AssertUnwindSafe(async {
             if case.feature_family == "chained_view" {
-                verify_chain_registry_case(&record).await;
+                Box::pin(verify_chain_registry_case(&record)).await;
             } else {
-                verify_window_registry_case(&record).await;
+                Box::pin(verify_window_registry_case(&record)).await;
             }
         })
         .catch_unwind()
