@@ -27,6 +27,9 @@ use velorix_runtime::materialized_view_runtime::{
     validate_native_dag_capability, RuntimeResourceLimits, CRATE_NAME,
 };
 
+#[path = "native_dag_conformance/in_mark.rs"]
+mod in_mark;
+
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 type Row = (Option<&'static str>, Option<i64>);
 type Change = (Row, i64);

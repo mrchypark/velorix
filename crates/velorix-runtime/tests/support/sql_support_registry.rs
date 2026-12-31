@@ -26,16 +26,18 @@ fn assert_sql_support_registry_case(
         .position(|record| record["case_id"] == case_id)
         .unwrap_or_else(|| panic!("missing SQL support registry case {case_id}"));
     let record = records.remove(position);
-    let (origin_path, origin_test) = if case_id.starts_with("sql_combination.") {
-        (
+    let (origin_path, origin_test, api_test) = match record["suite"].as_str() {
+        Some("sql_combination") => (
             "crates/velorix-runtime/tests/sql_combination_conformance.rs",
             "baseline::generated_sql_combinations_match_datafusion",
-        )
-    } else {
-        (
+            "tests::sql_registry_api_tests::registry_sql_combinations_public_lifecycle",
+        ),
+        Some("sql_window") => (
             "crates/velorix-runtime/tests/sql_window_combinations.rs",
             "baseline::generated_window_sql::deterministic_window_ranking_and_multiview_combinations_match_oracle",
-        )
+            "tests::sql_registry_api_tests::registry_sql_windows_public_lifecycle",
+        ),
+        _ => panic!("unexpected SQL support registry suite for {case_id}"),
     };
     assert_eq!(record["origin"]["path"], origin_path, "{case_id} origin");
     assert_eq!(record["origin"]["test"], origin_test, "{case_id} test");
@@ -51,26 +53,24 @@ fn assert_sql_support_registry_case(
         assert_eq!(record["origin"]["label"], label, "{case_id} label");
     }
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(sql.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let digest = hex::encode(Sha256::digest(sql.as_bytes()));
     assert_eq!(record["sql_sha256"], digest, "{case_id} SQL hash");
-    assert_eq!(record["evidence"]["api"], serde_json::json!([]));
-    assert_eq!(record["evidence"]["restart"], serde_json::json!([]));
-    assert_eq!(record["evidence"]["late_data"], serde_json::json!([]));
-    assert!(
-        record["evidence"]["admission"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty()),
-        "{case_id} admission evidence"
+    let (runtime, lifecycle) = if case_id == "sql_window.032" {
+        assert_eq!(observed, "rejected", "{case_id} API admission");
+        (Vec::new(), Vec::new())
+    } else {
+        assert_eq!(observed, "passed", "{case_id} API lifecycle");
+        (vec![origin_test], vec![api_test])
+    };
+    assert_eq!(
+        record["evidence"],
+        serde_json::json!({
+            "admission": [origin_test],
+            "runtime": runtime,
+            "api": [api_test],
+            "restart": lifecycle,
+            "late_data": lifecycle,
+        }),
+        "{case_id} evidence"
     );
-    if support_status != "unclassified" {
-        assert!(
-            record["evidence"]["runtime"]
-                .as_array()
-                .is_some_and(|items| !items.is_empty()),
-            "{case_id} runtime evidence"
-        );
-    }
 }

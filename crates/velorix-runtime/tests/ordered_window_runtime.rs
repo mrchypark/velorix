@@ -833,6 +833,50 @@ fn composite_range_peers_nulls_late_suffix_retractions_and_restore() {
 }
 
 #[test]
+fn ignore_nulls_navigation_tracks_both_frame_bounds_across_restore() {
+    let sql = "select id, first_value(metric) ignore nulls over w as f, \
+               last_value(metric) ignore nulls over w as l, \
+               nth_value(metric, 2) ignore nulls over w as n, \
+               first_value(metric) over w as r from events \
+               window w as (partition by group_id order by ts rows between 2 preceding and current row)";
+    let mut runtime = runtime(
+        sql,
+        output(&[
+            ("id", SqlDataType::Utf8, false),
+            ("f", SqlDataType::Float64, true),
+            ("l", SqlDataType::Float64, true),
+            ("n", SqlDataType::Float64, true),
+            ("r", SqlDataType::Float64, true),
+        ]),
+    );
+    apply(
+        runtime.as_mut(),
+        1,
+        0,
+        &[row("a", 1, None), row("b", 2, Some(2.0)), row("c", 3, None)],
+    );
+    let mut restored = restore_standing_runtime(runtime.checkpoint().unwrap()).unwrap();
+    apply(
+        restored.as_mut(),
+        2,
+        3,
+        &[row("e", 5, None), row("d", 4, Some(4.0))],
+    );
+    let batch = snapshot(restored.as_ref());
+    let two = Some(2.0);
+    let four = Some(4.0);
+    for (name, expected) in [
+        ("f", [None, two, two, two, four]),
+        ("l", [None, two, two, four, four]),
+        ("n", [None, None, None, four, None]),
+        ("r", [None, None, None, two, None]),
+    ] {
+        let actual = float_values(&batch, name);
+        assert_eq!(actual.into_values().collect::<Vec<_>>(), expected, "{name}");
+    }
+}
+
+#[test]
 fn rows_frame_uses_primary_key_ties_and_excludes_preceding_end() {
     let sql = "select id, sum(metric) over (partition by group_id, day order by ts rows between unbounded preceding and current row) as cumulative, sum(metric) over (partition by group_id, day order by ts rows between unbounded preceding and 1 preceding) as previous from events";
     let mut runtime = runtime(

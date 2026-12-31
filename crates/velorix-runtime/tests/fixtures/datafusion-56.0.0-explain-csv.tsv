@@ -1,0 +1,8 @@
+# DataFusion 56.0.0 7e7ae72a820e2bf87da1205b96639fba334ed2f7; path, bytes, SHA-256
+# Small CSV inputs only. These are NOT the generated SF 0.1 tpch/data/*.tbl files.
+datafusion/core/tests/data/recursive_cte/balance.csv	67	e3c7d61bc4379c232ed7a0f23535d7745e74ff2b21b8fb6b836884050a834c34
+datafusion/core/tests/data/recursive_cte/closure.csv	29	0de912c6011fb8b06497c96d2ead2038137cbf8bcfdd340e82631e9a6467956e
+datafusion/core/tests/tpch-csv/customer.csv	1556	e24668281212510039ec9d4e55f1682c4d385ec548ba49f04288152ce0f3bb5d
+datafusion/core/tests/tpch-csv/lineitem.csv	1267	1e90785d1839bba78e61873356893ca4c6409e970a2d6bda531c114aad1ea747
+datafusion/core/tests/tpch-csv/orders.csv	1245	892ef4cafc0580e3daa0e0da8a6fee6f687f5d220770b0990993960652312b8a
+datafusion/core/tests/tpch-csv/part.csv	209	bc228f2dc3be382c0d2de207e89c3a6128208594836e212c7103c2ec0c58bdd5
