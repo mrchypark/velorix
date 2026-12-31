@@ -95,9 +95,12 @@ contract for production query, ingest, or checkpoint phases.
 - Checked checkpoint recovery requires shared startup
   `AuthoritativeObjectStoreCapabilitiesV1` evidence for checkpoint and state
   namespaces before reading state objects.
-- Production leased checkpoint publishing requires the checked leased-publisher
-  constructor and requires output and ownership namespace evidence before
-  production publication can proceed.
+- Checked single-writer bootstrap leased checkpoint publishing uses
+  `CheckedBootstrapPublisher::new_checked` and requires output and ownership
+  namespace evidence before bootstrap publication can proceed. It performs
+  non-atomic check-then-write validation and is not a multi-writer production
+  fencing path; production standing-view checkpoints commit through
+  Meta-transactional `publish_standing_runtime_checkpoint` in `velorix-meta`.
 - Kubernetes stream-watch runtime construction can reuse validated operator
   startup evidence before patching status, and Kubernetes worker-shard
   epoch-store construction can reuse validated operator startup evidence and

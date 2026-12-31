@@ -296,7 +296,14 @@ impl CheckpointPublisher {
         self.write_state_object(state).await
     }
 
-    pub async fn write_state_object_fenced_production(
+    /// Writes a state object after a non-atomic check-then-write ownership
+    /// epoch record check.
+    ///
+    /// This helper is scoped to single-writer checked bootstrap fixtures only.
+    /// It does not provide atomic multi-writer production fencing; standing
+    /// view production checkpoints use Meta-transactional publication via
+    /// `publish_standing_runtime_checkpoint` in `velorix-meta`.
+    pub async fn write_state_object_fenced_checked_bootstrap(
         &self,
         state: &StateObjectWrite,
         stream_id: &str,
@@ -340,7 +347,14 @@ impl CheckpointPublisher {
         self.write_output_object(output).await
     }
 
-    pub async fn write_output_object_fenced_production(
+    /// Writes an output object after a non-atomic check-then-write ownership
+    /// epoch record check.
+    ///
+    /// This helper is scoped to single-writer checked bootstrap fixtures only.
+    /// It does not provide atomic multi-writer production fencing; standing
+    /// view production checkpoints use Meta-transactional publication via
+    /// `publish_standing_runtime_checkpoint` in `velorix-meta`.
+    pub async fn write_output_object_fenced_checked_bootstrap(
         &self,
         output: &OutputObjectWrite,
         owner_claim: &PartitionOwnerClaim,
@@ -457,7 +471,14 @@ impl CheckpointPublisher {
         self.publish_manifest(manifest).await
     }
 
-    pub async fn publish_manifest_fenced_production(
+    /// Publishes a manifest after a non-atomic check-then-write ownership
+    /// epoch record check.
+    ///
+    /// This helper is scoped to single-writer checked bootstrap fixtures only.
+    /// It does not provide atomic multi-writer production fencing; standing
+    /// view production checkpoints use Meta-transactional publication via
+    /// `publish_standing_runtime_checkpoint` in `velorix-meta`.
+    pub async fn publish_manifest_fenced_checked_bootstrap(
         &self,
         manifest: &CheckpointManifest,
         owner_claim: &PartitionOwnerClaim,

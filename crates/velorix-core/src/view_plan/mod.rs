@@ -2297,87 +2297,36 @@ pub fn infer_single_key_sum_count_output_schema(
     input: &PlannerRelationInput,
     view_id: &str,
 ) -> Result<RelationSchema, ViewPlanError> {
-    let [key_column_id] = input.relation.primary_key.as_slice() else {
-        return unsupported("published view SQL requires exactly one primary key column");
-    };
+    let plan = validate_supported_view_sql_with_input(sql, input, None)?;
     let key_column = input
         .relation
         .columns
         .iter()
-        .find(|column| &column.name == key_column_id)
+        .find(|column| column.name == plan.group_key_column_id)
         .ok_or_else(|| ViewPlanError::UnsupportedShape {
             reason: "published view primary key column is missing".to_string(),
         })?;
-    let query = parse_unordered_query(sql)?;
-    let select = match query.body.as_ref() {
-        sqlparser::ast::SetExpr::Select(select) => select.as_ref(),
-        _ => return unsupported("published view SQL requires a plain SELECT"),
-    };
-    let relation_alias = validate_published_select_source(select, input, None)?;
-    let group_output_name =
-        published_group_key_output_name(select, input, key_column_id, relation_alias.as_deref())?;
-    validate_published_select_clauses(select)?;
     let mut columns = vec![ColumnSchema {
-        name: group_output_name.clone(),
+        name: plan.output_key_column_id.clone(),
         data_type: key_column.data_type.clone(),
         nullable: false,
     }];
-    let mut output_ids = BTreeSet::from([group_output_name.to_ascii_lowercase()]);
-    let primary_key = vec![group_output_name];
-    for item in select.projection.iter().skip(1) {
-        let (expr, alias) = match item {
-            SelectItem::UnnamedExpr(expr) => (expr, None),
-            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.as_str())),
-            _ => {
-                return unsupported(
-                    "published view aggregate projections must be scalar expressions",
-                )
-            }
-        };
-        let Expr::Function(function) = expr else {
-            return unsupported("published view aggregate projections must be aggregate functions");
-        };
-        let FunctionArguments::List(arguments) = &function.args else {
-            return unsupported("published view aggregate functions require an argument list");
-        };
-        validate_published_aggregate_modifiers(function, arguments)?;
-        let function_name = single_object_name_identifier(&function.name).ok_or_else(|| {
-            ViewPlanError::UnsupportedShape {
-                reason: "published view aggregate function name is not recognized".to_string(),
-            }
-        })?;
-        let output_name = alias.unwrap_or(function_name.as_str()).to_string();
-        if !output_ids.insert(output_name.to_ascii_lowercase()) {
-            return unsupported("published view aggregate output aliases must be unique");
-        }
-        let upper = function_name.to_ascii_uppercase();
-        let data_type = match upper.as_str() {
-            "SUM" => SqlDataType::Int64,
-            "COUNT" => SqlDataType::Int64,
-            _ => {
-                return unsupported(
-                    "published view aggregate only supports SUM and COUNT in this slice",
-                );
-            }
-        };
+    let primary_key = vec![plan.output_key_column_id];
+    for aggregate in plan.aggregate_outputs {
         columns.push(ColumnSchema {
-            name: output_name,
-            data_type,
-            nullable: upper != "COUNT",
+            name: aggregate.output_column_id,
+            data_type: SqlDataType::Int64,
+            nullable: aggregate.function != LogicalPlanAggregateFunctionV1::Count,
         });
     }
-    if columns.len() == 1 {
-        return unsupported("published view SQL requires at least one aggregate projection");
-    }
-    let relation = RelationSchema {
+    Ok(RelationSchema {
         relation_id: format!("{view_id}_output"),
         relation_name: format!("{view_id}_output"),
         relation_version: "v1".to_string(),
         schema_fingerprint: format!("sha256:{}", "0".repeat(64)),
         columns,
         primary_key,
-    };
-    Ok(relation)
+    })
 }
 
 pub fn lower_supported_semi_anti_join_sql_to_logical_plan(

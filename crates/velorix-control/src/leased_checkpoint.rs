@@ -12,10 +12,28 @@ use velorix_storage::{
     state::{CheckpointPublishError, CheckpointPublisher, OutputObjectWrite, StateObjectWrite},
 };
 
+/// Single-writer bootstrap/fixture helper for leased checkpoint publication.
+///
+/// This type performs non-atomic object-store check-then-write validation and
+/// must not be used for multi-writer production fencing. Production standing
+/// view checkpoints use Meta-transactional publication via
+/// `publish_standing_runtime_checkpoint` in `velorix-meta`.
 #[derive(Clone, Debug)]
 pub struct LeasedCheckpointPublisher {
     publisher: CheckpointPublisher,
-    production_authority_validated: bool,
+}
+
+/// Single-writer checked bootstrap fixture publisher requiring startup
+/// `AuthoritativeObjectStoreCapabilitiesV1` evidence for output and ownership
+/// namespaces.
+///
+/// This type cannot be constructed from an unchecked `CheckpointPublisher`,
+/// and it still performs non-atomic object-store check-then-write checks. It
+/// is scoped strictly to single-writer checked bootstrap fixtures and must not
+/// be used as a multi-writer production fencing mechanism.
+#[derive(Clone, Debug)]
+pub struct CheckedBootstrapPublisher {
+    publisher: CheckpointPublisher,
 }
 
 #[derive(Debug, Error)]
@@ -62,41 +80,13 @@ pub enum LeasedCheckpointError {
         expected: Vec<OutputObjectRef>,
         actual: Vec<OutputObjectRef>,
     },
-    #[error(
-        "production leased checkpoint publisher requires shared startup object-store capability evidence"
-    )]
-    MissingProductionAuthorityEvidence,
     #[error(transparent)]
     Publish(#[from] CheckpointPublishError),
 }
 
 impl LeasedCheckpointPublisher {
     pub fn new(publisher: CheckpointPublisher) -> Self {
-        Self {
-            publisher,
-            production_authority_validated: false,
-        }
-    }
-
-    /// Constructs the production leased checkpoint publisher from shared
-    /// startup capability evidence instead of accepting an unchecked
-    /// checkpoint publisher.
-    pub fn new_authoritative(
-        store: Arc<dyn ObjectStore>,
-        capabilities: &AuthoritativeObjectStoreCapabilitiesV1,
-    ) -> Result<Self, LeasedCheckpointError> {
-        capabilities
-            .validate_namespace(AuthoritativeNamespace::Output)
-            .map_err(CheckpointPublishError::from)?;
-        capabilities
-            .validate_namespace(AuthoritativeNamespace::Ownership)
-            .map_err(CheckpointPublishError::from)?;
-        let publisher = CheckpointPublisher::new_authoritative(store, capabilities)?;
-
-        Ok(Self {
-            publisher,
-            production_authority_validated: true,
-        })
+        Self { publisher }
     }
 
     pub async fn publish(
@@ -138,8 +128,33 @@ impl LeasedCheckpointPublisher {
 
         Ok(())
     }
+}
 
-    pub async fn publish_production(
+impl CheckedBootstrapPublisher {
+    /// Constructs a single-writer checked bootstrap fixture publisher from
+    /// shared startup capability evidence instead of accepting an unchecked
+    /// checkpoint publisher.
+    pub fn new_checked(
+        store: Arc<dyn ObjectStore>,
+        capabilities: &AuthoritativeObjectStoreCapabilitiesV1,
+    ) -> Result<Self, LeasedCheckpointError> {
+        capabilities
+            .validate_namespace(AuthoritativeNamespace::Output)
+            .map_err(CheckpointPublishError::from)?;
+        capabilities
+            .validate_namespace(AuthoritativeNamespace::Ownership)
+            .map_err(CheckpointPublishError::from)?;
+        let publisher = CheckpointPublisher::new_authoritative(store, capabilities)?;
+
+        Ok(Self { publisher })
+    }
+
+    /// Publishes a single-writer checked bootstrap fixture after validating
+    /// lease expiry, manifest refs, and ownership epoch records.
+    ///
+    /// This performs non-atomic check-then-write validation and is not a
+    /// multi-writer production fencing transaction.
+    pub async fn publish(
         &self,
         grant: PartitionLeaseGrant,
         now_unix_ms: u64,
@@ -147,10 +162,6 @@ impl LeasedCheckpointPublisher {
         output_objects: Vec<OutputObjectWrite>,
         manifest: CheckpointManifest,
     ) -> Result<(), LeasedCheckpointError> {
-        if !self.production_authority_validated {
-            return Err(LeasedCheckpointError::MissingProductionAuthorityEvidence);
-        }
-
         validate_grant_unexpired(&grant, now_unix_ms)?;
         manifest.validate()?;
 
@@ -168,21 +179,25 @@ impl LeasedCheckpointPublisher {
         for state in &state_objects {
             let state_ref = self
                 .publisher
-                .write_state_object_fenced_production(state, &grant.key.stream_id, &owner_claim)
+                .write_state_object_fenced_checked_bootstrap(
+                    state,
+                    &grant.key.stream_id,
+                    &owner_claim,
+                )
                 .await?;
             produced_state_refs.push(state_ref);
         }
 
         for output in &output_objects {
             self.publisher
-                .write_output_object_fenced_production(output, &owner_claim)
+                .write_output_object_fenced_checked_bootstrap(output, &owner_claim)
                 .await?;
         }
 
         let mut published_manifest = manifest;
         published_manifest.state_objects = produced_state_refs;
         self.publisher
-            .publish_manifest_fenced_production(&published_manifest, &owner_claim)
+            .publish_manifest_fenced_checked_bootstrap(&published_manifest, &owner_claim)
             .await?;
 
         Ok(())

@@ -5,7 +5,9 @@ use futures::TryStreamExt;
 use object_store::{local::LocalFileSystem, path::Path, ObjectStore, ObjectStoreExt};
 use tempfile::TempDir;
 use velorix_control::lease::{PartitionLeaseGrant, PartitionLeaseKey};
-use velorix_control::leased_checkpoint::{LeasedCheckpointError, LeasedCheckpointPublisher};
+use velorix_control::leased_checkpoint::{
+    CheckedBootstrapPublisher, LeasedCheckpointError, LeasedCheckpointPublisher,
+};
 use velorix_storage::{
     capability::{
         AuthoritativeNamespace, AuthoritativeObjectStoreCapabilitiesV1,
@@ -56,10 +58,8 @@ fn capabilities_with_weak_namespace(
     AuthoritativeObjectStoreCapabilitiesV1::new(profiles)
 }
 
-async fn checked_production_leased_publisher(
-    store: Arc<dyn ObjectStore>,
-) -> LeasedCheckpointPublisher {
-    LeasedCheckpointPublisher::new_authoritative(store, &all_namespace_capabilities()).unwrap()
+async fn checked_bootstrap_publisher(store: Arc<dyn ObjectStore>) -> CheckedBootstrapPublisher {
+    CheckedBootstrapPublisher::new_checked(store, &all_namespace_capabilities()).unwrap()
 }
 
 fn assert_missing_namespace(err: LeasedCheckpointError, namespace: AuthoritativeNamespace) {
@@ -629,11 +629,10 @@ async fn leased_checkpoint_rejects_stale_lower_epoch_grant_through_storage_fence
 }
 
 #[tokio::test]
-async fn leased_checkpoint_production_constructor_rejects_missing_output_capabilities_before_writes(
-) {
+async fn checked_bootstrap_constructor_rejects_missing_output_capabilities_before_writes() {
     let (_temp_dir, store) = temp_store();
 
-    let err = LeasedCheckpointPublisher::new_authoritative(
+    let err = CheckedBootstrapPublisher::new_checked(
         Arc::clone(&store),
         &capabilities_missing(AuthoritativeNamespace::Output),
     )
@@ -645,10 +644,10 @@ async fn leased_checkpoint_production_constructor_rejects_missing_output_capabil
 }
 
 #[tokio::test]
-async fn leased_checkpoint_production_constructor_rejects_weak_output_capabilities_before_writes() {
+async fn checked_bootstrap_constructor_rejects_weak_output_capabilities_before_writes() {
     let (_temp_dir, store) = temp_store();
 
-    let err = LeasedCheckpointPublisher::new_authoritative(
+    let err = CheckedBootstrapPublisher::new_checked(
         Arc::clone(&store),
         &capabilities_with_weak_namespace(AuthoritativeNamespace::Output),
     )
@@ -660,11 +659,10 @@ async fn leased_checkpoint_production_constructor_rejects_weak_output_capabiliti
 }
 
 #[tokio::test]
-async fn leased_checkpoint_production_constructor_rejects_missing_ownership_capabilities_before_writes(
-) {
+async fn checked_bootstrap_constructor_rejects_missing_ownership_capabilities_before_writes() {
     let (_temp_dir, store) = temp_store();
 
-    let err = LeasedCheckpointPublisher::new_authoritative(
+    let err = CheckedBootstrapPublisher::new_checked(
         Arc::clone(&store),
         &capabilities_missing(AuthoritativeNamespace::Ownership),
     )
@@ -676,11 +674,10 @@ async fn leased_checkpoint_production_constructor_rejects_missing_ownership_capa
 }
 
 #[tokio::test]
-async fn leased_checkpoint_production_constructor_rejects_weak_ownership_capabilities_before_writes(
-) {
+async fn checked_bootstrap_constructor_rejects_weak_ownership_capabilities_before_writes() {
     let (_temp_dir, store) = temp_store();
 
-    let err = LeasedCheckpointPublisher::new_authoritative(
+    let err = CheckedBootstrapPublisher::new_checked(
         Arc::clone(&store),
         &capabilities_with_weak_namespace(AuthoritativeNamespace::Ownership),
     )
@@ -692,10 +689,10 @@ async fn leased_checkpoint_production_constructor_rejects_weak_ownership_capabil
 }
 
 #[tokio::test]
-async fn leased_checkpoint_production_rejects_missing_ownership_record_before_durable_writes() {
+async fn checked_bootstrap_rejects_missing_ownership_record_before_durable_writes() {
     let (_temp_dir, store) = temp_store();
     let publisher = CheckpointPublisher::new(Arc::clone(&store));
-    let leased = checked_production_leased_publisher(Arc::clone(&store)).await;
+    let leased = checked_bootstrap_publisher(Arc::clone(&store)).await;
     let grant = grant("worker-a", 7, 2_000);
     let claim = owner_claim("worker-a", 7);
     let state = state_write(0, 0, "state-0001", claim.clone(), b"state");
@@ -708,7 +705,7 @@ async fn leased_checkpoint_production_rejects_missing_ownership_record_before_du
     );
 
     let err = leased
-        .publish_production(
+        .publish(
             grant,
             1_000,
             vec![state.clone()],
@@ -738,11 +735,10 @@ async fn leased_checkpoint_production_rejects_missing_ownership_record_before_du
 }
 
 #[tokio::test]
-async fn leased_checkpoint_production_rejects_stale_lower_epoch_grant_after_newer_durable_epoch_record(
-) {
+async fn checked_bootstrap_rejects_stale_lower_epoch_grant_after_newer_durable_epoch_record() {
     let (_temp_dir, store) = temp_store();
     let publisher = CheckpointPublisher::new(Arc::clone(&store));
-    let leased = checked_production_leased_publisher(Arc::clone(&store)).await;
+    let leased = checked_bootstrap_publisher(Arc::clone(&store)).await;
     let stale_grant = grant("worker-a", 1, 2_000);
     let stale_claim = owner_claim("worker-a", 1);
     let current_claim = owner_claim("worker-b", 2);
@@ -772,7 +768,7 @@ async fn leased_checkpoint_production_rejects_stale_lower_epoch_grant_after_newe
     );
 
     let err = leased
-        .publish_production(
+        .publish(
             stale_grant,
             1_000,
             vec![state.clone()],
@@ -806,65 +802,10 @@ async fn leased_checkpoint_production_rejects_stale_lower_epoch_grant_after_newe
 }
 
 #[tokio::test]
-async fn leased_checkpoint_production_rejects_unchecked_raw_state_publisher_before_durable_writes()
-{
+async fn checked_bootstrap_publishes_raw_refs_and_ownership_records() {
     let (_temp_dir, store) = temp_store();
     let publisher = CheckpointPublisher::new(Arc::clone(&store));
-    let leased = LeasedCheckpointPublisher::new(publisher.clone());
-    let grant = grant("worker-a", 7, 2_000);
-    let claim = owner_claim("worker-a", 7);
-    publisher
-        .create_ownership_epoch_record(&ownership_record("orders", 0, "worker-a", 7))
-        .await
-        .unwrap();
-    publisher
-        .create_ownership_epoch_record(&ownership_record("settlements", 0, "worker-a", 7))
-        .await
-        .unwrap();
-    let state = state_write(0, 0, "state-0001", claim.clone(), b"state");
-    let output = output_write(0, 0, "out-0001", claim, b"output");
-    let manifest = manifest(
-        0,
-        vec![input_range("orders", 0)],
-        vec![state_ref(&state)],
-        vec![output_ref(&output)],
-    );
-
-    let err = leased
-        .publish_production(
-            grant,
-            1_000,
-            vec![state.clone()],
-            vec![output.clone()],
-            manifest.clone(),
-        )
-        .await
-        .unwrap_err();
-
-    assert!(matches!(
-        err,
-        LeasedCheckpointError::MissingProductionAuthorityEvidence
-    ));
-    assert_eq!(publisher.latest_manifest().await.unwrap(), None);
-    assert!(store
-        .head(&Path::from(state.object_key().as_str()))
-        .await
-        .is_err());
-    assert!(store
-        .head(&Path::from(output.object_key().as_str()))
-        .await
-        .is_err());
-    assert!(store
-        .head(&Path::from(manifest.object_key().as_str()))
-        .await
-        .is_err());
-}
-
-#[tokio::test]
-async fn leased_checkpoint_production_publishes_raw_refs_and_ownership_records() {
-    let (_temp_dir, store) = temp_store();
-    let publisher = CheckpointPublisher::new(Arc::clone(&store));
-    let leased = checked_production_leased_publisher(Arc::clone(&store)).await;
+    let leased = checked_bootstrap_publisher(Arc::clone(&store)).await;
     let grant = grant("worker-a", 7, 2_000);
     let claim = owner_claim("worker-a", 7);
     publisher
@@ -885,7 +826,7 @@ async fn leased_checkpoint_production_publishes_raw_refs_and_ownership_records()
     );
 
     leased
-        .publish_production(
+        .publish(
             grant,
             1_000,
             vec![state.clone()],

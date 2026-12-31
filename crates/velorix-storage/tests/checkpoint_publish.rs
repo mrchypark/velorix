@@ -3378,7 +3378,7 @@ async fn checkpoint_publish_creates_ownership_epoch_records_create_only_and_idem
 }
 
 #[tokio::test]
-async fn checkpoint_publish_production_fenced_state_write_rejects_missing_ownership_record_before_write(
+async fn checkpoint_publish_checked_bootstrap_fenced_state_write_rejects_missing_ownership_record_before_write(
 ) {
     let (_temp_dir, store) = temp_store();
     let publisher = CheckpointPublisher::new(Arc::clone(&store));
@@ -3386,7 +3386,7 @@ async fn checkpoint_publish_production_fenced_state_write_rejects_missing_owners
     let state = fenced_state_write(0, "state-0001", claim.clone(), b"state");
 
     let err = publisher
-        .write_state_object_fenced_production(&state, "orders", &claim)
+        .write_state_object_fenced_checked_bootstrap(&state, "orders", &claim)
         .await
         .unwrap_err();
 
@@ -3398,7 +3398,7 @@ async fn checkpoint_publish_production_fenced_state_write_rejects_missing_owners
 }
 
 #[tokio::test]
-async fn checkpoint_publish_production_fenced_output_write_rejects_missing_ownership_record_before_write(
+async fn checkpoint_publish_checked_bootstrap_fenced_output_write_rejects_missing_ownership_record_before_write(
 ) {
     let (_temp_dir, store) = temp_store();
     let publisher = CheckpointPublisher::new(Arc::clone(&store));
@@ -3406,7 +3406,7 @@ async fn checkpoint_publish_production_fenced_output_write_rejects_missing_owner
     let output = fenced_output_write(0, 0, "out-0001", claim.clone(), b"output");
 
     let err = publisher
-        .write_output_object_fenced_production(&output, &claim)
+        .write_output_object_fenced_checked_bootstrap(&output, &claim)
         .await
         .unwrap_err();
 
@@ -3418,7 +3418,7 @@ async fn checkpoint_publish_production_fenced_output_write_rejects_missing_owner
 }
 
 #[tokio::test]
-async fn checkpoint_publish_production_fenced_manifest_rejects_missing_ownership_record_before_write(
+async fn checkpoint_publish_checked_bootstrap_fenced_manifest_rejects_missing_ownership_record_before_write(
 ) {
     let (_temp_dir, store) = temp_store();
     let publisher = CheckpointPublisher::new(Arc::clone(&store));
@@ -3431,7 +3431,7 @@ async fn checkpoint_publish_production_fenced_manifest_rejects_missing_ownership
     let manifest = manifest(0, state_ref);
 
     let err = publisher
-        .publish_manifest_fenced_production(&manifest, &claim)
+        .publish_manifest_fenced_checked_bootstrap(&manifest, &claim)
         .await
         .unwrap_err();
 
@@ -3443,7 +3443,7 @@ async fn checkpoint_publish_production_fenced_manifest_rejects_missing_ownership
 }
 
 #[tokio::test]
-async fn checkpoint_publish_production_state_write_rejects_lower_epoch_after_higher_epoch_record_without_manifest(
+async fn checkpoint_publish_checked_bootstrap_state_write_rejects_lower_epoch_after_higher_epoch_record_without_manifest(
 ) {
     let (_temp_dir, store) = temp_store();
     let publisher = CheckpointPublisher::new(Arc::clone(&store));
@@ -3460,7 +3460,7 @@ async fn checkpoint_publish_production_state_write_rejects_lower_epoch_after_hig
 
     let stale_state = fenced_state_write(0, "state-0001", stale_claim.clone(), b"stale");
     let err = publisher
-        .write_state_object_fenced_production(&stale_state, "orders", &stale_claim)
+        .write_state_object_fenced_checked_bootstrap(&stale_state, "orders", &stale_claim)
         .await
         .unwrap_err();
 
@@ -3479,7 +3479,7 @@ async fn checkpoint_publish_production_state_write_rejects_lower_epoch_after_hig
 }
 
 #[tokio::test]
-async fn checkpoint_publish_production_fenced_state_write_accepts_raw_state_store_with_matching_ownership_record(
+async fn checkpoint_publish_checked_bootstrap_fenced_state_write_accepts_raw_state_store_with_matching_ownership_record(
 ) {
     let (_temp_dir, store) = temp_store();
     let publisher = CheckpointPublisher::new(Arc::clone(&store));
@@ -3491,7 +3491,7 @@ async fn checkpoint_publish_production_fenced_state_write_accepts_raw_state_stor
 
     let state = fenced_state_write(0, "state-0001", claim.clone(), b"state");
     let state_ref = publisher
-        .write_state_object_fenced_production(&state, "orders", &claim)
+        .write_state_object_fenced_checked_bootstrap(&state, "orders", &claim)
         .await
         .unwrap();
 
