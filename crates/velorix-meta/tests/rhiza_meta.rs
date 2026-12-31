@@ -981,6 +981,128 @@ async fn relation_reservation_takeover_is_fenced_and_preserves_committed_ranges(
 }
 
 #[tokio::test]
+async fn grpc_rejects_compact_record_without_activation_headroom_before_persistence() {
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::Server;
+    use velorix_core::standing_program::{
+        BuiltinRuntimeIdentity, NativeCodePolicy, StandingProgramIdentity,
+    };
+    use velorix_meta::{
+        proto::velorix_meta_server::VelorixMetaServer, CreateActiveViewRecordRequestV1,
+        GrpcMetaStore, MetaGrpcService, MetaStoreError, MAX_META_GRPC_MESSAGE_BYTES,
+    };
+    use velorix_storage::materialized_view_registry::{
+        MaterializedViewApiMetadata, MaterializedViewExecutionMode, MaterializedViewRuntimeBinding,
+    };
+
+    let identity = StandingProgramIdentity {
+        tenant_id: "tenant".into(),
+        program_id: "program".into(),
+        view_ids: vec!["view".into()],
+        sql_hash: format!("sha256:{}", "a".repeat(64)),
+        input_catalog_hash: format!("sha256:{}", "b".repeat(64)),
+        output_schema_hash: format!("sha256:{}", "c".repeat(64)),
+        planner_identity: "velorix-logical-view-planner".into(),
+        builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+            name: "materialized_view_runtime".into(),
+            version: "builtin-v1".into(),
+        }],
+        runtime_capabilities: vec!["materialized_view_runtime".into()],
+        runtime_compatibility: "velorix-materialized-view-runtime-v1".into(),
+        checkpoint_codec_identity: "velorix-materialized-view-state-v1".into(),
+        native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+    };
+    identity.validate().unwrap();
+    let mut record = ActiveMaterializedViewRecord {
+        schema_version: 3,
+        view_id: "view".into(),
+        spec_hash: format!("velorix-view-spec-sha256-v1:{}", "d".repeat(64)),
+        execution_mode: Some(MaterializedViewExecutionMode::StandingRuntime),
+        api: Some(MaterializedViewApiMetadata {
+            description: Some(String::new()),
+            ..Default::default()
+        }),
+        artifact: None,
+        runtime: Some(MaterializedViewRuntimeBinding {
+            runtime_kind: "materialized_view_runtime".into(),
+            runtime_version: "builtin-v1".into(),
+            standing_program_identity: identity,
+            logical_plan: None,
+            published_relations: Vec::new(),
+            input_bindings: Vec::new(),
+        }),
+        lifecycle: None,
+    };
+    // Create and its snapshot fit the RPC, but activation must resend this
+    // record with a checkpoint and owner. Pad metadata, not identity fields.
+    let record_bytes = MAX_META_GRPC_MESSAGE_BYTES - 512;
+    let padding = record_bytes - serde_json::to_vec(&record).unwrap().len();
+    record.api.as_mut().unwrap().description = Some("x".repeat(padding));
+    assert_eq!(serde_json::to_vec(&record).unwrap().len(), record_bytes);
+    let scope = ActiveViewRegistryScopeV1 {
+        authority_store_id: "store".into(),
+        namespace: "tenant".into(),
+    };
+    let request = CreateActiveViewRecordRequestV1 {
+        scope: scope.clone(),
+        record,
+    };
+    assert!(serde_json::to_vec(&request).unwrap().len() <= MAX_META_GRPC_MESSAGE_BYTES - 256);
+
+    // No bootstrap yet: exercise the create batch's own SQL preflight,
+    // not the projected cost of a future promotion or a native Rhiza limit.
+    let directory = tempdir().unwrap();
+    let store = RhizaKvMetaStore::open(directory.path().display().to_string(), "grpc-headroom")
+        .await
+        .unwrap();
+    let before = store.clock().await.unwrap();
+    let service = VelorixMetaServer::new(MetaGrpcService::new(store.clone()))
+        .max_decoding_message_size(MAX_META_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_META_GRPC_MESSAGE_BYTES);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(service)
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                let _ = stopped.await;
+            })
+            .await
+    });
+    let client = GrpcMetaStore::connect(endpoint).await.unwrap();
+    let result = client.create_active_view_record(request).await;
+    drop(client);
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
+
+    let after = store.clock().await.unwrap();
+    let snapshot = store
+        .read_active_view_registry_snapshot(ActiveViewRegistryReadRequestV1 { scope })
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    match result {
+        Err(MetaStoreError::RhizaMutationTooLarge {
+            operation,
+            estimated_bytes,
+            preflight_limit_bytes,
+            ..
+        }) => {
+            assert_eq!(operation, "create_active_view_record");
+            assert_eq!(preflight_limit_bytes, 79 * 1024);
+            assert!(estimated_bytes >= record_bytes);
+        }
+        Err(error) => panic!("expected SQL preflight rejection, got {error:?}"),
+        Ok(_) => panic!("admitted a record without activation headroom"),
+    }
+    assert_eq!(after, before);
+    assert!(!snapshot.imported);
+    assert_eq!(snapshot.snapshot_revision, 0);
+    assert!(snapshot.records.is_empty());
+}
+
+#[tokio::test]
 async fn incompressible_active_view_rejection_preserves_registry_across_reopen() {
     use velorix_meta::{
         CreateActiveViewRecordOutcomeV1, CreateActiveViewRecordRequestV1, MetaStoreError,

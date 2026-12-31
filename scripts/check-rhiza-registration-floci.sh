@@ -1,6 +1,7 @@
 #!/bin/sh
 # Opt-in #97/#98 regressions. Preload the pinned image, toolchains and Rust/Go dependencies.
 set -eu
+ulimit -c 0
 umask 077
 [ "$#" -eq 0 ] || { echo "Usage: $0" >&2; exit 2; }
 CDPATH='' cd "$(dirname "$0")/.."

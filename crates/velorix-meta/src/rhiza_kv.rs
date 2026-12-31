@@ -13,7 +13,7 @@ pub const MAX_REPLICATED_MUTATION_BYTES: usize = 128 * 1024;
 
 /// Velorix's conservative preflight limit for estimated managed SQL batch bytes,
 /// including envelope headroom. This is not a native Rhiza maximum.
-const SQL_BATCH_PREFLIGHT_LIMIT_BYTES: usize = 79 * 1024;
+pub(crate) const SQL_BATCH_PREFLIGHT_LIMIT_BYTES: usize = 79 * 1024;
 
 /// Conservative JSON framing headroom added when estimating a SQL batch command.
 const SQL_COMMAND_ENVELOPE_HEADROOM_BYTES: usize = 1024;

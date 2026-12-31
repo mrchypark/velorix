@@ -17,12 +17,19 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
+use velorix_core::standing_program::{
+    RuntimeCheckpointInputCoverageV1, RuntimeCheckpointPartitionCoverageV1,
+    RuntimeCheckpointRelationCoverageV1, RUNTIME_CHECKPOINT_INPUT_COVERAGE_SCHEMA_VERSION_V1,
+};
 
-use crate::rhiza_kv::{RhizaKvError, RhizaKvStore, RhizaNotificationStream, RhizaTipStream};
+use crate::rhiza_kv::{
+    RhizaKvError, RhizaKvStore, RhizaNotificationStream, RhizaTipStream,
+    SQL_BATCH_PREFLIGHT_LIMIT_BYTES,
+};
 use crate::rhiza_sql_store::{
-    active_view_scope_key, entry_key, relation_pub_scope, scoped_rows_to_state, state_to_rows,
-    stream_partition_scope, view_pub_scope, MetaClockRow, RhizaSqlStateStore, ScopedRowMap,
-    SqlCommitOutcome, SqlStoreError, ACTIVE_VIEW_RECORDS_SECTION,
+    active_view_scope_key, entry_key, relation_pub_scope, scoped_rows_to_state, sql_value_arg,
+    state_to_rows, stream_partition_scope, view_pub_scope, MetaClockRow, RhizaSqlStateStore,
+    ScopedRowMap, SqlCommitOutcome, SqlStoreError, ACTIVE_VIEW_RECORDS_SECTION,
     ACTIVE_VIEW_REGISTRY_HEADS_SECTION, VELORIX_META_CLOCK_TABLE, VELORIX_META_ENTRIES_TABLE,
 };
 use crate::{
@@ -744,6 +751,95 @@ fn active_view_scope(
         .scope(ACTIVE_VIEW_RECORDS_SECTION, active_view_scope_key(scope)))
 }
 
+fn promotion_coverage(
+    cut: &IngestSourceCutV1,
+    view_generation: u64,
+    plan_hash: &str,
+) -> RuntimeCheckpointInputCoverageV1 {
+    RuntimeCheckpointInputCoverageV1 {
+        schema_version: RUNTIME_CHECKPOINT_INPUT_COVERAGE_SCHEMA_VERSION_V1,
+        view_generation,
+        plan_hash: plan_hash.to_owned(),
+        input_catalog_epoch: cut.input_catalog_epoch,
+        relations: cut
+            .relations
+            .iter()
+            .map(|r| RuntimeCheckpointRelationCoverageV1 {
+                relation_id: r.relation.relation_id.clone(),
+                relation_version: r.relation.relation_version.clone(),
+                relation_generation: r.relation.relation_generation,
+                schema_fingerprint: r.relation.schema_fingerprint.clone(),
+                partitions: r
+                    .partitions
+                    .iter()
+                    .map(|p| RuntimeCheckpointPartitionCoverageV1 {
+                        stream_id: p.stream_id.clone(),
+                        stream_generation: p.stream_generation,
+                        partition_id: p.partition_id,
+                        partition_generation: p.partition_generation,
+                        covered_from_offset_inclusive: p.base_offset_inclusive,
+                        processed_offset_exclusive: p.committed_offset_exclusive,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+// Creation writes the rows separately, but fenced promotion must update both at once.
+fn check_promotion_budget(
+    scope: &crate::ActiveViewRegistryScopeV1,
+    version: &crate::ActiveViewRecordVersionV1,
+    mut control: ViewBootstrapControlV1,
+) -> Result<(), MetaStoreError> {
+    // Model today's cut again at activation. Reserve 4 KiB for SQL, the head,
+    // guards and envelope, plus 8 KiB for fixed pointer fields, cut and key growth.
+    // Future coverage is unbounded here; promotion still checks its actual batch.
+    const RESERVE: usize = 4 * 1024 + 8 * 1024;
+    let encode_error = |e: serde_json::Error| MetaStoreError::Serialization(e.to_string());
+    let cut = control
+        .activation_cut
+        .get_or_insert_with(|| control.bootstrap_cut.clone());
+    // Promotion embeds coverage in the plain bootstrap JSON. Count its SQL
+    // string escaping too, unless already present or using a no-input proof.
+    let coverage_bytes = if control.active_checkpoint.is_some()
+        || (cut.relations.is_empty() && control.view_inputs.is_empty())
+    {
+        0
+    } else {
+        let coverage = promotion_coverage(cut, control.bootstrap_generation, &control.plan_hash);
+        let raw = serde_json::to_string(&coverage).map_err(encode_error)?;
+        serde_json::to_vec(&raw).map_err(encode_error)?.len()
+    };
+    let raw = serde_json::to_string(version).map_err(encode_error)?;
+    let active = sql_value_arg(ACTIVE_VIEW_RECORDS_SECTION, &raw).map_err(sql_store_error)?;
+    let key = entry_key(&(&control.tenant_id, &control.program_id, &control.view_id))
+        .map_err(sql_store_error)?;
+    // Serialize the bound arguments, including JSON string escaping. The bootstrap,
+    // owner guard and checkpoint guard each bind the same key.
+    let args = (
+        active,
+        serde_json::to_string(&control).map_err(encode_error)?,
+        &key,
+        &key,
+        &key,
+        entry_key(scope).map_err(sql_store_error)?,
+        entry_key(&(scope, &version.record.view_id)).map_err(sql_store_error)?,
+        active_view_scope_key(scope),
+    );
+    let estimated_bytes =
+        serde_json::to_vec(&args).map_err(encode_error)?.len() + coverage_bytes + RESERVE;
+    if estimated_bytes > SQL_BATCH_PREFLIGHT_LIMIT_BYTES {
+        return Err(MetaStoreError::RhizaMutationTooLarge {
+            operation: "create_active_view_record",
+            estimated_bytes,
+            preflight_limit_bytes: SQL_BATCH_PREFLIGHT_LIMIT_BYTES,
+            statement_count: 6, // clock, two guards, registry head, record and bootstrap
+        });
+    }
+    Ok(())
+}
+
 fn view_graph_node_key(tenant_id: &str, view_id: &str) -> Result<String, MetaStoreError> {
     serde_json::to_string(&(tenant_id, view_id)).map_err(|e| {
         MetaStoreError::Serialization(format!("failed to encode view graph node key: {e}"))
@@ -950,17 +1046,38 @@ impl MetaStore for RhizaKvMetaStore {
         &self,
         request: crate::CreateActiveViewRecordRequestV1,
     ) -> Result<CreateActiveViewRecordOutcomeV1, MetaStoreError> {
-        let scope = active_view_scope(&request.scope)?;
-        let registry_scope = request.scope.clone();
-        let view_id = request.record.view_id.clone();
+        let mut scope = active_view_scope(&request.scope)?;
+        let view_id = &request.record.view_id;
+        let bootstrap_key = request.record.runtime.as_ref().map(|runtime| {
+            let id = &runtime.standing_program_identity;
+            (&id.tenant_id, &id.program_id, view_id)
+        });
+        if let Some(key) = bootstrap_key {
+            scope = scope.guarded_key("view_bootstraps", &key)?;
+        }
+        let request = &request;
         let outcome = self
-            .mutate_scoped("create_active_view_record", scope, move |store| {
-                let request = request.clone();
-                async move { store.create_active_view_record(request).await }
-            })
+            .mutate_scoped(
+                "create_active_view_record",
+                scope,
+                move |store| async move {
+                    let outcome = store.create_active_view_record(request.clone()).await?;
+                    if let (CreateActiveViewRecordOutcomeV1::Created(version), Some(key)) =
+                        (&outcome, bootstrap_key)
+                    {
+                        let (tenant, program, view) = key;
+                        if let Some(control) =
+                            store.read_view_bootstrap(tenant, program, view).await?
+                        {
+                            check_promotion_budget(&request.scope, version, control)?;
+                        }
+                    }
+                    Ok(outcome)
+                },
+            )
             .await?;
         if matches!(outcome, CreateActiveViewRecordOutcomeV1::Created(_)) {
-            self.sync_view_dependency_edges(&registry_scope, &view_id, None)
+            self.sync_view_dependency_edges(&request.scope, view_id, None)
                 .await;
         }
         Ok(outcome)
@@ -2728,18 +2845,211 @@ mod tests {
         assert!(event.logical_tick >= 1);
     }
 
-    #[tokio::test]
-    async fn native_graph_tracks_view_dependencies_and_survives_restart() {
+    fn runtime_record(
+        tenant: &str,
+        view_id: &str,
+        input_bindings: Vec<velorix_core::view_contract::StandingInputBindingV1>,
+    ) -> crate::ActiveMaterializedViewRecord {
         use velorix_core::standing_program::{
             BuiltinRuntimeIdentity, NativeCodePolicy, StandingProgramIdentity,
         };
+        use velorix_storage::materialized_view_registry::{
+            ActiveMaterializedViewRecord, MaterializedViewExecutionMode,
+            MaterializedViewRuntimeBinding,
+        };
+
+        let identity = StandingProgramIdentity {
+            tenant_id: tenant.into(),
+            program_id: view_id.into(),
+            view_ids: vec![view_id.into()],
+            sql_hash: format!("sha256:{}", "a".repeat(64)),
+            input_catalog_hash: format!("sha256:{}", "b".repeat(64)),
+            output_schema_hash: format!("sha256:{}", "c".repeat(64)),
+            planner_identity: "velorix-logical-view-planner".into(),
+            builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
+                name: "materialized_view_runtime".into(),
+                version: "builtin-v1".into(),
+            }],
+            runtime_capabilities: vec!["materialized_view_runtime".into()],
+            runtime_compatibility: "velorix-materialized-view-runtime-v1".into(),
+            checkpoint_codec_identity: "velorix-materialized-view-state-v1".into(),
+            native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
+        };
+        ActiveMaterializedViewRecord {
+            schema_version: 3,
+            view_id: view_id.into(),
+            spec_hash: format!("sha256:{}", "d".repeat(64)),
+            execution_mode: Some(MaterializedViewExecutionMode::StandingRuntime),
+            api: None,
+            artifact: None,
+            runtime: Some(MaterializedViewRuntimeBinding {
+                runtime_kind: "materialized_view_runtime".into(),
+                runtime_version: "builtin-v1".into(),
+                standing_program_identity: identity,
+                logical_plan: None,
+                published_relations: Vec::new(),
+                input_bindings,
+            }),
+            lifecycle: None,
+        }
+    }
+
+    #[test]
+    fn promotion_budget_counts_checkpoint_coverage_for_every_partition() {
+        let scope = crate::ActiveViewRegistryScopeV1 {
+            authority_store_id: "store".into(),
+            namespace: "orders".into(),
+        };
+        let version = crate::ActiveViewRecordVersionV1 {
+            generation: 1,
+            record: runtime_record("tenant", "totals", Vec::new()),
+        };
+        let cut = |count: u32| IngestSourceCutV1 {
+            schema_version: crate::INGEST_SOURCE_CUT_SCHEMA_VERSION_V1,
+            input_catalog_epoch: u64::from(count),
+            relations: vec![crate::IngestSourceRelationCutV1 {
+                relation: crate::IngestSourceRelationIdentityV1 {
+                    relation_id: "orders".into(),
+                    relation_version: "v1".into(),
+                    relation_generation: crate::INGEST_SOURCE_IDENTITY_GENERATION_V1,
+                    schema_fingerprint: catalog("v1").schema_fingerprint.to_string(),
+                },
+                partitions: (0..count)
+                    .map(|partition_id| crate::IngestSourcePartitionCutV1 {
+                        stream_id: "orders-boot-stream".into(),
+                        stream_generation: 1,
+                        partition_id,
+                        partition_generation: 1,
+                        base_offset_inclusive: 0,
+                        committed_offset_exclusive: 5,
+                    })
+                    .collect(),
+            }],
+        };
+        let mut control = ViewBootstrapControlV1 {
+            schema_version: crate::VIEW_BOOTSTRAP_CONTROL_SCHEMA_VERSION_V1,
+            tenant_id: "tenant".into(),
+            program_id: "totals".into(),
+            view_id: "totals".into(),
+            bootstrap_generation: crate::INITIAL_VIEW_BOOTSTRAP_GENERATION,
+            plan_hash: format!("sha256:{}", "a".repeat(64)),
+            view_spec_json: br#"{"sql":"SELECT SUM(amount) FROM orders"}"#.to_vec(),
+            lifecycle: crate::ViewBootstrapLifecycleV1::Bootstrapping,
+            bootstrap_cut: cut(32),
+            activation_cut: None,
+            active_checkpoint: None,
+            view_inputs: Vec::new(),
+        };
+        check_promotion_budget(&scope, &version, control.clone()).unwrap();
+
+        // Both cuts fit with the reserve, but not the checkpoint's third
+        // partition list. A fixed activation cut can also exceed the original.
+        let mut fixed = control.clone();
+        fixed.activation_cut = Some(cut(200));
+        control.bootstrap_cut = cut(160);
+        for oversized in [control, fixed] {
+            assert!(matches!(
+                check_promotion_budget(&scope, &version, oversized),
+                Err(MetaStoreError::RhizaMutationTooLarge {
+                    operation: "create_active_view_record",
+                    estimated_bytes,
+                    ..
+                }) if estimated_bytes > SQL_BATCH_PREFLIGHT_LIMIT_BYTES
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn create_checks_combined_promotion_budget_only_for_new_records() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use sha2::{Digest, Sha256};
+        use velorix_storage::materialized_view_registry::MaterializedViewApiMetadata;
+
+        let (_dir, store) = store().await;
+        let mut record = runtime_record("tenant", "view", Vec::new());
+        let runtime = record.runtime.as_mut().unwrap();
+        runtime.standing_program_identity.program_id = "program".into();
+        let mut noise = Vec::new();
+        for i in 0..1024_u32 {
+            noise.extend_from_slice(&Sha256::digest(i.to_le_bytes()));
+        }
+        record.api = Some(MaterializedViewApiMetadata {
+            description: Some(STANDARD.encode(noise)),
+            ..Default::default()
+        });
+        let mut request = crate::CreateActiveViewRecordRequestV1 {
+            scope: crate::ActiveViewRegistryScopeV1 {
+                authority_store_id: "store".into(),
+                namespace: "first".into(),
+            },
+            record,
+        };
+        // Both writes fit separately: ~43 KiB of dense metadata and ~48 KiB
+        // of uncompressed JSON byte-array data. An existing record can retry.
+        let first = store.create_active_view_record(request.clone()).await;
+        assert!(matches!(
+            first,
+            Ok(CreateActiveViewRecordOutcomeV1::Created(_))
+        ));
+        let bootstrap = BeginViewBootstrapRequest {
+            tenant_id: "tenant".into(),
+            program_id: "program".into(),
+            view_id: "view".into(),
+            plan_hash: "plan".into(),
+            view_spec_json: format!(r#"{{"sql":"{}"}}"#, "x".repeat(12 * 1024)).into_bytes(),
+            relations: vec![crate::IngestSourceRelationIdentityV1 {
+                relation_id: "orders".into(),
+                relation_version: "v1".into(),
+                relation_generation: crate::INGEST_SOURCE_IDENTITY_GENERATION_V1,
+                schema_fingerprint: catalog("v1").schema_fingerprint.to_string(),
+            }],
+            view_inputs: Vec::new(),
+            expected_graph_revision: 0,
+        };
+        assert!(matches!(
+            store.begin_view_bootstrap(bootstrap).await.unwrap(),
+            BeginViewBootstrapOutcome::Created(_)
+        ));
+        let retry = store.create_active_view_record(request.clone()).await;
+        assert!(matches!(
+            retry,
+            Ok(CreateActiveViewRecordOutcomeV1::Duplicate(_))
+        ));
+
+        request.scope.namespace = "second".into();
+        let before = store.clock().await.unwrap();
+        assert!(matches!(
+            store.create_active_view_record(request.clone()).await,
+            Err(MetaStoreError::RhizaMutationTooLarge {
+                operation: "create_active_view_record",
+                estimated_bytes,
+                preflight_limit_bytes: SQL_BATCH_PREFLIGHT_LIMIT_BYTES,
+                statement_count: 6,
+            }) if estimated_bytes > SQL_BATCH_PREFLIGHT_LIMIT_BYTES
+        ));
+        assert_eq!(store.clock().await.unwrap(), before);
+        // No record was installed: both ordinary and compactable metadata fit.
+        request.record.api = Some(MaterializedViewApiMetadata::default());
+        let ordinary = store.create_active_view_record(request.clone()).await;
+        assert!(matches!(
+            ordinary,
+            Ok(CreateActiveViewRecordOutcomeV1::Created(_))
+        ));
+        request.scope.namespace = "third".into();
+        request.record.api.as_mut().unwrap().description = Some("x".repeat(96 * 1024));
+        assert!(matches!(
+            store.create_active_view_record(request).await.unwrap(),
+            CreateActiveViewRecordOutcomeV1::Created(_)
+        ));
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_graph_tracks_view_dependencies_and_survives_restart() {
         use velorix_core::view_contract::{
             ColumnSchema, PublishedRelationBindingV1, RelationSchema, SqlDataType,
             StandingInputBindingV1, PUBLISHED_RELATION_BINDING_SCHEMA_VERSION_V1,
             PUBLISHED_RELATION_DELTA_CODEC_V1, PUBLISHED_RELATION_FRONTIER_KIND_V1,
-        };
-        use velorix_storage::materialized_view_registry::{
-            ActiveMaterializedViewRecord, MaterializedViewRuntimeBinding,
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -2789,42 +3099,7 @@ mod tests {
                     bootstrap_cursor: None,
                 });
             }
-            let identity = StandingProgramIdentity {
-                tenant_id: tenant.into(),
-                program_id: view_id.into(),
-                view_ids: vec![view_id.into()],
-                sql_hash: format!("sha256:{}", "a".repeat(64)),
-                input_catalog_hash: format!("sha256:{}", "b".repeat(64)),
-                output_schema_hash: format!("sha256:{}", "c".repeat(64)),
-                planner_identity: "velorix-logical-view-planner".into(),
-                builtin_runtime_identities: vec![BuiltinRuntimeIdentity {
-                    name: "materialized_view_runtime".into(),
-                    version: "builtin-v1".into(),
-                }],
-                runtime_capabilities: vec!["materialized_view_runtime".into()],
-                runtime_compatibility: "velorix-materialized-view-runtime-v1".into(),
-                checkpoint_codec_identity: "velorix-materialized-view-state-v1".into(),
-                native_code_policy: NativeCodePolicy::DisabledNoExternalDependencies,
-            };
-            ActiveMaterializedViewRecord {
-                schema_version: 3,
-                view_id: view_id.into(),
-                spec_hash: format!("sha256:{}", "d".repeat(64)),
-                execution_mode: Some(
-                    velorix_storage::materialized_view_registry::MaterializedViewExecutionMode::StandingRuntime,
-                ),
-                api: None,
-                artifact: None,
-                runtime: Some(MaterializedViewRuntimeBinding {
-                    runtime_kind: "materialized_view_runtime".into(),
-                    runtime_version: "builtin-v1".into(),
-                    standing_program_identity: identity,
-                    logical_plan: None,
-                    published_relations: Vec::new(),
-                    input_bindings: bindings,
-                }),
-                lifecycle: None,
-            }
+            runtime_record(tenant, view_id, bindings)
         };
 
         let store = RhizaKvMetaStore::open_config(config()).await.unwrap();

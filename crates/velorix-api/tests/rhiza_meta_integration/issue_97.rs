@@ -335,6 +335,62 @@ struct CommittedViews {
     pointers: Vec<StandingRuntimeCheckpointPointer>,
 }
 
+async fn retry_oversized_description(
+    router: &Router,
+    db: &RhizaKvMetaStore,
+    committed: &ActiveViewRegistrySnapshotV1,
+) -> StandingRuntimeCheckpointPointer {
+    let id = "asset_retry";
+    let mut view = view_request(id, "/asset-retry", SQL_97);
+    // Deterministic noise survives compression but fits the HTTP and gRPC envelopes.
+    // The description belongs to the active record, not the immutable bootstrap.
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut seed = 0x97ab_41c5_6e83_2df1_u64;
+    let description = (0..180 * 1024)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ALPHABET[(seed % ALPHABET.len() as u64) as usize] as char
+        })
+        .collect::<String>();
+    let mut oversized = view.clone();
+    oversized["description"] = Value::String(description);
+    let (status, body) = call_json(router, Method::POST, "/v1/views", Some(oversized)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    let details = &body["details"];
+    assert_eq!(details["operation"], "create_active_view_record", "{body}");
+    let limit = details["preflight_limit_bytes"].as_u64().unwrap();
+    let estimate = details["estimated_bytes"].as_u64().unwrap();
+    assert!(limit > 0 && estimate > limit, "{body}");
+    assert!(details["statement_count"].as_u64().unwrap() > 0, "{body}");
+    assert!(registry(db).await == *committed, "413 changed the registry");
+    let bootstrap = db
+        .read_view_bootstrap("default", id, id)
+        .await
+        .unwrap()
+        .expect("active-record rejection should leave the bootstrap intact");
+
+    // Change only the API metadata; reuse the same view ID, SQL and bootstrap.
+    view["description"] = json!("short");
+    create(router, "/v1/views", view).await;
+    let retried = db.read_view_bootstrap("default", id, id).await.unwrap();
+    assert_eq!(retried.as_ref(), Some(&bootstrap));
+    let next = registry(db).await;
+    assert_eq!(next.records.len(), committed.records.len() + 1);
+    for previous in &committed.records {
+        assert!(
+            next.records.contains(previous),
+            "retry changed a prior view"
+        );
+    }
+    check_declaration("issue97", id, &next, &bootstrap, Some(SQL_97));
+    let version = next.records.iter().find(|v| v.record.view_id == id);
+    let api = version.unwrap().record.api.as_ref().unwrap();
+    assert_eq!(api.description.as_deref(), Some("short"));
+    backfill(router, db, id).await
+}
+
 async fn register_and_checkpoint(
     router: &Router,
     db: &RhizaKvMetaStore,
@@ -378,6 +434,8 @@ async fn register_and_checkpoint(
             }
             committed = next;
         }
+        pointers.push(retry_oversized_description(router, db, &committed).await);
+        committed = registry(db).await;
     }
     CommittedViews {
         registry: committed,
