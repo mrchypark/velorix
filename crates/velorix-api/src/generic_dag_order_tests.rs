@@ -198,9 +198,11 @@ fn ordered_tumble_binds_keyed_schema_and_correction_policy() {
             multi_output: false,
         },
     };
+    let limits = velorix_runtime::materialized_view_runtime::RuntimeResourceLimits::default();
     for horizon in [None, Some(120_000_000_000)] {
         let binding =
-            materialized_view_runtime_binding_for_spec(catalogs, &spec, &[], horizon).unwrap();
+            materialized_view_runtime_binding_for_spec(catalogs, &spec, &[], horizon, limits)
+                .unwrap();
         let logical = binding.logical_plan.unwrap();
         let VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { plan } = &logical.execution
         else {
@@ -215,10 +217,14 @@ fn ordered_tumble_binds_keyed_schema_and_correction_policy() {
     }
     let mut invalid = spec;
     invalid.output_relations[0].primary_key.reverse();
-    assert!(materialized_view_runtime_binding_for_spec(catalogs, &invalid, &[], None).is_err());
+    assert!(
+        materialized_view_runtime_binding_for_spec(catalogs, &invalid, &[], None, limits).is_err()
+    );
     invalid.output_relations[0].primary_key.reverse();
     invalid.sql = sql.replace("ORDER BY total", "ORDER BY missing");
-    assert!(materialized_view_runtime_binding_for_spec(catalogs, &invalid, &[], None).is_err());
+    assert!(
+        materialized_view_runtime_binding_for_spec(catalogs, &invalid, &[], None, limits).is_err()
+    );
 }
 
 #[tokio::test]

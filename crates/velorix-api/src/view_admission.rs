@@ -155,7 +155,6 @@ pub(super) async fn create_view(
     let _admission_timer =
         checkpoint_publication::CursorPhaseTimer::new(&request.view_id, 0, "admission_total");
     let resolved_inputs = resolve_standing_inputs_for_view_request(&state, &request).await?;
-    validate_resolved_input_scope(&resolved_inputs)?;
     let catalogs = resolved_inputs
         .iter()
         .map(|input| input.catalog())
