@@ -264,7 +264,9 @@ async fn materialized_public_large_snapshot_prunes_and_keeps_count_cte_null_and_
     ));
     let (state, _meta_store) =
         test_api_state_with_uninitialized_active_registry(store, "materialized-page-owner").await;
-    let state = state.with_standing_runtime_budget_limits(100_000, 16 * 1024 * 1024);
+    let state = state
+        .with_standing_runtime_budget_limits(100_000, 16 * 1024 * 1024)
+        .with_inline_small_checkpoint_artifacts(false);
     let router = app(state.clone());
     register(
         &router,
@@ -1104,6 +1106,9 @@ async fn publication_duplicate_and_orphan_reuse_original_descriptor_bytes() {
             replay_checkpoints: Vec::new(),
             output_event_time_watermarks: Vec::new(),
             delta_checkpoint: None,
+            inline_output_manifest: None,
+            inline_output_deltas: None,
+            inline_output_pages: None,
             manifest_hash: String::new(),
         };
         let original =
@@ -2885,4 +2890,336 @@ async fn delta_checkpoint_tampered_chain_or_missing_base_fails_closed() {
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn bag_codec_v4_append_tail_pages_reuses_previous_pages_with_zero_full_scan_and_compacts_on_retraction(
+) {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let counts = ObjectStoreAccessCounts::default();
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(inner, counts.clone()));
+    let state = test_api_state_with_store(store, "bag-v4-append", false).await;
+    let schema = cow_test_schema("bag_v4_view");
+    let expected_index = pages::page_index_for_runtime_kind("native_dag_v1", schema.clone());
+
+    // Epoch 1: 9,000 rows -> 2 BAG_CODEC_V3 pages (8,192 + 808).
+    let (cp1, key1) = cow_bag_checkpoint("bag_v4_view", &schema, 1, "e1");
+    let rows1 = DeltaBatch::from_records((0..9_000).map(|i| cow_keyed_row(i, i as i64)));
+    let (_m1_key, m1) =
+        pages::publish_bag_output_pages(&state, &cp1, "bag_v4_view", &key1, rows1, None)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(m1.output_encoding, pages::BAG_CODEC_V3);
+    assert_eq!(m1.pages.len(), 2);
+
+    // Epoch 2: append 100 positive rows -> BAG_CODEC_V4 tail page reusing pages 0 and 1.
+    let puts_before = counts.put_paths.lock().unwrap().len();
+    let (cp2, key2) = cow_bag_checkpoint("bag_v4_view", &schema, 2, "e2");
+    let delta_pos = DeltaBatch::from_records((9_000..9_100).map(|i| cow_keyed_row(i, i as i64)));
+    let (m2_key, m2, deferred_manifest, deferred_pages) = pages::append_bag_delta_pages_with_index(
+        &state,
+        &cp2,
+        "bag_v4_view",
+        &key2,
+        &m1,
+        &expected_index,
+        &delta_pos,
+        false,
+    )
+    .await
+    .unwrap()
+    .expect("positive delta must append as BAG_CODEC_V4");
+    assert!(deferred_manifest.is_none());
+    assert!(deferred_pages.is_empty());
+    assert_eq!(m2.output_encoding, pages::BAG_CODEC_V4);
+    assert_eq!(m2.output_row_count, 9_100);
+    assert_eq!(m2.pages.len(), 3);
+    assert_eq!(m2.pages[0].page_key, m1.pages[0].page_key);
+    assert_eq!(m2.pages[1].page_key, m1.pages[1].page_key);
+    assert_eq!(m2.pages[2].output_encoding, pages::BAG_CODEC_V4);
+    assert_eq!(m2.pages[2].row_count, 100);
+    pages::validate_manifest(&m2_key, &m2).unwrap();
+    let new_puts: Vec<_> = counts.put_paths.lock().unwrap()[puts_before..].to_vec();
+    let page_puts = new_puts
+        .iter()
+        .filter(|(p, _)| p.ends_with(".output-page.arrow"))
+        .count();
+    assert_eq!(
+        page_puts, 1,
+        "only the 100-row tail page should be uploaded: {new_puts:?}"
+    );
+    for page_ref in &m2.pages {
+        let bytes = state
+            .store
+            .get(&ObjectPath::from(page_ref.page_key.as_str()))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let decoded = pages::decode_page(&bytes, &page_ref.output_encoding).unwrap();
+        pages::validate_page_binding(&m2, &decoded).unwrap();
+    }
+
+    // Epoch 3: append out-of-order key (lower than previous tail) -> still valid BAG_CODEC_V4.
+    let (cp3, key3) = cow_bag_checkpoint("bag_v4_view", &schema, 3, "e3");
+    let delta_ooo = DeltaBatch::from_records([cow_keyed_row(99_999, 1), cow_keyed_row(0, 1)]);
+    let (m3_key, m3, _, _) = pages::append_bag_delta_pages_with_index(
+        &state,
+        &cp3,
+        "bag_v4_view",
+        &key3,
+        &m2,
+        &expected_index,
+        &delta_ooo,
+        false,
+    )
+    .await
+    .unwrap()
+    .expect("out-of-order positive delta must append");
+    assert_eq!(m3.pages.len(), 4);
+    assert_eq!(m3.output_row_count, 9_102);
+    pages::validate_manifest(&m3_key, &m3).unwrap();
+
+    // Retraction delta must decline append (Ok(None)) so caller compacts.
+    let (cp4, key4) = cow_bag_checkpoint("bag_v4_view", &schema, 4, "e4");
+    let mut retract = cow_keyed_row(0, 1);
+    retract.weight = -1;
+    let delta_ret = DeltaBatch::from_records([retract]);
+    assert!(pages::append_bag_delta_pages_with_index(
+        &state,
+        &cp4,
+        "bag_v4_view",
+        &key4,
+        &m3,
+        &expected_index,
+        &delta_ret,
+        false,
+    )
+    .await
+    .unwrap()
+    .is_none());
+
+    // After 64 tail pages, append must decline (Ok(None)) to trigger compaction.
+    let mut current = m3;
+    let mut epoch = 4u64;
+    let mut declined = false;
+    while epoch <= 70 {
+        let (cp, key) = cow_bag_checkpoint("bag_v4_view", &schema, epoch, &format!("e{epoch}"));
+        let d = DeltaBatch::from_records([cow_keyed_row(10_000 + epoch as usize, epoch as i64)]);
+        match pages::append_bag_delta_pages_with_index(
+            &state,
+            &cp,
+            "bag_v4_view",
+            &key,
+            &current,
+            &expected_index,
+            &d,
+            false,
+        )
+        .await
+        .unwrap()
+        {
+            Some((_, next, _, _)) => current = next,
+            None => {
+                declined = true;
+                break;
+            }
+        }
+        epoch += 1;
+    }
+    assert!(
+        declined,
+        "must decline append once tail-page cap (64) is reached"
+    );
+}
+
+#[tokio::test]
+async fn inline_checkpoint_artifacts_reduce_incremental_tick_to_single_put_and_survive_cold_restart(
+) {
+    const SEC: i64 = 1_000_000_000;
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let counts = ObjectStoreAccessCounts::default();
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(inner, counts.clone()));
+    let meta: Arc<dyn MetaStore> =
+        Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let state = test_authoritative_api_state_with_store(
+        Arc::clone(&store),
+        "inline-cp-owner",
+        Arc::clone(&meta),
+    )
+    .await
+    .with_checkpoint_full_interval(30)
+    .with_inline_small_checkpoint_artifacts(true)
+    .with_standing_runtime_owner_ttl_ms(200);
+    let router = app(state.clone());
+    let rel_id = "inline_tel";
+    let view_id = "v_inline_sum";
+    wave2_setup_relation_and_view(
+        &router,
+        rel_id,
+        view_id,
+        "SELECT device_id, SUM(power) AS total_p, COUNT(*) AS cnt FROM inline_tel GROUP BY device_id",
+    )
+    .await;
+
+    let _ = wave2_ingest_and_backfill(
+        &router,
+        rel_id,
+        view_id,
+        0,
+        vec![json!({"device_id": "d1", "timestamp_ns": 10 * SEC, "power": 10})],
+        15 * SEC,
+    )
+    .await;
+
+    // Incremental tick 2 must write exactly 1 S3 object (`.checkpoint.arrow` only).
+    let puts_before = counts.put_paths.lock().unwrap().len();
+    let body = wave2_ingest_and_backfill(
+        &router,
+        rel_id,
+        view_id,
+        1,
+        vec![json!({"device_id": "d1", "timestamp_ns": 20 * SEC, "power": 25})],
+        25 * SEC,
+    )
+    .await;
+    let new_puts: Vec<_> = counts.put_paths.lock().unwrap()[puts_before..].to_vec();
+    let cp_puts: Vec<_> = new_puts
+        .iter()
+        .filter(|(p, _)| p.contains(&format!("/{view_id}/")))
+        .collect();
+    assert_eq!(
+        cp_puts.len(),
+        1,
+        "incremental tick with inline small artifacts must perform 1 view PUT: {cp_puts:?}"
+    );
+    assert!(
+        cp_puts[0].0.ends_with(".checkpoint.arrow"),
+        "single view PUT must be .checkpoint.arrow: {cp_puts:?}"
+    );
+    let d1_row = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["device_id"] == "d1")
+        .unwrap();
+    assert_eq!(d1_row["total_p"], json!(35));
+    assert_eq!(d1_row["cnt"], json!(2));
+
+    // Cold restart on a fresh ApiState (empty inline cache & empty foyer) must still serve.
+    drop(router);
+    drop(state);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let restarted = test_authoritative_api_state_with_store(store, "inline-cp-owner", meta)
+        .await
+        .with_checkpoint_full_interval(30)
+        .with_inline_small_checkpoint_artifacts(true)
+        .with_standing_runtime_owner_ttl_ms(200);
+    let restarted_router = app(restarted);
+    let (st, qbody) = call_json(
+        &restarted_router,
+        Method::POST,
+        &format!("/v1/views/{view_id}/query"),
+        json!({"response_format": "json", "max_rows": 100}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{qbody}");
+    let d1_after = qbody["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["device_id"] == "d1")
+        .unwrap();
+    assert_eq!(d1_after["total_p"], json!(35));
+    assert_eq!(d1_after["cnt"], json!(2));
+}
+
+#[tokio::test]
+async fn inline_checkpoint_artifacts_tampered_bytes_fail_closed() {
+    const SEC: i64 = 1_000_000_000;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let meta: Arc<dyn MetaStore> =
+        Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let state = test_authoritative_api_state_with_store(
+        Arc::clone(&store),
+        "inline-tamper-owner",
+        Arc::clone(&meta),
+    )
+    .await
+    .with_checkpoint_full_interval(30)
+    .with_inline_small_checkpoint_artifacts(true);
+    let router = app(state.clone());
+    let rel_id = "inline_tamper_tel";
+    let view_id = "v_inline_tamper";
+    wave2_setup_relation_and_view(
+        &router,
+        rel_id,
+        view_id,
+        "SELECT device_id, SUM(power) AS total_p FROM inline_tamper_tel GROUP BY device_id",
+    )
+    .await;
+    let _ = wave2_ingest_and_backfill(
+        &router,
+        rel_id,
+        view_id,
+        0,
+        vec![json!({"device_id": "d1", "timestamp_ns": 10 * SEC, "power": 5})],
+        15 * SEC,
+    )
+    .await;
+
+    let active = read_test_active_view(&state, view_id).await.unwrap();
+    let identity = active_standing_runtime_identity(&active).unwrap();
+    let head = read_latest_standing_runtime_checkpoint_header(&state, identity, view_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        head.inline_output_deltas.is_some()
+            || head.inline_output_manifest.is_some()
+            || head.inline_output_pages.is_some(),
+        "expected inline artifacts on small checkpoint"
+    );
+
+    if let Some(deltas) = head.inline_output_deltas.as_deref() {
+        let mut tampered = head.clone();
+        let mut bad_deltas = deltas.to_vec();
+        bad_deltas[0].bytes.push(0xFF);
+        tampered.inline_output_deltas = Some(bad_deltas.into_boxed_slice());
+        assert!(
+            checkpoint_publication::validate_and_register_inline_checkpoint_artifacts(
+                &state, &tampered
+            )
+            .is_err(),
+            "tampered inline delta must fail closed"
+        );
+    }
+    if let Some(pages) = head.inline_output_pages.as_deref() {
+        let mut tampered = head.clone();
+        let mut bad_pages = pages.to_vec();
+        bad_pages[0].bytes.push(0xEE);
+        tampered.inline_output_pages = Some(bad_pages.into_boxed_slice());
+        assert!(
+            checkpoint_publication::validate_and_register_inline_checkpoint_artifacts(
+                &state, &tampered
+            )
+            .is_err(),
+            "tampered inline page must fail closed"
+        );
+    }
+    if let Some(manifest) = head.inline_output_manifest.as_deref() {
+        let mut tampered = head.clone();
+        let mut bad_manifest = manifest.clone();
+        bad_manifest.output_row_count = bad_manifest.output_row_count.saturating_add(1);
+        tampered.inline_output_manifest = Some(Box::new(bad_manifest));
+        assert!(
+            checkpoint_publication::validate_and_register_inline_checkpoint_artifacts(
+                &state, &tampered
+            )
+            .is_err(),
+            "tampered inline manifest must fail closed"
+        );
+    }
 }

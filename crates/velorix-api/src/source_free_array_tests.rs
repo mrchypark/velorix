@@ -7,7 +7,9 @@ async fn public_source_free_array_pages_survive_reader_restart() {
         Arc::new(InMemory::new()),
         counts.clone(),
     ));
-    let state = test_public_api_state_with_store(store.clone(), "array-writer", false).await;
+    let state = test_public_api_state_with_store(store.clone(), "array-writer", false)
+        .await
+        .with_inline_small_checkpoint_artifacts(false);
     let meta = Arc::clone(state.meta_store.as_ref().unwrap());
     let router = app(state.clone());
     let view = "array_literals";
@@ -537,7 +539,9 @@ async fn check_source_free_projection_restart(
         Arc::new(InMemory::new()),
         counts.clone(),
     ));
-    let state = test_public_api_state_with_store(store.clone(), "scalar-writer", false).await;
+    let state = test_public_api_state_with_store(store.clone(), "scalar-writer", false)
+        .await
+        .with_inline_small_checkpoint_artifacts(false);
     let meta = Arc::clone(state.meta_store.as_ref().unwrap());
     let router = app(state.clone());
     let (status, body) = call_json(
@@ -810,6 +814,7 @@ async fn public_bound_unnest_survives_late_input_retry_and_reader_rebuild() {
     ));
     let (state, clock) =
         test_api_state_with_in_memory_meta(store.clone(), "unnest-writer", false).await;
+    let state = state.with_inline_small_checkpoint_artifacts(false);
     let meta = Arc::clone(state.meta_store.as_ref().unwrap());
     let owner = state.owner_id.clone();
     let router = app(state.clone());

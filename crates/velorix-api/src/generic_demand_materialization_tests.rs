@@ -401,7 +401,7 @@ async fn output_manifest_for(
 
 #[tokio::test]
 async fn published_positive_pages_batch_once_and_keep_signed_boundary() {
-    let (state, router, store, _meta, _counts) = fixture().await;
+    let (state, router, store, _meta, _counts) = fixture_with_inline(false).await;
     let source_rows = (0..257)
         .map(|i| json!({"user_id":format!("page-{i:04}"),"score":i}))
         .collect::<Vec<_>>();
@@ -455,7 +455,7 @@ async fn published_positive_pages_batch_once_and_keep_signed_boundary() {
 
 #[tokio::test]
 async fn published_positive_page_budget_resumes_without_duplicate_or_missing_rows() {
-    let (state, router, store, _meta, _counts) = fixture().await;
+    let (state, router, store, _meta, _counts) = fixture_with_inline(false).await;
     let source_rows = (0..257)
         .map(|i| json!({"user_id":format!("resume-{i:04}"),"score":i}))
         .collect::<Vec<_>>();
@@ -496,7 +496,7 @@ async fn published_positive_page_budget_resumes_without_duplicate_or_missing_row
 
 #[tokio::test]
 async fn published_page_byte_budget_commits_fitting_prefix_then_resumes() {
-    let (state, router, store, _meta, _counts) = fixture().await;
+    let (state, router, store, _meta, _counts) = fixture_with_inline(false).await;
     let source_rows = (0..257)
         .map(|i| json!({"user_id":format!("bytes-{i:04}"),"score":i}))
         .collect::<Vec<_>>();
@@ -679,6 +679,21 @@ async fn fixture() -> (
         InMemoryMetaStore::default(),
     )))
     .await
+}
+
+async fn fixture_with_inline(
+    inline_small_artifacts: bool,
+) -> (
+    ApiState,
+    Router,
+    Arc<dyn ObjectStore>,
+    Arc<dyn MetaStore>,
+    ObjectStoreAccessCounts,
+) {
+    let (state, _router, store, meta, counts) = fixture().await;
+    let state = state.with_inline_small_checkpoint_artifacts(inline_small_artifacts);
+    let router = app(state.clone());
+    (state, router, store, meta, counts)
 }
 
 async fn fixture_with_meta(

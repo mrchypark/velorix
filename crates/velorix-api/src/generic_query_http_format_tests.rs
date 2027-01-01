@@ -56,13 +56,21 @@ fn wire_rows(response: &(StatusCode, axum::http::HeaderMap, bytes::Bytes)) -> Ve
 }
 
 async fn generic_fixture() -> (ApiState, Router, ObjectStoreAccessCounts) {
+    generic_fixture_with_inline(true).await
+}
+
+async fn generic_fixture_with_inline(
+    inline_small_artifacts: bool,
+) -> (ApiState, Router, ObjectStoreAccessCounts) {
     let counts = ObjectStoreAccessCounts::default();
     let store = Arc::new(CountingObjectStore::new(
         Arc::new(InMemory::new()),
         counts.clone(),
     ));
     let state = tests::with_initialized_active_view_meta_store(
-        test_api_state_with_store(store, "generic-format-owner", false).await,
+        test_api_state_with_store(store, "generic-format-owner", false)
+            .await
+            .with_inline_small_checkpoint_artifacts(inline_small_artifacts),
         Arc::new(tests::DurableCapabilityMetaStore::new(
             InMemoryMetaStore::default(),
         )),
@@ -450,7 +458,7 @@ async fn epoch_cache_separates_disjoint_scopes_for_identical_sql() {
 async fn warm_miss_and_fallback_page_share_one_deadline() {
     use velorix_runtime::runtime_contract::acquire_query_permit;
 
-    let (mut state, _, _) = generic_fixture().await;
+    let (mut state, _, _) = generic_fixture_with_inline(false).await;
     let id = "warm-miss-budget";
     let policy = QueryPolicy {
         execution_timeout_ms: Some(550),
@@ -647,7 +655,7 @@ impl ObjectStore for DelayedMaterializedPageStore {
 async fn generic_raw_and_template_sql_share_page_deadline_and_release_permit() {
     use velorix_runtime::runtime_contract::acquire_query_permit;
 
-    let (state, _, counts) = generic_fixture().await;
+    let (state, _, counts) = generic_fixture_with_inline(false).await;
     for (timeout_ms, succeeds) in [(200, false), (5_000, true)] {
         let policy = QueryPolicy {
             execution_timeout_ms: Some(timeout_ms),
@@ -961,6 +969,9 @@ async fn publish_current_checkpoint_fixture(state: &ApiState, view: &str) -> Api
     .unwrap();
     record.checkpoint_key = key.as_str().into();
     record.checkpoint.output_manifest_refs.clear();
+    record.inline_output_manifest = None;
+    record.inline_output_deltas = None;
+    record.inline_output_pages = None;
     let publication = standing_runtime_output_manifest_record_for_checkpoint_with_limits(
         &record.checkpoint,
         view,

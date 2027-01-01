@@ -629,7 +629,8 @@ async fn typed_map_chain_preserves_live_bags_and_aggregate_updates() {
     let state = tests::with_initialized_active_view_meta_store(
         tests::test_api_state_with_store(store, "bag-chain-a", false)
             .await
-            .with_checkpoint_full_interval(1),
+            .with_checkpoint_full_interval(1)
+            .with_inline_small_checkpoint_artifacts(false),
         Arc::new(tests::DurableCapabilityMetaStore::new(
             velorix_control::meta_admin::InMemoryMetaStore::default(),
         )),
@@ -3215,7 +3216,8 @@ async fn phase3_multistage_event_time_watermark_propagation_and_recovery() {
         "native-dag-multistage-wm",
         meta.clone(),
     )
-    .await;
+    .await
+    .with_inline_small_checkpoint_artifacts(false);
     let router = app(state.clone());
 
     let mut catalog = default_scores_relation_catalog().unwrap();
