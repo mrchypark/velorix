@@ -211,7 +211,15 @@ fn assert_persisted_output(runtime: &dyn StandingProgramRuntime, commit: &EpochC
     let payload: serde_json::Value =
         velorix_core::arrow_state::from_state(&checkpoint.state_payload.as_ref().unwrap().payload)
             .unwrap();
-    let output: DeltaBatch = serde_json::from_value(payload["published_output"].clone()).unwrap();
+    let output: DeltaBatch = match payload.get("published_output") {
+        Some(value) if !value.is_null() => serde_json::from_value(value.clone()).unwrap(),
+        _ => velorix_runtime::materialized_view_runtime::ordered_window_checkpoint_published_output_with_limits(
+            &checkpoint,
+            velorix_runtime::materialized_view_runtime::RuntimeResourceLimits::default(),
+        )
+        .unwrap()
+        .expect("checkpoint must yield published output"),
+    };
     let aggregates = if payload["runtime_kind"] == "single_key_sum_count" {
         let plan: SupportedViewPlan = serde_json::from_value(payload["plan"].clone()).unwrap();
         Some(supported_view_plan_aggregate_outputs(&plan))

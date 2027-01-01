@@ -12259,10 +12259,57 @@ pub fn bag_checkpoint_published_output_with_limits(
         return set_ops::SetOpsRuntime::restore_with_limits(checkpoint.clone(), limits)
             .map(|runtime| Some(runtime.into_materialized_delta()));
     }
+    if kind.as_deref() == Some(analytic_window_frame::ORDERED_WINDOW_RUNTIME_KIND)
+        && payload
+            .as_ref()
+            .and_then(|p| p.get("published_output"))
+            .is_none()
+    {
+        if payload
+            .as_ref()
+            .and_then(|p| p.pointer("/plan/schema_version"))
+            .and_then(Value::as_u64)
+            .is_some_and(|version| version >= 2)
+        {
+            return analytic_window_frame::OrderedWindowRuntime::restore_with_limits(
+                checkpoint.clone(),
+                limits,
+            )
+            .map(|runtime| Some(runtime.into_materialized_delta()));
+        }
+        return Ok(None);
+    }
     // Every other family publishes its checkpoint `published_output` directly.
     // A payload that does not bind a valid schema/batch keeps the silent legacy
     // JSON path instead of turning the validation failure into an error.
     Ok(generic_checkpoint_published_output(payload.as_ref()))
+}
+
+pub fn ordered_window_checkpoint_published_output_with_limits(
+    checkpoint: &RuntimeCheckpoint,
+    limits: RuntimeResourceLimits,
+) -> Result<Option<DeltaBatch>, StandingProgramRuntimeError> {
+    limits.validate()?;
+    let payload = checkpoint.state_payload.as_ref().and_then(|payload| {
+        payload
+            .payload
+            .project(&["runtime_kind", "published_output"])
+            .ok()
+    });
+    let is_ordered_v2 = payload
+        .as_ref()
+        .and_then(|p| p.get("runtime_kind"))
+        .and_then(Value::as_str)
+        == Some(analytic_window_frame::ORDERED_WINDOW_RUNTIME_KIND)
+        && payload
+            .as_ref()
+            .and_then(|p| p.get("published_output"))
+            .is_none();
+    if !is_ordered_v2 {
+        return Ok(None);
+    }
+    analytic_window_frame::OrderedWindowRuntime::restore_with_limits(checkpoint.clone(), limits)
+        .map(|runtime| Some(runtime.into_materialized_delta()))
 }
 
 /// The generic extraction rule shared by every non-specialized family: a

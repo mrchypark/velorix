@@ -2966,6 +2966,14 @@ pub(super) fn standing_runtime_checkpoint_published_batch_with_limits(
     {
         return Ok(Some(batch));
     }
+    if let Some(batch) =
+        velorix_runtime::materialized_view_runtime::ordered_window_checkpoint_published_output_with_limits(
+            checkpoint, limits,
+        )
+        .map_err(ApiError::bad_request)?
+    {
+        return Ok(Some(batch));
+    }
     #[derive(Deserialize)]
     struct Snapshot {
         published_output: Option<DeltaBatch>,
@@ -2993,6 +3001,13 @@ pub(super) fn standing_runtime_checkpoint_published_output_with_limits(
         Err(_) => return None,
         Ok(None) => {}
     }
+    match velorix_runtime::materialized_view_runtime::ordered_window_checkpoint_published_output_with_limits(
+        checkpoint, limits,
+    ) {
+        Ok(Some(output)) => return serde_json::to_value(output).ok(),
+        Err(_) => return None,
+        Ok(None) => {}
+    }
     let Some(state_payload) = &checkpoint.state_payload else {
         return None;
     };
@@ -3011,12 +3026,22 @@ pub(super) fn standing_runtime_checkpoint_published_output(
     let Some(state_payload) = &checkpoint.state_payload else {
         return None;
     };
-    state_payload
+    if let Some(value) = state_payload
         .payload
         .field::<Value>("published_output")
         .ok()
         .flatten()
         .filter(|value| !value.is_null())
+    {
+        return Some(value);
+    }
+    velorix_runtime::materialized_view_runtime::ordered_window_checkpoint_published_output_with_limits(
+        checkpoint,
+        velorix_runtime::materialized_view_runtime::RuntimeResourceLimits::default(),
+    )
+    .ok()
+    .flatten()
+    .and_then(|output| serde_json::to_value(output).ok())
 }
 
 pub(super) fn standing_runtime_published_output_row_count(

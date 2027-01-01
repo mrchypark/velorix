@@ -231,6 +231,10 @@ pub(super) fn supports_checkpoint(checkpoint: &RuntimeCheckpoint) -> bool {
     match state.field::<String>("runtime_kind") {
         Ok(Some(family)) => {
             native_restore_family(&family)
+                || (family == "ordered_window"
+                    && state.has_non_null_field("output_schema")
+                    && (state.has_non_null_field("published_output")
+                        || state.has_non_null_field("rows_ipc")))
                 || (state.has_non_null_field("output_schema")
                     && state.has_non_null_field("published_output"))
         }
@@ -372,11 +376,24 @@ fn checkpoint_publication_batched(
     let Some(state) = checkpoint.state_payload.as_ref().map(|p| &p.payload) else {
         return Ok(None);
     };
-    let Some(output) = state
+    let output = match state
         .field::<DeltaBatch>("published_output")
         .map_err(ApiError::bad_request)?
-    else {
-        return Ok(None);
+    {
+        Some(output) => output,
+        None => {
+            let limits = cow
+                .map(|(api_state, _)| api_state.runtime_resource_limits())
+                .unwrap_or_default();
+            match velorix_runtime::materialized_view_runtime::ordered_window_checkpoint_published_output_with_limits(
+                checkpoint, limits,
+            )
+            .map_err(ApiError::bad_request)?
+            {
+                Some(output) => output,
+                None => return Ok(None),
+            }
+        }
     };
     let payload = state
         .project(&["runtime_kind", "plan", "output_schema"])
