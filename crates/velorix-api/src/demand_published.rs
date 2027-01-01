@@ -141,19 +141,6 @@ impl ReadBudget {
         let path = ObjectPath::from(key);
         let remaining = self.supplied.saturating_sub(self.used) as u64;
         if let Some(inline_bytes) = state.inline_checkpoint_artifacts.get(key) {
-            let expected_hash = publication::checkpoint_read_cache_key(state, &path)
-                .map(|c_key| c_key.content_hash)
-                .unwrap_or_default();
-            if expected_hash.is_empty()
-                || !publication::checkpoint_cache_bytes_match(
-                    state,
-                    key,
-                    &expected_hash,
-                    &inline_bytes,
-                )
-            {
-                return Err(invalid("inline checkpoint artifact failed integrity check"));
-            }
             let size = inline_bytes.len() as u64;
             let required = (self.used as u64)
                 .checked_add(size)

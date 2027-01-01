@@ -61,19 +61,6 @@ async fn read_budgeted(
         remaining as u64
     };
     if let Some(inline_bytes) = state.inline_checkpoint_artifacts.get(path.as_ref()) {
-        let expected_hash = super::checkpoint_publication::checkpoint_read_cache_key(state, path)
-            .map(|k| k.content_hash)
-            .unwrap_or_default();
-        if expected_hash.is_empty()
-            || !super::checkpoint_publication::checkpoint_cache_bytes_match(
-                state,
-                path.as_ref(),
-                &expected_hash,
-                &inline_bytes,
-            )
-        {
-            return Err(invalid("inline checkpoint artifact failed integrity check"));
-        }
         let size = inline_bytes.len() as u64;
         if header && size > HEADER_LIMIT {
             return Err(budget_required(

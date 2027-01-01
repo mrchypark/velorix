@@ -179,6 +179,7 @@ use velorix_runtime::{
 
 mod checkpoint_arrow;
 mod checkpoint_fragments;
+mod checkpoint_gc;
 mod checkpoint_publication;
 mod checkpoint_record;
 mod cold_window_state;
@@ -221,8 +222,8 @@ const DEFAULT_CHECKPOINT_FULL_INTERVAL: u32 = 30;
 const DEFAULT_INLINE_SMALL_CHECKPOINT_ARTIFACTS: bool = true;
 const MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES: usize = 64 * 1024;
 const MAX_INLINE_CHECKPOINT_TOTAL_BYTES: usize = 128 * 1024;
-const MAX_INLINE_ARTIFACT_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_INLINE_ARTIFACT_CACHE_ENTRIES: usize = 8_192;
+const MAX_INLINE_ARTIFACT_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_INLINE_ARTIFACT_CACHE_ENTRIES: usize = 2_048;
 const MAX_DELTA_CHECKPOINT_INPUT_BYTES: usize = 512 * 1024;
 const MAX_DELTA_CHAIN_REPLAY: usize = 128;
 const NATIVE_FAMILY_SPEC_PATH_ENV: &str = "VELORIX_NATIVE_FAMILY_SPEC_PATH";
@@ -295,10 +296,12 @@ pub struct ApiState {
     checkpoint_full_interval: u32,
     inline_small_checkpoint_artifacts: bool,
     inline_checkpoint_artifacts: InlineArtifactCache,
+    checkpoint_gc_retain_epochs: Option<u64>,
     experimental_advanced_view_features: bool,
     public_view_feature_policy: PublicViewFeaturePolicyV1,
     background_tasks: Arc<Mutex<BackgroundTaskStatus>>,
     background_compactions: Arc<Mutex<BTreeSet<String>>>,
+    background_gcs: Arc<Mutex<BTreeSet<String>>>,
     standing_runtimes: Arc<StandingRuntimeRegistry>,
     standing_runtime_reacquire_state: StandingRuntimeReacquireRegistry,
     standing_runtime_reacquire_locks: StandingRuntimeReacquireLocks,
@@ -1565,10 +1568,12 @@ impl ApiState {
             checkpoint_full_interval: DEFAULT_CHECKPOINT_FULL_INTERVAL,
             inline_small_checkpoint_artifacts: DEFAULT_INLINE_SMALL_CHECKPOINT_ARTIFACTS,
             inline_checkpoint_artifacts: InlineArtifactCache::default(),
+            checkpoint_gc_retain_epochs: None,
             experimental_advanced_view_features: false,
             public_view_feature_policy: PublicViewFeaturePolicyV1::default(),
             background_tasks: Arc::new(Mutex::new(BackgroundTaskStatus::default())),
             background_compactions: Arc::new(Mutex::new(BTreeSet::new())),
+            background_gcs: Arc::new(Mutex::new(BTreeSet::new())),
             standing_runtimes: Arc::new(StandingRuntimeRegistry::default()),
             standing_runtime_reacquire_state: Arc::new(Mutex::new(BTreeMap::new())),
             standing_runtime_reacquire_locks: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1869,6 +1874,12 @@ impl ApiState {
 
     pub fn with_inline_small_checkpoint_artifacts(mut self, enabled: bool) -> Self {
         self.inline_small_checkpoint_artifacts = enabled;
+        self
+    }
+
+    pub fn with_checkpoint_gc_retain_epochs(mut self, retain_epochs: Option<u64>) -> Self {
+        self.checkpoint_gc_retain_epochs =
+            retain_epochs.map(|n| n.max(checkpoint_gc::MIN_CHECKPOINT_GC_RETAIN_EPOCHS));
         self
     }
 
@@ -2605,6 +2616,10 @@ pub fn app(state: ApiState) -> Router {
             "/v1/admin/import-active-view-registry",
             post(import_active_view_registry),
         )
+        .route(
+            "/v1/admin/gc/checkpoints",
+            post(checkpoint_gc::run_admin_checkpoint_gc),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_admin_auth,
@@ -2755,6 +2770,7 @@ pub async fn run_from_env() -> anyhow::Result<()> {
         .with_output_compaction_interval_epochs(config.output_compaction_interval_epochs)
         .with_checkpoint_full_interval(config.checkpoint_full_interval)
         .with_inline_small_checkpoint_artifacts(config.inline_small_checkpoint_artifacts)
+        .with_checkpoint_gc_retain_epochs(config.checkpoint_gc_retain_epochs)
         .with_experimental_advanced_view_features(config.experimental_advanced_view_features)
         .with_standing_runtime_resident_limit(parse_positive_usize_env(
             "VELORIX_STANDING_RUNTIME_RESIDENT_LIMIT",
@@ -10317,6 +10333,7 @@ struct ApiConfig {
     output_compaction_interval_epochs: u64,
     checkpoint_full_interval: u32,
     inline_small_checkpoint_artifacts: bool,
+    checkpoint_gc_retain_epochs: Option<u64>,
     standing_runtime_fencing: StandingRuntimeFencingMode,
     standing_runtime_owner_ttl_ms: u64,
     legacy_rebuild_view_id: Option<String>,
@@ -10375,11 +10392,11 @@ impl ApiConfig {
                 directory: materialized_read_cache_directory,
                 memory_bytes: parse_positive_usize_env(
                     "VELORIX_MATERIALIZED_READ_CACHE_MEMORY_BYTES",
-                    64 * 1024 * 1024,
+                    32 * 1024 * 1024,
                 )?,
                 disk_bytes: parse_positive_usize_env(
                     "VELORIX_MATERIALIZED_READ_CACHE_DISK_BYTES",
-                    512 * 1024 * 1024,
+                    1024 * 1024 * 1024,
                 )?,
             };
             cache.validate()?;
@@ -10441,6 +10458,23 @@ impl ApiConfig {
             "VELORIX_INLINE_SMALL_CHECKPOINT_ARTIFACTS",
             DEFAULT_INLINE_SMALL_CHECKPOINT_ARTIFACTS,
         )?;
+        let checkpoint_gc_retain_epochs =
+            match optional_nonempty_env("VELORIX_CHECKPOINT_GC_RETAIN_EPOCHS") {
+                None => None,
+                Some(raw) => {
+                    let parsed = raw
+                        .trim()
+                        .parse::<u64>()
+                        .context("invalid VELORIX_CHECKPOINT_GC_RETAIN_EPOCHS")?;
+                    if parsed < checkpoint_gc::MIN_CHECKPOINT_GC_RETAIN_EPOCHS {
+                        return Err(anyhow!(
+                            "VELORIX_CHECKPOINT_GC_RETAIN_EPOCHS must be >= {}",
+                            checkpoint_gc::MIN_CHECKPOINT_GC_RETAIN_EPOCHS
+                        ));
+                    }
+                    Some(parsed)
+                }
+            };
         let service_role = worker_role::ServiceRole::parse(
             optional_nonempty_env("VELORIX_SERVICE_ROLE").as_deref(),
         )?;
@@ -10566,6 +10600,7 @@ impl ApiConfig {
             output_compaction_interval_epochs,
             checkpoint_full_interval,
             inline_small_checkpoint_artifacts,
+            checkpoint_gc_retain_epochs,
             standing_runtime_fencing,
             standing_runtime_owner_ttl_ms,
             legacy_rebuild_view_id,

@@ -1019,7 +1019,7 @@ async fn persist_standing_runtime_checkpoint_inner(
             .await;
         match result {
             Ok(_) => {
-                validate_and_register_inline_checkpoint_artifacts(state, &record)?;
+                register_freshly_encoded_inline_checkpoint_artifacts(state, &record)?;
                 if let Some(cache) = state.materialized_read_cache.as_ref() {
                     if let Ok(key) = checkpoint_read_cache_key(state, &checkpoint_path) {
                         let encoded_size = bytes.len() as u64;
@@ -1056,7 +1056,7 @@ async fn persist_standing_runtime_checkpoint_inner(
                     .await
                     .map_err(ApiError::internal)?;
                 if existing.as_ref() == bytes.as_slice() {
-                    validate_and_register_inline_checkpoint_artifacts(state, &record)?;
+                    register_freshly_encoded_inline_checkpoint_artifacts(state, &record)?;
                     standing_runtime_checkpoint_pointer_from_record(&record)
                 } else if let Some(legacy) = Box::pin(read_validated_legacy_checkpoint_record(
                     state,
@@ -1129,6 +1129,11 @@ async fn persist_standing_runtime_checkpoint_inner(
     if let Err(error) = state.prune_standing_runtime_residents() {
         eprintln!("standing runtime residency pruning failed after publication: {error}");
     }
+    checkpoint_gc::maybe_spawn_background_checkpoint_gc_after_compaction(
+        state,
+        view_id,
+        record.delta_checkpoint.is_none(),
+    );
     if maybe_spawn_background_view_output_compaction_after_checkpoint(
         state,
         view_id,
@@ -4764,6 +4769,43 @@ pub(super) fn has_cached_appendable_bag_manifest(
     false
 }
 
+/// Fast path used strictly on the writer side right after `.checkpoint.arrow`
+/// has been durably written from freshly encoded, already-validated artifacts.
+fn register_freshly_encoded_inline_checkpoint_artifacts(
+    state: &ApiState,
+    record: &StandingRuntimeCheckpointRecord,
+) -> Result<(), ApiError> {
+    if let Some(manifest) = record.inline_output_manifest.as_deref() {
+        let manifest_key = ObjectKey::standing_runtime_output_manifest(
+            &manifest.tenant_id,
+            &manifest.program_id,
+            &manifest.view_id,
+            manifest.logical_epoch,
+            &manifest.output_content_hash,
+        )
+        .map_err(ApiError::bad_request)?;
+        let raw = serde_json::to_vec(manifest).map_err(ApiError::internal)?;
+        state
+            .inline_checkpoint_artifacts
+            .insert(manifest_key.as_str().to_owned(), bytes::Bytes::from(raw));
+    }
+    for list in [
+        record.inline_output_deltas.as_deref(),
+        record.inline_output_pages.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for item in list {
+            state.inline_checkpoint_artifacts.insert(
+                item.object_key.clone(),
+                bytes::Bytes::from(item.bytes.clone()),
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn validate_and_register_inline_checkpoint_artifacts(
     state: &ApiState,
     record: &StandingRuntimeCheckpointRecord,
@@ -4790,7 +4832,6 @@ pub(super) fn validate_and_register_inline_checkpoint_artifacts(
             &manifest.output_content_hash,
         )
         .map_err(ApiError::bad_request)?;
-        validate_standing_runtime_output_manifest_record(&manifest_key, manifest)?;
         if manifest.tenant_id != *expected_tenant
             || manifest.program_id != *expected_program
             || manifest.view_id != *expected_view
@@ -4827,7 +4868,14 @@ pub(super) fn validate_and_register_inline_checkpoint_artifacts(
             .ok_or_else(|| {
                 ApiError::bad_request("inline checkpoint artifacts exceed total byte budget")
             })?;
-        validated.push((manifest_key.as_str().to_owned(), bytes::Bytes::from(raw)));
+        let already_validated = state
+            .inline_checkpoint_artifacts
+            .get(manifest_key.as_str())
+            .is_some_and(|cached| cached.as_ref() == raw.as_slice());
+        if !already_validated {
+            validate_standing_runtime_output_manifest_record(&manifest_key, manifest)?;
+            validated.push((manifest_key.as_str().to_owned(), bytes::Bytes::from(raw)));
+        }
     }
 
     if let Some(deltas) = record.inline_output_deltas.as_deref() {
@@ -4845,13 +4893,7 @@ pub(super) fn validate_and_register_inline_checkpoint_artifacts(
                 })?;
             let (key, parts) = ObjectKey::parse_standing_runtime_output_delta(&item.object_key)
                 .map_err(ApiError::bad_request)?;
-            let decoded = output_delta_record::decode(
-                &item.bytes,
-                state.max_standing_runtime_state_payload_bytes,
-            )?;
-            validate_standing_runtime_output_delta_record(&key, &decoded)?;
-            if decoded.delta_content_hash != parts.delta_content_hash
-                || parts.tenant_id != *expected_tenant
+            if parts.tenant_id != *expected_tenant
                 || parts.program_id != *expected_program
                 || parts.view_id != *expected_view
                 || parts.logical_epoch != expected_epoch
@@ -4878,10 +4920,26 @@ pub(super) fn validate_and_register_inline_checkpoint_artifacts(
                     "inline output delta is not referenced by checkpoint output_manifest_refs",
                 ));
             }
-            validated.push((
-                item.object_key.clone(),
-                bytes::Bytes::from(item.bytes.clone()),
-            ));
+            let already_validated = state
+                .inline_checkpoint_artifacts
+                .get(&item.object_key)
+                .is_some_and(|cached| cached.as_ref() == item.bytes.as_slice());
+            if !already_validated {
+                let decoded = output_delta_record::decode(
+                    &item.bytes,
+                    state.max_standing_runtime_state_payload_bytes,
+                )?;
+                validate_standing_runtime_output_delta_record(&key, &decoded)?;
+                if decoded.delta_content_hash != parts.delta_content_hash {
+                    return Err(ApiError::bad_request(
+                        "inline output delta failed integrity or scope check",
+                    ));
+                }
+                validated.push((
+                    item.object_key.clone(),
+                    bytes::Bytes::from(item.bytes.clone()),
+                ));
+            }
         }
     }
 
@@ -4900,18 +4958,7 @@ pub(super) fn validate_and_register_inline_checkpoint_artifacts(
                 })?;
             let (key, parts) = ObjectKey::parse_standing_runtime_output_page(&item.object_key)
                 .map_err(ApiError::bad_request)?;
-            let hash_ok = if stable_bytes_hash(&item.bytes) == parts.page_content_hash {
-                true
-            } else if let Ok(decoded) =
-                serde_json::from_slice::<StandingRuntimeOutputPageRecord>(&item.bytes)
-            {
-                validate_standing_runtime_output_page_record(&key, &decoded).is_ok()
-                    && decoded.page_content_hash == parts.page_content_hash
-            } else {
-                false
-            };
-            if !hash_ok
-                || parts.tenant_id != *expected_tenant
+            if parts.tenant_id != *expected_tenant
                 || parts.program_id != *expected_program
                 || parts.view_id != *expected_view
                 || parts.logical_epoch != expected_epoch
@@ -4927,10 +4974,31 @@ pub(super) fn validate_and_register_inline_checkpoint_artifacts(
                     ));
                 }
             }
-            validated.push((
-                item.object_key.clone(),
-                bytes::Bytes::from(item.bytes.clone()),
-            ));
+            let already_validated = state
+                .inline_checkpoint_artifacts
+                .get(&item.object_key)
+                .is_some_and(|cached| cached.as_ref() == item.bytes.as_slice());
+            if !already_validated {
+                let hash_ok = if stable_bytes_hash(&item.bytes) == parts.page_content_hash {
+                    true
+                } else if let Ok(decoded) =
+                    serde_json::from_slice::<StandingRuntimeOutputPageRecord>(&item.bytes)
+                {
+                    validate_standing_runtime_output_page_record(&key, &decoded).is_ok()
+                        && decoded.page_content_hash == parts.page_content_hash
+                } else {
+                    false
+                };
+                if !hash_ok {
+                    return Err(ApiError::bad_request(
+                        "inline output page failed content hash or scope check",
+                    ));
+                }
+                validated.push((
+                    item.object_key.clone(),
+                    bytes::Bytes::from(item.bytes.clone()),
+                ));
+            }
         }
     }
 
@@ -5102,17 +5170,6 @@ pub(super) async fn read_object_bytes_bounded(
     max_bytes: Option<u64>,
 ) -> Result<Vec<u8>, ApiError> {
     if let Some(inline_bytes) = state.inline_checkpoint_artifacts.get(path.as_ref()) {
-        let object_path = path.to_string();
-        let expected_hash = checkpoint_read_cache_key(state, path)
-            .map(|k| k.content_hash)
-            .unwrap_or_default();
-        if expected_hash.is_empty()
-            || !checkpoint_cache_bytes_match(state, &object_path, &expected_hash, &inline_bytes)
-        {
-            return Err(ApiError::bad_request(format!(
-                "inline checkpoint artifact content hash mismatch for `{object_path}`"
-            )));
-        }
         if max_bytes.is_some_and(|limit| inline_bytes.len() as u64 > limit) {
             return Err(ApiError::bad_request(
                 "native read exceeds query scan or memory byte budget",
