@@ -3481,6 +3481,8 @@ async fn standing_runtime_output_compaction_rewrites_fragmented_pages_as_single_
             page_content_hash: page_hash.clone(),
             row_count: 1,
             output_encoding: materialized_output_pages::GENERIC_ARROW_CODEC.to_string(),
+            source_logical_epoch: None,
+            source_checkpoint_content_hash: None,
         };
         let page_record = StandingRuntimeOutputPageRecord {
             schema_version: 1,
@@ -3586,6 +3588,8 @@ async fn standing_runtime_output_compaction_crash_windows_publish_only_complete_
             page_content_hash: page_hash.clone(),
             row_count: 1,
             output_encoding: materialized_output_pages::GENERIC_ARROW_CODEC.to_string(),
+            source_logical_epoch: None,
+            source_checkpoint_content_hash: None,
         };
         let page_record = StandingRuntimeOutputPageRecord {
             schema_version: 1,

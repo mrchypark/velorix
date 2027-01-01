@@ -248,21 +248,25 @@ async fn persist_standing_runtime_checkpoint_inner(
         &validated_cursor_proofs,
     )
     .await?;
-    let checkpoint = standing_runtime_checkpoint_with_causal_cut(
+    let checkpoint = Arc::new(standing_runtime_checkpoint_with_causal_cut(
         &checkpoint,
         &resolved_view_cursors,
         published_relation.as_ref(),
-    )?;
-    let checkpoint = &checkpoint;
+    )?);
     let expected_previous = previous_record
         .as_ref()
         .map(standing_runtime_checkpoint_pointer_from_record);
-    let delta_checkpoint = checkpoint.clone();
+    let delta_checkpoint = Arc::clone(&checkpoint);
     let delta_view = view_id.to_string();
+    let demand_publication_is_some = demand_publication.is_some();
+    let demand_publication_baseline_key = demand_publication
+        .as_ref()
+        .and_then(|p| p.last_published.as_ref())
+        .map(|b| b.pointer.checkpoint_key.clone());
     let (delta_output, output_event_time_watermarks) = if let Some(publication) = demand_publication
     {
         let watermarks = derive_producer_output_watermarks_for_checkpoint(
-            checkpoint,
+            &checkpoint,
             producer_logical_plan.as_ref(),
             published_relation.as_ref(),
             &publication.output_deltas,
@@ -291,7 +295,7 @@ async fn persist_standing_runtime_checkpoint_inner(
     } else {
         let delta_output = output_deltas.to_vec();
         let watermarks = derive_producer_output_watermarks_for_checkpoint(
-            checkpoint,
+            &checkpoint,
             producer_logical_plan.as_ref(),
             published_relation.as_ref(),
             &delta_output,
@@ -299,6 +303,9 @@ async fn persist_standing_runtime_checkpoint_inner(
         );
         (delta_output, watermarks)
     };
+    let delta_output_is_empty = delta_output.iter().all(|batch| {
+        batch.delta.records().is_empty() || batch.delta.net_rows().is_ok_and(|rows| rows.is_empty())
+    });
     let delta_key = checkpoint_key.clone();
     let delta_binding = published_relation.clone();
     let delta_watermarks = output_event_time_watermarks.clone();
@@ -314,7 +321,7 @@ async fn persist_standing_runtime_checkpoint_inner(
     })
     .await
     .map_err(ApiError::internal)??;
-    let payload_checkpoint = checkpoint.clone();
+    let payload_checkpoint = Arc::clone(&checkpoint);
     let payload_view = view_id.to_string();
     let (state_payload_key, state_payload_record) = tokio::task::spawn_blocking(move || {
         standing_runtime_state_payload_record_for_checkpoint(&payload_checkpoint, &payload_view)
@@ -360,12 +367,57 @@ async fn persist_standing_runtime_checkpoint_inner(
         // All bag outputs stream through the single unified page-by-page publisher so
         // small and multi-million-row outputs share one path with bounded memory.
         let mut streamed_manifest_key: Option<ObjectKey> = None;
-        let publication = if existing_legacy_record.is_some() {
+        let can_empty_delta_reuse = existing_legacy_record.is_none()
+            && !replace_replay_coverage
+            && published_input_bootstrap.is_none()
+            && !completed_demand
+            && delta_output_is_empty
+            && (demand_materialization.is_none() || demand_publication_is_some)
+            && previous_record.as_ref().is_some_and(|prev| {
+                prev.checkpoint.logical_epoch < checkpoint.logical_epoch
+                    && (!demand_publication_is_some
+                        || demand_publication_baseline_key.as_deref()
+                            == Some(prev.checkpoint_key.as_str()))
+            });
+        let prev_manifest_for_cow = if existing_legacy_record.is_none()
+            && previous_record
+                .as_ref()
+                .is_some_and(|prev| prev.checkpoint.logical_epoch < checkpoint.logical_epoch)
+        {
+            let prev_rec = previous_record.as_ref().expect("checked above");
+            load_previous_materialized_manifest_for_cow(
+                state,
+                prev_rec,
+                view_id,
+                can_empty_delta_reuse
+                    && materialized_output_pages::supports_checkpoint(&checkpoint),
+            )
+            .await
+        } else {
+            None
+        };
+        if can_empty_delta_reuse && materialized_output_pages::supports_checkpoint(&checkpoint) {
+            if let Some(prev_manifest) = prev_manifest_for_cow.as_ref() {
+                if let Ok(Some((manifest_key, _))) =
+                    materialized_output_pages::reuse_unchanged_manifest_for_empty_delta(
+                        state,
+                        &checkpoint,
+                        view_id,
+                        &checkpoint_key,
+                        prev_manifest,
+                    )
+                    .await
+                {
+                    streamed_manifest_key = Some(manifest_key);
+                }
+            }
+        }
+        let publication = if existing_legacy_record.is_some() || streamed_manifest_key.is_some() {
             None
         } else {
-            let generic = materialized_output_pages::generic_checkpoint_family(checkpoint);
+            let generic = materialized_output_pages::generic_checkpoint_family(&checkpoint);
             let can_stream_bag = (state.meta_store.is_some() || !generic)
-                && materialized_output_pages::supports_checkpoint(checkpoint);
+                && materialized_output_pages::supports_checkpoint(&checkpoint);
             let mut has_bag_output = false;
             if can_stream_bag {
                 let is_native_dag = checkpoint.state_payload.as_ref().is_some_and(|payload| {
@@ -384,7 +436,7 @@ async fn persist_standing_runtime_checkpoint_inner(
                     {
                         precomputed
                     } else {
-                        let snapshot_checkpoint = checkpoint.clone();
+                        let snapshot_checkpoint = Arc::clone(&checkpoint);
                         let limits = state.runtime_resource_limits();
                         tokio::task::spawn_blocking(move || {
                             velorix_runtime::materialized_view_runtime::native_dag_checkpoint_output_batches_with_limits(
@@ -400,16 +452,17 @@ async fn persist_standing_runtime_checkpoint_inner(
                     Box::pin(
                         materialized_output_pages::publish_bag_output_pages_from_batches(
                             state,
-                            checkpoint,
+                            &checkpoint,
                             view_id,
                             &checkpoint_key,
                             schema,
                             batches,
+                            prev_manifest_for_cow.as_ref(),
                         ),
                     )
                     .await
                 } else {
-                    let snapshot_checkpoint = checkpoint.clone();
+                    let snapshot_checkpoint = Arc::clone(&checkpoint);
                     let limits = state.runtime_resource_limits();
                     let maybe_bag = tokio::task::spawn_blocking(move || {
                         velorix_runtime::materialized_view_runtime::bag_checkpoint_published_output_with_limits(
@@ -424,10 +477,11 @@ async fn persist_standing_runtime_checkpoint_inner(
                         has_bag_output = true;
                         Box::pin(materialized_output_pages::publish_bag_output_pages(
                             state,
-                            checkpoint,
+                            &checkpoint,
                             view_id,
                             &checkpoint_key,
                             bag,
+                            prev_manifest_for_cow.as_ref(),
                         ))
                         .await
                     } else {
@@ -447,19 +501,21 @@ async fn persist_standing_runtime_checkpoint_inner(
                 None
             } else if can_stream_bag
                 && !has_bag_output
-                && materialized_output_pages::supports_checkpoint(checkpoint)
+                && materialized_output_pages::supports_checkpoint(&checkpoint)
             {
-                materialized_output_pages::checkpoint_publication(
-                    checkpoint,
+                materialized_output_pages::checkpoint_publication_with_cow(
+                    state,
+                    &checkpoint,
                     view_id,
                     &checkpoint_key,
+                    prev_manifest_for_cow.as_ref(),
                 )?
-            } else if materialized_output_pages::supports_checkpoint(checkpoint)
+            } else if materialized_output_pages::supports_checkpoint(&checkpoint)
                 || demand_materialization.is_some()
                 || published_relation.is_some()
             {
                 // Legacy JSON fallback strictly for checkpoints without a streamable bag output.
-                let snapshot_checkpoint = checkpoint.clone();
+                let snapshot_checkpoint = Arc::clone(&checkpoint);
                 let snapshot_view = view_id.to_string();
                 let snapshot_key = checkpoint_key.clone();
                 let limits = state.runtime_resource_limits();
@@ -483,10 +539,12 @@ async fn persist_standing_runtime_checkpoint_inner(
                 .await
                 .map_err(ApiError::internal)??
             } else {
-                materialized_output_pages::checkpoint_publication(
-                    checkpoint,
+                materialized_output_pages::checkpoint_publication_with_cow(
+                    state,
+                    &checkpoint,
                     view_id,
                     &checkpoint_key,
+                    prev_manifest_for_cow.as_ref(),
                 )?
             }
         };
@@ -514,7 +572,7 @@ async fn persist_standing_runtime_checkpoint_inner(
         timer.mark("checkpoint_state_payload");
     }
     let checkpoint_for_record = standing_runtime_checkpoint_with_durable_publication_refs(
-        checkpoint,
+        &checkpoint,
         streamed_manifest_key.as_ref().or_else(|| {
             publication
                 .as_ref()
@@ -639,7 +697,7 @@ async fn persist_standing_runtime_checkpoint_inner(
                 } else if let Some(legacy) = Box::pin(read_validated_legacy_checkpoint_record(
                     state,
                     view_id,
-                    checkpoint,
+                    &checkpoint,
                     &checkpoint_key,
                     &output_delta_publications,
                     &state_payload_key,
@@ -1954,6 +2012,8 @@ pub(super) fn standing_runtime_output_publication(
         page_content_hash: output_content_hash.clone(),
         row_count: output_row_count,
         output_encoding: materialized_output_pages::GENERIC_ARROW_CODEC.to_string(),
+        source_logical_epoch: None,
+        source_checkpoint_content_hash: None,
     };
     let page_record = StandingRuntimeOutputPageRecord {
         schema_version: 1,
@@ -4097,7 +4157,8 @@ async fn validate_standing_runtime_checkpoint_output_manifest_records_with_delta
             if page_record.tenant_id != record.checkpoint.identity.tenant_id
                 || page_record.program_id != record.checkpoint.identity.program_id
                 || page_record.view_id != record.view_id
-                || page_record.logical_epoch != record.checkpoint.logical_epoch
+                || page_record.logical_epoch
+                    != page.effective_logical_epoch(record.checkpoint.logical_epoch)
                 || (page_record.output_content_hash != manifest.output_content_hash
                     && !(generic && page_record.output_content_hash.is_empty()))
             {
@@ -4153,6 +4214,57 @@ pub(super) async fn read_standing_runtime_output_manifest_record(
                 "standing runtime output manifest is missing for view `{view_id}`"
             ))
         })
+}
+
+async fn load_previous_materialized_manifest_for_cow(
+    state: &ApiState,
+    previous_record: &StandingRuntimeCheckpointRecord,
+    view_id: &str,
+    allow_store_fetch: bool,
+) -> Option<StandingRuntimeOutputManifestRecord> {
+    let manifest_ref = previous_record
+        .checkpoint
+        .output_manifest_refs
+        .iter()
+        .find(|entry| entry.starts_with(STANDING_RUNTIME_OUTPUT_MANIFEST_REF_PREFIX))?;
+    let manifest_key_str =
+        manifest_ref.strip_prefix(STANDING_RUNTIME_OUTPUT_MANIFEST_REF_PREFIX)?;
+    if let Some(cache) = state.materialized_read_cache.as_ref() {
+        let path = ObjectPath::from(manifest_key_str);
+        if let Ok(cache_key) = checkpoint_read_cache_key(state, &path) {
+            let expected_hash = cache_key.content_hash.clone();
+            let object_path = path.to_string();
+            if let Some(bytes) = cache
+                .get(&cache_key, |raw| {
+                    if checkpoint_cache_bytes_match(state, &object_path, &expected_hash, raw) {
+                        Ok(())
+                    } else {
+                        Err(())
+                    }
+                })
+                .await
+            {
+                if let (Ok(manifest), Ok((key, _))) = (
+                    serde_json::from_slice::<StandingRuntimeOutputManifestRecord>(&bytes),
+                    ObjectKey::parse_standing_runtime_output_manifest(manifest_key_str),
+                ) {
+                    if materialized_output_pages::is_materialized_codec(&manifest.output_encoding)
+                        && validate_standing_runtime_output_manifest_record(&key, &manifest).is_ok()
+                    {
+                        return Some(manifest);
+                    }
+                }
+            }
+        }
+    }
+    if !allow_store_fetch {
+        return None;
+    }
+    let (_, manifest) =
+        maybe_read_standing_runtime_output_manifest_record(state, manifest_ref, view_id)
+            .await
+            .ok()??;
+    materialized_output_pages::is_materialized_codec(&manifest.output_encoding).then_some(manifest)
 }
 
 pub(super) async fn maybe_read_standing_runtime_output_manifest_record(
@@ -5154,6 +5266,12 @@ fn validate_standing_runtime_output_manifest_record_with_summary(
     let mut indexed_row_count = 0usize;
     for page in &record.pages {
         validate_standing_runtime_output_page_ref(page, &record.view_id)?;
+        if page.is_reused_cow() {
+            return Err(ApiError::bad_request(format!(
+                "legacy output manifest does not support CoW reused pages for `{}/{}/{}`",
+                record.tenant_id, record.program_id, record.view_id
+            )));
+        }
         if !page_indexes.insert(page.page_index) {
             return Err(ApiError::bad_request(format!(
                 "duplicate standing runtime output page index for `{}/{}/{}`",

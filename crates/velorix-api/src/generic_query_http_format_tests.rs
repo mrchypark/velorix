@@ -969,9 +969,8 @@ async fn publish_current_checkpoint_fixture(state: &ApiState, view: &str) -> Api
     )
     .unwrap()
     .expect("generic checkpoint should use the native Arrow page publication");
-    assert!(matches!(
-        publication.manifest_record.output_encoding.as_str(),
-        materialized_output_pages::CODEC | materialized_output_pages::BAG_CODEC
+    assert!(materialized_output_pages::is_materialized_codec(
+        &publication.manifest_record.output_encoding
     ));
     for (key, page) in &publication.page_records {
         put_standing_runtime_output_page(state, key, page)

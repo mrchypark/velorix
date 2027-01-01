@@ -25,8 +25,8 @@ enum ArtifactPayload {
     },
     Page {
         manifest: Arc<StandingRuntimeOutputManifestRecord>,
-        page: StandingRuntimeOutputPageRef,
-        previous: Option<StandingRuntimeOutputPageRef>,
+        page: Box<StandingRuntimeOutputPageRef>,
+        previous: Option<Box<StandingRuntimeOutputPageRef>>,
     },
     Delta {
         object_key: String,
@@ -554,8 +554,10 @@ pub(super) async fn capture_demand_published_artifacts(
                     artifact.baseline_summary = Some(summary.clone());
                     artifact.payload = ArtifactPayload::Page {
                         manifest: manifest.clone(),
-                        page: page.clone(),
-                        previous: ordinal.checked_sub(1).map(|i| manifest.pages[i].clone()),
+                        page: Box::new(page.clone()),
+                        previous: ordinal
+                            .checked_sub(1)
+                            .map(|i| Box::new(manifest.pages[i].clone())),
                     };
                     artifacts.push(artifact);
                 }
@@ -679,7 +681,7 @@ async fn load_page(
         || page.tenant_id != manifest.tenant_id
         || page.program_id != manifest.program_id
         || page.view_id != manifest.view_id
-        || page.logical_epoch != manifest.logical_epoch
+        || page.logical_epoch != reference.effective_logical_epoch(manifest.logical_epoch)
     {
         return Err(invalid("published page binding mismatch"));
     }
