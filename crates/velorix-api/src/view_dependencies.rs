@@ -2628,13 +2628,16 @@ async fn apply_validated_producer_commit_to_consumer_locked(
         &commit.commit_digest,
     )
     .map_err(ApiError::bad_request)?;
-    let apply_result = match apply_standing_runtime_changes_and_checkpoint(
+    let apply_result = match apply_standing_runtime_changes_and_checkpoint_with_delta(
         state,
         Arc::clone(&runtime),
         consumer_epoch,
         idempotency_key,
-        relation_input,
+        vec![relation_input],
         StandingRuntimeBudgetLimits::from_state(state),
+        None,
+        previous_checkpoint.as_ref(),
+        true,
     )
     .await
     {
@@ -2652,6 +2655,11 @@ async fn apply_validated_producer_commit_to_consumer_locked(
         StandingRuntimeCheckpointPersistContext::new(previous_checkpoint, Vec::new(), owner)
             .with_owner_renewal(Arc::clone(&lease.failure))
             .with_event_time_state(apply_result.staged_event_time_state.clone())
+            .with_precomputed_native_dag_output(apply_result.precomputed_native_dag_output)
+            .with_delta_checkpoint(
+                apply_result.delta_checkpoint,
+                apply_result.delta_output_meta,
+            )
             .with_published_relation(published_relation)
             .with_producer_logical_plan(
                 active.runtime.as_ref().and_then(|r| r.logical_plan.clone()),

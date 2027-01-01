@@ -83,7 +83,9 @@ async fn native_dag_four_sources_late_event_retry_and_same_store_recovery() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let meta = Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
     let owner = "native-dag-lifecycle-owner";
-    let state = test_authoritative_api_state_with_store(store.clone(), owner, meta.clone()).await;
+    let state = test_authoritative_api_state_with_store(store.clone(), owner, meta.clone())
+        .await
+        .with_checkpoint_full_interval(1);
     let router = app(state.clone());
     let mut refs = Vec::new();
     let mut expected_inputs = Vec::new();
@@ -236,8 +238,9 @@ async fn native_dag_four_sources_late_event_retry_and_same_store_recovery() {
     assert_eq!(old_claim.owner_id, original_compute_owner);
     drop(router);
     drop(state);
-    let restored =
-        test_authoritative_api_state_with_store(store.clone(), owner, meta.clone()).await;
+    let restored = test_authoritative_api_state_with_store(store.clone(), owner, meta.clone())
+        .await
+        .with_checkpoint_full_interval(1);
     let router = app(restored.clone());
     assert_eq!(
         demand_rows(&router, "events_count", "first fresh state").await,
@@ -387,7 +390,9 @@ async fn native_dag_four_sources_late_event_retry_and_same_store_recovery() {
     );
     drop(router);
     drop(restored);
-    let restored = test_authoritative_api_state_with_store(store, owner, meta.clone()).await;
+    let restored = test_authoritative_api_state_with_store(store, owner, meta.clone())
+        .await
+        .with_checkpoint_full_interval(1);
     let router = app(restored.clone());
     assert_eq!(
         demand_rows(&router, "events_count", "second fresh state").await,

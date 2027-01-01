@@ -1144,6 +1144,54 @@ impl StandingProgramRuntime for TemporalJoinRuntime {
         })
     }
 
+    fn checkpoint_header_for_delta(
+        &self,
+        state_content_hash: String,
+        _include_live_output: bool,
+    ) -> Result<
+        Option<velorix_core::standing_program::DeltaCheckpointHeader>,
+        StandingProgramRuntimeError,
+    > {
+        let checkpoint = RuntimeCheckpoint {
+            identity: self.identity.clone(),
+            logical_epoch: self.logical_epoch,
+            input_frontiers: self.input_frontiers.clone(),
+            input_event_time_frontiers: self.input_event_time_frontiers.clone(),
+            output_frontiers: self
+                .identity
+                .view_ids
+                .iter()
+                .map(|view_id| ViewFrontier {
+                    view_id: view_id.clone(),
+                    committed_epoch: self.logical_epoch,
+                })
+                .collect(),
+            checkpoint_codec_identity: self.identity.checkpoint_codec_identity.clone(),
+            state_root: DurableStateRoot {
+                object_key: format!(
+                    "v1/state/materialized-view-runtime/{}/checkpoint",
+                    self.identity.program_id
+                ),
+                content_hash: state_content_hash,
+            },
+            state_payload: None,
+            output_manifest_refs: Vec::new(),
+            owner_epoch: None,
+            input_coverage: None,
+            causal_cut: None,
+        };
+        Ok(Some(
+            velorix_core::standing_program::DeltaCheckpointHeader {
+                checkpoint,
+                runtime_kind: TEMPORAL_JOIN_RUNTIME_KIND.to_string(),
+                output_schema: self.output_schema.clone(),
+                live_bag_output: None,
+                live_keyed_output: None,
+                keyed_plan_json: None,
+            },
+        ))
+    }
+
     fn restore(checkpoint: RuntimeCheckpoint) -> Result<Self, StandingProgramRuntimeError> {
         validate_nonconstant_checkpoint_identity(&checkpoint)?;
         let Some(state_payload) = &checkpoint.state_payload else {

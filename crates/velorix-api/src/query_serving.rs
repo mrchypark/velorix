@@ -1785,9 +1785,10 @@ async fn ensure_published_input_cursors_current(
     }
     let identity = active_standing_runtime_identity(active)
         .ok_or_else(|| materialization_lag_error(active))?;
-    let record = read_latest_standing_runtime_checkpoint(state, identity, &active.spec.view_id)
-        .await?
-        .ok_or_else(|| materialization_lag_error(active))?;
+    let record =
+        read_latest_standing_runtime_checkpoint_header(state, identity, &active.spec.view_id)
+            .await?
+            .ok_or_else(|| materialization_lag_error(active))?;
     let inputs = consumer_direct_view_inputs(active, &record)?;
     for input in inputs {
         let cursor = &input.cursor;

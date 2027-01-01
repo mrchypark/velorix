@@ -1410,6 +1410,55 @@ impl StandingProgramRuntime for SetOpsRuntime {
             causal_cut: None,
         })
     }
+
+    fn checkpoint_header_for_delta(
+        &self,
+        state_content_hash: String,
+        include_live_output: bool,
+    ) -> Result<
+        Option<velorix_core::standing_program::DeltaCheckpointHeader>,
+        StandingProgramRuntimeError,
+    > {
+        let checkpoint = RuntimeCheckpoint {
+            identity: self.identity.clone(),
+            logical_epoch: self.epochs.logical_epoch,
+            input_frontiers: self.epochs.input_frontiers.clone(),
+            input_event_time_frontiers: self.epochs.input_event_time_frontiers.clone(),
+            output_frontiers: self
+                .identity
+                .view_ids
+                .iter()
+                .map(|view_id| ViewFrontier {
+                    view_id: view_id.clone(),
+                    committed_epoch: self.epochs.logical_epoch,
+                })
+                .collect(),
+            checkpoint_codec_identity: self.identity.checkpoint_codec_identity.clone(),
+            state_root: DurableStateRoot {
+                object_key: format!(
+                    "v1/state/materialized-view-runtime/{}/checkpoint",
+                    self.identity.program_id
+                ),
+                content_hash: state_content_hash,
+            },
+            state_payload: None,
+            output_manifest_refs: Vec::new(),
+            owner_epoch: None,
+            input_coverage: None,
+            causal_cut: None,
+        };
+        Ok(Some(
+            velorix_core::standing_program::DeltaCheckpointHeader {
+                checkpoint,
+                runtime_kind: RUNTIME_KIND.to_string(),
+                output_schema: self.output_schema.clone(),
+                live_bag_output: include_live_output
+                    .then(|| DeltaBatch::from_records(self.output.values().cloned())),
+                live_keyed_output: None,
+                keyed_plan_json: None,
+            },
+        ))
+    }
     fn restore(checkpoint: RuntimeCheckpoint) -> Result<Self, StandingProgramRuntimeError> {
         Self::restore_with_limits(checkpoint, RuntimeResourceLimits::default())
     }

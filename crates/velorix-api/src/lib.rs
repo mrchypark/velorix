@@ -217,6 +217,9 @@ const DEFAULT_MAX_STANDING_RUNTIME_STATE_PAYLOAD_BYTES: usize =
     velorix_core::arrow_state::DEFAULT_MAX_ARROW_STATE_BYTES;
 const DEFAULT_MAX_STANDING_RUNTIME_HOT_STATE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_STANDING_RUNTIME_EXPANSION_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_CHECKPOINT_FULL_INTERVAL: u32 = 30;
+const MAX_DELTA_CHECKPOINT_INPUT_BYTES: usize = 512 * 1024;
+const MAX_DELTA_CHAIN_REPLAY: usize = 128;
 const NATIVE_FAMILY_SPEC_PATH_ENV: &str = "VELORIX_NATIVE_FAMILY_SPEC_PATH";
 
 fn validate_native_family_spec_config(path: Option<&std::ffi::OsStr>) -> anyhow::Result<()> {
@@ -284,6 +287,7 @@ pub struct ApiState {
     max_standing_runtime_snapshot_bytes: usize,
     standing_runtime_resident_limit: usize,
     output_compaction_interval_epochs: u64,
+    checkpoint_full_interval: u32,
     experimental_advanced_view_features: bool,
     public_view_feature_policy: PublicViewFeaturePolicyV1,
     background_tasks: Arc<Mutex<BackgroundTaskStatus>>,
@@ -553,8 +557,159 @@ struct StandingRuntimeCheckpointRecord {
     replay_checkpoints: Vec<ReplayCheckpoint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     output_event_time_watermarks: Vec<velorix_core::standing_program::InputEventTimeWatermark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delta_checkpoint: Option<StandingRuntimeDeltaCheckpointV1>,
     #[serde(skip)]
     manifest_hash: String,
+}
+
+pub(crate) mod raw_bytes {
+    use serde::{de, Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct RawBytesVisitor;
+
+        impl<'de> de::Visitor<'de> for RawBytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a byte buffer")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_bytes(RawBytesVisitor)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StandingRuntimeDeltaInputBatchV1 {
+    pub(crate) relation_id: String,
+    pub(crate) relation_version: String,
+    pub(crate) stream_id: String,
+    pub(crate) partition_id: u32,
+    pub(crate) schema_fingerprint: String,
+    pub(crate) start_offset_inclusive: u64,
+    pub(crate) end_offset_exclusive: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) event_time_watermark:
+        Option<velorix_core::standing_program::InputEventTimeWatermark>,
+    pub(crate) encoding: velorix_core::standing_program::RelationInputEncodingV1,
+    #[serde(with = "raw_bytes")]
+    pub(crate) batches_ipc: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StandingRuntimeDeltaCheckpointV1 {
+    pub(crate) schema_version: u16,
+    pub(crate) base_checkpoint_key: String,
+    pub(crate) base_checkpoint_epoch: u64,
+    pub(crate) base_state_payload_key: String,
+    pub(crate) base_state_content_hash: String,
+    pub(crate) delta_chain_len: u32,
+    pub(crate) idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) demand_mode: Option<velorix_core::standing_program::DemandFrontierMode>,
+    pub(crate) input_batches: Vec<StandingRuntimeDeltaInputBatchV1>,
+}
+
+pub(crate) fn encode_delta_input_batches(
+    inputs: &[RelationInputBatch],
+    max_bytes: usize,
+) -> Result<Option<Vec<StandingRuntimeDeltaInputBatchV1>>, ApiError> {
+    let mut encoded = Vec::with_capacity(inputs.len());
+    let mut total_bytes = 0usize;
+    for input in inputs {
+        let mut ipc = Vec::new();
+        if let Some(first) = input.batches.first() {
+            let options = arrow::ipc::writer::IpcWriteOptions::default()
+                .try_with_compression(Some(arrow::ipc::CompressionType::ZSTD))
+                .and_then(|o| o.try_with_compression_level(Some(3)))
+                .map_err(ApiError::internal)?;
+            let mut writer = arrow::ipc::writer::StreamWriter::try_new_with_options(
+                &mut ipc,
+                first.schema().as_ref(),
+                options,
+            )
+            .map_err(ApiError::internal)?;
+            for batch in &input.batches {
+                writer.write(batch).map_err(ApiError::internal)?;
+            }
+            writer.finish().map_err(ApiError::internal)?;
+        }
+        total_bytes = total_bytes.saturating_add(ipc.len());
+        if total_bytes > max_bytes {
+            return Ok(None);
+        }
+        encoded.push(StandingRuntimeDeltaInputBatchV1 {
+            relation_id: input.relation_id.clone(),
+            relation_version: input.relation_version.clone(),
+            stream_id: input.stream_id.clone(),
+            partition_id: input.partition_id,
+            schema_fingerprint: input.schema_fingerprint.clone(),
+            start_offset_inclusive: input.start_offset_inclusive,
+            end_offset_exclusive: input.end_offset_exclusive,
+            event_time_watermark: input.event_time_watermark.clone(),
+            encoding: input.encoding.clone(),
+            batches_ipc: ipc,
+        });
+    }
+    Ok(Some(encoded))
+}
+
+pub(crate) fn decode_delta_input_batches(
+    encoded: &[StandingRuntimeDeltaInputBatchV1],
+) -> Result<Vec<RelationInputBatch>, ApiError> {
+    let mut out = Vec::with_capacity(encoded.len());
+    for item in encoded {
+        let batches = if item.batches_ipc.is_empty() {
+            Vec::new()
+        } else {
+            let reader = arrow::ipc::reader::StreamReader::try_new(
+                std::io::Cursor::new(&item.batches_ipc),
+                None,
+            )
+            .map_err(ApiError::bad_request)?;
+            reader
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(ApiError::bad_request)?
+        };
+        out.push(RelationInputBatch {
+            relation_id: item.relation_id.clone(),
+            relation_version: item.relation_version.clone(),
+            stream_id: item.stream_id.clone(),
+            partition_id: item.partition_id,
+            schema_fingerprint: item.schema_fingerprint.clone(),
+            start_offset_inclusive: item.start_offset_inclusive,
+            end_offset_exclusive: item.end_offset_exclusive,
+            event_time_watermark: item.event_time_watermark.clone(),
+            encoding: item.encoding.clone(),
+            batches,
+        });
+    }
+    Ok(out)
 }
 
 pub(crate) fn standing_runtime_checkpoint_record_from_slice(
@@ -702,6 +857,15 @@ struct StandingRuntimeDeltaPublication {
     delta_record: StandingRuntimeOutputDeltaRecord,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct DeltaCheckpointOutputMeta {
+    pub(crate) runtime_kind: String,
+    pub(crate) output_schema: RelationSchema,
+    pub(crate) live_bag_output: Option<DeltaBatch>,
+    pub(crate) live_keyed_output: Option<DeltaBatch>,
+    pub(crate) keyed_plan_json: Option<Value>,
+}
+
 #[derive(Debug)]
 struct StandingRuntimeApplyResult {
     checkpoint: RuntimeCheckpoint,
@@ -711,6 +875,8 @@ struct StandingRuntimeApplyResult {
         RelationSchema,
         Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
     )>,
+    delta_checkpoint: Option<StandingRuntimeDeltaCheckpointV1>,
+    delta_output_meta: Option<DeltaCheckpointOutputMeta>,
 }
 
 #[derive(Clone, Debug)]
@@ -1328,6 +1494,7 @@ impl ApiState {
             max_standing_runtime_snapshot_bytes: 16 * 1024 * 1024,
             standing_runtime_resident_limit: runtime_residency::DEFAULT_RESIDENT_LIMIT,
             output_compaction_interval_epochs: 0,
+            checkpoint_full_interval: DEFAULT_CHECKPOINT_FULL_INTERVAL,
             experimental_advanced_view_features: false,
             public_view_feature_policy: PublicViewFeaturePolicyV1::default(),
             background_tasks: Arc::new(Mutex::new(BackgroundTaskStatus::default())),
@@ -1622,6 +1789,11 @@ impl ApiState {
 
     pub fn with_output_compaction_interval_epochs(mut self, interval_epochs: u64) -> Self {
         self.output_compaction_interval_epochs = interval_epochs;
+        self
+    }
+
+    pub fn with_checkpoint_full_interval(mut self, interval: u32) -> Self {
+        self.checkpoint_full_interval = interval.max(1);
         self
     }
 
@@ -2506,6 +2678,7 @@ pub async fn run_from_env() -> anyhow::Result<()> {
         .with_standing_runtime_owner_ttl_ms(config.standing_runtime_owner_ttl_ms)
         .with_legacy_rebuild_view_id(config.legacy_rebuild_view_id)
         .with_output_compaction_interval_epochs(config.output_compaction_interval_epochs)
+        .with_checkpoint_full_interval(config.checkpoint_full_interval)
         .with_experimental_advanced_view_features(config.experimental_advanced_view_features)
         .with_standing_runtime_resident_limit(parse_positive_usize_env(
             "VELORIX_STANDING_RUNTIME_RESIDENT_LIMIT",
@@ -10066,6 +10239,7 @@ struct ApiConfig {
     max_standing_runtime_output_delta_records: usize,
     max_standing_runtime_state_payload_bytes: usize,
     output_compaction_interval_epochs: u64,
+    checkpoint_full_interval: u32,
     standing_runtime_fencing: StandingRuntimeFencingMode,
     standing_runtime_owner_ttl_ms: u64,
     legacy_rebuild_view_id: Option<String>,
@@ -10181,6 +10355,11 @@ impl ApiConfig {
                 "VELORIX_OUTPUT_COMPACTION_INTERVAL_EPOCHS is experimental and disabled for the public 1.0 API"
             ));
         }
+        let checkpoint_full_interval = u32::try_from(parse_positive_usize_env(
+            "VELORIX_CHECKPOINT_FULL_INTERVAL",
+            DEFAULT_CHECKPOINT_FULL_INTERVAL as usize,
+        )?)
+        .map_err(|_| anyhow!("VELORIX_CHECKPOINT_FULL_INTERVAL exceeds u32::MAX"))?;
         let service_role = worker_role::ServiceRole::parse(
             optional_nonempty_env("VELORIX_SERVICE_ROLE").as_deref(),
         )?;
@@ -10304,6 +10483,7 @@ impl ApiConfig {
             max_standing_runtime_output_delta_records,
             max_standing_runtime_state_payload_bytes,
             output_compaction_interval_epochs,
+            checkpoint_full_interval,
             standing_runtime_fencing,
             standing_runtime_owner_ttl_ms,
             legacy_rebuild_view_id,

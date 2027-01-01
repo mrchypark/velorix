@@ -2366,7 +2366,11 @@ async fn commit_demand_unit_inner(
     } else {
         inputs
     };
-    let applied = ingest_epoch::apply_standing_runtime_changes_and_checkpoint_with_demand_mode(
+    let allow_delta = publication
+        .bootstrap
+        .as_ref()
+        .is_none_or(|b| b.is_complete());
+    let applied = ingest_epoch::apply_standing_runtime_changes_and_checkpoint_with_delta(
         state,
         runtime,
         next_epoch,
@@ -2374,6 +2378,8 @@ async fn commit_demand_unit_inner(
         inputs,
         StandingRuntimeBudgetLimits::from_state(state),
         demand_mode,
+        previous.as_ref(),
+        allow_delta,
     )
     .await?;
     let publication = async {
@@ -2406,7 +2412,8 @@ async fn commit_demand_unit_inner(
                 .with_producer_logical_plan(
                     active.runtime.as_ref().and_then(|r| r.logical_plan.clone()),
                 )
-                .with_precomputed_native_dag_output(applied.precomputed_native_dag_output);
+                .with_precomputed_native_dag_output(applied.precomputed_native_dag_output)
+                .with_delta_checkpoint(applied.delta_checkpoint, applied.delta_output_meta);
         if let Some(cuts) = publication.source_cuts {
             context = context.with_expected_relation_source_cuts(cuts);
         }

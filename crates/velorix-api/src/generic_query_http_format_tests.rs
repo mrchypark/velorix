@@ -753,7 +753,8 @@ async fn generic_sql_count_and_cte_read_all_materialized_rows_above_output_cap()
             false,
         )
         .await
-        .with_standing_runtime_budget_limits(100_000, 16 * 1024 * 1024),
+        .with_standing_runtime_budget_limits(100_000, 16 * 1024 * 1024)
+        .with_checkpoint_full_interval(1),
         Arc::new(tests::DurableCapabilityMetaStore::new(
             InMemoryMetaStore::default(),
         )),

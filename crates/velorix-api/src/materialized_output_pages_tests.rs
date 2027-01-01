@@ -1103,6 +1103,7 @@ async fn publication_duplicate_and_orphan_reuse_original_descriptor_bytes() {
             ),
             replay_checkpoints: Vec::new(),
             output_event_time_watermarks: Vec::new(),
+            delta_checkpoint: None,
             manifest_hash: String::new(),
         };
         let original =
@@ -2367,7 +2368,7 @@ async fn bench_multi_view_incremental_s3_and_latency() {
                         break;
                     }
                     if st == StatusCode::ACCEPTED {
-                        let _ = call_json(
+                        let (st_b, body_b) = call_json(
                             &router,
                             Method::POST,
                             &format!("/v1/views/{view_id}/backfill"),
@@ -2381,6 +2382,12 @@ async fn bench_multi_view_incremental_s3_and_latency() {
                             }),
                         )
                         .await;
+                        assert!(
+                            st_b == StatusCode::OK
+                                || st_b == StatusCode::CREATED
+                                || st_b == StatusCode::ACCEPTED,
+                            "backfill {view_id}: {st_b} {body_b}"
+                        );
                         continue;
                     }
                     panic!("query {view_id}: {st} {body}");
@@ -2437,8 +2444,19 @@ async fn bench_multi_view_incremental_s3_and_latency() {
         query_all().await;
         let tick_ms = tick_t0.elapsed().as_secs_f64() * 1000.0;
         let after = snapshot(&counts);
+        let state_views: Vec<String> = {
+            let puts = counts.put_paths.lock().unwrap();
+            puts.iter()
+                .skip(before.0)
+                .filter(|(p, _)| p.ends_with(".state-payload.arrow"))
+                .map(|(p, len)| {
+                    let view = p.split('/').nth(4).unwrap_or("?").to_string();
+                    format!("{view}:{len}")
+                })
+                .collect()
+        };
         println!(
-            "BENCH inc_1m tick={} rows={} elapsed_ms={tick_ms:.1} puts={} put_bytes={} page_puts={} state_puts={} gets={}",
+            "BENCH inc_1m tick={} rows={} elapsed_ms={tick_ms:.1} puts={} put_bytes={} page_puts={} state_puts={} gets={} state_views={state_views:?}",
             t - BASE_TICKS + 1,
             BASE_DEVICES,
             after.0 - before.0,
@@ -2477,5 +2495,394 @@ async fn bench_multi_view_incremental_s3_and_latency() {
         after.2 - before.2,
         after.3 - before.3,
         after.4 - before.4,
+    );
+}
+
+async fn wave2_setup_relation_and_view(
+    router: &axum::Router,
+    rel_id: &str,
+    view_id: &str,
+    sql: &str,
+) {
+    let (st_r, body_r) = call_json(
+        router,
+        Method::POST,
+        "/v1/relations",
+        json!({
+            "catalog": {
+                "relation_schema": {
+                    "relation_id": rel_id,
+                    "relation_name": rel_id,
+                    "relation_version": "v1",
+                    "columns": [
+                        {"column_id": "device_id", "name": "device_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                        {"column_id": "timestamp_ns", "name": "timestamp_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                        {"column_id": "power", "name": "power", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 2}
+                    ],
+                    "primary_key_column_ids": ["device_id", "timestamp_ns"],
+                    "allowed_operations": ["insert"],
+                    "event_time_column_id": "timestamp_ns"
+                },
+                "adapter_id": "incremental-adapter-generic-v1"
+            }
+        }),
+    )
+    .await;
+    assert!(
+        st_r == StatusCode::OK || st_r == StatusCode::CREATED,
+        "{rel_id}: {st_r} {body_r}"
+    );
+    let (st_v, body_v) = call_json(
+        router,
+        Method::POST,
+        "/v1/views",
+        json!({
+            "view_id": view_id,
+            "input_relation_id": rel_id,
+            "input_relation_version": "v1",
+            "sql": sql,
+            "response_formats": ["json"]
+        }),
+    )
+    .await;
+    assert!(
+        st_v == StatusCode::OK || st_v == StatusCode::CREATED,
+        "{view_id}: {st_v} {body_v}"
+    );
+}
+
+async fn wave2_ingest_and_backfill(
+    router: &axum::Router,
+    rel_id: &str,
+    view_id: &str,
+    offset: usize,
+    rows: Vec<Value>,
+    wm: i64,
+) -> Value {
+    let (st_i, body_i) = call_json(
+        router,
+        Method::POST,
+        &format!("/v1/relations/{rel_id}/ingest"),
+        json!({
+            "relation_id": rel_id,
+            "relation_version": "v1",
+            "stream_id": format!("{rel_id}-s0"),
+            "partition_id": 0,
+            "start_offset_inclusive": offset,
+            "event_time_watermark": {
+                "event_time_column_id": "timestamp_ns",
+                "max_observed_event_time_ns": wm,
+                "watermark_ns": wm
+            },
+            "rows": rows
+        }),
+    )
+    .await;
+    assert!(
+        st_i == StatusCode::OK || st_i == StatusCode::CREATED,
+        "ingest {rel_id}: {st_i} {body_i}"
+    );
+    let mut last_body = Value::Null;
+    for _ in 0..10 {
+        let (st_q, body_q) = call_json(
+            router,
+            Method::POST,
+            &format!("/v1/views/{view_id}/query"),
+            json!({"response_format": "json", "max_rows": 1000}),
+        )
+        .await;
+        if st_q == StatusCode::OK {
+            return body_q;
+        }
+        if st_q == StatusCode::ACCEPTED {
+            let (st_b, body_b) = call_json(
+                router,
+                Method::POST,
+                &format!("/v1/views/{view_id}/backfill"),
+                json!({
+                    "budget": {
+                        "batch_limit": 20,
+                        "max_rows": 100_000,
+                        "max_bytes": 67_108_864,
+                        "max_duration_ms": 60_000
+                    }
+                }),
+            )
+            .await;
+            assert!(
+                st_b == StatusCode::OK
+                    || st_b == StatusCode::CREATED
+                    || st_b == StatusCode::ACCEPTED,
+                "backfill {view_id}: {st_b} {body_b}"
+            );
+            last_body = body_b;
+            continue;
+        }
+        panic!("query {view_id}: {st_q} {body_q}");
+    }
+    panic!("query {view_id} never converged: last_backfill={last_body}");
+}
+
+#[tokio::test]
+async fn delta_checkpoint_skips_state_payload_puts_and_restores_across_cold_restart() {
+    const SEC: i64 = 1_000_000_000;
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let counts = ObjectStoreAccessCounts::default();
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(inner, counts.clone()));
+    let meta: Arc<dyn MetaStore> =
+        Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let state = test_authoritative_api_state_with_store(
+        Arc::clone(&store),
+        "delta-cp-owner",
+        Arc::clone(&meta),
+    )
+    .await
+    .with_checkpoint_full_interval(30)
+    .with_standing_runtime_owner_ttl_ms(200);
+    let router = app(state.clone());
+
+    let rel_id = "delta_tel";
+    let view_id = "v_delta_sum";
+    wave2_setup_relation_and_view(
+        &router,
+        rel_id,
+        view_id,
+        "SELECT device_id, SUM(power) AS total_p, COUNT(*) AS cnt FROM delta_tel GROUP BY device_id",
+    )
+    .await;
+
+    let count_state_puts = |c: &ObjectStoreAccessCounts| {
+        c.put_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p.ends_with(".state-payload.arrow"))
+            .count()
+    };
+
+    // Epoch 1: full checkpoint writes 1 state payload.
+    let e1_rows = vec![
+        json!({"device_id": "d1", "timestamp_ns": 10 * SEC, "power": 10}),
+        json!({"device_id": "d2", "timestamp_ns": 10 * SEC, "power": 20}),
+    ];
+    let _ = wave2_ingest_and_backfill(&router, rel_id, view_id, 0, e1_rows, 20 * SEC).await;
+    let state_puts_after_e1 = count_state_puts(&counts);
+    assert_eq!(
+        state_puts_after_e1, 1,
+        "epoch 1 must persist base state payload"
+    );
+
+    // Epochs 2..5: delta checkpoints write ZERO new state payloads.
+    for ep in 2u64..=5 {
+        let rows = vec![
+            json!({"device_id": "d1", "timestamp_ns": (ep as i64) * 10 * SEC, "power": ep as i64 * 10}),
+        ];
+        let _ = wave2_ingest_and_backfill(
+            &router,
+            rel_id,
+            view_id,
+            (ep as usize - 1) + 1,
+            rows,
+            (ep as i64) * 10 * SEC + 5 * SEC,
+        )
+        .await;
+    }
+    assert_eq!(
+        count_state_puts(&counts),
+        state_puts_after_e1,
+        "epochs 2..5 must emit 0 new .state-payload.arrow PUTs"
+    );
+
+    let active = read_test_active_view(&state, view_id).await.unwrap();
+    let identity = active_standing_runtime_identity(&active).unwrap();
+    let head = read_latest_standing_runtime_checkpoint_header(&state, identity, view_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let dc = head
+        .delta_checkpoint
+        .expect("head must be a delta checkpoint");
+    assert_eq!(dc.delta_chain_len, 4);
+    assert_eq!(dc.base_checkpoint_epoch, 1);
+
+    // Cold restart on a fresh ApiState sharing only store + meta.
+    drop(router);
+    drop(state);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let restarted = test_authoritative_api_state_with_store(store, "delta-cp-owner", meta)
+        .await
+        .with_checkpoint_full_interval(30)
+        .with_standing_runtime_owner_ttl_ms(200);
+    let restarted_router = app(restarted.clone());
+    let rows_e6 = vec![json!({"device_id": "d1", "timestamp_ns": 60 * SEC, "power": 60})];
+    let body =
+        wave2_ingest_and_backfill(&restarted_router, rel_id, view_id, 6, rows_e6, 70 * SEC).await;
+    let d1_row = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["device_id"] == "d1")
+        .unwrap();
+    assert_eq!(d1_row["total_p"], json!(10 + 20 + 30 + 40 + 50 + 60));
+    assert_eq!(d1_row["cnt"], json!(6));
+    assert_eq!(
+        count_state_puts(&counts),
+        state_puts_after_e1,
+        "epoch 6 after cold restart must still stay on delta chain"
+    );
+}
+
+#[tokio::test]
+async fn delta_checkpoint_compacts_to_full_at_configured_interval() {
+    const SEC: i64 = 1_000_000_000;
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let counts = ObjectStoreAccessCounts::default();
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(inner, counts.clone()));
+    let meta: Arc<dyn MetaStore> =
+        Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let state = test_authoritative_api_state_with_store(
+        Arc::clone(&store),
+        "delta-compact-owner",
+        Arc::clone(&meta),
+    )
+    .await
+    .with_checkpoint_full_interval(3);
+    let router = app(state.clone());
+    let rel_id = "compact_tel";
+    let view_id = "v_compact_sum";
+    wave2_setup_relation_and_view(
+        &router,
+        rel_id,
+        view_id,
+        "SELECT device_id, SUM(power) AS total_p FROM compact_tel GROUP BY device_id",
+    )
+    .await;
+
+    let active = read_test_active_view(&state, view_id).await.unwrap();
+    let identity = active_standing_runtime_identity(&active).unwrap();
+
+    let mut expected_chain = Vec::new();
+    for (offset, ep) in (1u64..=5).enumerate() {
+        let rows = vec![
+            json!({"device_id": "d1", "timestamp_ns": (ep as i64) * 10 * SEC, "power": ep as i64}),
+        ];
+        let _ = wave2_ingest_and_backfill(
+            &router,
+            rel_id,
+            view_id,
+            offset,
+            rows,
+            (ep as i64) * 10 * SEC + 5 * SEC,
+        )
+        .await;
+        let head = read_latest_standing_runtime_checkpoint_header(&state, identity, view_id)
+            .await
+            .unwrap()
+            .unwrap();
+        expected_chain.push((
+            head.checkpoint.logical_epoch,
+            head.delta_checkpoint
+                .as_ref()
+                .map(|d| (d.delta_chain_len, d.base_checkpoint_epoch)),
+        ));
+    }
+    assert_eq!(expected_chain[0].1, None, "ep 1 full");
+    assert_eq!(
+        expected_chain[1].1,
+        Some((1, expected_chain[0].0)),
+        "ep 2 delta len=1"
+    );
+    assert_eq!(
+        expected_chain[2].1,
+        Some((2, expected_chain[0].0)),
+        "ep 3 delta len=2"
+    );
+    assert_eq!(
+        expected_chain[3].1, None,
+        "ep 4 full compaction at interval 3"
+    );
+    assert_eq!(
+        expected_chain[4].1,
+        Some((1, expected_chain[3].0)),
+        "ep 5 delta len=1 based on ep 4"
+    );
+}
+
+#[tokio::test]
+async fn delta_checkpoint_tampered_chain_or_missing_base_fails_closed() {
+    const SEC: i64 = 1_000_000_000;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let meta: Arc<dyn MetaStore> =
+        Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let state = test_authoritative_api_state_with_store(
+        Arc::clone(&store),
+        "delta-tamper-owner",
+        Arc::clone(&meta),
+    )
+    .await
+    .with_checkpoint_full_interval(10);
+    let router = app(state.clone());
+    let rel_id = "tamper_tel";
+    let view_id = "v_tamper_sum";
+    wave2_setup_relation_and_view(
+        &router,
+        rel_id,
+        view_id,
+        "SELECT device_id, SUM(power) AS total_p FROM tamper_tel GROUP BY device_id",
+    )
+    .await;
+
+    let _ = wave2_ingest_and_backfill(
+        &router,
+        rel_id,
+        view_id,
+        0,
+        vec![json!({"device_id": "d1", "timestamp_ns": 10 * SEC, "power": 5})],
+        15 * SEC,
+    )
+    .await;
+    let _ = wave2_ingest_and_backfill(
+        &router,
+        rel_id,
+        view_id,
+        1,
+        vec![json!({"device_id": "d1", "timestamp_ns": 20 * SEC, "power": 7})],
+        25 * SEC,
+    )
+    .await;
+
+    let active = read_test_active_view(&state, view_id).await.unwrap();
+    let identity = active_standing_runtime_identity(&active).unwrap();
+    let mut head = read_latest_standing_runtime_checkpoint_header(&state, identity, view_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(head.delta_checkpoint.is_some());
+
+    // Delete base `.state-payload.arrow`: hydration must fail closed.
+    let base_payload_path = ObjectPath::from(
+        head.delta_checkpoint
+            .as_ref()
+            .unwrap()
+            .base_state_payload_key
+            .as_str(),
+    );
+    store.delete(&base_payload_path).await.unwrap();
+    assert!(
+        checkpoint_publication::hydrate_standing_runtime_checkpoint_state_payload(
+            &state, &mut head
+        )
+        .await
+        .is_err()
+    );
+
+    // Tampered delta_chain_len == 0 must also fail closed.
+    head.delta_checkpoint.as_mut().unwrap().delta_chain_len = 0;
+    assert!(
+        checkpoint_publication::hydrate_standing_runtime_checkpoint_state_payload(
+            &state, &mut head
+        )
+        .await
+        .is_err()
     );
 }

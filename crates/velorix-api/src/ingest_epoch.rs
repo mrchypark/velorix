@@ -56,6 +56,8 @@ pub(super) struct StandingRuntimeCheckpointPersistContext {
         RelationSchema,
         Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
     )>,
+    pub(super) delta_checkpoint: Option<StandingRuntimeDeltaCheckpointV1>,
+    pub(super) delta_output_meta: Option<DeltaCheckpointOutputMeta>,
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +89,8 @@ impl StandingRuntimeCheckpointPersistContext {
             validated_relation_publications: Vec::new(),
             staged_event_time_state: Vec::new(),
             precomputed_native_dag_output: None,
+            delta_checkpoint: None,
+            delta_output_meta: None,
         }
     }
 
@@ -132,6 +136,16 @@ impl StandingRuntimeCheckpointPersistContext {
         )>,
     ) -> Self {
         self.precomputed_native_dag_output = output;
+        self
+    }
+
+    pub(super) fn with_delta_checkpoint(
+        mut self,
+        delta_checkpoint: Option<StandingRuntimeDeltaCheckpointV1>,
+        delta_output_meta: Option<DeltaCheckpointOutputMeta>,
+    ) -> Self {
+        self.delta_checkpoint = delta_checkpoint;
+        self.delta_output_meta = delta_output_meta;
         self
     }
 
@@ -2319,13 +2333,16 @@ async fn apply_standing_runtime_prepared_ingests_with_snapshot(
             .map(|prepared| prepared.end_offset_exclusive)
             .max()
             .unwrap_or(0);
-        let apply_result = apply_standing_runtime_changes_and_checkpoint_many(
+        let apply_result = apply_standing_runtime_changes_and_checkpoint_with_delta(
             state,
             Arc::clone(&runtime),
             lower_bound_epoch,
             idempotency_key,
             input_batches,
             StandingRuntimeBudgetLimits::from_state(state),
+            None,
+            previous_checkpoint.as_ref(),
+            true,
         )
         .await;
         if let Some(timer) = timer.as_mut() {
@@ -2366,6 +2383,11 @@ async fn apply_standing_runtime_prepared_ingests_with_snapshot(
                 owner,
             )
             .with_event_time_state(apply_result.staged_event_time_state.clone())
+            .with_precomputed_native_dag_output(apply_result.precomputed_native_dag_output)
+            .with_delta_checkpoint(
+                apply_result.delta_checkpoint,
+                apply_result.delta_output_meta,
+            )
             .with_published_relation(published_relation_binding_for_active_view(active)?)
             .with_producer_logical_plan(
                 active.runtime.as_ref().and_then(|r| r.logical_plan.clone()),
@@ -2576,6 +2598,32 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_demand_mo
     budget_limits: StandingRuntimeBudgetLimits,
     demand_mode: Option<velorix_core::standing_program::DemandFrontierMode>,
 ) -> Result<StandingRuntimeApplyResult, ApiError> {
+    apply_standing_runtime_changes_and_checkpoint_with_delta(
+        state,
+        runtime,
+        lower_bound_epoch,
+        idempotency_key,
+        input_batches,
+        budget_limits,
+        demand_mode,
+        None,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_delta(
+    state: &ApiState,
+    runtime: SharedStandingRuntime,
+    lower_bound_epoch: u64,
+    idempotency_key: EpochIdempotencyKey,
+    input_batches: Vec<RelationInputBatch>,
+    budget_limits: StandingRuntimeBudgetLimits,
+    demand_mode: Option<velorix_core::standing_program::DemandFrontierMode>,
+    previous_record: Option<&StandingRuntimeCheckpointRecord>,
+    allow_delta: bool,
+) -> Result<StandingRuntimeApplyResult, ApiError> {
     state.require_local_materialization()?;
     let (evict_identity, evict_view_id) = {
         let guard = runtime
@@ -2608,6 +2656,78 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_demand_mo
         )
     };
     let result = async {
+        // Compute delta-checkpoint base metadata and IPC-encoded inputs before
+        // `input_batches` is moved into `apply_standing_runtime_changes_many_pure`.
+        let delta_candidate = if allow_delta
+            && state.checkpoint_full_interval > 1
+            && is_registered
+            && !runtime
+                .lock()
+                .map_err(|_| ApiError::internal("standing runtime lock poisoned"))?
+                .input_schemas()
+                .is_empty()
+        {
+            previous_record.and_then(|prev| {
+                if prev.checkpoint.logical_epoch >= lower_bound_epoch {
+                    return None;
+                }
+                let (
+                    base_checkpoint_key,
+                    base_checkpoint_epoch,
+                    base_state_payload_key,
+                    base_state_content_hash,
+                    delta_chain_len,
+                ) = if let Some(dc) = prev.delta_checkpoint.as_ref() {
+                    let next_len = dc.delta_chain_len.checked_add(1)?;
+                    if next_len >= state.checkpoint_full_interval {
+                        return None;
+                    }
+                    (
+                        dc.base_checkpoint_key.clone(),
+                        dc.base_checkpoint_epoch,
+                        dc.base_state_payload_key.clone(),
+                        dc.base_state_content_hash.clone(),
+                        next_len,
+                    )
+                } else {
+                    (
+                        prev.checkpoint_key.clone(),
+                        prev.checkpoint.logical_epoch,
+                        prev.checkpoint.state_root.object_key.clone(),
+                        prev.checkpoint.state_root.content_hash.clone(),
+                        1u32,
+                    )
+                };
+                if base_checkpoint_epoch >= lower_bound_epoch
+                    || ObjectKey::parse_standing_runtime_state_payload(&base_state_payload_key)
+                        .is_err()
+                    || ObjectKey::parse_standing_runtime_checkpoint(&base_checkpoint_key).is_err()
+                {
+                    return None;
+                }
+                Some((
+                    base_checkpoint_key,
+                    base_checkpoint_epoch,
+                    base_state_payload_key,
+                    base_state_content_hash,
+                    prev.checkpoint.state_root.content_hash.clone(),
+                    prev.checkpoint
+                        .output_manifest_refs
+                        .iter()
+                        .any(|r| r.starts_with(STANDING_RUNTIME_OUTPUT_MANIFEST_REF_PREFIX)),
+                    delta_chain_len,
+                ))
+            })
+        } else {
+            None
+        };
+        let encoded_delta_inputs = if delta_candidate.is_some() {
+            encode_delta_input_batches(&input_batches, MAX_DELTA_CHECKPOINT_INPUT_BYTES)?
+        } else {
+            None
+        };
+        let demand_mode_for_delta = demand_mode.clone();
+        let idempotency_key_text = idempotency_key.as_str().to_string();
         cold_window_state::prepare_event_time_state(state, &runtime, &input_batches).await?;
         let output_deltas = apply_standing_runtime_changes_many_pure(
             Arc::clone(&runtime),
@@ -2619,27 +2739,141 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_demand_mo
         .await?;
         let staged_event_time_state =
             cold_window_state::persist_event_time_state(state, &runtime).await?;
+        let delta_setup = if staged_event_time_state.is_empty() {
+            delta_candidate.zip(encoded_delta_inputs)
+        } else {
+            None
+        };
+        let output_deltas_empty = output_deltas.iter().all(|d| {
+            d.delta.records().is_empty()
+                || d.delta.net_rows().is_ok_and(|rows| rows.is_empty())
+        });
+        let _ = output_deltas_empty;
+        let output_deltas_for_hash = if delta_setup.is_some() {
+            Some(output_deltas.clone())
+        } else {
+            None
+        };
         let runtime_for_cp = Arc::clone(&runtime);
-        let (checkpoint, precomputed_native_dag_output) = tokio::task::spawn_blocking(move || {
-            let guard = runtime_for_cp
-                .lock()
-                .map_err(|_| ApiError::internal("standing runtime lock poisoned"))?;
-            let checkpoint = guard.checkpoint().map_err(ApiError::bad_request)?;
-            let precomputed_native_dag_output =
-                velorix_runtime::materialized_view_runtime::native_dag_live_output_batches(
-                    guard.as_ref(),
-                )
-                .transpose()
-                .map_err(ApiError::bad_request)?;
-            Ok::<_, ApiError>((checkpoint, precomputed_native_dag_output))
-        })
-        .await
-        .map_err(ApiError::internal)??;
+        let (checkpoint, precomputed_native_dag_output, delta_checkpoint, delta_output_meta) =
+            tokio::task::spawn_blocking(move || {
+                let guard = runtime_for_cp
+                    .lock()
+                    .map_err(|_| ApiError::internal("standing runtime lock poisoned"))?;
+                if let Some((
+                    (
+                        base_checkpoint_key,
+                        base_checkpoint_epoch,
+                        base_state_payload_key,
+                        base_state_content_hash,
+                        prev_state_content_hash,
+                        _prev_has_manifest,
+                        delta_chain_len,
+                    ),
+                    encoded_inputs,
+                )) = delta_setup
+                {
+                    let input_digests: Vec<_> = encoded_inputs
+                        .iter()
+                        .map(|item| {
+                            (
+                                &item.relation_id,
+                                &item.relation_version,
+                                &item.stream_id,
+                                item.partition_id,
+                                &item.schema_fingerprint,
+                                item.start_offset_inclusive,
+                                item.end_offset_exclusive,
+                                &item.event_time_watermark,
+                                &item.encoding,
+                                stable_bytes_hash(&item.batches_ipc),
+                            )
+                        })
+                        .collect();
+                    let output_delta_digests: Option<Vec<_>> =
+                        output_deltas_for_hash.as_ref().map(|deltas| {
+                            deltas
+                                .iter()
+                                .map(|d| (&d.view_id, &d.schema_fingerprint, &d.delta))
+                                .collect()
+                        });
+                    let hash_bytes = serde_json::to_vec(&(
+                        "velorix-delta-checkpoint-v1",
+                        &base_state_content_hash,
+                        &prev_state_content_hash,
+                        lower_bound_epoch,
+                        &idempotency_key_text,
+                        &demand_mode_for_delta,
+                        &input_digests,
+                        &output_delta_digests,
+                    ))
+                    .map_err(ApiError::internal)?;
+                    let delta_state_content_hash = stable_bytes_hash(&hash_bytes);
+                    // Always attach live output (zero-copy Arc for NativeDag/TemporalJoin)
+                    // so publication can fall back cleanly whenever empty-delta manifest
+                    // reuse declines; empty-delta reuse still runs first and skips all writes.
+                    let include_live_output = true;
+                    if let Some(header) = guard
+                        .checkpoint_header_for_delta(delta_state_content_hash, include_live_output)
+                        .map_err(ApiError::bad_request)?
+                    {
+                        let precomputed_native_dag_output = if include_live_output
+                            && matches!(
+                                header.runtime_kind.as_str(),
+                                "native_dag_v1" | "temporal_join_v1"
+                            ) {
+                            velorix_runtime::materialized_view_runtime::native_dag_live_output_batches(
+                                guard.as_ref(),
+                            )
+                            .transpose()
+                            .map_err(ApiError::bad_request)?
+                        } else {
+                            None
+                        };
+                        let dc = StandingRuntimeDeltaCheckpointV1 {
+                            schema_version: 1,
+                            base_checkpoint_key,
+                            base_checkpoint_epoch,
+                            base_state_payload_key,
+                            base_state_content_hash,
+                            delta_chain_len,
+                            idempotency_key: idempotency_key_text,
+                            demand_mode: demand_mode_for_delta,
+                            input_batches: encoded_inputs,
+                        };
+                        let meta = DeltaCheckpointOutputMeta {
+                            runtime_kind: header.runtime_kind,
+                            output_schema: header.output_schema,
+                            live_bag_output: header.live_bag_output,
+                            live_keyed_output: header.live_keyed_output,
+                            keyed_plan_json: header.keyed_plan_json,
+                        };
+                        return Ok::<_, ApiError>((
+                            header.checkpoint,
+                            precomputed_native_dag_output,
+                            Some(dc),
+                            Some(meta),
+                        ));
+                    }
+                }
+                let checkpoint = guard.checkpoint().map_err(ApiError::bad_request)?;
+                let precomputed_native_dag_output =
+                    velorix_runtime::materialized_view_runtime::native_dag_live_output_batches(
+                        guard.as_ref(),
+                    )
+                    .transpose()
+                    .map_err(ApiError::bad_request)?;
+                Ok::<_, ApiError>((checkpoint, precomputed_native_dag_output, None, None))
+            })
+            .await
+            .map_err(ApiError::internal)??;
         let result = StandingRuntimeApplyResult {
             checkpoint,
             output_deltas,
             staged_event_time_state,
             precomputed_native_dag_output,
+            delta_checkpoint,
+            delta_output_meta,
         };
         validate_standing_runtime_budget(&result.output_deltas, &result.checkpoint, budget_limits)?;
         Ok(result)

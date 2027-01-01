@@ -1120,6 +1120,48 @@ impl StandingProgramRuntime for NativeDagRuntime {
     fn checkpoint(&self) -> Result<RuntimeCheckpoint, StandingProgramRuntimeError> {
         self.committed_checkpoint()
     }
+    fn checkpoint_header_for_delta(
+        &self,
+        state_content_hash: String,
+        _include_live_output: bool,
+    ) -> Result<
+        Option<velorix_core::standing_program::DeltaCheckpointHeader>,
+        StandingProgramRuntimeError,
+    > {
+        let checkpoint = RuntimeCheckpoint {
+            identity: self.identity.clone(),
+            logical_epoch: self.state.logical_epoch(),
+            input_frontiers: self.state.input_frontiers().to_vec(),
+            input_event_time_frontiers: self.state.input_event_time_frontiers().to_vec(),
+            output_frontiers: vec![ViewFrontier {
+                view_id: self.output.relation_id.clone(),
+                committed_epoch: self.state.logical_epoch(),
+            }],
+            checkpoint_codec_identity: self.identity.checkpoint_codec_identity.clone(),
+            state_root: DurableStateRoot {
+                object_key: format!(
+                    "v1/state/materialized-view-runtime/{}/checkpoint",
+                    self.identity.program_id
+                ),
+                content_hash: state_content_hash,
+            },
+            state_payload: None,
+            output_manifest_refs: Vec::new(),
+            owner_epoch: None,
+            input_coverage: None,
+            causal_cut: None,
+        };
+        Ok(Some(
+            velorix_core::standing_program::DeltaCheckpointHeader {
+                checkpoint,
+                runtime_kind: RUNTIME_KIND.to_string(),
+                output_schema: self.output.clone(),
+                live_bag_output: None,
+                live_keyed_output: None,
+                keyed_plan_json: None,
+            },
+        ))
+    }
     fn event_time_state_requests(
         &self,
         inputs: &[RelationInputBatch],
