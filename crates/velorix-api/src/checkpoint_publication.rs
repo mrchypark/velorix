@@ -3847,6 +3847,16 @@ pub(super) async fn hydrate_standing_runtime_checkpoint_state_payload(
     state: &ApiState,
     record: &mut StandingRuntimeCheckpointRecord,
 ) -> Result<(), ApiError> {
+    Box::pin(hydrate_standing_runtime_checkpoint_state_payload_inner(
+        state, record,
+    ))
+    .await
+}
+
+async fn hydrate_standing_runtime_checkpoint_state_payload_inner(
+    state: &ApiState,
+    record: &mut StandingRuntimeCheckpointRecord,
+) -> Result<(), ApiError> {
     if let Some(dc) = record.delta_checkpoint.as_ref() {
         if dc.schema_version != 1
             || dc.delta_chain_len == 0

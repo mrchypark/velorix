@@ -2655,7 +2655,7 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_delta(
                 .map_err(ApiError::bad_request)?,
         )
     };
-    let result = async {
+    let result = Box::pin(async {
         // Compute delta-checkpoint base metadata and IPC-encoded inputs before
         // `input_batches` is moved into `apply_standing_runtime_changes_many_pure`.
         let delta_candidate = if allow_delta
@@ -2877,7 +2877,7 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_delta(
         };
         validate_standing_runtime_budget(&result.output_deltas, &result.checkpoint, budget_limits)?;
         Ok(result)
-    }
+    })
     .await;
     if result.is_err() {
         if let Some(before) = before {

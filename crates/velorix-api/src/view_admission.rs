@@ -1686,6 +1686,7 @@ pub(super) async fn restore_or_build_standing_runtime_for_runtime_binding(
                 replay_plan,
             )
         } else if record.delta_checkpoint.is_some() {
+            Box::pin(async {
             let head_dc = record.delta_checkpoint.clone().expect("checked above");
             let base_checkpoint_key = head_dc.base_checkpoint_key.clone();
             let base_checkpoint_epoch = head_dc.base_checkpoint_epoch;
@@ -1823,7 +1824,9 @@ pub(super) async fn restore_or_build_standing_runtime_for_runtime_binding(
                     runtime.logical_epoch()
                 )));
             }
-            (runtime, replay_plan)
+            Ok::<_, ApiError>((runtime, replay_plan))
+            })
+            .await?
         } else if expected_input_schemas.is_empty()
             || runtime_binding
                 .input_bindings
