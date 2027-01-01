@@ -418,22 +418,26 @@ async fn persist_standing_runtime_checkpoint_inner(
         if can_empty_delta_reuse && supports_output_pages {
             if let Some(prev_manifest) = prev_manifest_for_cow.as_ref() {
                 let reused = if let Some(ref idx) = delta_page_index {
-                    materialized_output_pages::reuse_unchanged_manifest_for_empty_delta_with_index(
-                        state,
-                        &checkpoint,
-                        view_id,
-                        &checkpoint_key,
-                        prev_manifest,
-                        idx,
+                    Box::pin(
+                        materialized_output_pages::reuse_unchanged_manifest_for_empty_delta_with_index(
+                            state,
+                            &checkpoint,
+                            view_id,
+                            &checkpoint_key,
+                            prev_manifest,
+                            idx,
+                        ),
                     )
                     .await
                 } else {
-                    materialized_output_pages::reuse_unchanged_manifest_for_empty_delta(
-                        state,
-                        &checkpoint,
-                        view_id,
-                        &checkpoint_key,
-                        prev_manifest,
+                    Box::pin(
+                        materialized_output_pages::reuse_unchanged_manifest_for_empty_delta(
+                            state,
+                            &checkpoint,
+                            view_id,
+                            &checkpoint_key,
+                            prev_manifest,
+                        ),
                     )
                     .await
                 };
@@ -446,6 +450,7 @@ async fn persist_standing_runtime_checkpoint_inner(
             None
         } else if let (Some(meta), Some(page_index)) = (delta_output_meta.take(), delta_page_index)
         {
+            let meta = *meta;
             if matches!(
                 meta.runtime_kind.as_str(),
                 "native_dag_v1" | "temporal_join_v1"

@@ -600,9 +600,19 @@ pub(super) async fn load_active_view_record_with_cache_status(
             .await
             .map_err(materialized_view_registry_error_to_api)
             .map(|bytes| (bytes, !fetched.load(std::sync::atomic::Ordering::Relaxed)))?;
-        let spec = registry
-            .parse_and_validate_spec_bytes(&record.view_id, &record.spec_hash, &bytes)
-            .map_err(materialized_view_registry_error_to_api)?;
+        let registry_clone = registry.clone();
+        let view_id_for_parse = record.view_id.clone();
+        let spec_hash_for_parse = record.spec_hash.clone();
+        let spec = tokio::task::spawn_blocking(move || {
+            registry_clone.parse_and_validate_spec_bytes(
+                &view_id_for_parse,
+                &spec_hash_for_parse,
+                &bytes,
+            )
+        })
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(materialized_view_registry_error_to_api)?;
         cache.insert_decoded_view_spec(key, Arc::new(spec.clone()));
         let active = registry
             .active_view_from_validated_spec(record, spec)
@@ -613,9 +623,13 @@ pub(super) async fn load_active_view_record_with_cache_status(
             .read_spec_bytes(&record.view_id, &record.spec_hash)
             .await
             .map_err(materialized_view_registry_error_to_api)?;
-        let active = registry
-            .active_view_from_spec_bytes(record, &bytes)
-            .map_err(materialized_view_registry_error_to_api)?;
+        let registry_clone = registry.clone();
+        let active = tokio::task::spawn_blocking(move || {
+            registry_clone.active_view_from_spec_bytes(record, &bytes)
+        })
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(materialized_view_registry_error_to_api)?;
         Ok((active, false))
     }
 }

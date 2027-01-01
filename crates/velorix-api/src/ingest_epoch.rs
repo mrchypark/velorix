@@ -56,8 +56,8 @@ pub(super) struct StandingRuntimeCheckpointPersistContext {
         RelationSchema,
         Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
     )>,
-    pub(super) delta_checkpoint: Option<StandingRuntimeDeltaCheckpointV1>,
-    pub(super) delta_output_meta: Option<DeltaCheckpointOutputMeta>,
+    pub(super) delta_checkpoint: Option<Box<StandingRuntimeDeltaCheckpointV1>>,
+    pub(super) delta_output_meta: Option<Box<DeltaCheckpointOutputMeta>>,
 }
 
 #[derive(Clone, Debug)]
@@ -141,8 +141,8 @@ impl StandingRuntimeCheckpointPersistContext {
 
     pub(super) fn with_delta_checkpoint(
         mut self,
-        delta_checkpoint: Option<StandingRuntimeDeltaCheckpointV1>,
-        delta_output_meta: Option<DeltaCheckpointOutputMeta>,
+        delta_checkpoint: Option<Box<StandingRuntimeDeltaCheckpointV1>>,
+        delta_output_meta: Option<Box<DeltaCheckpointOutputMeta>>,
     ) -> Self {
         self.delta_checkpoint = delta_checkpoint;
         self.delta_output_meta = delta_output_meta;
@@ -2624,6 +2624,34 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_delta(
     previous_record: Option<&StandingRuntimeCheckpointRecord>,
     allow_delta: bool,
 ) -> Result<StandingRuntimeApplyResult, ApiError> {
+    Box::pin(
+        apply_standing_runtime_changes_and_checkpoint_with_delta_inner(
+            state,
+            runtime,
+            lower_bound_epoch,
+            idempotency_key,
+            input_batches,
+            budget_limits,
+            demand_mode,
+            previous_record,
+            allow_delta,
+        ),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_standing_runtime_changes_and_checkpoint_with_delta_inner(
+    state: &ApiState,
+    runtime: SharedStandingRuntime,
+    lower_bound_epoch: u64,
+    idempotency_key: EpochIdempotencyKey,
+    input_batches: Vec<RelationInputBatch>,
+    budget_limits: StandingRuntimeBudgetLimits,
+    demand_mode: Option<velorix_core::standing_program::DemandFrontierMode>,
+    previous_record: Option<&StandingRuntimeCheckpointRecord>,
+    allow_delta: bool,
+) -> Result<StandingRuntimeApplyResult, ApiError> {
     state.require_local_materialization()?;
     let (evict_identity, evict_view_id) = {
         let guard = runtime
@@ -2851,8 +2879,8 @@ pub(super) async fn apply_standing_runtime_changes_and_checkpoint_with_delta(
                         return Ok::<_, ApiError>((
                             header.checkpoint,
                             precomputed_native_dag_output,
-                            Some(dc),
-                            Some(meta),
+                            Some(Box::new(dc)),
+                            Some(Box::new(meta)),
                         ));
                     }
                 }

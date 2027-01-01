@@ -558,7 +558,7 @@ struct StandingRuntimeCheckpointRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     output_event_time_watermarks: Vec<velorix_core::standing_program::InputEventTimeWatermark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    delta_checkpoint: Option<StandingRuntimeDeltaCheckpointV1>,
+    delta_checkpoint: Option<Box<StandingRuntimeDeltaCheckpointV1>>,
     #[serde(skip)]
     manifest_hash: String,
 }
@@ -875,8 +875,8 @@ struct StandingRuntimeApplyResult {
         RelationSchema,
         Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
     )>,
-    delta_checkpoint: Option<StandingRuntimeDeltaCheckpointV1>,
-    delta_output_meta: Option<DeltaCheckpointOutputMeta>,
+    delta_checkpoint: Option<Box<StandingRuntimeDeltaCheckpointV1>>,
+    delta_output_meta: Option<Box<DeltaCheckpointOutputMeta>>,
 }
 
 #[derive(Clone, Debug)]

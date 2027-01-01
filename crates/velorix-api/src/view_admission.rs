@@ -1694,7 +1694,7 @@ pub(super) async fn restore_or_build_standing_runtime_for_runtime_binding(
             let base_state_content_hash = head_dc.base_state_content_hash.clone();
             let target_epoch = record.checkpoint.logical_epoch;
             let replay_plan = standing_runtime_replay_plan_from_record_ref(&record);
-            let mut chain: Vec<(u64, StandingRuntimeDeltaCheckpointV1)> = Vec::new();
+            let mut chain: Vec<(u64, Box<StandingRuntimeDeltaCheckpointV1>)> = Vec::new();
             let mut current = record;
             let mut expected_len = head_dc.delta_chain_len;
             let mut base_record: Option<StandingRuntimeCheckpointRecord> = None;
@@ -1784,6 +1784,7 @@ pub(super) async fn restore_or_build_standing_runtime_for_runtime_binding(
             let shared: SharedStandingRuntime = Arc::new(Mutex::new(restored));
             chain.reverse();
             for (step_epoch, step_dc) in chain {
+                let step_dc = *step_dc;
                 let step_inputs = decode_delta_input_batches(&step_dc.input_batches)?;
                 let step_key = EpochIdempotencyKey::new(step_dc.idempotency_key)
                     .map_err(ApiError::bad_request)?;
