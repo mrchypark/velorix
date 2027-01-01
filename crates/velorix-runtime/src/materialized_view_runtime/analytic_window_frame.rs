@@ -9,6 +9,7 @@
 //! because the frame is bounded).
 
 use super::*;
+use std::sync::Arc;
 use velorix_core::delta::encode_kv_ordered;
 
 pub struct AnalyticWindowFrameRuntime {
@@ -821,6 +822,569 @@ use velorix_core::view_plan::{
 };
 
 pub(super) const ORDERED_WINDOW_RUNTIME_KIND: &str = "ordered_window";
+const ORDERED_WINDOW_CHECKPOINT_SCHEMA_VERSION_V2: u32 = 2;
+const MAX_INCREMENTAL_WINDOW_OFFSET: usize = 64;
+
+mod raw_bytes_ipc {
+    use serde::{de, Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct RawBytesVisitor;
+
+        impl<'de> de::Visitor<'de> for RawBytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("Arrow IPC bytes")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_bytes(RawBytesVisitor)
+    }
+}
+
+fn ordered_output_map_key(schema_version: u32, record: &DeltaRecord) -> Vec<u8> {
+    if schema_version != 3 {
+        velorix_core::delta::encode_key_ordered(record.key.as_json())
+            .as_bytes()
+            .to_vec()
+    } else {
+        encode_kv_ordered(record.key.as_json(), record.value.as_json())
+            .as_bytes()
+            .to_vec()
+    }
+}
+
+type OrderedOutputJournal = Vec<(Vec<u8>, Option<DeltaRecord>)>;
+
+fn apply_ordered_output_delta(
+    map: &mut BTreeMap<Vec<u8>, DeltaRecord>,
+    delta: &DeltaBatch,
+    schema_version: u32,
+) -> Result<OrderedOutputJournal, StandingProgramRuntimeError> {
+    let mut journal = Vec::with_capacity(delta.records().len());
+    let mut seen = BTreeSet::new();
+    // Apply retractions before insertions so a keyed row update (old=-1, new=+1)
+    // never transiently observes weight 2 regardless of record order in delta.
+    for record in delta
+        .records()
+        .iter()
+        .filter(|r| r.weight < 0)
+        .chain(delta.records().iter().filter(|r| r.weight > 0))
+    {
+        let key = ordered_output_map_key(schema_version, record);
+        if seen.insert(key.clone()) {
+            journal.push((key.clone(), map.get(&key).cloned()));
+        }
+        let next_weight = map
+            .get(&key)
+            .map_or(0i64, |r| r.weight)
+            .checked_add(record.weight)
+            .ok_or_else(invalid_runtime_state)?;
+        if next_weight == 0 {
+            map.remove(&key);
+        } else {
+            if next_weight < 0 || (schema_version != 3 && next_weight > 1) {
+                rollback_ordered_output_delta(map, journal);
+                return Err(invalid_runtime_state());
+            }
+            map.insert(
+                key,
+                DeltaRecord::new(record.key.clone(), record.value.clone(), next_weight),
+            );
+        }
+    }
+    Ok(journal)
+}
+
+fn rollback_ordered_output_delta(
+    map: &mut BTreeMap<Vec<u8>, DeltaRecord>,
+    journal: OrderedOutputJournal,
+) {
+    for (key, previous) in journal.into_iter().rev() {
+        match previous {
+            Some(record) => {
+                map.insert(key, record);
+            }
+            None => {
+                map.remove(&key);
+            }
+        }
+    }
+}
+
+fn canonical_published_output_hash(
+    output_map: &BTreeMap<Vec<u8>, DeltaRecord>,
+) -> Result<String, StandingProgramRuntimeError> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&(output_map.len() as u64).to_le_bytes());
+    for (sort_key, record) in output_map {
+        buf.extend_from_slice(&(sort_key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(sort_key);
+        let bytes = serde_json::to_vec(record).map_err(|_| invalid_runtime_state())?;
+        buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&bytes);
+    }
+    Ok(stable_bytes_hash(&buf))
+}
+
+fn is_scalar_order_encodable(ty: &ArrowPhysicalTypeV1) -> bool {
+    matches!(
+        ty,
+        ArrowPhysicalTypeV1::Int8
+            | ArrowPhysicalTypeV1::Int16
+            | ArrowPhysicalTypeV1::Int32
+            | ArrowPhysicalTypeV1::Int64
+            | ArrowPhysicalTypeV1::UInt8
+            | ArrowPhysicalTypeV1::UInt16
+            | ArrowPhysicalTypeV1::UInt32
+            | ArrowPhysicalTypeV1::UInt64
+            | ArrowPhysicalTypeV1::Decimal128 { .. }
+            | ArrowPhysicalTypeV1::Float32
+            | ArrowPhysicalTypeV1::Float64
+            | ArrowPhysicalTypeV1::Utf8
+            | ArrowPhysicalTypeV1::Utf8View
+            | ArrowPhysicalTypeV1::LargeUtf8
+            | ArrowPhysicalTypeV1::DictionaryUtf8 { .. }
+            | ArrowPhysicalTypeV1::JsonUtf8
+            | ArrowPhysicalTypeV1::Boolean
+            | ArrowPhysicalTypeV1::Date32
+            | ArrowPhysicalTypeV1::Time64Nanosecond
+            | ArrowPhysicalTypeV1::TimestampNanosecond { .. }
+    )
+}
+
+fn encode_scalar_sort_bytes(
+    column: &RelationColumnV1,
+    val: &Value,
+    out: &mut Vec<u8>,
+) -> Result<(), StandingProgramRuntimeError> {
+    match &column.physical_arrow_type {
+        ArrowPhysicalTypeV1::Int8
+        | ArrowPhysicalTypeV1::Int16
+        | ArrowPhysicalTypeV1::Int32
+        | ArrowPhysicalTypeV1::Int64
+        | ArrowPhysicalTypeV1::Date32
+        | ArrowPhysicalTypeV1::Time64Nanosecond
+        | ArrowPhysicalTypeV1::TimestampNanosecond { .. }
+        | ArrowPhysicalTypeV1::Decimal128 { .. } => {
+            let v = val.as_i64().ok_or_else(invalid_runtime_state)?;
+            out.extend_from_slice(&((v as u64) ^ (1u64 << 63)).to_be_bytes());
+        }
+        ArrowPhysicalTypeV1::UInt8
+        | ArrowPhysicalTypeV1::UInt16
+        | ArrowPhysicalTypeV1::UInt32
+        | ArrowPhysicalTypeV1::UInt64 => {
+            let v = val.as_u64().ok_or_else(invalid_runtime_state)?;
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        ArrowPhysicalTypeV1::Float32 | ArrowPhysicalTypeV1::Float64 => {
+            let mut f = val.as_f64().ok_or_else(invalid_runtime_state)?;
+            if !f.is_finite() {
+                return Err(invalid_runtime_state());
+            }
+            if f == 0.0 {
+                f = 0.0;
+            }
+            let bits = f.to_bits();
+            let ord = if (bits & (1u64 << 63)) != 0 {
+                !bits
+            } else {
+                bits ^ (1u64 << 63)
+            };
+            out.extend_from_slice(&ord.to_be_bytes());
+        }
+        ArrowPhysicalTypeV1::Utf8
+        | ArrowPhysicalTypeV1::Utf8View
+        | ArrowPhysicalTypeV1::LargeUtf8
+        | ArrowPhysicalTypeV1::DictionaryUtf8 { .. }
+        | ArrowPhysicalTypeV1::JsonUtf8 => {
+            let s = val.as_str().ok_or_else(invalid_runtime_state)?;
+            for &b in s.as_bytes() {
+                if b == 0x00 {
+                    out.push(0x00);
+                    out.push(0x01);
+                } else {
+                    out.push(b);
+                }
+            }
+            out.push(0x00);
+            out.push(0x00);
+        }
+        ArrowPhysicalTypeV1::Boolean => {
+            let b = val.as_bool().ok_or_else(invalid_runtime_state)?;
+            out.push(u8::from(b));
+        }
+        _ => return Err(invalid_runtime_state()),
+    }
+    Ok(())
+}
+
+fn encode_ordered_window_sort_key(
+    order_columns: &[(&RelationColumnV1, &OrderedWindowOrderKeyV1)],
+    key_columns: &[&RelationColumnV1],
+    row: &OrderedWindowRow,
+) -> Result<Vec<u8>, StandingProgramRuntimeError> {
+    let mut out = Vec::with_capacity(32);
+    let mut tmp = Vec::with_capacity(16);
+    for (col, key) in order_columns {
+        let val = row
+            .values
+            .get(&col.column_id)
+            .ok_or_else(invalid_runtime_state)?;
+        if val.is_null() {
+            out.push(if key.nulls_first { 0x00 } else { 0x02 });
+        } else {
+            out.push(0x01);
+            tmp.clear();
+            encode_scalar_sort_bytes(col, val, &mut tmp)?;
+            if key.descending {
+                for b in &mut tmp {
+                    *b = !*b;
+                }
+            }
+            out.extend_from_slice(&tmp);
+        }
+    }
+    for col in key_columns {
+        let val = row
+            .values
+            .get(&col.column_id)
+            .ok_or_else(invalid_runtime_state)?;
+        if val.is_null() {
+            out.push(0x01);
+        } else {
+            out.push(0x00);
+            encode_scalar_sort_bytes(col, val, &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
+fn can_encode_ordered_rows_ipc(catalog: &VelorixRelationCatalogV1) -> bool {
+    catalog.relation_schema.columns.iter().all(|column| {
+        if column.column_id == catalog.relation_schema.weight_column_id {
+            return matches!(column.physical_arrow_type, ArrowPhysicalTypeV1::Int64);
+        }
+        matches!(
+            column.physical_arrow_type,
+            ArrowPhysicalTypeV1::Int8
+                | ArrowPhysicalTypeV1::Int16
+                | ArrowPhysicalTypeV1::Int32
+                | ArrowPhysicalTypeV1::Int64
+                | ArrowPhysicalTypeV1::UInt8
+                | ArrowPhysicalTypeV1::UInt16
+                | ArrowPhysicalTypeV1::UInt32
+                | ArrowPhysicalTypeV1::UInt64
+                | ArrowPhysicalTypeV1::Float32
+                | ArrowPhysicalTypeV1::Float64
+                | ArrowPhysicalTypeV1::Boolean
+                | ArrowPhysicalTypeV1::Utf8
+                | ArrowPhysicalTypeV1::LargeUtf8
+                | ArrowPhysicalTypeV1::Utf8View
+                | ArrowPhysicalTypeV1::JsonUtf8
+                | ArrowPhysicalTypeV1::Date32
+                | ArrowPhysicalTypeV1::TimestampNanosecond { .. }
+                | ArrowPhysicalTypeV1::Decimal128 { .. }
+        )
+    })
+}
+
+fn build_ordered_rows_column_array(
+    column: &RelationColumnV1,
+    rows: &[&OrderedWindowRow],
+    is_weight: bool,
+) -> Result<arrow::array::ArrayRef, StandingProgramRuntimeError> {
+    use arrow::array::*;
+    if is_weight {
+        return Ok(Arc::new(Int64Array::from_iter_values(
+            rows.iter().map(|r| r.multiplicity),
+        )));
+    }
+    macro_rules! opt_prim {
+        ($arr:ty, $conv:expr) => {{
+            let mut vals = Vec::with_capacity(rows.len());
+            for row in rows {
+                let v = row
+                    .values
+                    .get(&column.column_id)
+                    .ok_or_else(invalid_runtime_state)?;
+                if v.is_null() {
+                    if !column.nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    vals.push(None);
+                } else {
+                    vals.push(Some($conv(v)?));
+                }
+            }
+            Ok(Arc::new(<$arr>::from(vals)))
+        }};
+    }
+    match &column.physical_arrow_type {
+        ArrowPhysicalTypeV1::Boolean => opt_prim!(BooleanArray, |v: &Value| v
+            .as_bool()
+            .ok_or_else(invalid_runtime_state)),
+        ArrowPhysicalTypeV1::Int8 => opt_prim!(Int8Array, |v: &Value| v
+            .as_i64()
+            .and_then(|n| i8::try_from(n).ok())
+            .ok_or_else(invalid_runtime_state)),
+        ArrowPhysicalTypeV1::Int16 => opt_prim!(Int16Array, |v: &Value| v
+            .as_i64()
+            .and_then(|n| i16::try_from(n).ok())
+            .ok_or_else(invalid_runtime_state)),
+        ArrowPhysicalTypeV1::Int32 => opt_prim!(Int32Array, |v: &Value| v
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(invalid_runtime_state)),
+        ArrowPhysicalTypeV1::Int64 => opt_prim!(Int64Array, |v: &Value| v
+            .as_i64()
+            .ok_or_else(invalid_runtime_state)),
+        ArrowPhysicalTypeV1::UInt8 => opt_prim!(UInt8Array, |v: &Value| v
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(invalid_runtime_state)),
+        ArrowPhysicalTypeV1::UInt16 => opt_prim!(UInt16Array, |v: &Value| v
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(invalid_runtime_state)),
+        ArrowPhysicalTypeV1::UInt32 => opt_prim!(UInt32Array, |v: &Value| v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(invalid_runtime_state)),
+        ArrowPhysicalTypeV1::UInt64 => opt_prim!(UInt64Array, |v: &Value| v
+            .as_u64()
+            .ok_or_else(invalid_runtime_state)),
+        ArrowPhysicalTypeV1::Float32 => opt_prim!(Float32Array, |v: &Value| {
+            let f = v.as_f64().ok_or_else(invalid_runtime_state)? as f32;
+            if !f.is_finite() {
+                return Err(invalid_runtime_state());
+            }
+            Ok(f)
+        }),
+        ArrowPhysicalTypeV1::Float64 => opt_prim!(Float64Array, |v: &Value| {
+            let f = v.as_f64().ok_or_else(invalid_runtime_state)?;
+            if !f.is_finite() {
+                return Err(invalid_runtime_state());
+            }
+            Ok(f)
+        }),
+        ArrowPhysicalTypeV1::Date32 => opt_prim!(Date32Array, |v: &Value| v
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(invalid_runtime_state)),
+        ArrowPhysicalTypeV1::TimestampNanosecond { timezone } => {
+            let mut vals = Vec::with_capacity(rows.len());
+            for row in rows {
+                let v = row
+                    .values
+                    .get(&column.column_id)
+                    .ok_or_else(invalid_runtime_state)?;
+                if v.is_null() {
+                    if !column.nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    vals.push(None);
+                } else {
+                    vals.push(Some(v.as_i64().ok_or_else(invalid_runtime_state)?));
+                }
+            }
+            let arr = TimestampNanosecondArray::from(vals);
+            let arr = match timezone {
+                Some(tz) => arr.with_timezone(tz.clone()),
+                None => arr,
+            };
+            Ok(Arc::new(arr))
+        }
+        ArrowPhysicalTypeV1::Decimal128 { precision, scale } => {
+            let mut vals = Vec::with_capacity(rows.len());
+            for row in rows {
+                let v = row
+                    .values
+                    .get(&column.column_id)
+                    .ok_or_else(invalid_runtime_state)?;
+                if v.is_null() {
+                    if !column.nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    vals.push(None);
+                } else {
+                    let parsed = match v {
+                        Value::String(s) => parse_decimal128(s, *precision, *scale),
+                        Value::Number(n) => parse_decimal128(&n.to_string(), *precision, *scale),
+                        _ => None,
+                    }
+                    .ok_or_else(invalid_runtime_state)?;
+                    vals.push(Some(parsed));
+                }
+            }
+            let arr = Decimal128Array::from(vals)
+                .with_precision_and_scale(
+                    *precision,
+                    i8::try_from(*scale).map_err(|_| invalid_runtime_state())?,
+                )
+                .map_err(|_| invalid_runtime_state())?;
+            Ok(Arc::new(arr))
+        }
+        ArrowPhysicalTypeV1::Utf8 | ArrowPhysicalTypeV1::JsonUtf8 => {
+            let mut vals = Vec::with_capacity(rows.len());
+            for row in rows {
+                let v = row
+                    .values
+                    .get(&column.column_id)
+                    .ok_or_else(invalid_runtime_state)?;
+                if v.is_null() {
+                    if !column.nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    vals.push(None);
+                } else {
+                    vals.push(Some(v.as_str().ok_or_else(invalid_runtime_state)?));
+                }
+            }
+            Ok(Arc::new(StringArray::from(vals)))
+        }
+        ArrowPhysicalTypeV1::LargeUtf8 => {
+            let mut vals = Vec::with_capacity(rows.len());
+            for row in rows {
+                let v = row
+                    .values
+                    .get(&column.column_id)
+                    .ok_or_else(invalid_runtime_state)?;
+                if v.is_null() {
+                    if !column.nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    vals.push(None);
+                } else {
+                    vals.push(Some(v.as_str().ok_or_else(invalid_runtime_state)?));
+                }
+            }
+            Ok(Arc::new(LargeStringArray::from(vals)))
+        }
+        ArrowPhysicalTypeV1::Utf8View => {
+            let mut vals = Vec::with_capacity(rows.len());
+            for row in rows {
+                let v = row
+                    .values
+                    .get(&column.column_id)
+                    .ok_or_else(invalid_runtime_state)?;
+                if v.is_null() {
+                    if !column.nullable {
+                        return Err(invalid_runtime_state());
+                    }
+                    vals.push(None);
+                } else {
+                    vals.push(Some(v.as_str().ok_or_else(invalid_runtime_state)?));
+                }
+            }
+            Ok(Arc::new(StringViewArray::from(vals)))
+        }
+        _ => Err(invalid_runtime_state()),
+    }
+}
+
+fn encode_ordered_rows_ipc(
+    catalog: &VelorixRelationCatalogV1,
+    partitions: &BTreeMap<String, OrderedPartition>,
+) -> Result<Vec<u8>, StandingProgramRuntimeError> {
+    const CHUNK_ROWS: usize = 65_536;
+    let all_rows: Vec<&OrderedWindowRow> = partitions.values().flat_map(|p| p.values()).collect();
+    if all_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let arrow_schema = velorix_core::relation::datafusion_schema_from_catalog(catalog)
+        .map_err(|_| invalid_runtime_state())?;
+    let mut ipc = Vec::new();
+    let options = arrow::ipc::writer::IpcWriteOptions::default()
+        .try_with_compression(Some(arrow::ipc::CompressionType::ZSTD))
+        .and_then(|o| o.try_with_compression_level(Some(3)))
+        .map_err(|_| invalid_runtime_state())?;
+    let mut writer =
+        arrow::ipc::writer::StreamWriter::try_new_with_options(&mut ipc, &arrow_schema, options)
+            .map_err(|_| invalid_runtime_state())?;
+    for chunk in all_rows.chunks(CHUNK_ROWS) {
+        let mut arrays = Vec::with_capacity(catalog.relation_schema.columns.len());
+        for column in &catalog.relation_schema.columns {
+            let is_weight = column.column_id == catalog.relation_schema.weight_column_id;
+            arrays.push(build_ordered_rows_column_array(column, chunk, is_weight)?);
+        }
+        let batch = RecordBatch::try_new(arrow_schema.clone(), arrays)
+            .map_err(|_| invalid_runtime_state())?;
+        writer.write(&batch).map_err(|_| invalid_runtime_state())?;
+    }
+    writer.finish().map_err(|_| invalid_runtime_state())?;
+    Ok(ipc)
+}
+
+fn decode_ordered_rows_ipc(
+    catalog: &VelorixRelationCatalogV1,
+    bytes: &[u8],
+    max_rows_bytes: usize,
+) -> Result<Vec<OrderedWindowRow>, StandingProgramRuntimeError> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() > max_rows_bytes {
+        return Err(invalid_checkpoint());
+    }
+    let reader = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
+        .map_err(|_| invalid_checkpoint())?;
+    let value_columns: Vec<&RelationColumnV1> = catalog
+        .relation_schema
+        .columns
+        .iter()
+        .filter(|c| c.column_id != catalog.relation_schema.weight_column_id)
+        .collect();
+    let weight_column = catalog_column_by_id(catalog, &catalog.relation_schema.weight_column_id)?;
+    let mut out = Vec::new();
+    for batch_result in reader {
+        let batch = batch_result.map_err(|_| invalid_checkpoint())?;
+        validate_record_batch_matches_catalog(catalog, &batch).map_err(|_| invalid_checkpoint())?;
+        for row_idx in 0..batch.num_rows() {
+            let mut values = Map::with_capacity(value_columns.len());
+            for column in &value_columns {
+                values.insert(
+                    column.column_id.clone(),
+                    super::two_input_join::typed_join_arrow_value(&batch, column, row_idx)
+                        .map_err(|_| invalid_checkpoint())?,
+                );
+            }
+            let multiplicity =
+                super::two_input_join::typed_join_arrow_value(&batch, weight_column, row_idx)
+                    .map_err(|_| invalid_checkpoint())?
+                    .as_i64()
+                    .ok_or_else(invalid_checkpoint)?;
+            out.push(OrderedWindowRow {
+                key: Value::Null,
+                values,
+                multiplicity,
+            });
+        }
+    }
+    Ok(out)
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -892,8 +1456,9 @@ pub struct OrderedWindowRuntime {
     logical_plan: VelorixLogicalViewPlanV1,
     partitions: BTreeMap<String, OrderedPartition>,
     key_partitions: BTreeMap<String, String>,
+    partition_order: BTreeMap<String, BTreeSet<(Vec<u8>, String)>>,
     partition_outputs: BTreeMap<String, DeltaBatch>,
-    published_output: DeltaBatch,
+    published_output_map: BTreeMap<Vec<u8>, DeltaRecord>,
     input_frontiers: Vec<RelationFrontier>,
     input_event_time_frontiers: Vec<InputEventTimeFrontier>,
     applied_epochs: BTreeMap<String, LogicalEpoch>,
@@ -1000,8 +1565,9 @@ impl OrderedWindowRuntime {
             limits: RuntimeResourceLimits::default(),
             suppress_apply_snapshot: false,
             key_partitions: BTreeMap::new(),
+            partition_order: BTreeMap::new(),
             partition_outputs: BTreeMap::new(),
-            published_output: DeltaBatch::default(),
+            published_output_map: BTreeMap::new(),
             input_frontiers: Vec::new(),
             input_event_time_frontiers: Vec::new(),
             applied_epochs: BTreeMap::new(),
@@ -2049,6 +2615,57 @@ impl OrderedWindowRuntime {
         }
     }
 
+    fn build_ordered_output_record(
+        &self,
+        row: &OrderedWindowRow,
+        mut values: Map<String, Value>,
+    ) -> Result<Option<DeltaRecord>, StandingProgramRuntimeError> {
+        if let Some(qualify) = &self.plan.qualify_expr {
+            if !Self::qualify_matches(qualify, &values)? {
+                return Ok(None);
+            }
+        }
+        if self.plan.schema_version == 3 {
+            return Ok(Some(DeltaRecord::new(
+                DeltaKey::from_json(Value::Object(values)),
+                DeltaValue::from_json(Value::Null),
+                1,
+            )));
+        }
+        let key = if self.plan.schema_version == 2 {
+            let aliases = velorix_core::view_plan::supported_ordered_window_output_primary_key(
+                &self.catalog,
+                &self.plan,
+            )
+            .map_err(|_| invalid_runtime_state())?;
+            Value::Object(
+                self.catalog
+                    .relation_schema
+                    .primary_key_column_ids
+                    .iter()
+                    .zip(aliases)
+                    .map(|(id, alias)| (alias, row.values[id].clone()))
+                    .collect(),
+            )
+        } else if let Some(id) = &self.plan.output_key_input_column_id {
+            row.values
+                .get(id)
+                .cloned()
+                .ok_or_else(invalid_runtime_state)?
+        } else {
+            row.key.clone()
+        };
+        if key.is_null() {
+            return Err(invalid_runtime_state());
+        }
+        values.remove(&self.plan.output_key_column_id);
+        Ok(Some(DeltaRecord::new(
+            DeltaKey::from_json(key),
+            DeltaValue::from_json(Value::Object(values)),
+            1,
+        )))
+    }
+
     fn emit_partition_records(
         &self,
         rows: &[&OrderedWindowRow],
@@ -2058,56 +2675,671 @@ impl OrderedWindowRuntime {
         let records = rows
             .iter()
             .zip(values)
-            .map(|(row, mut values)| {
-                if let Some(qualify) = &self.plan.qualify_expr {
-                    if !Self::qualify_matches(qualify, &values)? {
-                        return Ok(None);
-                    }
-                }
-                if self.plan.schema_version == 3 {
-                    return Ok(Some(DeltaRecord::new(
-                        DeltaKey::from_json(Value::Object(values)),
-                        DeltaValue::from_json(Value::Null),
-                        1,
-                    )));
-                }
-                let key = if self.plan.schema_version == 2 {
-                    let aliases =
-                        velorix_core::view_plan::supported_ordered_window_output_primary_key(
-                            &self.catalog,
-                            &self.plan,
-                        )
-                        .map_err(|_| invalid_runtime_state())?;
-                    Value::Object(
-                        self.catalog
-                            .relation_schema
-                            .primary_key_column_ids
-                            .iter()
-                            .zip(aliases)
-                            .map(|(id, alias)| (alias, row.values[id].clone()))
-                            .collect(),
-                    )
-                } else if let Some(id) = &self.plan.output_key_input_column_id {
-                    row.values
-                        .get(id)
-                        .cloned()
-                        .ok_or_else(invalid_runtime_state)?
-                } else {
-                    row.key.clone()
+            .map(|(row, values)| {
+                let Some(record) = self.build_ordered_output_record(row, values)? else {
+                    return Ok(None);
                 };
-                if key.is_null() || !output_keys.insert(sql_equality_key(&key)) {
+                if self.plan.schema_version != 3
+                    && !output_keys.insert(sql_equality_key(record.key.as_json()))
+                {
                     return Err(invalid_runtime_state());
                 }
-                values.remove(&self.plan.output_key_column_id);
-                Ok(Some(DeltaRecord::new(
-                    DeltaKey::from_json(key),
-                    DeltaValue::from_json(Value::Object(values)),
-                    1,
-                )))
+                Ok(Some(record))
             })
             .filter_map(Result::transpose)
             .collect::<Result<Vec<_>, StandingProgramRuntimeError>>()?;
         Ok(DeltaBatch::from_records(records))
+    }
+
+    fn published_output_batch(&self) -> DeltaBatch {
+        DeltaBatch::from_records(self.published_output_map.values().cloned())
+    }
+
+    pub(super) fn into_materialized_delta(self) -> DeltaBatch {
+        DeltaBatch::from_records(self.published_output_map.into_values())
+    }
+
+    fn incremental_window_bounds(&self) -> Option<(usize, usize)> {
+        if self.plan.schema_version == 3
+            || self.has_cross_partition_specs()
+            || self.plan.qualify_expr.is_some()
+        {
+            return None;
+        }
+        let primary_spec = self.primary_window_spec();
+        for key in &primary_spec.order_by {
+            let col = catalog_column_by_id(&self.catalog, &key.column_id).ok()?;
+            if !is_scalar_order_encodable(&col.physical_arrow_type) {
+                return None;
+            }
+        }
+        for id in &self.catalog.relation_schema.primary_key_column_ids {
+            let col = catalog_column_by_id(&self.catalog, id).ok()?;
+            if !is_scalar_order_encodable(&col.physical_arrow_type) {
+                return None;
+            }
+        }
+        let mut max_prec = 0usize;
+        let mut max_foll = 0usize;
+        let bound_to_rel = |b: &OrderedWindowFrameBoundV1| -> Option<isize> {
+            match b {
+                OrderedWindowFrameBoundV1::Preceding(k) => {
+                    let k = usize::try_from(*k).ok()?;
+                    if k > MAX_INCREMENTAL_WINDOW_OFFSET {
+                        return None;
+                    }
+                    Some(-(k as isize))
+                }
+                OrderedWindowFrameBoundV1::CurrentRow => Some(0),
+                OrderedWindowFrameBoundV1::Following(k) => {
+                    let k = usize::try_from(*k).ok()?;
+                    if k > MAX_INCREMENTAL_WINDOW_OFFSET {
+                        return None;
+                    }
+                    Some(k as isize)
+                }
+                OrderedWindowFrameBoundV1::UnboundedPreceding
+                | OrderedWindowFrameBoundV1::UnboundedFollowing => None,
+            }
+        };
+        for output in &self.plan.outputs {
+            if let Some(spec) = &output.window_spec {
+                if spec != &primary_spec {
+                    return None;
+                }
+            }
+            match &output.function {
+                OrderedWindowFunctionV1::Lag { offset, .. }
+                | OrderedWindowFunctionV1::LagWithDefault { offset, .. } => {
+                    let off = usize::try_from(*offset).ok()?;
+                    if off > MAX_INCREMENTAL_WINDOW_OFFSET {
+                        return None;
+                    }
+                    max_prec = max_prec.max(off);
+                }
+                OrderedWindowFunctionV1::Lead { offset, .. } => {
+                    let off = usize::try_from(*offset).ok()?;
+                    if off > MAX_INCREMENTAL_WINDOW_OFFSET {
+                        return None;
+                    }
+                    max_foll = max_foll.max(off);
+                }
+                OrderedWindowFunctionV1::FirstValue {
+                    frame,
+                    ignore_nulls: false,
+                    ..
+                }
+                | OrderedWindowFunctionV1::LastValue {
+                    frame,
+                    ignore_nulls: false,
+                    ..
+                }
+                | OrderedWindowFunctionV1::NthValue {
+                    frame,
+                    ignore_nulls: false,
+                    ..
+                } => {
+                    if frame.units != OrderedWindowFrameUnitsV1::Rows {
+                        return None;
+                    }
+                    let start = bound_to_rel(&frame.start)?;
+                    let end = bound_to_rel(&frame.end)?;
+                    if start < 0 {
+                        max_prec = max_prec.max((-start) as usize);
+                    }
+                    if end < 0 {
+                        max_prec = max_prec.max((-end) as usize);
+                    }
+                    if start > 0 {
+                        max_foll = max_foll.max(start as usize);
+                    }
+                    if end > 0 {
+                        max_foll = max_foll.max(end as usize);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some((max_prec, max_foll))
+    }
+
+    fn evaluate_incremental_row(
+        &self,
+        row: &OrderedWindowRow,
+        preds: &[&OrderedWindowRow],
+        succs: &[&OrderedWindowRow],
+        expansion: &mut (usize, usize),
+    ) -> Result<DeltaRecord, StandingProgramRuntimeError> {
+        let mut values = Map::new();
+        for projection in &self.plan.projections {
+            let value = row
+                .values
+                .get(&projection.input_column_id)
+                .ok_or_else(invalid_runtime_state)?;
+            let value = self.clone_output_value(&projection.output_column_id, value, expansion)?;
+            values.insert(projection.output_column_id.clone(), value);
+        }
+        let rel_row = |rel: isize| -> Option<&OrderedWindowRow> {
+            if rel == 0 {
+                Some(row)
+            } else if rel < 0 {
+                preds.get((-rel - 1) as usize).copied()
+            } else {
+                succs.get((rel - 1) as usize).copied()
+            }
+        };
+        let bound_to_rel = |b: &OrderedWindowFrameBoundV1| -> isize {
+            match b {
+                OrderedWindowFrameBoundV1::Preceding(k) => -(*k as isize),
+                OrderedWindowFrameBoundV1::CurrentRow => 0,
+                OrderedWindowFrameBoundV1::Following(k) => *k as isize,
+                OrderedWindowFrameBoundV1::UnboundedPreceding => isize::MIN,
+                OrderedWindowFrameBoundV1::UnboundedFollowing => isize::MAX,
+            }
+        };
+        for output in &self.plan.outputs {
+            let val: &Value = match &output.function {
+                OrderedWindowFunctionV1::Lag {
+                    value_column_id,
+                    offset,
+                } => {
+                    if *offset == 0 {
+                        row.values.get(value_column_id).unwrap_or(&Value::Null)
+                    } else {
+                        usize::try_from(*offset)
+                            .ok()
+                            .and_then(|o| o.checked_sub(1))
+                            .and_then(|i| preds.get(i))
+                            .and_then(|r| r.values.get(value_column_id))
+                            .unwrap_or(&Value::Null)
+                    }
+                }
+                OrderedWindowFunctionV1::LagWithDefault {
+                    value_column_id,
+                    offset,
+                    default_value,
+                } => {
+                    if *offset == 0 {
+                        row.values.get(value_column_id).unwrap_or(default_value)
+                    } else {
+                        usize::try_from(*offset)
+                            .ok()
+                            .and_then(|o| o.checked_sub(1))
+                            .and_then(|i| preds.get(i))
+                            .and_then(|r| r.values.get(value_column_id))
+                            .unwrap_or(default_value)
+                    }
+                }
+                OrderedWindowFunctionV1::Lead {
+                    value_column_id,
+                    offset,
+                    default_value,
+                } => {
+                    let fallback = default_value.as_ref().unwrap_or(&Value::Null);
+                    if *offset == 0 {
+                        row.values.get(value_column_id).unwrap_or(fallback)
+                    } else {
+                        usize::try_from(*offset)
+                            .ok()
+                            .and_then(|o| o.checked_sub(1))
+                            .and_then(|i| succs.get(i))
+                            .and_then(|r| r.values.get(value_column_id))
+                            .unwrap_or(fallback)
+                    }
+                }
+                OrderedWindowFunctionV1::FirstValue {
+                    value_column_id,
+                    frame,
+                    ignore_nulls: false,
+                } => {
+                    let start = bound_to_rel(&frame.start);
+                    let end = bound_to_rel(&frame.end);
+                    let mut found = None;
+                    if start <= end {
+                        for rel in start..=end {
+                            if let Some(r) = rel_row(rel) {
+                                found = r.values.get(value_column_id);
+                                break;
+                            }
+                        }
+                    }
+                    found.unwrap_or(&Value::Null)
+                }
+                OrderedWindowFunctionV1::LastValue {
+                    value_column_id,
+                    frame,
+                    ignore_nulls: false,
+                } => {
+                    let start = bound_to_rel(&frame.start);
+                    let end = bound_to_rel(&frame.end);
+                    let mut found = None;
+                    if start <= end {
+                        for rel in (start..=end).rev() {
+                            if let Some(r) = rel_row(rel) {
+                                found = r.values.get(value_column_id);
+                                break;
+                            }
+                        }
+                    }
+                    found.unwrap_or(&Value::Null)
+                }
+                OrderedWindowFunctionV1::NthValue {
+                    value_column_id,
+                    n,
+                    frame,
+                    ignore_nulls: false,
+                } => {
+                    let target = usize::try_from(*n).unwrap_or(usize::MAX);
+                    let start = bound_to_rel(&frame.start);
+                    let end = bound_to_rel(&frame.end);
+                    let mut found = None;
+                    if target > 0 && start <= end {
+                        let mut seen = 0usize;
+                        for rel in start..=end {
+                            if let Some(r) = rel_row(rel) {
+                                seen += 1;
+                                if seen == target {
+                                    found = r.values.get(value_column_id);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    found.unwrap_or(&Value::Null)
+                }
+                _ => return Err(invalid_runtime_state()),
+            };
+            let cloned = self.clone_output_value(&output.output_column_id, val, expansion)?;
+            values.insert(output.output_column_id.clone(), cloned);
+        }
+        self.build_ordered_output_record(row, values)?
+            .ok_or_else(invalid_runtime_state)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_incremental_fast(
+        &mut self,
+        changes: BTreeMap<String, Vec<DeltaRecord>>,
+        max_prec: usize,
+        max_foll: usize,
+        frontiers: Vec<RelationFrontier>,
+        event_frontiers: Vec<InputEventTimeFrontier>,
+        logical_epoch: LogicalEpoch,
+        idempotency: String,
+        idempotency_key: EpochIdempotencyKey,
+        include_snapshot: bool,
+    ) -> Result<EpochCommit, StandingProgramRuntimeError> {
+        use std::ops::Bound;
+        let primary_spec = self.primary_window_spec();
+        let order_columns = primary_spec
+            .order_by
+            .iter()
+            .map(|k| Ok((catalog_column_by_id(&self.catalog, &k.column_id)?, k)))
+            .collect::<Result<Vec<_>, StandingProgramRuntimeError>>()?;
+        let key_columns = self
+            .catalog
+            .relation_schema
+            .primary_key_column_ids
+            .iter()
+            .map(|id| catalog_column_by_id(&self.catalog, id))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Phase 1: Validate all net changes and build removal/insert plans without mutating self.
+        struct KeyMutation {
+            row_id: String,
+            old_part_and_sort: Option<(String, Vec<u8>)>,
+            new_row: Option<(String, Vec<u8>, OrderedWindowRow)>,
+            old_out_key: Option<Vec<u8>>,
+        }
+        let mut mutations = Vec::with_capacity(changes.len());
+        let mut affected: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut removed_output_keys: Vec<Vec<u8>> = Vec::new();
+        for (row_id, mut records) in changes {
+            let old_part = self.key_partitions.get(&row_id).cloned();
+            let old_sort = if let Some(ref p) = old_part {
+                let row = self
+                    .partitions
+                    .get(p)
+                    .and_then(|rows| rows.get(&row_id))
+                    .ok_or_else(invalid_runtime_state)?;
+                records.push(DeltaRecord::new(
+                    DeltaKey::from_json(row.key.clone()),
+                    DeltaValue::from_json(Value::Object(row.values.clone())),
+                    row.multiplicity,
+                ));
+                let sk = encode_ordered_window_sort_key(&order_columns, &key_columns, row)?;
+                Some((p.clone(), sk))
+            } else {
+                None
+            };
+            let net = DeltaBatch::from_records(records)
+                .net_rows()
+                .map_err(|_| invalid_runtime_state())?;
+            if net.len() > 1 || net.first().is_some_and(|r| r.weight != 1) {
+                return Err(invalid_runtime_state());
+            }
+            let new_row = if let Some(record) = net.first() {
+                let values = record
+                    .value
+                    .as_json()
+                    .as_object()
+                    .cloned()
+                    .ok_or_else(invalid_runtime_state)?;
+                if !self.plan.order_column_id.is_empty()
+                    && values.get(&self.plan.order_column_id).is_none()
+                {
+                    return Err(invalid_runtime_state());
+                }
+                let p = self.partition_id(&values)?;
+                let row = OrderedWindowRow {
+                    key: record.key.as_json().clone(),
+                    values,
+                    multiplicity: record.weight,
+                };
+                let sk = encode_ordered_window_sort_key(&order_columns, &key_columns, &row)?;
+                Some((p, sk, row))
+            } else {
+                None
+            };
+            let old_out_key = if let Some((ref p, _)) = old_sort {
+                if new_row.is_none() {
+                    let row = &self.partitions[p][&row_id];
+                    let out_key_json = if self.plan.schema_version == 2 {
+                        let aliases =
+                            velorix_core::view_plan::supported_ordered_window_output_primary_key(
+                                &self.catalog,
+                                &self.plan,
+                            )
+                            .map_err(|_| invalid_runtime_state())?;
+                        Value::Object(
+                            self.catalog
+                                .relation_schema
+                                .primary_key_column_ids
+                                .iter()
+                                .zip(aliases)
+                                .map(|(id, alias)| (alias, row.values[id].clone()))
+                                .collect(),
+                        )
+                    } else if let Some(id) = &self.plan.output_key_input_column_id {
+                        row.values
+                            .get(id)
+                            .cloned()
+                            .ok_or_else(invalid_runtime_state)?
+                    } else {
+                        row.key.clone()
+                    };
+                    Some(
+                        velorix_core::delta::encode_key_ordered(&out_key_json)
+                            .as_bytes()
+                            .to_vec(),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            // Collect neighbors of the old position BEFORE removing from partition_order.
+            if let Some((ref p, ref sk)) = old_sort {
+                if let Some(set) = self.partition_order.get(p) {
+                    let entry = (sk.clone(), row_id.clone());
+                    for (_, nb_id) in set.range(..entry.clone()).rev().take(max_foll) {
+                        affected.insert((p.clone(), nb_id.clone()));
+                    }
+                    for (_, nb_id) in set
+                        .range((Bound::Excluded(entry), Bound::Unbounded))
+                        .take(max_prec)
+                    {
+                        affected.insert((p.clone(), nb_id.clone()));
+                    }
+                }
+            }
+            mutations.push(KeyMutation {
+                row_id,
+                old_part_and_sort: old_sort,
+                new_row,
+                old_out_key,
+            });
+        }
+
+        // Phase 2: Mutate partitions/key_partitions/partition_order with rollback journal.
+        struct RollbackEntry {
+            row_id: String,
+            old_part_sort_row: Option<(String, Vec<u8>, OrderedWindowRow)>,
+            new_part_sort: Option<(String, Vec<u8>)>,
+        }
+        let mut state_journal = Vec::with_capacity(mutations.len());
+        let mut touched_parts: BTreeSet<String> = BTreeSet::new();
+        for m in mutations {
+            let old_part_sort_row = if let Some((old_p, old_sk)) = m.old_part_and_sort {
+                touched_parts.insert(old_p.clone());
+                let old_row = self
+                    .partitions
+                    .get_mut(&old_p)
+                    .and_then(|rows| rows.remove(&m.row_id))
+                    .ok_or_else(invalid_runtime_state)?;
+                if let Some(set) = self.partition_order.get_mut(&old_p) {
+                    set.remove(&(old_sk.clone(), m.row_id.clone()));
+                }
+                self.key_partitions.remove(&m.row_id);
+                Some((old_p, old_sk, old_row))
+            } else {
+                None
+            };
+            let new_part_sort = if let Some((new_p, new_sk, row)) = m.new_row {
+                touched_parts.insert(new_p.clone());
+                self.key_partitions.insert(m.row_id.clone(), new_p.clone());
+                self.partitions
+                    .entry(new_p.clone())
+                    .or_default()
+                    .insert(m.row_id.clone(), row);
+                self.partition_order
+                    .entry(new_p.clone())
+                    .or_default()
+                    .insert((new_sk.clone(), m.row_id.clone()));
+                affected.insert((new_p.clone(), m.row_id.clone()));
+                Some((new_p, new_sk))
+            } else {
+                if let Some(out_key) = m.old_out_key {
+                    removed_output_keys.push(out_key);
+                }
+                None
+            };
+            state_journal.push(RollbackEntry {
+                row_id: m.row_id,
+                old_part_sort_row,
+                new_part_sort,
+            });
+        }
+
+        // Collect neighbors of newly inserted/updated positions AFTER insertion.
+        for rb in &state_journal {
+            if let Some((ref p, ref sk)) = rb.new_part_sort {
+                if let Some(set) = self.partition_order.get(p) {
+                    let entry = (sk.clone(), rb.row_id.clone());
+                    for (_, nb_id) in set.range(..entry.clone()).rev().take(max_foll) {
+                        affected.insert((p.clone(), nb_id.clone()));
+                    }
+                    for (_, nb_id) in set
+                        .range((Bound::Excluded(entry), Bound::Unbounded))
+                        .take(max_prec)
+                    {
+                        affected.insert((p.clone(), nb_id.clone()));
+                    }
+                }
+            }
+        }
+
+        // Phase 3: Evaluate ONLY the affected rows using &self, then apply deltas cleanly.
+        let mut expansion = (0, 0);
+        let eval_result: Result<Vec<(Vec<u8>, DeltaRecord)>, StandingProgramRuntimeError> =
+            (|| {
+                let mut pending = Vec::with_capacity(affected.len());
+                for (p, row_id) in affected {
+                    let (Some(rows), Some(set)) =
+                        (self.partitions.get(&p), self.partition_order.get(&p))
+                    else {
+                        continue;
+                    };
+                    let Some(row) = rows.get(&row_id) else {
+                        continue;
+                    };
+                    let sk = encode_ordered_window_sort_key(&order_columns, &key_columns, row)?;
+                    let entry = (sk, row_id.clone());
+                    let preds: Vec<&OrderedWindowRow> = if max_prec == 0 {
+                        Vec::new()
+                    } else {
+                        set.range(..entry.clone())
+                            .rev()
+                            .take(max_prec)
+                            .filter_map(|(_, id)| rows.get(id))
+                            .collect()
+                    };
+                    let succs: Vec<&OrderedWindowRow> = if max_foll == 0 {
+                        Vec::new()
+                    } else {
+                        set.range((Bound::Excluded(entry), Bound::Unbounded))
+                            .take(max_foll)
+                            .filter_map(|(_, id)| rows.get(id))
+                            .collect()
+                    };
+                    self.limits
+                        .charge_expansion(&mut expansion.0, &mut expansion.1, 0, 1)?;
+                    let new_record =
+                        self.evaluate_incremental_row(row, &preds, &succs, &mut expansion)?;
+                    let out_key = ordered_output_map_key(self.plan.schema_version, &new_record);
+                    pending.push((out_key, new_record));
+                }
+                Ok(pending)
+            })();
+        let rollback_state =
+            |rt: &mut Self, state_journal: Vec<RollbackEntry>, touched_parts: BTreeSet<String>| {
+                for rb in state_journal.into_iter().rev() {
+                    if let Some((new_p, new_sk)) = rb.new_part_sort {
+                        if let Some(rows) = rt.partitions.get_mut(&new_p) {
+                            rows.remove(&rb.row_id);
+                        }
+                        if let Some(set) = rt.partition_order.get_mut(&new_p) {
+                            set.remove(&(new_sk, rb.row_id.clone()));
+                        }
+                        rt.key_partitions.remove(&rb.row_id);
+                    }
+                    if let Some((old_p, old_sk, old_row)) = rb.old_part_sort_row {
+                        rt.key_partitions.insert(rb.row_id.clone(), old_p.clone());
+                        rt.partitions
+                            .entry(old_p.clone())
+                            .or_default()
+                            .insert(rb.row_id.clone(), old_row);
+                        rt.partition_order
+                            .entry(old_p)
+                            .or_default()
+                            .insert((old_sk, rb.row_id));
+                    }
+                }
+                for p in touched_parts {
+                    if rt.partitions.get(&p).is_some_and(BTreeMap::is_empty) {
+                        rt.partitions.remove(&p);
+                        rt.partition_order.remove(&p);
+                    }
+                }
+            };
+        let pending_records = match eval_result {
+            Ok(pending) => pending,
+            Err(err) => {
+                rollback_state(self, state_journal, touched_parts);
+                return Err(err);
+            }
+        };
+        let mut delta_records =
+            Vec::with_capacity(removed_output_keys.len() + pending_records.len() * 2);
+        let mut output_journal: OrderedOutputJournal =
+            Vec::with_capacity(removed_output_keys.len() + pending_records.len());
+        let mut output_seen: BTreeSet<Vec<u8>> = BTreeSet::new();
+        for out_key in removed_output_keys {
+            if let Some(prev) = self.published_output_map.remove(&out_key) {
+                if output_seen.insert(out_key.clone()) {
+                    output_journal.push((out_key, Some(prev.clone())));
+                }
+                delta_records.push(DeltaRecord::new(prev.key, prev.value, -prev.weight));
+            }
+        }
+        for (out_key, new_record) in pending_records {
+            if let Some(prev) = self.published_output_map.get(&out_key) {
+                if prev == &new_record {
+                    continue;
+                }
+                let prev_owned = prev.clone();
+                if output_seen.insert(out_key.clone()) {
+                    output_journal.push((out_key.clone(), Some(prev_owned.clone())));
+                }
+                delta_records.push(DeltaRecord::new(
+                    prev_owned.key,
+                    prev_owned.value,
+                    -prev_owned.weight,
+                ));
+            } else if output_seen.insert(out_key.clone()) {
+                output_journal.push((out_key.clone(), None));
+            }
+            delta_records.push(new_record.clone());
+            self.published_output_map.insert(out_key, new_record);
+        }
+
+        let finalize_result: Result<
+            (DeltaBatch, Option<RecordBatch>),
+            StandingProgramRuntimeError,
+        > = (|| {
+            let delta = DeltaBatch::from_records(
+                DeltaBatch::from_records(delta_records)
+                    .net_rows()
+                    .map_err(|_| invalid_runtime_state())?,
+            );
+            let output_batch = if include_snapshot {
+                let batch = self.published_output_batch();
+                Some(self.output_batch(&batch)?)
+            } else {
+                None
+            };
+            Ok((delta, output_batch))
+        })();
+        let (delta, output_batch) = match finalize_result {
+            Ok(done) => done,
+            Err(err) => {
+                rollback_ordered_output_delta(&mut self.published_output_map, output_journal);
+                rollback_state(self, state_journal, touched_parts);
+                return Err(err);
+            }
+        };
+        for p in touched_parts {
+            if self.partitions.get(&p).is_some_and(BTreeMap::is_empty) {
+                self.partitions.remove(&p);
+                self.partition_order.remove(&p);
+            }
+        }
+        self.input_frontiers = frontiers.clone();
+        self.input_event_time_frontiers = event_frontiers.clone();
+        self.applied_epochs.insert(idempotency, logical_epoch);
+        retain_recent_applied_epochs(&mut self.applied_epochs);
+        self.logical_epoch = logical_epoch;
+        Ok(EpochCommit {
+            logical_epoch,
+            idempotency_key,
+            input_frontiers: frontiers,
+            input_event_time_frontiers: event_frontiers,
+            output_deltas: vec![ViewOutputDelta {
+                view_id: self.identity.view_ids[0].clone(),
+                schema_fingerprint: self.output_schema.schema_fingerprint.clone(),
+                delta,
+            }],
+            output_batches: output_batch
+                .map(|batch| {
+                    vec![ViewOutputBatch {
+                        view_id: self.identity.view_ids[0].clone(),
+                        schema_fingerprint: self.output_schema.schema_fingerprint.clone(),
+                        batches: vec![batch],
+                    }]
+                })
+                .unwrap_or_default(),
+        })
     }
 
     fn input_delta(
@@ -2247,12 +3479,10 @@ impl OrderedWindowRuntime {
             // same key ordering as materialized_generic_delta_page_batch.
             let key: Value = serde_json::from_str(token).map_err(|_| invalid_runtime_state())?;
             let encoded = encode_kv_ordered(&key, &Value::Null);
-            self.published_output
-                .net_rows()
-                .map_err(|_| invalid_runtime_state())?
-                .partition_point(|row| {
-                    encode_kv_ordered(row.key.as_json(), &Value::Null) <= encoded
-                })
+            self.published_output_map
+                .values()
+                .filter(|row| encode_kv_ordered(row.key.as_json(), &Value::Null) <= encoded)
+                .count()
         };
         let page_token = serde_json::to_string(&(self.logical_epoch, offset))
             .map_err(|_| invalid_runtime_state())?;
@@ -2364,7 +3594,7 @@ impl StandingProgramRuntime for OrderedWindowRuntime {
                     vec![ViewOutputBatch {
                         view_id: self.identity.view_ids[0].clone(),
                         schema_fingerprint: self.output_schema.schema_fingerprint.clone(),
-                        batches: vec![self.output_batch(&self.published_output)?],
+                        batches: vec![self.output_batch(&self.published_output_batch())?],
                     }]
                 } else {
                     Vec::new()
@@ -2401,6 +3631,26 @@ impl StandingProgramRuntime for OrderedWindowRuntime {
             }
             advance_input_frontier(&mut frontiers, input)?;
             advance_input_event_time_frontier(&mut event_frontiers, input)?;
+        }
+        let retained_rows: usize =
+            self.partitions.values().map(BTreeMap::len).sum::<usize>() + changes.len();
+        let estimated_bytes = retained_rows.saturating_mul(512);
+        let needs_exact_checkpoint = self.limits.max_checkpoint_bytes <= 1_048_576
+            || estimated_bytes >= self.limits.max_checkpoint_bytes / 2;
+        if !needs_exact_checkpoint {
+            if let Some((max_prec, max_foll)) = self.incremental_window_bounds() {
+                return self.apply_incremental_fast(
+                    changes,
+                    max_prec,
+                    max_foll,
+                    frontiers,
+                    event_frontiers,
+                    logical_epoch,
+                    idempotency,
+                    idempotency_key,
+                    include_snapshot,
+                );
+            }
         }
         let mut staged = BTreeMap::<String, OrderedPartition>::new();
         let mut key_updates = Vec::new();
@@ -2534,52 +3784,111 @@ impl StandingProgramRuntime for OrderedWindowRuntime {
                 .net_rows()
                 .map_err(|_| invalid_runtime_state())?,
         );
-        let next_output = DeltaBatch::from_records(
-            self.published_output
-                .combine(&delta)
-                .net_rows()
-                .map_err(|_| invalid_runtime_state())?,
-        );
-        let output_batch = include_snapshot
-            .then(|| self.output_batch(&next_output))
-            .transpose()?;
-        let mut output_keys = BTreeSet::new();
-        for row in next_output.records() {
-            if self.plan.schema_version != 3
-                && !output_keys.insert(sql_equality_key(row.key.as_json()))
-            {
-                return Err(invalid_runtime_state());
+        if needs_exact_checkpoint {
+            let mut candidate = self.clone();
+            apply_ordered_output_delta(
+                &mut candidate.published_output_map,
+                &delta,
+                candidate.plan.schema_version,
+            )?;
+            let output_batch = if include_snapshot {
+                Some(candidate.output_batch(&candidate.published_output_batch())?)
+            } else {
+                None
+            };
+            for (partition, rows) in staged {
+                if rows.is_empty() {
+                    candidate.partitions.remove(&partition);
+                    candidate.partition_outputs.remove(&partition);
+                    candidate.partition_order.remove(&partition);
+                } else {
+                    candidate.partitions.insert(partition, rows);
+                }
             }
+            for (partition, output) in updated_outputs {
+                if candidate.partitions.contains_key(&partition) {
+                    candidate.partition_outputs.insert(partition, output);
+                }
+            }
+            for (key, partition) in key_updates {
+                if let Some(partition) = partition {
+                    candidate.key_partitions.insert(key, partition);
+                } else {
+                    candidate.key_partitions.remove(&key);
+                }
+            }
+            if candidate.incremental_window_bounds().is_some() {
+                candidate.rebuild_partition_order()?;
+            }
+            candidate.input_frontiers = frontiers.clone();
+            candidate.input_event_time_frontiers = event_frontiers.clone();
+            candidate.applied_epochs.insert(idempotency, logical_epoch);
+            retain_recent_applied_epochs(&mut candidate.applied_epochs);
+            candidate.logical_epoch = logical_epoch;
+            candidate.checkpoint()?;
+            *self = candidate;
+            return Ok(EpochCommit {
+                logical_epoch,
+                idempotency_key,
+                input_frontiers: frontiers,
+                input_event_time_frontiers: event_frontiers,
+                output_deltas: vec![ViewOutputDelta {
+                    view_id: self.identity.view_ids[0].clone(),
+                    schema_fingerprint: self.output_schema.schema_fingerprint.clone(),
+                    delta,
+                }],
+                output_batches: output_batch
+                    .map(|batch| {
+                        vec![ViewOutputBatch {
+                            view_id: self.identity.view_ids[0].clone(),
+                            schema_fingerprint: self.output_schema.schema_fingerprint.clone(),
+                            batches: vec![batch],
+                        }]
+                    })
+                    .unwrap_or_default(),
+            });
         }
-        let mut candidate = self.clone();
+        let output_journal = apply_ordered_output_delta(
+            &mut self.published_output_map,
+            &delta,
+            self.plan.schema_version,
+        )?;
+        let output_batch = if include_snapshot {
+            match self.output_batch(&self.published_output_batch()) {
+                Ok(batch) => Some(batch),
+                Err(err) => {
+                    rollback_ordered_output_delta(&mut self.published_output_map, output_journal);
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
         for (partition, rows) in staged {
             if rows.is_empty() {
-                candidate.partitions.remove(&partition);
-                candidate.partition_outputs.remove(&partition);
+                self.partitions.remove(&partition);
+                self.partition_outputs.remove(&partition);
             } else {
-                candidate.partitions.insert(partition, rows);
+                self.partitions.insert(partition, rows);
             }
         }
         for (partition, output) in updated_outputs {
-            if candidate.partitions.contains_key(&partition) {
-                candidate.partition_outputs.insert(partition, output);
+            if self.partitions.contains_key(&partition) {
+                self.partition_outputs.insert(partition, output);
             }
         }
         for (key, partition) in key_updates {
             if let Some(partition) = partition {
-                candidate.key_partitions.insert(key, partition);
+                self.key_partitions.insert(key, partition);
             } else {
-                candidate.key_partitions.remove(&key);
+                self.key_partitions.remove(&key);
             }
         }
-        candidate.published_output = next_output;
-        candidate.input_frontiers = frontiers.clone();
-        candidate.input_event_time_frontiers = event_frontiers.clone();
-        candidate.applied_epochs.insert(idempotency, logical_epoch);
-        retain_recent_applied_epochs(&mut candidate.applied_epochs);
-        candidate.logical_epoch = logical_epoch;
-        candidate.checkpoint()?;
-        *self = candidate;
+        self.input_frontiers = frontiers.clone();
+        self.input_event_time_frontiers = event_frontiers.clone();
+        self.applied_epochs.insert(idempotency, logical_epoch);
+        retain_recent_applied_epochs(&mut self.applied_epochs);
+        self.logical_epoch = logical_epoch;
         Ok(EpochCommit {
             logical_epoch,
             idempotency_key,
@@ -2628,27 +3937,28 @@ impl StandingProgramRuntime for OrderedWindowRuntime {
                 view_id: view.view_id,
             });
         }
+        let published_output = self.published_output_batch();
         let (batch, next_page_token) = if self.plan.schema_version >= 2 {
             self.limits.validate_page(
-                &self.published_output,
+                &published_output,
                 self.logical_epoch,
                 &self.snapshot_budget_page(&page)?,
             )?;
             super::output::materialized_bag_delta_page_batch(
                 &self.output_schema,
-                &self.published_output,
+                &published_output,
                 self.logical_epoch,
                 page,
             )?
         } else {
             self.limits.validate_page(
-                &self.published_output,
+                &published_output,
                 self.logical_epoch,
                 &self.snapshot_budget_page(&page)?,
             )?;
             materialized_generic_delta_page_batch(
                 &self.key_first_schema()?,
-                &self.published_output,
+                &published_output,
                 self.logical_epoch,
                 page,
             )?
@@ -2663,23 +3973,46 @@ impl StandingProgramRuntime for OrderedWindowRuntime {
     }
 
     fn checkpoint(&self) -> Result<RuntimeCheckpoint, StandingProgramRuntimeError> {
-        let payload = OrderedWindowCheckpoint {
-            schema_version: CHECKPOINT_PAYLOAD_SCHEMA_VERSION,
-            runtime_kind: ORDERED_WINDOW_RUNTIME_KIND.to_string(),
-            catalog: self.catalog.clone(),
-            input_schema: self.input_schema.clone(),
-            output_schema: self.output_schema.clone(),
-            view_sql: self.view_sql.clone(),
-            plan: self.plan.clone(),
-            logical_plan: self.logical_plan.clone(),
-            partitions: self.partitions.clone(),
-            published_output: self.published_output.clone(),
-            input_frontiers: self.input_frontiers.clone(),
-            input_event_time_frontiers: self.input_event_time_frontiers.clone(),
-            applied_epochs: self.applied_epochs.clone(),
-            logical_epoch: self.logical_epoch,
+        let payload = if can_encode_ordered_rows_ipc(&self.catalog) {
+            let rows_ipc = encode_ordered_rows_ipc(&self.catalog, &self.partitions)?;
+            let published_output_hash =
+                canonical_published_output_hash(&self.published_output_map)?;
+            let v2 = OrderedWindowCheckpointV2 {
+                schema_version: ORDERED_WINDOW_CHECKPOINT_SCHEMA_VERSION_V2,
+                runtime_kind: ORDERED_WINDOW_RUNTIME_KIND.to_string(),
+                catalog: self.catalog.clone(),
+                input_schema: self.input_schema.clone(),
+                output_schema: self.output_schema.clone(),
+                view_sql: self.view_sql.clone(),
+                plan: self.plan.clone(),
+                logical_plan: self.logical_plan.clone(),
+                rows_ipc,
+                published_output_hash,
+                input_frontiers: self.input_frontiers.clone(),
+                input_event_time_frontiers: self.input_event_time_frontiers.clone(),
+                applied_epochs: self.applied_epochs.clone(),
+                logical_epoch: self.logical_epoch,
+            };
+            self.limits.checkpoint_arrow(&v2)?
+        } else {
+            let payload = OrderedWindowCheckpoint {
+                schema_version: CHECKPOINT_PAYLOAD_SCHEMA_VERSION,
+                runtime_kind: ORDERED_WINDOW_RUNTIME_KIND.to_string(),
+                catalog: self.catalog.clone(),
+                input_schema: self.input_schema.clone(),
+                output_schema: self.output_schema.clone(),
+                view_sql: self.view_sql.clone(),
+                plan: self.plan.clone(),
+                logical_plan: self.logical_plan.clone(),
+                partitions: self.partitions.clone(),
+                published_output: self.published_output_batch(),
+                input_frontiers: self.input_frontiers.clone(),
+                input_event_time_frontiers: self.input_event_time_frontiers.clone(),
+                applied_epochs: self.applied_epochs.clone(),
+                logical_epoch: self.logical_epoch,
+            };
+            self.limits.checkpoint_arrow(&payload)?
         };
-        let payload = self.limits.checkpoint_arrow(&payload)?;
         Ok(RuntimeCheckpoint {
             identity: self.identity.clone(),
             logical_epoch: self.logical_epoch,
@@ -2754,7 +4087,7 @@ impl StandingProgramRuntime for OrderedWindowRuntime {
                 checkpoint,
                 runtime_kind: ORDERED_WINDOW_RUNTIME_KIND.to_string(),
                 output_schema: self.output_schema.clone(),
-                live_bag_output: include_live_output.then(|| self.published_output.clone()),
+                live_bag_output: include_live_output.then(|| self.published_output_batch()),
                 live_keyed_output: None,
                 keyed_plan_json: None,
             },
@@ -2767,6 +4100,34 @@ impl StandingProgramRuntime for OrderedWindowRuntime {
 }
 
 impl OrderedWindowRuntime {
+    fn rebuild_partition_order(&mut self) -> Result<(), StandingProgramRuntimeError> {
+        self.partition_order.clear();
+        let primary_spec = self.primary_window_spec();
+        let order_columns = primary_spec
+            .order_by
+            .iter()
+            .map(|k| Ok((catalog_column_by_id(&self.catalog, &k.column_id)?, k)))
+            .collect::<Result<Vec<_>, StandingProgramRuntimeError>>()?;
+        let key_columns = self
+            .catalog
+            .relation_schema
+            .primary_key_column_ids
+            .iter()
+            .map(|id| catalog_column_by_id(&self.catalog, id))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (p, rows) in &self.partitions {
+            let mut set = BTreeSet::new();
+            for (row_id, row) in rows {
+                let sk = encode_ordered_window_sort_key(&order_columns, &key_columns, row)?;
+                set.insert((sk, row_id.clone()));
+            }
+            if !set.is_empty() {
+                self.partition_order.insert(p.clone(), set);
+            }
+        }
+        Ok(())
+    }
+
     pub fn restore_with_limits(
         checkpoint: RuntimeCheckpoint,
         limits: RuntimeResourceLimits,
@@ -2783,28 +4144,138 @@ impl OrderedWindowRuntime {
         {
             return Err(invalid_checkpoint());
         }
-        let payload: OrderedWindowCheckpoint =
-            velorix_core::arrow_state::from_state(&state.payload)
-                .map_err(|_| invalid_checkpoint())?;
-        if payload.schema_version != CHECKPOINT_PAYLOAD_SCHEMA_VERSION
-            || payload.runtime_kind != ORDERED_WINDOW_RUNTIME_KIND
-            || payload.logical_epoch != checkpoint.logical_epoch
-            || payload.input_frontiers != checkpoint.input_frontiers
-            || payload.input_event_time_frontiers != checkpoint.input_event_time_frontiers
-        {
+        let schema_version = state
+            .payload
+            .field::<u32>("schema_version")
+            .map_err(|_| invalid_checkpoint())?
+            .ok_or_else(invalid_checkpoint)?;
+        let (
+            catalog,
+            input_schema,
+            output_schema,
+            view_sql,
+            plan,
+            logical_plan,
+            partitions,
+            expected_published_v1,
+            expected_hash_v2,
+            input_frontiers,
+            input_event_time_frontiers,
+            applied_epochs,
+            logical_epoch,
+        ) = if schema_version == ORDERED_WINDOW_CHECKPOINT_SCHEMA_VERSION_V2 {
+            let payload: OrderedWindowCheckpointV2 =
+                velorix_core::arrow_state::from_state(&state.payload)
+                    .map_err(|_| invalid_checkpoint())?;
+            if payload.runtime_kind != ORDERED_WINDOW_RUNTIME_KIND
+                || payload.logical_epoch != checkpoint.logical_epoch
+                || payload.input_frontiers != checkpoint.input_frontiers
+                || payload.input_event_time_frontiers != checkpoint.input_event_time_frontiers
+            {
+                return Err(invalid_checkpoint());
+            }
+            let decoded_rows = decode_ordered_rows_ipc(
+                &payload.catalog,
+                &payload.rows_ipc,
+                limits.max_checkpoint_bytes,
+            )?;
+            let mut partitions: BTreeMap<String, OrderedPartition> = BTreeMap::new();
+            let tmp_plan_v = payload.plan.schema_version;
+            for mut row in decoded_rows {
+                let key = if tmp_plan_v == 3 {
+                    Value::Object(row.values.clone())
+                } else {
+                    let keys = payload
+                        .catalog
+                        .relation_schema
+                        .primary_key_column_ids
+                        .iter()
+                        .map(|id| row.values.get(id).cloned().ok_or_else(invalid_checkpoint))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if tmp_plan_v == 1 {
+                        keys.into_iter().next().ok_or_else(invalid_checkpoint)?
+                    } else {
+                        Value::Array(keys)
+                    }
+                };
+                let row_id = if tmp_plan_v != 3 {
+                    sql_equality_key(&key)
+                } else {
+                    velorix_core::delta::encode_key_ordered(&key)
+                        .as_bytes()
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect()
+                };
+                row.key = key;
+                let p =
+                    Self::partition_id_for_cols(&payload.plan.partition_column_ids, &row.values)
+                        .map_err(|_| invalid_checkpoint())?;
+                if partitions
+                    .entry(p)
+                    .or_default()
+                    .insert(row_id, row)
+                    .is_some()
+                {
+                    return Err(invalid_checkpoint());
+                }
+            }
+            (
+                payload.catalog,
+                payload.input_schema,
+                payload.output_schema,
+                payload.view_sql,
+                payload.plan,
+                payload.logical_plan,
+                partitions,
+                None,
+                Some(payload.published_output_hash),
+                payload.input_frontiers,
+                payload.input_event_time_frontiers,
+                payload.applied_epochs,
+                payload.logical_epoch,
+            )
+        } else if schema_version == CHECKPOINT_PAYLOAD_SCHEMA_VERSION {
+            let payload: OrderedWindowCheckpoint =
+                velorix_core::arrow_state::from_state(&state.payload)
+                    .map_err(|_| invalid_checkpoint())?;
+            if payload.runtime_kind != ORDERED_WINDOW_RUNTIME_KIND
+                || payload.logical_epoch != checkpoint.logical_epoch
+                || payload.input_frontiers != checkpoint.input_frontiers
+                || payload.input_event_time_frontiers != checkpoint.input_event_time_frontiers
+            {
+                return Err(invalid_checkpoint());
+            }
+            (
+                payload.catalog,
+                payload.input_schema,
+                payload.output_schema,
+                payload.view_sql,
+                payload.plan,
+                payload.logical_plan,
+                payload.partitions,
+                Some(payload.published_output),
+                None,
+                payload.input_frontiers,
+                payload.input_event_time_frontiers,
+                payload.applied_epochs,
+                payload.logical_epoch,
+            )
+        } else {
             return Err(invalid_checkpoint());
-        }
+        };
         let mut runtime = Self::new_with_logical_plan_and_limits(
             checkpoint.identity,
-            payload.catalog,
-            payload.input_schema,
-            payload.output_schema,
-            payload.view_sql,
-            payload.plan,
-            payload.logical_plan,
+            catalog,
+            input_schema,
+            output_schema,
+            view_sql,
+            plan,
+            logical_plan,
             limits,
         )?;
-        runtime.partitions = payload.partitions;
+        runtime.partitions = partitions;
+        let is_incremental = runtime.incremental_window_bounds().is_some();
         let mut outputs = Vec::new();
         for (partition, rows) in &runtime.partitions {
             if rows.is_empty() {
@@ -2850,7 +4321,9 @@ impl OrderedWindowRuntime {
             if !runtime.has_cross_partition_specs() {
                 let output = runtime.evaluate_partition(rows, &mut (0, 0))?;
                 outputs.extend_from_slice(output.records());
-                runtime.partition_outputs.insert(partition.clone(), output);
+                if !is_incremental {
+                    runtime.partition_outputs.insert(partition.clone(), output);
+                }
             }
         }
         if runtime.has_cross_partition_specs() {
@@ -2873,37 +4346,63 @@ impl OrderedWindowRuntime {
                 .net_rows()
                 .map_err(|_| invalid_checkpoint())?,
         );
-        if expected.net_rows().map_err(|_| invalid_checkpoint())?
-            != payload
-                .published_output
-                .net_rows()
-                .map_err(|_| invalid_checkpoint())?
-        {
-            return Err(invalid_checkpoint());
+        if let Some(published_v1) = expected_published_v1 {
+            if expected.net_rows().map_err(|_| invalid_checkpoint())?
+                != published_v1.net_rows().map_err(|_| invalid_checkpoint())?
+            {
+                return Err(invalid_checkpoint());
+            }
         }
         runtime.validate_output_types_in_chunks(&expected)?;
         let mut keys = BTreeSet::new();
+        let mut output_map = BTreeMap::new();
         for row in expected.records() {
             if runtime.plan.schema_version != 3 && !keys.insert(sql_equality_key(row.key.as_json()))
             {
                 return Err(invalid_checkpoint());
             }
+            let out_key = ordered_output_map_key(runtime.plan.schema_version, row);
+            output_map.insert(out_key, row.clone());
         }
-        if payload
-            .applied_epochs
-            .values()
-            .any(|epoch| *epoch > payload.logical_epoch)
-        {
+        if let Some(expected_hash) = expected_hash_v2 {
+            if canonical_published_output_hash(&output_map)? != expected_hash {
+                return Err(invalid_checkpoint());
+            }
+        }
+        if applied_epochs.values().any(|epoch| *epoch > logical_epoch) {
             return Err(invalid_checkpoint());
         }
-        runtime.published_output = expected;
-        runtime.input_frontiers = payload.input_frontiers;
-        runtime.input_event_time_frontiers = payload.input_event_time_frontiers;
-        runtime.applied_epochs = payload.applied_epochs;
+        if is_incremental {
+            runtime.rebuild_partition_order()?;
+        }
+        runtime.published_output_map = output_map;
+        runtime.input_frontiers = input_frontiers;
+        runtime.input_event_time_frontiers = input_event_time_frontiers;
+        runtime.applied_epochs = applied_epochs;
         retain_recent_applied_epochs(&mut runtime.applied_epochs);
-        runtime.logical_epoch = payload.logical_epoch;
+        runtime.logical_epoch = logical_epoch;
         Ok(runtime)
     }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct OrderedWindowCheckpointV2 {
+    schema_version: u32,
+    runtime_kind: String,
+    catalog: VelorixRelationCatalogV1,
+    input_schema: RelationSchema,
+    output_schema: RelationSchema,
+    view_sql: String,
+    plan: SupportedOrderedWindowPlanV1,
+    logical_plan: VelorixLogicalViewPlanV1,
+    #[serde(with = "raw_bytes_ipc")]
+    rows_ipc: Vec<u8>,
+    published_output_hash: String,
+    input_frontiers: Vec<RelationFrontier>,
+    input_event_time_frontiers: Vec<InputEventTimeFrontier>,
+    applied_epochs: BTreeMap<String, LogicalEpoch>,
+    logical_epoch: LogicalEpoch,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -3293,7 +4792,7 @@ mod ordered_predicate_tests {
                 .unwrap();
             assert_eq!(k.value(0), 2);
             let restored = OrderedWindowRuntime::restore(rt.checkpoint().unwrap()).unwrap();
-            assert_eq!(restored.published_output, rt.published_output);
+            assert_eq!(restored.published_output_map, rt.published_output_map);
         }
         let sql = "SELECT k, FIRST_VALUE(j) OVER (ORDER BY k) AS v FROM r QUALIFY v = 1";
         assert!(validate_supported_ordered_window_sql(sql, &catalog(&["k"])).is_err());

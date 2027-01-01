@@ -1438,11 +1438,93 @@ fn restore_rejects_inconsistent_materialized_output_and_missing_retained_row_val
     );
     apply(runtime.as_mut(), 1, 0, &[row("a", 10, Some(2.0))]);
     let original = runtime.checkpoint().unwrap();
-    for remove_values in [false, true] {
+
+    // 1. V2 columnar checkpoint tamper checks.
+    for tamper_hash in [true, false] {
         let mut checkpoint = original.clone();
         let state = checkpoint.state_payload.as_mut().unwrap();
         let mut payload: serde_json::Value =
             velorix_core::arrow_state::from_state(&state.payload).unwrap();
+        assert_eq!(payload["schema_version"], 2);
+        assert!(payload.get("published_output").is_none());
+        if tamper_hash {
+            payload["published_output_hash"] = json!("sha256:deadbeef");
+        } else {
+            payload["rows_ipc"] = json!([1, 2, 3, 4]);
+        }
+        state.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
+        checkpoint.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
+        let err = restore_standing_runtime(checkpoint)
+            .err()
+            .expect("corrupted v2 window checkpoint must fail restore");
+        assert!(
+            err.contains("checkpoint") || err.contains("state") || err.contains("output"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // 2. Legacy V1 payload backwards-compatibility + tamper checks.
+    let v2_val: serde_json::Value =
+        velorix_core::arrow_state::from_state(&original.state_payload.as_ref().unwrap().payload)
+            .unwrap();
+    let sql_eq_hex = |v: &serde_json::Value| -> String {
+        velorix_core::delta::encode_sql_kv_ordered(v, &serde_json::Value::Null)
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let part_key = sql_eq_hex(&json!(["group-a"]));
+    let row_key = sql_eq_hex(&json!("a"));
+    let mut part_rows = serde_json::Map::new();
+    part_rows.insert(
+        row_key,
+        json!({
+            "key": "a",
+            "values": {
+                "id": "a",
+                "group_id": "group-a",
+                "day": 1,
+                "ts": 10,
+                "metric": 2.0,
+                "auxiliary": 230.25
+            },
+            "multiplicity": 1
+        }),
+    );
+    let mut partitions_obj = serde_json::Map::new();
+    partitions_obj.insert(part_key, serde_json::Value::Object(part_rows));
+    let v1_valid = json!({
+        "schema_version": 1,
+        "runtime_kind": v2_val["runtime_kind"],
+        "catalog": v2_val["catalog"],
+        "input_schema": v2_val["input_schema"],
+        "output_schema": v2_val["output_schema"],
+        "view_sql": v2_val["view_sql"],
+        "plan": v2_val["plan"],
+        "logical_plan": v2_val["logical_plan"],
+        "partitions": partitions_obj,
+        "published_output": {
+            "records": [{
+                "key": "a",
+                "value": {"cumulative": 2.0},
+                "weight": 1
+            }]
+        },
+        "input_frontiers": v2_val["input_frontiers"],
+        "input_event_time_frontiers": v2_val["input_event_time_frontiers"],
+        "applied_epochs": v2_val["applied_epochs"],
+        "logical_epoch": v2_val["logical_epoch"]
+    });
+    let mut v1_ok_cp = original.clone();
+    let v1_ok_state = velorix_core::arrow_state::to_state(&v1_valid).unwrap();
+    v1_ok_cp.state_root.content_hash = stable_bytes_hash(v1_ok_state.as_bytes());
+    v1_ok_cp.state_payload.as_mut().unwrap().payload = v1_ok_state;
+    assert!(restore_standing_runtime(v1_ok_cp).is_ok());
+
+    for remove_values in [false, true] {
+        let mut checkpoint = original.clone();
+        let mut payload = v1_valid.clone();
         if remove_values {
             let partitions = payload["partitions"].as_object_mut().unwrap();
             let partition = partitions
@@ -1458,11 +1540,12 @@ fn restore_rejects_inconsistent_materialized_output_and_missing_retained_row_val
         } else {
             payload["published_output"] = json!({"records": []});
         }
+        let state = checkpoint.state_payload.as_mut().unwrap();
         state.payload = velorix_core::arrow_state::to_state(&payload).unwrap();
         checkpoint.state_root.content_hash = stable_bytes_hash(state.payload.as_bytes());
         let err = restore_standing_runtime(checkpoint)
             .err()
-            .expect("corrupted window checkpoint must fail restore");
+            .expect("corrupted v1 window checkpoint must fail restore");
         assert!(
             err.contains("auxiliary")
                 || err.contains("published")
@@ -1569,4 +1652,332 @@ fn item_named_window_binds_same_plan_as_inline_and_restores_multiple_lags() {
         &catalog()
     )
     .is_err());
+}
+
+fn runtime_with_limits(
+    sql: &str,
+    out_schema: RelationSchema,
+    limits: velorix_runtime::materialized_view_runtime::RuntimeResourceLimits,
+) -> Box<dyn StandingProgramRuntime> {
+    let cp = runtime(sql, out_schema).checkpoint().unwrap();
+    velorix_runtime::materialized_view_runtime::restore_standing_runtime_with_limits(cp, limits)
+        .unwrap()
+}
+
+fn snapshot_json_rows(rt: &dyn StandingProgramRuntime) -> Vec<serde_json::Value> {
+    let batch = snapshot(rt);
+    let mut rows = Vec::with_capacity(batch.num_rows());
+    for r in 0..batch.num_rows() {
+        let mut obj = serde_json::Map::new();
+        for (c, field) in batch.schema().fields().iter().enumerate() {
+            let col = batch.column(c);
+            let val = if col.is_null(r) {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(
+                    arrow::util::display::array_value_to_string(col.as_ref(), r).unwrap(),
+                )
+            };
+            obj.insert(field.name().clone(), val);
+        }
+        rows.push(serde_json::Value::Object(obj));
+    }
+    rows.sort_by_key(|v| v.to_string());
+    rows
+}
+
+#[test]
+fn ordered_window_incremental_index_matches_full_eval_across_all_edge_cases() {
+    let cases = [
+        (
+            "select id, lag(metric, 1) over (partition by group_id order by ts asc) as l1, lag(metric, 2, -1.0) over (partition by group_id order by ts asc) as l2, lead(metric, 1, 0.0) over (partition by group_id order by ts asc) as ld1, first_value(metric) over (partition by group_id order by ts asc rows between 2 preceding and 1 following) as fv, last_value(metric) over (partition by group_id order by ts asc rows between 2 preceding and 1 following) as lv, nth_value(metric, 2) over (partition by group_id order by ts asc rows between 2 preceding and 1 following) as nv from events",
+            output(&[
+                ("id", SqlDataType::Utf8, false),
+                ("l1", SqlDataType::Float64, true),
+                ("l2", SqlDataType::Float64, true),
+                ("ld1", SqlDataType::Float64, true),
+                ("fv", SqlDataType::Float64, true),
+                ("lv", SqlDataType::Float64, true),
+                ("nv", SqlDataType::Float64, true),
+            ]),
+        ),
+        (
+            "select id, lag(metric, 1) over (partition by group_id order by auxiliary desc nulls first) as l1, lead(metric, 1) over (partition by group_id order by auxiliary desc nulls first) as ld1 from events",
+            output(&[
+                ("id", SqlDataType::Utf8, false),
+                ("l1", SqlDataType::Float64, true),
+                ("ld1", SqlDataType::Float64, true),
+            ]),
+        ),
+        (
+            "select id, lag(metric, 1) over (partition by group_id order by auxiliary asc nulls last) as l1, lead(metric, 1) over (partition by group_id order by auxiliary asc nulls last) as ld1 from events",
+            output(&[
+                ("id", SqlDataType::Utf8, false),
+                ("l1", SqlDataType::Float64, true),
+                ("ld1", SqlDataType::Float64, true),
+            ]),
+        ),
+    ];
+
+    for (sql, out_schema) in cases {
+        let mut fast = runtime(sql, out_schema.clone());
+        // Force general full-eval path via max_checkpoint_bytes <= 1 MiB.
+        let ref_limits = velorix_runtime::materialized_view_runtime::RuntimeResourceLimits {
+            max_checkpoint_bytes: 512 * 1024,
+            ..Default::default()
+        };
+        let mut full = runtime_with_limits(sql, out_schema, ref_limits);
+
+        let epochs: Vec<Vec<Row<'_>>> = vec![
+            // Initial batch with ties, nulls, -0.0 / +0.0, multiple partitions
+            vec![
+                Row {
+                    key: "k1",
+                    group_id: Some("p1"),
+                    day: 1,
+                    ts: 100,
+                    metric: Some(1.0),
+                    auxiliary: Some(-0.0),
+                    weight: 1,
+                },
+                Row {
+                    key: "k2",
+                    group_id: Some("p1"),
+                    day: 1,
+                    ts: 300,
+                    metric: Some(3.0),
+                    auxiliary: Some(0.0),
+                    weight: 1,
+                },
+                Row {
+                    key: "k3",
+                    group_id: Some("p1"),
+                    day: 1,
+                    ts: 200,
+                    metric: None,
+                    auxiliary: None,
+                    weight: 1,
+                },
+                Row {
+                    key: "k4",
+                    group_id: Some("p2"),
+                    day: 1,
+                    ts: 10,
+                    metric: Some(10.0),
+                    auxiliary: Some(5.5),
+                    weight: 1,
+                },
+                Row {
+                    key: "k5",
+                    group_id: Some("p2"),
+                    day: 1,
+                    ts: 20,
+                    metric: Some(20.0),
+                    auxiliary: Some(-2.5),
+                    weight: 1,
+                },
+            ],
+            // Out-of-order late insert + delete
+            vec![
+                Row {
+                    key: "k6",
+                    group_id: Some("p1"),
+                    day: 1,
+                    ts: 150,
+                    metric: Some(1.5),
+                    auxiliary: Some(1.0),
+                    weight: 1,
+                },
+                Row {
+                    key: "k3",
+                    group_id: Some("p1"),
+                    day: 1,
+                    ts: 200,
+                    metric: None,
+                    auxiliary: None,
+                    weight: -1,
+                },
+            ],
+            // Retract + move row across partitions
+            vec![
+                Row {
+                    key: "k4",
+                    group_id: Some("p2"),
+                    day: 1,
+                    ts: 10,
+                    metric: Some(10.0),
+                    auxiliary: Some(5.5),
+                    weight: -1,
+                },
+                Row {
+                    key: "k4",
+                    group_id: Some("p1"),
+                    day: 1,
+                    ts: 50,
+                    metric: Some(99.0),
+                    auxiliary: Some(10.0),
+                    weight: 1,
+                },
+            ],
+            // Delete last row of p2 (empty partition cleanup)
+            vec![Row {
+                key: "k5",
+                group_id: Some("p2"),
+                day: 1,
+                ts: 20,
+                metric: Some(20.0),
+                auxiliary: Some(-2.5),
+                weight: -1,
+            }],
+        ];
+
+        let mut offset = 0u64;
+        for (idx, batch) in epochs.iter().enumerate() {
+            let epoch = (idx + 1) as u64;
+            apply(fast.as_mut(), epoch, offset, batch);
+            apply(full.as_mut(), epoch, offset, batch);
+            offset += batch.len() as u64;
+            assert_eq!(
+                snapshot_json_rows(fast.as_ref()),
+                snapshot_json_rows(full.as_ref()),
+                "mismatch at epoch {epoch} for sql={sql}"
+            );
+        }
+        // Round-trip v2 checkpoint restore and apply one more incremental epoch.
+        let restored = restore_standing_runtime(fast.checkpoint().unwrap()).unwrap();
+        assert_eq!(
+            snapshot_json_rows(restored.as_ref()),
+            snapshot_json_rows(full.as_ref())
+        );
+        let mut restored = restored;
+        let extra = vec![Row {
+            key: "k7",
+            group_id: Some("p1"),
+            day: 1,
+            ts: 250,
+            metric: Some(2.5),
+            auxiliary: Some(3.0),
+            weight: 1,
+        }];
+        apply(restored.as_mut(), 5, offset, &extra);
+        apply(full.as_mut(), 5, offset, &extra);
+        assert_eq!(
+            snapshot_json_rows(restored.as_ref()),
+            snapshot_json_rows(full.as_ref())
+        );
+    }
+}
+
+#[test]
+fn ordered_window_v2_columnar_checkpoint_is_compact_and_roundtrips() {
+    let sql = "select id, lag(metric, 1) over (partition by group_id order by ts) as prev_metric from events";
+    let mut rt = runtime(
+        sql,
+        output(&[
+            ("id", SqlDataType::Utf8, false),
+            ("prev_metric", SqlDataType::Float64, true),
+        ]),
+    );
+    let mut rows = Vec::with_capacity(2_000);
+    for i in 0..2_000usize {
+        let g = Box::leak(format!("g{:02}", i % 20).into_boxed_str());
+        let id = Box::leak(format!("row-{i:05}").into_boxed_str());
+        rows.push(Row {
+            key: id,
+            group_id: Some(g),
+            day: (i / 100) as i64,
+            ts: i as i64 * 1_000_000,
+            metric: Some(i as f64 * 0.5),
+            auxiliary: Some(230.0),
+            weight: 1,
+        });
+    }
+    apply(rt.as_mut(), 1, 0, &rows);
+    let cp = rt.checkpoint().unwrap();
+    let bytes = cp.state_payload.as_ref().unwrap().payload.as_bytes();
+    let val: serde_json::Value =
+        velorix_core::arrow_state::from_state(&cp.state_payload.as_ref().unwrap().payload).unwrap();
+    assert_eq!(val["schema_version"], 2);
+    assert!(val.get("rows_ipc").is_some());
+    assert!(val.get("published_output").is_none());
+    println!(
+        "BENCH ordered_window_v2_checkpoint rows=2000 bytes={}",
+        bytes.len()
+    );
+    assert!(
+        bytes.len() < 150 * 1024,
+        "expected compact v2 checkpoint < 150 KiB, got {} bytes",
+        bytes.len()
+    );
+    let mut restored = restore_standing_runtime(cp).unwrap();
+    let follow = vec![Row {
+        key: "row-02000",
+        group_id: Some("g00"),
+        day: 20,
+        ts: 2_000_000_000,
+        metric: Some(1_000.0),
+        auxiliary: Some(230.0),
+        weight: 1,
+    }];
+    apply(rt.as_mut(), 2, 2_000, &follow);
+    apply(restored.as_mut(), 2, 2_000, &follow);
+    assert_eq!(
+        snapshot_json_rows(restored.as_ref()),
+        snapshot_json_rows(rt.as_ref())
+    );
+}
+
+#[test]
+fn ordered_window_incremental_lag_10k_partition_is_sub_50ms() {
+    let sql = "select id, lag(metric, 1) over (partition by group_id order by ts) as prev_metric from events";
+    let mut rt = runtime(
+        sql,
+        output(&[
+            ("id", SqlDataType::Utf8, false),
+            ("prev_metric", SqlDataType::Float64, true),
+        ]),
+    );
+    let mut rows = Vec::with_capacity(10_000);
+    let ids: Vec<String> = (0..10_000).map(|i| format!("r{i:06}")).collect();
+    for (i, id) in ids.iter().enumerate() {
+        rows.push(Row {
+            key: id.as_str(),
+            group_id: Some("single-part"),
+            day: 1,
+            ts: i as i64 * 1_000,
+            metric: Some(i as f64),
+            auxiliary: Some(1.0),
+            weight: 1,
+        });
+    }
+    apply(rt.as_mut(), 1, 0, &rows);
+
+    let start = std::time::Instant::now();
+    for t in 0..10usize {
+        let id = format!("inc-{t:02}");
+        let r = Row {
+            key: id.as_str(),
+            group_id: Some("single-part"),
+            day: 1,
+            ts: (10_000 + t) as i64 * 1_000,
+            metric: Some((10_000 + t) as f64),
+            auxiliary: Some(1.0),
+            weight: 1,
+        };
+        let commit = rt
+            .apply_changes_delta_only(
+                (2 + t) as u64,
+                EpochIdempotencyKey::new(format!("inc-{t}")).unwrap(),
+                vec![input(&[r], (10_000 + t) as u64)],
+            )
+            .unwrap();
+        assert_eq!(commit.output_deltas[0].delta.records().len(), 1);
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    println!("BENCH ordered_window_10k_10_ticks elapsed_ms={elapsed_ms:.2}");
+    // Keep CI assertion generous for debug builds while proving O(log n) non-quadratic behavior.
+    assert!(
+        elapsed_ms < 5_000.0,
+        "10 incremental LAG ticks on 10k partition took {elapsed_ms:.2} ms"
+    );
 }

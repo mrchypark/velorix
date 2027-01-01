@@ -1020,20 +1020,126 @@ impl SetOpsRuntime {
         } else {
             output_delta
         };
-        let mut candidate = self.clone();
+        let total_retained_rows = self.output.len()
+            + output_delta.records().len()
+            + self.sources.iter().map(BTreeMap::len).sum::<usize>()
+            + updates.iter().map(BTreeMap::len).sum::<usize>();
+        let estimated_bytes = total_retained_rows.saturating_mul(512);
+        let needs_exact_checkpoint = self.limits.max_checkpoint_bytes <= 1_048_576
+            || estimated_bytes >= self.limits.max_checkpoint_bytes / 2;
+        if needs_exact_checkpoint {
+            let mut candidate = self.clone();
+            let mut staged_rank = None;
+            let output_delta = if let Some(bounds) = self.rank_slice() {
+                let (updates, bytes) = self.rank_updates(&output_delta)?;
+                candidate.rank_bytes = bytes;
+                let ranked = self.ranked_output(&updates, bounds)?;
+                staged_rank = Some(updates);
+                let diff = self
+                    .materialized_delta()
+                    .diff(&DeltaBatch::from_records(ranked.into_values()))
+                    .map_err(|_| invalid_runtime_state())?;
+                DeltaBatch::from_records(diff.net_rows().map_err(|_| invalid_runtime_state())?)
+            } else {
+                output_delta
+            };
+            let output_updates = prepare_bag(&self.output, &output_delta)?;
+            let units =
+                DeltaBatch::from_records(output_delta.records().iter().map(|row| DeltaRecord {
+                    weight: 1,
+                    ..row.clone()
+                }));
+            output::ordered_bag_page(
+                &self.output_schema,
+                &units,
+                self.epochs.logical_epoch,
+                SnapshotPageRequest::default(),
+                &[],
+                &self.timestamp_units,
+            )?;
+            let output_batches = if snapshot {
+                let mut rows = self
+                    .output
+                    .iter()
+                    .filter(|(key, _)| !output_updates.contains_key(*key))
+                    .map(|(_, row)| row.clone())
+                    .collect::<Vec<_>>();
+                rows.extend(
+                    output_updates
+                        .values()
+                        .filter(|row| row.weight > 0)
+                        .cloned(),
+                );
+                vec![ViewOutputBatch {
+                    view_id: self.identity.view_ids[0].clone(),
+                    schema_fingerprint: self.output_schema.schema_fingerprint.clone(),
+                    batches: vec![self.batch(&DeltaBatch::from_records(rows))?],
+                }]
+            } else {
+                Vec::new()
+            };
+            if matches!(
+                &candidate.logical_plan.execution,
+                VelorixLogicalViewExecutionV1::Constant { .. }
+            ) {
+                candidate.initialized = true;
+            }
+            for (source, update) in candidate.sources.iter_mut().zip(updates) {
+                commit_bag(source, update);
+            }
+            for (index, groups) in group_updates {
+                candidate.group_counts[index] = groups;
+            }
+            if let Some(count_updates) = count_updates {
+                commit_bag(&mut candidate.distinct_counts, count_updates);
+            }
+            commit_bag(&mut candidate.output, output_updates);
+            candidate.epochs = next;
+            // Detach from the prior generation without consuming a sibling's
+            // payload. A rejected candidate leaves the committed handoff intact.
+            candidate.validated_checkpoint = None;
+            let checked = candidate.checkpoint()?;
+            candidate.validated_checkpoint =
+                Some(std::sync::Arc::new(std::sync::Mutex::new(Some(checked))));
+            *self = candidate;
+            if let Some(updates) = staged_rank.filter(|u| !u.is_empty()) {
+                let index = std::sync::Arc::make_mut(&mut self.rank_candidates);
+                for (key, row) in updates {
+                    if row.weight == 0 {
+                        index.remove(&key);
+                    } else {
+                        index.insert(key, row);
+                    }
+                }
+            }
+            return Ok(EpochCommit {
+                logical_epoch: epoch,
+                idempotency_key: key,
+                input_frontiers: self.epochs.input_frontiers.clone(),
+                input_event_time_frontiers: self.epochs.input_event_time_frontiers.clone(),
+                output_deltas: vec![ViewOutputDelta {
+                    view_id: self.identity.view_ids[0].clone(),
+                    schema_fingerprint: self.output_schema.schema_fingerprint.clone(),
+                    delta: output_delta,
+                }],
+                output_batches,
+            });
+        }
         let mut staged_rank = None;
-        let output_delta = if let Some(bounds) = self.rank_slice() {
+        let (output_delta, next_rank_bytes) = if let Some(bounds) = self.rank_slice() {
             let (updates, bytes) = self.rank_updates(&output_delta)?;
-            candidate.rank_bytes = bytes;
             let ranked = self.ranked_output(&updates, bounds)?;
             staged_rank = Some(updates);
             let diff = self
                 .materialized_delta()
                 .diff(&DeltaBatch::from_records(ranked.into_values()))
                 .map_err(|_| invalid_runtime_state())?;
-            DeltaBatch::from_records(diff.net_rows().map_err(|_| invalid_runtime_state())?)
+            (
+                DeltaBatch::from_records(diff.net_rows().map_err(|_| invalid_runtime_state())?),
+                Some(bytes),
+            )
         } else {
-            output_delta
+            (output_delta, None)
         };
         let output_updates = prepare_bag(&self.output, &output_delta)?;
         let units =
@@ -1070,30 +1176,27 @@ impl SetOpsRuntime {
         } else {
             Vec::new()
         };
+        if let Some(bytes) = next_rank_bytes {
+            self.rank_bytes = bytes;
+        }
         if matches!(
-            &candidate.logical_plan.execution,
+            &self.logical_plan.execution,
             VelorixLogicalViewExecutionV1::Constant { .. }
         ) {
-            candidate.initialized = true;
+            self.initialized = true;
         }
-        for (source, update) in candidate.sources.iter_mut().zip(updates) {
+        for (source, update) in self.sources.iter_mut().zip(updates) {
             commit_bag(source, update);
         }
         for (index, groups) in group_updates {
-            candidate.group_counts[index] = groups;
+            self.group_counts[index] = groups;
         }
         if let Some(count_updates) = count_updates {
-            commit_bag(&mut candidate.distinct_counts, count_updates);
+            commit_bag(&mut self.distinct_counts, count_updates);
         }
-        commit_bag(&mut candidate.output, output_updates);
-        candidate.epochs = next;
-        // Detach from the prior generation without consuming a sibling's
-        // payload. A rejected candidate leaves the committed handoff intact.
-        candidate.validated_checkpoint = None;
-        let checked = candidate.checkpoint()?;
-        candidate.validated_checkpoint =
-            Some(std::sync::Arc::new(std::sync::Mutex::new(Some(checked))));
-        *self = candidate;
+        commit_bag(&mut self.output, output_updates);
+        self.epochs = next;
+        self.validated_checkpoint = None;
         if let Some(updates) = staged_rank.filter(|u| !u.is_empty()) {
             let index = std::sync::Arc::make_mut(&mut self.rank_candidates);
             for (key, row) in updates {
@@ -3006,6 +3109,9 @@ mod tests {
                 nullable: false,
             }],
         );
+        // Exercise the exact-checkpoint handoff path (enabled when the checkpoint
+        // budget is tight or near capacity).
+        runtime.limits.max_checkpoint_bytes = 512 * 1024;
         runtime
             .apply_changes_delta_only(
                 1,
