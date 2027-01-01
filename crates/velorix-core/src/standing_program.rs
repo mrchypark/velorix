@@ -106,7 +106,7 @@ impl EpochIdempotencyKey {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum RelationInputEncodingV1 {
     /// Direct source-relation ingest rows carrying the source catalog weight
     /// column (usually +1 per row).
@@ -836,9 +836,32 @@ pub trait StandingProgramRuntime {
 
     fn checkpoint(&self) -> Result<RuntimeCheckpoint, StandingProgramRuntimeError>;
 
+    /// Return a lightweight checkpoint header without serializing accumulated
+    /// operator state, enabling incremental delta checkpointing.
+    fn checkpoint_header_for_delta(
+        &self,
+        state_content_hash: String,
+        include_live_output: bool,
+    ) -> Result<Option<DeltaCheckpointHeader>, StandingProgramRuntimeError> {
+        let _ = (state_content_hash, include_live_output);
+        Ok(None)
+    }
+
     fn restore(checkpoint: RuntimeCheckpoint) -> Result<Self, StandingProgramRuntimeError>
     where
         Self: Sized;
+}
+
+/// Lightweight checkpoint header and optional live output returned when a
+/// runtime supports incremental delta checkpointing without full state export.
+#[derive(Clone, Debug)]
+pub struct DeltaCheckpointHeader {
+    pub checkpoint: RuntimeCheckpoint,
+    pub runtime_kind: String,
+    pub output_schema: RelationSchema,
+    pub live_bag_output: Option<DeltaBatch>,
+    pub live_keyed_output: Option<DeltaBatch>,
+    pub keyed_plan_json: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]

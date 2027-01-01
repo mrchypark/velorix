@@ -600,9 +600,19 @@ pub(super) async fn load_active_view_record_with_cache_status(
             .await
             .map_err(materialized_view_registry_error_to_api)
             .map(|bytes| (bytes, !fetched.load(std::sync::atomic::Ordering::Relaxed)))?;
-        let spec = registry
-            .parse_and_validate_spec_bytes(&record.view_id, &record.spec_hash, &bytes)
-            .map_err(materialized_view_registry_error_to_api)?;
+        let registry_clone = registry.clone();
+        let view_id_for_parse = record.view_id.clone();
+        let spec_hash_for_parse = record.spec_hash.clone();
+        let spec = tokio::task::spawn_blocking(move || {
+            registry_clone.parse_and_validate_spec_bytes(
+                &view_id_for_parse,
+                &spec_hash_for_parse,
+                &bytes,
+            )
+        })
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(materialized_view_registry_error_to_api)?;
         cache.insert_decoded_view_spec(key, Arc::new(spec.clone()));
         let active = registry
             .active_view_from_validated_spec(record, spec)
@@ -613,9 +623,13 @@ pub(super) async fn load_active_view_record_with_cache_status(
             .read_spec_bytes(&record.view_id, &record.spec_hash)
             .await
             .map_err(materialized_view_registry_error_to_api)?;
-        let active = registry
-            .active_view_from_spec_bytes(record, &bytes)
-            .map_err(materialized_view_registry_error_to_api)?;
+        let registry_clone = registry.clone();
+        let active = tokio::task::spawn_blocking(move || {
+            registry_clone.active_view_from_spec_bytes(record, &bytes)
+        })
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(materialized_view_registry_error_to_api)?;
         Ok((active, false))
     }
 }
@@ -2628,13 +2642,16 @@ async fn apply_validated_producer_commit_to_consumer_locked(
         &commit.commit_digest,
     )
     .map_err(ApiError::bad_request)?;
-    let apply_result = match apply_standing_runtime_changes_and_checkpoint(
+    let apply_result = match apply_standing_runtime_changes_and_checkpoint_with_delta(
         state,
         Arc::clone(&runtime),
         consumer_epoch,
         idempotency_key,
-        relation_input,
+        vec![relation_input],
         StandingRuntimeBudgetLimits::from_state(state),
+        None,
+        previous_checkpoint.as_ref(),
+        true,
     )
     .await
     {
@@ -2652,6 +2669,11 @@ async fn apply_validated_producer_commit_to_consumer_locked(
         StandingRuntimeCheckpointPersistContext::new(previous_checkpoint, Vec::new(), owner)
             .with_owner_renewal(Arc::clone(&lease.failure))
             .with_event_time_state(apply_result.staged_event_time_state.clone())
+            .with_precomputed_native_dag_output(apply_result.precomputed_native_dag_output)
+            .with_delta_checkpoint(
+                apply_result.delta_checkpoint,
+                apply_result.delta_output_meta,
+            )
             .with_published_relation(published_relation)
             .with_producer_logical_plan(
                 active.runtime.as_ref().and_then(|r| r.logical_plan.clone()),

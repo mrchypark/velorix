@@ -130,7 +130,7 @@ const SOURCE: &str = "standing_runtime_checkpoint_published_output";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct PageIndex {
+pub(super) struct PageIndex {
     /// The bag family that owns this output. Absent for the general
     /// materialized codec, whose pages carry no family binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1787,6 +1787,14 @@ fn cow_page_ref_if_unchanged(
     })
 }
 
+pub(super) fn page_index_for_runtime_kind(runtime_kind: &str, schema: RelationSchema) -> PageIndex {
+    PageIndex {
+        family: bag_publication_family(runtime_kind).then(|| runtime_kind.to_string()),
+        schema,
+        page_stats: None,
+    }
+}
+
 /// Publish a new epoch manifest that CoW-reuses every page from `previous_manifest`
 /// when the epoch's materialized output delta is empty (0 page S3 PUTs, 0 encodes).
 pub(super) async fn reuse_unchanged_manifest_for_empty_delta(
@@ -1796,6 +1804,26 @@ pub(super) async fn reuse_unchanged_manifest_for_empty_delta(
     checkpoint_key: &ObjectKey,
     previous_manifest: &StandingRuntimeOutputManifestRecord,
 ) -> Result<Option<(ObjectKey, StandingRuntimeOutputManifestRecord)>, ApiError> {
+    let expected_index = checkpoint_index(checkpoint)?;
+    reuse_unchanged_manifest_for_empty_delta_with_index(
+        state,
+        checkpoint,
+        view_id,
+        checkpoint_key,
+        previous_manifest,
+        &expected_index,
+    )
+    .await
+}
+
+pub(super) async fn reuse_unchanged_manifest_for_empty_delta_with_index(
+    state: &ApiState,
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    checkpoint_key: &ObjectKey,
+    previous_manifest: &StandingRuntimeOutputManifestRecord,
+    expected_index: &PageIndex,
+) -> Result<Option<(ObjectKey, StandingRuntimeOutputManifestRecord)>, ApiError> {
     if !is_materialized_codec(&previous_manifest.output_encoding)
         || previous_manifest.tenant_id != checkpoint.identity.tenant_id
         || previous_manifest.program_id != checkpoint.identity.program_id
@@ -1804,7 +1832,6 @@ pub(super) async fn reuse_unchanged_manifest_for_empty_delta(
     {
         return Ok(None);
     }
-    let expected_index = checkpoint_index(checkpoint)?;
     if expected_index.schema.relation_id != view_id {
         return Err(invalid());
     }
@@ -1813,7 +1840,7 @@ pub(super) async fn reuse_unchanged_manifest_for_empty_delta(
         checkpoint,
         view_id,
         &previous_manifest.output_encoding,
-        &expected_index,
+        expected_index,
     ) else {
         return Ok(None);
     };
@@ -1884,7 +1911,18 @@ fn publication_with_cow(
     output: DeltaBatch,
     cow: Option<(&ApiState, &StandingRuntimeOutputManifestRecord)>,
 ) -> Result<StandingRuntimeOutputPublication, ApiError> {
-    let mut index = checkpoint_index(checkpoint)?;
+    let index = checkpoint_index(checkpoint)?;
+    publication_with_index_and_cow(checkpoint, view_id, checkpoint_key, index, output, cow)
+}
+
+fn publication_with_index_and_cow(
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    checkpoint_key: &ObjectKey,
+    mut index: PageIndex,
+    output: DeltaBatch,
+    cow: Option<(&ApiState, &StandingRuntimeOutputManifestRecord)>,
+) -> Result<StandingRuntimeOutputPublication, ApiError> {
     if index.schema.relation_id != view_id {
         return Err(invalid());
     }
@@ -2219,6 +2257,120 @@ impl<'a> StreamingBagPageWriter<'a> {
     }
 }
 
+/// Normalize live keyed output from a delta-checkpointed runtime using only a
+/// tiny synthetic metadata payload (never requiring full operator state).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn checkpoint_publication_from_live_keyed_with_cow(
+    state: &ApiState,
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    key: &ObjectKey,
+    runtime_kind: &str,
+    schema: &RelationSchema,
+    live_output: &DeltaBatch,
+    keyed_plan_json: Option<&Value>,
+    previous_manifest: Option<&StandingRuntimeOutputManifestRecord>,
+) -> Result<Option<StandingRuntimeOutputPublication>, ApiError> {
+    if schema.relation_id != view_id {
+        return Err(invalid());
+    }
+    let payload_value = json!({
+        "runtime_kind": runtime_kind,
+        "plan": keyed_plan_json.cloned().unwrap_or(Value::Null),
+        "output_schema": schema,
+    });
+    let payload_state = velorix_core::arrow_state::to_state(&payload_value)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let mut synthetic = checkpoint.clone();
+    synthetic.state_payload = Some(RuntimeCheckpointStatePayload {
+        codec_identity: checkpoint.checkpoint_codec_identity.clone(),
+        payload: payload_state,
+    });
+    let aggregates =
+        super::query_serving::standing_runtime_output_aggregate_outputs_for_checkpoint(&synthetic)?;
+    let canonical = live_output.net_rows().map_err(ApiError::bad_request)?;
+    let total = canonical.iter().try_fold(0usize, |n, row| {
+        let copies = usize::try_from(row.weight)
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        n.checked_add(copies).ok_or_else(invalid)
+    })?;
+    let mut normalized = Vec::new();
+    for chunk in canonical.chunks(PAGE_ROWS) {
+        sql_fixed_binary_bytes(
+            &schema.columns,
+            chunk.len(),
+            GENERAL_CODEC_SPEC.max_page_state_bytes,
+        )?;
+        let parts = chunk.iter().cloned().map(|mut row| {
+            row.weight = 1;
+            row
+        });
+        let page =
+            velorix_runtime::materialized_view_runtime::materialized_delta_to_page_with_payload(
+                schema,
+                &DeltaBatch::from_records(parts),
+                ScopedViewId {
+                    tenant_id: checkpoint.identity.tenant_id.clone(),
+                    program_id: checkpoint.identity.program_id.clone(),
+                    view_id: view_id.into(),
+                },
+                checkpoint.logical_epoch,
+                SnapshotPageRequest {
+                    max_rows: Some(chunk.len()),
+                    ..Default::default()
+                },
+                aggregates.as_deref(),
+                Some(&payload_value),
+            )
+            .map_err(ApiError::bad_request)?;
+        if page.next_page_token.is_some() {
+            return Err(invalid());
+        }
+        let mut converted = Vec::with_capacity(chunk.len());
+        for batch in page.batches {
+            for i in 0..batch.num_rows() {
+                let mut value = serde_json::Map::new();
+                for (column, array) in schema.columns.iter().zip(batch.columns()) {
+                    let mut scalar = arrow_value_to_json(array, i)?;
+                    if column.data_type == SqlDataType::Json && !scalar.is_null() {
+                        scalar = serde_json::from_str(scalar.as_str().ok_or_else(invalid)?)
+                            .map_err(ApiError::bad_request)?;
+                    }
+                    value.insert(column.name.clone(), scalar);
+                }
+                let row = chunk.get(converted.len()).ok_or_else(invalid)?;
+                converted.push(velorix_core::delta::DeltaRecord::new(
+                    row.key.clone(),
+                    velorix_core::delta::DeltaValue::from_json(Value::Object(value)),
+                    row.weight,
+                ));
+            }
+        }
+        if converted.len() != chunk.len() {
+            return Err(invalid());
+        }
+        normalized.extend(
+            DeltaBatch::from_records(converted)
+                .net_rows()
+                .map_err(ApiError::bad_request)?,
+        );
+    }
+    if total.div_ceil(BAG_V3_PAGE_ROWS).max(1) > MAX_PAGES {
+        return Ok(None);
+    }
+    publication_with_index_and_cow(
+        checkpoint,
+        view_id,
+        key,
+        page_index_for_runtime_kind(runtime_kind, schema.clone()),
+        DeltaBatch::from_records(normalized),
+        previous_manifest.map(|manifest| (state, manifest)),
+    )
+    .map(Some)
+}
+
 pub(super) async fn publish_bag_output_pages(
     state: &ApiState,
     checkpoint: &RuntimeCheckpoint,
@@ -2228,6 +2380,27 @@ pub(super) async fn publish_bag_output_pages(
     previous_manifest: Option<&StandingRuntimeOutputManifestRecord>,
 ) -> Result<Option<(ObjectKey, StandingRuntimeOutputManifestRecord)>, ApiError> {
     let index = checkpoint_index(checkpoint)?;
+    publish_bag_output_pages_with_index(
+        state,
+        checkpoint,
+        view_id,
+        checkpoint_key,
+        index,
+        output,
+        previous_manifest,
+    )
+    .await
+}
+
+pub(super) async fn publish_bag_output_pages_with_index(
+    state: &ApiState,
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    checkpoint_key: &ObjectKey,
+    index: PageIndex,
+    output: DeltaBatch,
+    previous_manifest: Option<&StandingRuntimeOutputManifestRecord>,
+) -> Result<Option<(ObjectKey, StandingRuntimeOutputManifestRecord)>, ApiError> {
     if index.schema.relation_id != view_id {
         return Err(invalid());
     }
@@ -2300,6 +2473,30 @@ pub(super) async fn publish_bag_output_pages_from_batches(
     previous_manifest: Option<&StandingRuntimeOutputManifestRecord>,
 ) -> Result<Option<(ObjectKey, StandingRuntimeOutputManifestRecord)>, ApiError> {
     let index = checkpoint_index(checkpoint)?;
+    publish_bag_output_pages_from_batches_with_index(
+        state,
+        checkpoint,
+        view_id,
+        checkpoint_key,
+        index,
+        schema,
+        batches,
+        previous_manifest,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn publish_bag_output_pages_from_batches_with_index(
+    state: &ApiState,
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    checkpoint_key: &ObjectKey,
+    index: PageIndex,
+    schema: RelationSchema,
+    batches: Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
+    previous_manifest: Option<&StandingRuntimeOutputManifestRecord>,
+) -> Result<Option<(ObjectKey, StandingRuntimeOutputManifestRecord)>, ApiError> {
     if index.schema.relation_id != view_id {
         return Err(invalid());
     }
@@ -2338,11 +2535,12 @@ pub(super) async fn publish_bag_output_pages_from_batches(
                 .map_err(|e| ApiError::internal(e.to_string()))?;
             records.extend(part);
         }
-        return publish_bag_output_pages(
+        return publish_bag_output_pages_with_index(
             state,
             checkpoint,
             view_id,
             checkpoint_key,
+            index,
             DeltaBatch::from_records(records),
             previous_manifest,
         )
@@ -5314,6 +5512,7 @@ pub(crate) mod tests {
             },
             replay_checkpoints: vec![],
             output_event_time_watermarks: Vec::new(),
+            delta_checkpoint: None,
             manifest_hash: String::new(),
         };
         let bytes = checkpoint_record::encode(&record, checkpoint_record::MAX_ENCODED_RECORD_BYTES)
@@ -6501,6 +6700,7 @@ pub(crate) mod tests {
             checkpoint,
             replay_checkpoints: vec![],
             output_event_time_watermarks: Vec::new(),
+            delta_checkpoint: None,
             manifest_hash: String::new(),
         };
         assert!(
@@ -6580,6 +6780,7 @@ pub(crate) mod tests {
             checkpoint,
             replay_checkpoints: vec![],
             output_event_time_watermarks: Vec::new(),
+            delta_checkpoint: None,
             manifest_hash: String::new(),
         };
         let error = validate_standing_runtime_checkpoint_output_manifest_records(&state, &record)

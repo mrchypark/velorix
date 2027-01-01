@@ -4096,6 +4096,7 @@ fn standing_runtime_replay_plan_uses_input_frontier_when_replay_checkpoints_are_
         checkpoint,
         replay_checkpoints: Vec::new(),
         output_event_time_watermarks: Vec::new(),
+        delta_checkpoint: None,
         manifest_hash: String::new(),
     };
 
@@ -4143,6 +4144,7 @@ fn empty_checkpoint_frontiers_require_empty_replay_claims() {
         checkpoint,
         replay_checkpoints: Vec::new(),
         output_event_time_watermarks: Vec::new(),
+        delta_checkpoint: None,
         manifest_hash: String::new(),
     };
     validate_standing_runtime_checkpoint_replay_frontiers(&record).unwrap();
@@ -4178,6 +4180,7 @@ fn standing_runtime_checkpoint_validation_allows_historical_replay_without_activ
             1,
         )],
         output_event_time_watermarks: Vec::new(),
+        delta_checkpoint: None,
         manifest_hash: String::new(),
     };
 
@@ -20147,6 +20150,7 @@ fn test_checkpoint_record(
         checkpoint,
         replay_checkpoints: Vec::new(),
         output_event_time_watermarks: Vec::new(),
+        delta_checkpoint: None,
         manifest_hash: String::new(),
     }
 }

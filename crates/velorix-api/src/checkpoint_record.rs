@@ -116,6 +116,7 @@ mod tests {
             checkpoint,
             replay_checkpoints: Vec::new(),
             output_event_time_watermarks: Vec::new(),
+            delta_checkpoint: None,
             manifest_hash: String::new(),
         };
         let bytes = encode(&record, 16 * 1024 * 1024).unwrap();
@@ -199,6 +200,7 @@ mod tests {
             checkpoint,
             replay_checkpoints: Vec::new(),
             output_event_time_watermarks: Vec::new(),
+            delta_checkpoint: None,
             manifest_hash: String::new(),
         };
         let bytes = encode(&record, 16 * 1024 * 1024).unwrap();

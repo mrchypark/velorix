@@ -79,6 +79,8 @@ async fn persist_standing_runtime_checkpoint_inner(
         validated_relation_publications,
         staged_event_time_state,
         mut precomputed_native_dag_output,
+        delta_checkpoint,
+        mut delta_output_meta,
     } = context;
     let previous_record = match previous_record {
         Some(record) => Some(record),
@@ -256,7 +258,7 @@ async fn persist_standing_runtime_checkpoint_inner(
     let expected_previous = previous_record
         .as_ref()
         .map(standing_runtime_checkpoint_pointer_from_record);
-    let delta_checkpoint = Arc::clone(&checkpoint);
+    let delta_input_checkpoint = Arc::clone(&checkpoint);
     let delta_view = view_id.to_string();
     let demand_publication_is_some = demand_publication.is_some();
     let demand_publication_baseline_key = demand_publication
@@ -311,7 +313,7 @@ async fn persist_standing_runtime_checkpoint_inner(
     let delta_watermarks = output_event_time_watermarks.clone();
     let output_delta_publications = tokio::task::spawn_blocking(move || {
         standing_runtime_output_delta_records_for_checkpoint_with_binding_and_watermarks(
-            &delta_checkpoint,
+            &delta_input_checkpoint,
             &delta_view,
             &delta_output,
             &delta_key,
@@ -321,13 +323,21 @@ async fn persist_standing_runtime_checkpoint_inner(
     })
     .await
     .map_err(ApiError::internal)??;
-    let payload_checkpoint = Arc::clone(&checkpoint);
-    let payload_view = view_id.to_string();
-    let (state_payload_key, state_payload_record) = tokio::task::spawn_blocking(move || {
-        standing_runtime_state_payload_record_for_checkpoint(&payload_checkpoint, &payload_view)
-    })
-    .await
-    .map_err(ApiError::internal)??;
+    let (state_payload_key, state_payload_record) = if let Some(dc) = delta_checkpoint.as_ref() {
+        let base_key = ObjectKey::parse_standing_runtime_state_payload(&dc.base_state_payload_key)
+            .map_err(ApiError::bad_request)?
+            .0;
+        (base_key, None)
+    } else {
+        let payload_checkpoint = Arc::clone(&checkpoint);
+        let payload_view = view_id.to_string();
+        let (key, rec) = tokio::task::spawn_blocking(move || {
+            standing_runtime_state_payload_record_for_checkpoint(&payload_checkpoint, &payload_view)
+        })
+        .await
+        .map_err(ApiError::internal)??;
+        (key, Some(rec))
+    };
     let checkpoint_path = ObjectPath::from(checkpoint_key.as_str());
     // Keep descriptor hydration and validation out of the ingest/recovery caller's future.
     // Skip unconditional pre-write S3 GET on brand-new epochs; PutMode::Create
@@ -335,7 +345,7 @@ async fn persist_standing_runtime_checkpoint_inner(
     let existing_legacy_record: Option<StandingRuntimeCheckpointRecord> = None;
     let mut write_summary = StandingRuntimeCheckpointWriteSummary {
         output_delta_writes: output_delta_publications.len(),
-        state_payload_writes: 1,
+        state_payload_writes: usize::from(state_payload_record.is_some()),
         checkpoint_record_writes: 1,
         checkpoint_pointer_writes: usize::from(state.meta_store.is_some()),
         compaction_scheduled: 0,
@@ -353,13 +363,13 @@ async fn persist_standing_runtime_checkpoint_inner(
         Ok::<(), ApiError>(())
     };
     let state_payload_fut = async {
-        let writes = persist_standing_runtime_state_payload(
-            state,
-            &state_payload_key,
-            &state_payload_record,
-        )
-        .await?;
-        drop(state_payload_record);
+        let Some(record) = state_payload_record else {
+            // Delta checkpoint reuses the immutable base `.state-payload.arrow`.
+            return Ok::<usize, ApiError>(0);
+        };
+        let writes =
+            persist_standing_runtime_state_payload(state, &state_payload_key, &record).await?;
+        drop(record);
         Ok::<usize, ApiError>(writes)
     };
     let pages_fut = async {
@@ -369,7 +379,9 @@ async fn persist_standing_runtime_checkpoint_inner(
         let mut streamed_manifest_key: Option<ObjectKey> = None;
         let can_empty_delta_reuse = existing_legacy_record.is_none()
             && !replace_replay_coverage
-            && published_input_bootstrap.is_none()
+            && published_input_bootstrap
+                .as_ref()
+                .is_none_or(|b| b.is_complete())
             && !completed_demand
             && delta_output_is_empty
             && (demand_materialization.is_none() || demand_publication_is_some)
@@ -379,6 +391,14 @@ async fn persist_standing_runtime_checkpoint_inner(
                         || demand_publication_baseline_key.as_deref()
                             == Some(prev.checkpoint_key.as_str()))
             });
+        let delta_page_index = delta_output_meta.as_ref().map(|meta| {
+            materialized_output_pages::page_index_for_runtime_kind(
+                &meta.runtime_kind,
+                meta.output_schema.clone(),
+            )
+        });
+        let supports_output_pages = delta_page_index.is_some()
+            || materialized_output_pages::supports_checkpoint(&checkpoint);
         let prev_manifest_for_cow = if existing_legacy_record.is_none()
             && previous_record
                 .as_ref()
@@ -389,31 +409,104 @@ async fn persist_standing_runtime_checkpoint_inner(
                 state,
                 prev_rec,
                 view_id,
-                can_empty_delta_reuse
-                    && materialized_output_pages::supports_checkpoint(&checkpoint),
+                can_empty_delta_reuse && supports_output_pages,
             )
             .await
         } else {
             None
         };
-        if can_empty_delta_reuse && materialized_output_pages::supports_checkpoint(&checkpoint) {
+        if can_empty_delta_reuse && supports_output_pages {
             if let Some(prev_manifest) = prev_manifest_for_cow.as_ref() {
-                if let Ok(Some((manifest_key, _))) =
-                    materialized_output_pages::reuse_unchanged_manifest_for_empty_delta(
-                        state,
-                        &checkpoint,
-                        view_id,
-                        &checkpoint_key,
-                        prev_manifest,
+                let reused = if let Some(ref idx) = delta_page_index {
+                    Box::pin(
+                        materialized_output_pages::reuse_unchanged_manifest_for_empty_delta_with_index(
+                            state,
+                            &checkpoint,
+                            view_id,
+                            &checkpoint_key,
+                            prev_manifest,
+                            idx,
+                        ),
                     )
                     .await
-                {
+                } else {
+                    Box::pin(
+                        materialized_output_pages::reuse_unchanged_manifest_for_empty_delta(
+                            state,
+                            &checkpoint,
+                            view_id,
+                            &checkpoint_key,
+                            prev_manifest,
+                        ),
+                    )
+                    .await
+                };
+                if let Ok(Some((manifest_key, _))) = reused {
                     streamed_manifest_key = Some(manifest_key);
                 }
             }
         }
         let publication = if existing_legacy_record.is_some() || streamed_manifest_key.is_some() {
             None
+        } else if let (Some(meta), Some(page_index)) = (delta_output_meta.take(), delta_page_index)
+        {
+            let meta = *meta;
+            if matches!(
+                meta.runtime_kind.as_str(),
+                "native_dag_v1" | "temporal_join_v1"
+            ) {
+                let (schema, batches) = precomputed_native_dag_output.take().ok_or_else(|| {
+                    ApiError::internal("delta checkpoint missing precomputed native DAG output")
+                })?;
+                if let Some((manifest_key, _)) = Box::pin(
+                    materialized_output_pages::publish_bag_output_pages_from_batches_with_index(
+                        state,
+                        &checkpoint,
+                        view_id,
+                        &checkpoint_key,
+                        page_index,
+                        schema,
+                        batches,
+                        prev_manifest_for_cow.as_ref(),
+                    ),
+                )
+                .await?
+                {
+                    streamed_manifest_key = Some(manifest_key);
+                }
+                None
+            } else if let Some(bag) = meta.live_bag_output {
+                if let Some((manifest_key, _)) = Box::pin(
+                    materialized_output_pages::publish_bag_output_pages_with_index(
+                        state,
+                        &checkpoint,
+                        view_id,
+                        &checkpoint_key,
+                        page_index,
+                        bag,
+                        prev_manifest_for_cow.as_ref(),
+                    ),
+                )
+                .await?
+                {
+                    streamed_manifest_key = Some(manifest_key);
+                }
+                None
+            } else if let Some(live_keyed) = meta.live_keyed_output {
+                materialized_output_pages::checkpoint_publication_from_live_keyed_with_cow(
+                    state,
+                    &checkpoint,
+                    view_id,
+                    &checkpoint_key,
+                    &meta.runtime_kind,
+                    &meta.output_schema,
+                    &live_keyed,
+                    meta.keyed_plan_json.as_ref(),
+                    prev_manifest_for_cow.as_ref(),
+                )?
+            } else {
+                None
+            }
         } else {
             let generic = materialized_output_pages::generic_checkpoint_family(&checkpoint);
             let can_stream_bag = (state.meta_store.is_some() || !generic)
@@ -591,6 +684,7 @@ async fn persist_standing_runtime_checkpoint_inner(
                 record.checkpoint.causal_cut == checkpoint_for_record.causal_cut
                     && record.demand_materialization == demand_materialization
                     && record.output_event_time_watermarks == output_event_time_watermarks
+                    && record.delta_checkpoint == delta_checkpoint
             })
     });
     write_summary.output_refs = checkpoint_for_record.output_manifest_refs.clone();
@@ -633,6 +727,7 @@ async fn persist_standing_runtime_checkpoint_inner(
         checkpoint: checkpoint_for_record,
         replay_checkpoints,
         output_event_time_watermarks,
+        delta_checkpoint,
         manifest_hash: String::new(),
     };
     let bytes = checkpoint_record::encode(&record, checkpoint_record::MAX_ENCODED_RECORD_BYTES)?;
@@ -3757,6 +3852,102 @@ pub(super) async fn hydrate_standing_runtime_checkpoint_state_payload(
     state: &ApiState,
     record: &mut StandingRuntimeCheckpointRecord,
 ) -> Result<(), ApiError> {
+    Box::pin(hydrate_standing_runtime_checkpoint_state_payload_inner(
+        state, record,
+    ))
+    .await
+}
+
+async fn hydrate_standing_runtime_checkpoint_state_payload_inner(
+    state: &ApiState,
+    record: &mut StandingRuntimeCheckpointRecord,
+) -> Result<(), ApiError> {
+    if let Some(dc) = record.delta_checkpoint.as_ref() {
+        if dc.schema_version != 1
+            || dc.delta_chain_len == 0
+            || dc.base_checkpoint_epoch >= record.checkpoint.logical_epoch
+            || dc.base_state_payload_key != record.checkpoint.state_root.object_key
+        {
+            return Err(ApiError::bad_request(format!(
+                "invalid delta checkpoint metadata for `{}/{}/{}`",
+                record.checkpoint.identity.tenant_id,
+                record.checkpoint.identity.program_id,
+                record.view_id
+            )));
+        }
+        let (_, base_cp_parts) =
+            ObjectKey::parse_standing_runtime_checkpoint(dc.base_checkpoint_key.clone())
+                .map_err(ApiError::bad_request)?;
+        if base_cp_parts.tenant_id != record.checkpoint.identity.tenant_id
+            || base_cp_parts.program_id != record.checkpoint.identity.program_id
+            || base_cp_parts.view_id != record.view_id
+            || base_cp_parts.logical_epoch != dc.base_checkpoint_epoch
+            || base_cp_parts.content_hash != dc.base_state_content_hash
+        {
+            return Err(ApiError::bad_request(format!(
+                "delta checkpoint base checkpoint key mismatch for `{}/{}/{}`",
+                record.checkpoint.identity.tenant_id,
+                record.checkpoint.identity.program_id,
+                record.view_id
+            )));
+        }
+        let (state_payload_key, parts) =
+            ObjectKey::parse_standing_runtime_state_payload(dc.base_state_payload_key.clone())
+                .map_err(ApiError::bad_request)?;
+        if parts.tenant_id != record.checkpoint.identity.tenant_id
+            || parts.program_id != record.checkpoint.identity.program_id
+            || parts.view_id != record.view_id
+            || parts.logical_epoch != dc.base_checkpoint_epoch
+            || parts.state_content_hash != dc.base_state_content_hash
+        {
+            return Err(ApiError::bad_request(format!(
+                "delta checkpoint base state payload key mismatch for `{}/{}/{}`",
+                record.checkpoint.identity.tenant_id,
+                record.checkpoint.identity.program_id,
+                record.view_id
+            )));
+        }
+        let bytes = read_object_bytes_bounded(
+            state,
+            &ObjectPath::from(state_payload_key.as_str()),
+            Some(
+                checkpoint_arrow::encoded_limit(state.max_standing_runtime_state_payload_bytes)
+                    as u64,
+            ),
+        )
+        .await?;
+        let state_payload_record =
+            match checkpoint_fragments::hydrate_fragments(state, &state_payload_key, &bytes).await?
+            {
+                Some(rec) => rec,
+                None => {
+                    let validation_key = state_payload_key.clone();
+                    let max_state_bytes = state.max_standing_runtime_state_payload_bytes;
+                    tokio::task::spawn_blocking(move || {
+                        let rec = checkpoint_arrow::decode(&bytes, max_state_bytes)?;
+                        validate_standing_runtime_state_payload_record(&validation_key, &rec)?;
+                        Ok::<_, ApiError>(rec)
+                    })
+                    .await
+                    .map_err(ApiError::internal)??
+                }
+            };
+        if state_payload_record.tenant_id != record.checkpoint.identity.tenant_id
+            || state_payload_record.program_id != record.checkpoint.identity.program_id
+            || state_payload_record.view_id != record.view_id
+            || state_payload_record.logical_epoch != dc.base_checkpoint_epoch
+            || state_payload_record.state_content_hash != dc.base_state_content_hash
+        {
+            return Err(ApiError::bad_request(format!(
+                "delta checkpoint base state payload mismatch for `{}/{}/{}`",
+                record.checkpoint.identity.tenant_id,
+                record.checkpoint.identity.program_id,
+                record.view_id
+            )));
+        }
+        record.checkpoint.state_payload = None;
+        return Ok(());
+    }
     let state_root_key = record.checkpoint.state_root.object_key.clone();
     let parsed_state_key = ObjectKey::parse_standing_runtime_state_payload(state_root_key.clone());
     let Ok((state_payload_key, parts)) = parsed_state_key else {
@@ -4959,6 +5150,29 @@ pub(super) fn checkpoint_record_heap_weight(
     }
     if let Some(value) = &record.published_input_bootstrap {
         add(&mut size, bootstrap_weight(value));
+    }
+    if let Some(dc) = &record.delta_checkpoint {
+        add(
+            &mut size,
+            std::mem::size_of_val(dc)
+                .saturating_add(dc.base_checkpoint_key.capacity())
+                .saturating_add(dc.base_state_payload_key.capacity())
+                .saturating_add(dc.base_state_content_hash.capacity())
+                .saturating_add(dc.idempotency_key.capacity())
+                .saturating_add(
+                    dc.input_batches
+                        .iter()
+                        .map(|b| {
+                            std::mem::size_of_val(b)
+                                .saturating_add(b.relation_id.capacity())
+                                .saturating_add(b.relation_version.capacity())
+                                .saturating_add(b.stream_id.capacity())
+                                .saturating_add(b.schema_fingerprint.capacity())
+                                .saturating_add(b.batches_ipc.capacity())
+                        })
+                        .sum::<usize>(),
+                ),
+        );
     }
     Some(size)
 }

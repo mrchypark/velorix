@@ -547,32 +547,48 @@ pub(super) async fn materialize_demand_with_snapshot(
     pinned_snapshot: Option<ActiveViewReadSnapshot>,
 ) -> Result<DemandOutcome, ApiError> {
     request.budget.validate()?;
-    match tokio::time::timeout(
-        std::time::Duration::from_millis(request.budget.max_duration_ms),
-        materialize_demand_with_snapshot_inner(
-            state,
-            target,
-            request,
-            order,
-            query_priority,
-            pinned_snapshot,
-        ),
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(_) => Ok(DemandOutcome {
-            checkpoint_epoch: None,
-            work_units: 0,
-            status: "dependency_pending".into(),
-            complete: false,
-            processed_rows: 0,
-            read_bytes: 0,
-            remaining_rows: 1,
-            dependency_mode: "full_closure".into(),
-            checkpoint_record: None,
-        }),
+    // Isolate deep demand materialization + dependency resolution from the
+    // caller's Axum/Tower/query_serving poll stack while preserving caller
+    // cancellation via AbortOnDrop.
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
     }
+    let state = state.clone();
+    let target = target.clone();
+    let request = request.clone();
+    let handle = tokio::spawn(async move {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(request.budget.max_duration_ms),
+            Box::pin(materialize_demand_with_snapshot_inner(
+                &state,
+                &target,
+                &request,
+                order,
+                query_priority,
+                pinned_snapshot,
+            )),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => Ok(DemandOutcome {
+                checkpoint_epoch: None,
+                work_units: 0,
+                status: "dependency_pending".into(),
+                complete: false,
+                processed_rows: 0,
+                read_bytes: 0,
+                remaining_rows: 1,
+                dependency_mode: "full_closure".into(),
+                checkpoint_record: None,
+            }),
+        }
+    });
+    let _abort_on_drop = AbortOnDrop(handle.abort_handle());
+    handle.await.map_err(ApiError::internal)?
 }
 
 async fn materialize_demand_with_snapshot_inner(
@@ -627,7 +643,10 @@ async fn materialize_demand_with_snapshot_inner(
         };
         // A certified read needs neither a worker nor a scheduling slot.
         let preflight_stage = DemandQueryStageTimer::new("completed_demand_preflight");
-        let preflight = fresh_complete_demand_preflight(state, &active, &step, &snapshot).await?;
+        let preflight = Box::pin(fresh_complete_demand_preflight(
+            state, &active, &step, &snapshot,
+        ))
+        .await?;
         drop(preflight_stage);
         if let Some(mut outcome) = preflight {
             demand_preflight_result("hit");
@@ -665,13 +684,13 @@ async fn materialize_demand_with_snapshot_inner(
         } else {
             DemandOrder::Forward
         };
-        let mut outcome = owner_routing::materialize_demand_step(
+        let mut outcome = Box::pin(owner_routing::materialize_demand_step(
             state,
             &active,
             &step,
             step_order,
             query_priority,
-        )
+        ))
         .await?;
         used_rows = used_rows
             .checked_add(outcome.processed_rows)
@@ -2217,7 +2236,7 @@ pub(super) async fn commit_demand_unit_locked(
     tokio::spawn(async move {
         // Keep the worker slot until the detached atomic unit finishes.
         let _compute_slot = compute_slot;
-        let result = commit_demand_unit_inner(
+        let result = Box::pin(commit_demand_unit_inner(
             &state,
             &active,
             previous,
@@ -2225,7 +2244,7 @@ pub(super) async fn commit_demand_unit_locked(
             inputs,
             publication,
             lease,
-        )
+        ))
         .await;
         if let Err(error) = result {
             if let Some(identity) = active_standing_runtime_identity(&active) {
@@ -2366,7 +2385,11 @@ async fn commit_demand_unit_inner(
     } else {
         inputs
     };
-    let applied = ingest_epoch::apply_standing_runtime_changes_and_checkpoint_with_demand_mode(
+    let allow_delta = publication
+        .bootstrap
+        .as_ref()
+        .is_none_or(|b| b.is_complete());
+    let applied = ingest_epoch::apply_standing_runtime_changes_and_checkpoint_with_delta(
         state,
         runtime,
         next_epoch,
@@ -2374,9 +2397,11 @@ async fn commit_demand_unit_inner(
         inputs,
         StandingRuntimeBudgetLimits::from_state(state),
         demand_mode,
+        previous.as_ref(),
+        allow_delta,
     )
     .await?;
-    let publication = async {
+    let publication = Box::pin(async {
         lease.ensure_owned()?;
         let progress_bytes = velorix_core::arrow_state::ArrowState::measure_serializable(
             &progress,
@@ -2406,7 +2431,8 @@ async fn commit_demand_unit_inner(
                 .with_producer_logical_plan(
                     active.runtime.as_ref().and_then(|r| r.logical_plan.clone()),
                 )
-                .with_precomputed_native_dag_output(applied.precomputed_native_dag_output);
+                .with_precomputed_native_dag_output(applied.precomputed_native_dag_output)
+                .with_delta_checkpoint(applied.delta_checkpoint, applied.delta_output_meta);
         if let Some(cuts) = publication.source_cuts {
             context = context.with_expected_relation_source_cuts(cuts);
         }
@@ -2425,7 +2451,7 @@ async fn commit_demand_unit_inner(
         )
         .await?;
         Ok::<(), ApiError>(())
-    }
+    })
     .await;
     // A failed/ambiguous CAS is resolved by the existing validated restore
     // path. No speculative rows or scope certificate remain resident.

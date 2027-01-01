@@ -424,6 +424,27 @@ pub(super) async fn prepare_page(
     first_record: Option<StandingRuntimeCheckpointRecord>,
     context: (QueryPolicy, &view_dependencies::ActiveViewReadSnapshot),
 ) -> Result<PreparedPage, ApiError> {
+    Box::pin(prepare_page_inner(
+        state,
+        active,
+        output_id,
+        request,
+        scope_sql,
+        first_record,
+        context,
+    ))
+    .await
+}
+
+async fn prepare_page_inner(
+    state: &ApiState,
+    active: &ActiveMaterializedView,
+    output_id: &str,
+    request: &QueryViewRequest,
+    scope_sql: Option<&str>,
+    first_record: Option<StandingRuntimeCheckpointRecord>,
+    context: (QueryPolicy, &view_dependencies::ActiveViewReadSnapshot),
+) -> Result<PreparedPage, ApiError> {
     let (policy, registry_snapshot) = context;
     let identity = active_standing_runtime_identity(active).ok_or_else(invalid)?;
     let schema = active

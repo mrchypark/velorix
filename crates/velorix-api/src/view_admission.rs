@@ -1685,6 +1685,149 @@ pub(super) async fn restore_or_build_standing_runtime_for_runtime_binding(
                 .map_err(ApiError::internal)?,
                 replay_plan,
             )
+        } else if record.delta_checkpoint.is_some() {
+            Box::pin(async {
+            let head_dc = record.delta_checkpoint.clone().expect("checked above");
+            let base_checkpoint_key = head_dc.base_checkpoint_key.clone();
+            let base_checkpoint_epoch = head_dc.base_checkpoint_epoch;
+            let base_state_payload_key = head_dc.base_state_payload_key.clone();
+            let base_state_content_hash = head_dc.base_state_content_hash.clone();
+            let target_epoch = record.checkpoint.logical_epoch;
+            let replay_plan = standing_runtime_replay_plan_from_record_ref(&record);
+            let mut chain: Vec<(u64, Box<StandingRuntimeDeltaCheckpointV1>)> = Vec::new();
+            let mut current = record;
+            let mut expected_len = head_dc.delta_chain_len;
+            let mut base_record: Option<StandingRuntimeCheckpointRecord> = None;
+            for _ in 0..=MAX_DELTA_CHAIN_REPLAY {
+                let dc = current.delta_checkpoint.clone().ok_or_else(|| {
+                    ApiError::bad_request("delta checkpoint chain broke before expected base")
+                })?;
+                if dc.schema_version != 1
+                    || dc.delta_chain_len != expected_len
+                    || dc.base_checkpoint_key != base_checkpoint_key
+                    || dc.base_checkpoint_epoch != base_checkpoint_epoch
+                    || dc.base_state_payload_key != base_state_payload_key
+                    || dc.base_state_content_hash != base_state_content_hash
+                {
+                    return Err(ApiError::bad_request(format!(
+                        "inconsistent delta checkpoint chain for view `{}`",
+                        spec.view_id
+                    )));
+                }
+                let prev_ptr = current.previous_checkpoint.clone().ok_or_else(|| {
+                    ApiError::bad_request(format!(
+                        "delta checkpoint chain missing ancestor pointer for view `{}`",
+                        spec.view_id
+                    ))
+                })?;
+                let prev_record =
+                    checkpoint_publication::read_standing_runtime_checkpoint_header_from_pointer(
+                        state,
+                        &identity.tenant_id,
+                        &identity.program_id,
+                        &spec.view_id,
+                        &prev_ptr,
+                    )
+                    .await?;
+                chain.push((current.checkpoint.logical_epoch, dc));
+                if expected_len == 1 {
+                    if prev_record.delta_checkpoint.is_some()
+                        || prev_record.checkpoint_key != base_checkpoint_key
+                        || prev_record.checkpoint.logical_epoch != base_checkpoint_epoch
+                        || prev_record.checkpoint.state_root.content_hash != base_state_content_hash
+                        || prev_record.checkpoint.state_root.object_key != base_state_payload_key
+                    {
+                        return Err(ApiError::bad_request(format!(
+                            "delta checkpoint base mismatch for view `{}`",
+                            spec.view_id
+                        )));
+                    }
+                    base_record = Some(prev_record);
+                    break;
+                }
+                expected_len -= 1;
+                current = prev_record;
+            }
+            let mut base_record = base_record.ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "delta checkpoint chain exceeded replay limit ({MAX_DELTA_CHAIN_REPLAY}) for view `{}`",
+                    spec.view_id
+                ))
+            })?;
+            checkpoint_publication::hydrate_standing_runtime_checkpoint_state_payload(
+                state,
+                &mut base_record,
+            )
+            .await?;
+            base_record
+                .checkpoint
+                .validate_identity(identity)
+                .map_err(ApiError::bad_request)?;
+            let factory = Arc::clone(&factory);
+            let catalogs = catalogs.clone();
+            let spec_clone = spec.clone();
+            let expected_input_schemas = expected_input_schemas.to_vec();
+            let expected_output_schemas = expected_output_schemas.to_vec();
+            let restored = tokio::task::spawn_blocking(move || {
+                factory.restore_with_resource_limits(
+                    base_record.checkpoint,
+                    &catalogs,
+                    &spec_clone,
+                    &expected_input_schemas,
+                    &expected_output_schemas,
+                    resource_limits,
+                )
+            })
+            .await
+            .map_err(ApiError::internal)?
+            .map_err(ApiError::internal)?;
+            let shared: SharedStandingRuntime = Arc::new(Mutex::new(restored));
+            chain.reverse();
+            for (step_epoch, step_dc) in chain {
+                let step_dc = *step_dc;
+                let step_inputs = decode_delta_input_batches(&step_dc.input_batches)?;
+                let step_key = EpochIdempotencyKey::new(step_dc.idempotency_key)
+                    .map_err(ApiError::bad_request)?;
+                cold_window_state::prepare_event_time_state(state, &shared, &step_inputs).await?;
+                let shared_for_step = Arc::clone(&shared);
+                let demand_mode = step_dc.demand_mode;
+                tokio::task::spawn_blocking(move || {
+                    let mut guard = shared_for_step
+                        .lock()
+                        .map_err(|_| ApiError::internal("standing runtime lock poisoned"))?;
+                    if let Some(mode) = demand_mode {
+                        guard
+                            .apply_demand_changes_delta_only(
+                                step_epoch,
+                                step_key,
+                                step_inputs,
+                                mode,
+                            )
+                            .map_err(ApiError::internal)?;
+                    } else {
+                        guard
+                            .apply_changes_delta_only(step_epoch, step_key, step_inputs)
+                            .map_err(ApiError::internal)?;
+                    }
+                    Ok::<_, ApiError>(())
+                })
+                .await
+                .map_err(ApiError::internal)??;
+            }
+            let runtime = Arc::try_unwrap(shared)
+                .map_err(|_| ApiError::internal("delta restore runtime still shared"))?
+                .into_inner()
+                .map_err(|_| ApiError::internal("standing runtime lock poisoned"))?;
+            if runtime.logical_epoch() != target_epoch {
+                return Err(ApiError::bad_request(format!(
+                    "delta checkpoint replay epoch mismatch for view `{}`: expected={target_epoch}, actual={}",
+                    spec.view_id,
+                    runtime.logical_epoch()
+                )));
+            }
+            Ok::<_, ApiError>((runtime, replay_plan))
+            })
+            .await?
         } else if expected_input_schemas.is_empty()
             || runtime_binding
                 .input_bindings
