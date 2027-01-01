@@ -606,6 +606,29 @@ struct StandingRuntimeOutputPageRef {
     page_content_hash: String,
     row_count: usize,
     output_encoding: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_logical_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_checkpoint_content_hash: Option<String>,
+}
+
+impl StandingRuntimeOutputPageRef {
+    fn effective_logical_epoch(&self, manifest_logical_epoch: u64) -> u64 {
+        self.source_logical_epoch.unwrap_or(manifest_logical_epoch)
+    }
+
+    fn effective_checkpoint_content_hash<'a>(
+        &'a self,
+        manifest_checkpoint_content_hash: &'a str,
+    ) -> &'a str {
+        self.source_checkpoint_content_hash
+            .as_deref()
+            .unwrap_or(manifest_checkpoint_content_hash)
+    }
+
+    fn is_reused_cow(&self) -> bool {
+        self.source_logical_epoch.is_some() || self.source_checkpoint_content_hash.is_some()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

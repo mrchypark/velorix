@@ -591,6 +591,15 @@ pub fn materialized_canonical_output_batch(
     output::materialized_canonical_output_batch(schema, rows)
 }
 
+/// Convert schema-normalized canonical output up to `max_rows` without evaluating source state.
+pub fn materialized_canonical_output_batch_with_limit(
+    schema: &RelationSchema,
+    rows: &DeltaBatch,
+    max_rows: usize,
+) -> Result<RecordBatch, StandingProgramRuntimeError> {
+    output::materialized_canonical_output_batch_with_limit(schema, rows, max_rows)
+}
+
 pub fn materialized_delta_to_page(
     output_schema: &RelationSchema,
     published_output: &DeltaBatch,

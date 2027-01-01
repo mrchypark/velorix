@@ -6,6 +6,8 @@ use velorix_core::view_plan::OutputSortKey;
 
 /// The general materialized output page codec.
 pub(super) const CODEC: &str = "velorix-materialized-arrow-pages-v3";
+/// High-scale general materialized output page codec (8,192 rows/page -> 67.1M rows within 8 MiB index).
+pub(super) const GENERAL_CODEC_V4: &str = "velorix-materialized-arrow-pages-v4";
 /// The generic/demand bag page codec.
 pub(super) const BAG_CODEC: &str = "velorix-materialized-bag-arrow-pages-v2";
 /// High-scale bag page codec (8,192 rows/page -> 67.1M rows within 8 MiB index).
@@ -13,7 +15,7 @@ pub(super) const BAG_CODEC_V3: &str = "velorix-materialized-bag-arrow-pages-v3";
 pub(super) const GENERIC_ARROW_CODEC: &str = "velorix-delta-batch-arrow-v1";
 //
 pub(super) fn is_materialized_codec(codec: &str) -> bool {
-    matches!(codec, CODEC | BAG_CODEC | BAG_CODEC_V3)
+    matches!(codec, CODEC | GENERAL_CODEC_V4 | BAG_CODEC | BAG_CODEC_V3)
 }
 pub(super) fn is_bag_codec(codec: &str) -> bool {
     matches!(codec, BAG_CODEC | BAG_CODEC_V3)
@@ -64,6 +66,17 @@ const BAG_CODEC_SPEC: CodecSpec = CodecSpec {
     max_page_state_bytes: MAX_INDEX_BYTES,
 };
 
+const GENERAL_CODEC_V4_SPEC: CodecSpec = CodecSpec {
+    codec: GENERAL_CODEC_V4,
+    schema_version: 6,
+    manifest_kind: "standing_runtime_materialized_output_manifest_v4",
+    page_kind: "standing_runtime_materialized_output_page_v4",
+    ipc_header: "velorix.materialized.page.v4",
+    bag: false,
+    page_rows: BAG_V3_PAGE_ROWS,
+    max_page_state_bytes: MAX_BAG_V3_PAGE_STATE_BYTES,
+};
+
 const BAG_CODEC_V3_SPEC: CodecSpec = CodecSpec {
     codec: BAG_CODEC_V3,
     schema_version: 5,
@@ -78,6 +91,7 @@ const BAG_CODEC_V3_SPEC: CodecSpec = CodecSpec {
 fn codec_spec(codec: &str) -> Option<&'static CodecSpec> {
     match codec {
         CODEC => Some(&GENERAL_CODEC_SPEC),
+        GENERAL_CODEC_V4 => Some(&GENERAL_CODEC_V4_SPEC),
         BAG_CODEC => Some(&BAG_CODEC_SPEC),
         BAG_CODEC_V3 => Some(&BAG_CODEC_V3_SPEC),
         _ => None,
@@ -85,6 +99,7 @@ fn codec_spec(codec: &str) -> Option<&'static CodecSpec> {
 }
 const PAGE_ROWS: usize = 512;
 const BAG_V3_PAGE_ROWS: usize = 8_192;
+const LARGE_PAGE_THRESHOLD_ROWS: usize = PAGE_ROWS * 2;
 // Keep the compact page index bounded at 8 MiB independent of the 64 MiB
 // checkpoint payload default; a conservative 1 KiB/ref preflight bounds page
 // expansion before any page bodies are allocated.
@@ -326,7 +341,25 @@ pub(super) fn checkpoint_publication(
     view_id: &str,
     key: &ObjectKey,
 ) -> Result<Option<StandingRuntimeOutputPublication>, ApiError> {
-    checkpoint_publication_batched(checkpoint, view_id, key, PAGE_ROWS)
+    checkpoint_publication_batched(checkpoint, view_id, key, PAGE_ROWS, None)
+}
+
+/// Normalize only the checkpoint's materialized output, reusing unchanged pages
+/// from `previous_manifest` when present in the warm decoded page cache.
+pub(super) fn checkpoint_publication_with_cow(
+    state: &ApiState,
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    key: &ObjectKey,
+    previous_manifest: Option<&StandingRuntimeOutputManifestRecord>,
+) -> Result<Option<StandingRuntimeOutputPublication>, ApiError> {
+    checkpoint_publication_batched(
+        checkpoint,
+        view_id,
+        key,
+        PAGE_ROWS,
+        previous_manifest.map(|manifest| (state, manifest)),
+    )
 }
 
 fn checkpoint_publication_batched(
@@ -334,6 +367,7 @@ fn checkpoint_publication_batched(
     view_id: &str,
     key: &ObjectKey,
     normalization_rows: usize,
+    cow: Option<(&ApiState, &StandingRuntimeOutputManifestRecord)>,
 ) -> Result<Option<StandingRuntimeOutputPublication>, ApiError> {
     let Some(state) = checkpoint.state_payload.as_ref().map(|p| &p.payload) else {
         return Ok(None);
@@ -430,15 +464,16 @@ fn checkpoint_publication_batched(
             );
         }
     }
-    if total.div_ceil(PAGE_ROWS).max(1) > MAX_PAGES {
+    if total.div_ceil(BAG_V3_PAGE_ROWS).max(1) > MAX_PAGES {
         // The durable payload retains the exact BAG after validating every compact row.
         return Ok(None);
     }
-    publication(
+    publication_with_cow(
         checkpoint,
         view_id,
         key,
         DeltaBatch::from_records(normalized),
+        cow,
     )
     .map(Some)
 }
@@ -504,8 +539,10 @@ fn compact_batch_with_payload(
             spec.page_rows,
         )
     } else {
-        velorix_runtime::materialized_view_runtime::materialized_canonical_output_batch(
-            schema, &single,
+        velorix_runtime::materialized_view_runtime::materialized_canonical_output_batch_with_limit(
+            schema,
+            &single,
+            spec.page_rows,
         )
     }
     .map_err(ApiError::bad_request)?;
@@ -682,6 +719,7 @@ fn decode_ipc_bounded_with_expansion(
         .find(|key| {
             [
                 GENERAL_CODEC_SPEC.ipc_header,
+                GENERAL_CODEC_V4_SPEC.ipc_header,
                 BAG_CODEC_SPEC.ipc_header,
                 BAG_CODEC_V3_SPEC.ipc_header,
             ]
@@ -1151,7 +1189,7 @@ fn query_page_cache_key(
         content_hash: reference.page_content_hash.clone(),
         codec: reference.output_encoding.clone(),
         root_hash: String::new(),
-        checkpoint_epoch: manifest.logical_epoch,
+        checkpoint_epoch: reference.effective_logical_epoch(manifest.logical_epoch),
     }
 }
 
@@ -1658,6 +1696,8 @@ fn encode_bag_page_chunk(
         page_content_hash: page.page_content_hash.clone(),
         row_count,
         output_encoding: meta.spec.codec.into(),
+        source_logical_epoch: None,
+        source_checkpoint_content_hash: None,
     };
     Ok(EncodedBagPageChunk {
         key,
@@ -1670,17 +1710,162 @@ fn encode_bag_page_chunk(
 }
 
 fn select_output_codec(index: &PageIndex, total: usize) -> &'static CodecSpec {
-    // A bag checkpoint selects BAG_CODEC_V3 (8,192 rows/page -> 67.1M rows) above
-    // 8,192 rows while keeping small bag outputs on BAG_CODEC v2 (512 rows/page).
+    // Select 8,192-row pages (BAG_CODEC_V3 / GENERAL_CODEC_V4 -> 67.1M rows) above
+    // 1,024 rows while keeping small outputs (<= 1,024 rows) on 512-row v2/v3 codecs.
     if index.family.is_some() {
-        if total > BAG_V3_PAGE_ROWS {
+        if total > LARGE_PAGE_THRESHOLD_ROWS {
             &BAG_CODEC_V3_SPEC
         } else {
             &BAG_CODEC_SPEC
         }
+    } else if total > LARGE_PAGE_THRESHOLD_ROWS {
+        &GENERAL_CODEC_V4_SPEC
     } else {
         &GENERAL_CODEC_SPEC
     }
+}
+
+fn cow_eligible_previous_index(
+    previous_manifest: &StandingRuntimeOutputManifestRecord,
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    expected_codec: &str,
+    expected_index: &PageIndex,
+) -> Option<PageIndex> {
+    if previous_manifest.output_encoding != expected_codec
+        || previous_manifest.tenant_id != checkpoint.identity.tenant_id
+        || previous_manifest.program_id != checkpoint.identity.program_id
+        || previous_manifest.view_id != view_id
+        || previous_manifest.logical_epoch >= checkpoint.logical_epoch
+    {
+        return None;
+    }
+    let prev_index: PageIndex =
+        serde_json::from_value(previous_manifest.published_output.clone()).ok()?;
+    if prev_index.family != expected_index.family || prev_index.schema != expected_index.schema {
+        return None;
+    }
+    Some(prev_index)
+}
+
+fn cow_page_ref_if_unchanged(
+    state: &ApiState,
+    prev_manifest: &StandingRuntimeOutputManifestRecord,
+    prev_index: &PageIndex,
+    ordinal: usize,
+    row_count: usize,
+    stats: &[ColumnStats],
+    rows: &DeltaBatch,
+) -> Option<StandingRuntimeOutputPageRef> {
+    let prev_ref = prev_manifest.pages.get(ordinal)?;
+    if prev_ref.row_count != row_count || prev_ref.output_encoding != prev_manifest.output_encoding
+    {
+        return None;
+    }
+    let prev_stats = prev_index.page_stats.as_ref()?.get(ordinal)?;
+    if prev_stats.as_slice() != stats {
+        return None;
+    }
+    let cache = state.materialized_read_cache.as_ref()?;
+    let cache_key = query_page_cache_key(state, prev_manifest, prev_ref);
+    let cached = cache.decoded_output_page(&cache_key, &prev_index.schema.schema_fingerprint)?;
+    if cached.validated_row_count != row_count || cached.rows != *rows {
+        return None;
+    }
+    Some(StandingRuntimeOutputPageRef {
+        page_index: prev_ref.page_index,
+        page_key: prev_ref.page_key.clone(),
+        page_content_hash: prev_ref.page_content_hash.clone(),
+        row_count: prev_ref.row_count,
+        output_encoding: prev_ref.output_encoding.clone(),
+        source_logical_epoch: Some(prev_ref.effective_logical_epoch(prev_manifest.logical_epoch)),
+        source_checkpoint_content_hash: Some(
+            prev_ref
+                .effective_checkpoint_content_hash(&prev_manifest.checkpoint_content_hash)
+                .to_owned(),
+        ),
+    })
+}
+
+/// Publish a new epoch manifest that CoW-reuses every page from `previous_manifest`
+/// when the epoch's materialized output delta is empty (0 page S3 PUTs, 0 encodes).
+pub(super) async fn reuse_unchanged_manifest_for_empty_delta(
+    state: &ApiState,
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    checkpoint_key: &ObjectKey,
+    previous_manifest: &StandingRuntimeOutputManifestRecord,
+) -> Result<Option<(ObjectKey, StandingRuntimeOutputManifestRecord)>, ApiError> {
+    if !is_materialized_codec(&previous_manifest.output_encoding)
+        || previous_manifest.tenant_id != checkpoint.identity.tenant_id
+        || previous_manifest.program_id != checkpoint.identity.program_id
+        || previous_manifest.view_id != view_id
+        || previous_manifest.logical_epoch >= checkpoint.logical_epoch
+    {
+        return Ok(None);
+    }
+    let expected_index = checkpoint_index(checkpoint)?;
+    if expected_index.schema.relation_id != view_id {
+        return Err(invalid());
+    }
+    let Some(prev_index) = cow_eligible_previous_index(
+        previous_manifest,
+        checkpoint,
+        view_id,
+        &previous_manifest.output_encoding,
+        &expected_index,
+    ) else {
+        return Ok(None);
+    };
+    let pages = previous_manifest
+        .pages
+        .iter()
+        .map(|p| StandingRuntimeOutputPageRef {
+            page_index: p.page_index,
+            page_key: p.page_key.clone(),
+            page_content_hash: p.page_content_hash.clone(),
+            row_count: p.row_count,
+            output_encoding: p.output_encoding.clone(),
+            source_logical_epoch: Some(p.effective_logical_epoch(previous_manifest.logical_epoch)),
+            source_checkpoint_content_hash: Some(
+                p.effective_checkpoint_content_hash(&previous_manifest.checkpoint_content_hash)
+                    .to_owned(),
+            ),
+        })
+        .collect();
+    let mut manifest = StandingRuntimeOutputManifestRecord {
+        schema_version: previous_manifest.schema_version,
+        record_kind: previous_manifest.record_kind.clone(),
+        tenant_id: checkpoint.identity.tenant_id.clone(),
+        program_id: checkpoint.identity.program_id.clone(),
+        view_id: view_id.into(),
+        checkpoint_key: checkpoint_key.as_str().into(),
+        logical_epoch: checkpoint.logical_epoch,
+        checkpoint_content_hash: checkpoint.state_root.content_hash.clone(),
+        output_content_hash: String::new(),
+        output_encoding: previous_manifest.output_encoding.clone(),
+        output_row_count: previous_manifest.output_row_count,
+        source_kind: SOURCE.into(),
+        pages,
+        published_output: serde_json::to_value(prev_index).map_err(ApiError::internal)?,
+    };
+    manifest.output_content_hash = root_hash(&manifest)?;
+    let manifest_key = ObjectKey::standing_runtime_output_manifest(
+        &manifest.tenant_id,
+        &manifest.program_id,
+        view_id,
+        manifest.logical_epoch,
+        &manifest.output_content_hash,
+    )
+    .map_err(ApiError::bad_request)?;
+    validate_manifest(&manifest_key, &manifest)?;
+    super::checkpoint_publication::persist_standing_runtime_output_manifest(
+        state,
+        &manifest_key,
+        &manifest,
+    )
+    .await?;
+    Ok(Some((manifest_key, manifest)))
 }
 
 pub(super) fn publication(
@@ -1688,6 +1873,16 @@ pub(super) fn publication(
     view_id: &str,
     checkpoint_key: &ObjectKey,
     output: DeltaBatch,
+) -> Result<StandingRuntimeOutputPublication, ApiError> {
+    publication_with_cow(checkpoint, view_id, checkpoint_key, output, None)
+}
+
+fn publication_with_cow(
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    checkpoint_key: &ObjectKey,
+    output: DeltaBatch,
+    cow: Option<(&ApiState, &StandingRuntimeOutputManifestRecord)>,
 ) -> Result<StandingRuntimeOutputPublication, ApiError> {
     let mut index = checkpoint_index(checkpoint)?;
     if index.schema.relation_id != view_id {
@@ -1734,11 +1929,32 @@ pub(super) fn publication(
     if !chunk.is_empty() || chunks.is_empty() {
         chunks.push(DeltaBatch::from_records(chunk));
     }
+    let cow_prev = cow.and_then(|(state, prev_manifest)| {
+        cow_eligible_previous_index(prev_manifest, checkpoint, view_id, spec.codec, &index)
+            .map(|prev_index| (state, prev_manifest, prev_index))
+    });
     let mut pages = Vec::new();
     let mut page_records = Vec::new();
     let mut page_stats = Vec::with_capacity(chunks.len());
     for (ordinal, rows) in chunks.into_iter().enumerate() {
         let page_index = u32::try_from(ordinal).map_err(ApiError::bad_request)?;
+        if let Some((state, prev_manifest, prev_index)) = &cow_prev {
+            let row_count = canonical_count_with_limit(&rows, spec.page_rows)?;
+            let stats = page_statistics(&index.schema, &rows)?;
+            if let Some(reused) = cow_page_ref_if_unchanged(
+                state,
+                prev_manifest,
+                prev_index,
+                ordinal,
+                row_count,
+                &stats,
+                &rows,
+            ) {
+                page_stats.push(stats);
+                pages.push(reused);
+                continue;
+            }
+        }
         let chunk = encode_bag_page_chunk(
             PageChunkMeta {
                 spec,
@@ -1806,6 +2022,7 @@ struct StreamingBagPageWriter<'a> {
     index: PageIndex,
     spec: &'static CodecSpec,
     total: usize,
+    previous: Option<(&'a StandingRuntimeOutputManifestRecord, PageIndex)>,
     pages: Vec<StandingRuntimeOutputPageRef>,
     page_stats: Vec<Vec<ColumnStats>>,
 }
@@ -1829,9 +2046,27 @@ impl<'a> StreamingBagPageWriter<'a> {
             index,
             spec,
             total,
+            previous: None,
             pages: Vec::with_capacity(cap),
             page_stats: Vec::with_capacity(cap),
         }
+    }
+
+    fn with_previous_manifest(
+        mut self,
+        previous_manifest: Option<&'a StandingRuntimeOutputManifestRecord>,
+    ) -> Self {
+        self.previous = previous_manifest.and_then(|manifest| {
+            cow_eligible_previous_index(
+                manifest,
+                self.checkpoint,
+                self.view_id,
+                self.spec.codec,
+                &self.index,
+            )
+            .map(|prev_index| (manifest, prev_index))
+        });
+        self
     }
 
     async fn flush_chunk(
@@ -1840,6 +2075,36 @@ impl<'a> StreamingBagPageWriter<'a> {
         ord: usize,
     ) -> Result<(), ApiError> {
         let page_index = u32::try_from(ord).map_err(ApiError::bad_request)?;
+        if let Some((prev_manifest, prev_index)) = &self.previous {
+            let rows_batch = DeltaBatch::from_records(rows_vec);
+            if let Ok(row_count) = canonical_count_with_limit(&rows_batch, self.spec.page_rows) {
+                if let Ok(stats) = page_statistics(&self.index.schema, &rows_batch) {
+                    if let Some(reused) = cow_page_ref_if_unchanged(
+                        self.state,
+                        prev_manifest,
+                        prev_index,
+                        ord,
+                        row_count,
+                        &stats,
+                        &rows_batch,
+                    ) {
+                        self.page_stats.push(stats);
+                        self.pages.push(reused);
+                        return Ok(());
+                    }
+                }
+            }
+            return self.flush_chunk_encode(rows_batch, page_index).await;
+        }
+        self.flush_chunk_encode(DeltaBatch::from_records(rows_vec), page_index)
+            .await
+    }
+
+    async fn flush_chunk_encode(
+        &mut self,
+        rows_batch: DeltaBatch,
+        page_index: u32,
+    ) -> Result<(), ApiError> {
         let spec = self.spec;
         let schema = self.index.schema.clone();
         let family = self.index.family.clone();
@@ -1861,7 +2126,7 @@ impl<'a> StreamingBagPageWriter<'a> {
                     checkpoint_content_hash: &cp_hash,
                 },
                 page_index,
-                DeltaBatch::from_records(rows_vec),
+                rows_batch,
                 true,
             )?;
             Ok::<_, ApiError>((
@@ -1960,6 +2225,7 @@ pub(super) async fn publish_bag_output_pages(
     view_id: &str,
     checkpoint_key: &ObjectKey,
     output: DeltaBatch,
+    previous_manifest: Option<&StandingRuntimeOutputManifestRecord>,
 ) -> Result<Option<(ObjectKey, StandingRuntimeOutputManifestRecord)>, ApiError> {
     let index = checkpoint_index(checkpoint)?;
     if index.schema.relation_id != view_id {
@@ -1993,7 +2259,8 @@ pub(super) async fn publish_bag_output_pages(
         index,
         spec,
         total,
-    );
+    )
+    .with_previous_manifest(previous_manifest);
     let mut chunk = Vec::with_capacity(page_rows.min(total.max(1)));
     let mut used = 0usize;
     let mut ordinal = 0usize;
@@ -2030,6 +2297,7 @@ pub(super) async fn publish_bag_output_pages_from_batches(
     checkpoint_key: &ObjectKey,
     schema: RelationSchema,
     batches: Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
+    previous_manifest: Option<&StandingRuntimeOutputManifestRecord>,
 ) -> Result<Option<(ObjectKey, StandingRuntimeOutputManifestRecord)>, ApiError> {
     let index = checkpoint_index(checkpoint)?;
     if index.schema.relation_id != view_id {
@@ -2076,6 +2344,7 @@ pub(super) async fn publish_bag_output_pages_from_batches(
             view_id,
             checkpoint_key,
             DeltaBatch::from_records(records),
+            previous_manifest,
         )
         .await;
     }
@@ -2089,7 +2358,8 @@ pub(super) async fn publish_bag_output_pages_from_batches(
         index,
         spec,
         total,
-    );
+    )
+    .with_previous_manifest(previous_manifest);
     let mut chunk = Vec::with_capacity(page_rows);
     let mut used = 0usize;
     let mut ordinal = 0usize;
@@ -2176,12 +2446,20 @@ pub(super) fn validate_manifest(
     for (ordinal, page) in manifest.pages.iter().enumerate() {
         let (_, parts) = ObjectKey::parse_standing_runtime_output_page(page.page_key.clone())
             .map_err(ApiError::bad_request)?;
-        if usize::try_from(page.page_index).map_err(ApiError::bad_request)? != ordinal
+        if page.source_logical_epoch.is_some() != page.source_checkpoint_content_hash.is_some()
+            || page
+                .source_logical_epoch
+                .is_some_and(|src| src >= manifest.logical_epoch)
+            || page
+                .source_checkpoint_content_hash
+                .as_deref()
+                .is_some_and(str::is_empty)
+            || usize::try_from(page.page_index).map_err(ApiError::bad_request)? != ordinal
             || page.output_encoding != manifest.output_encoding
             || parts.tenant_id != manifest.tenant_id
             || parts.program_id != manifest.program_id
             || parts.view_id != manifest.view_id
-            || parts.logical_epoch != manifest.logical_epoch
+            || parts.logical_epoch != page.effective_logical_epoch(manifest.logical_epoch)
             || parts.page_index != page.page_index
             || parts.page_content_hash != page.page_content_hash
             || page.row_count > spec.page_rows
@@ -2350,9 +2628,11 @@ pub(super) fn validate_page_binding_with_limit(
         )
         .map_err(ApiError::bad_request)?;
     } else {
-        velorix_runtime::materialized_view_runtime::materialized_canonical_output_batch(
+        let page_rows = spec.map_or(PAGE_ROWS, |s| s.page_rows);
+        velorix_runtime::materialized_view_runtime::materialized_canonical_output_batch_with_limit(
             &index.schema,
             &rows,
+            page_rows,
         )
         .map_err(ApiError::bad_request)?;
     }
@@ -2379,15 +2659,20 @@ fn validate_page_binding_metadata_with_index(
     // the JSON codecs keep the whole payload in the record and bind the root
     // hash directly.
     let arrow = codec_spec(&page.output_encoding).is_some();
+    let reference = manifest
+        .pages
+        .get(page.page_index as usize)
+        .ok_or_else(invalid)?;
     if page.tenant_id != manifest.tenant_id
         || page.program_id != manifest.program_id
         || page.view_id != manifest.view_id
-        || page.logical_epoch != manifest.logical_epoch
+        || page.logical_epoch != reference.effective_logical_epoch(manifest.logical_epoch)
         || (page.output_content_hash != manifest.output_content_hash
             && !(arrow && page.output_content_hash.is_empty()))
         || payload.family != index.family
         || payload.schema_fingerprint != index.schema.schema_fingerprint
-        || payload.checkpoint_content_hash != manifest.checkpoint_content_hash
+        || payload.checkpoint_content_hash
+            != reference.effective_checkpoint_content_hash(&manifest.checkpoint_content_hash)
         || (arrow && payload.schema.as_ref() != Some(&index.schema))
     {
         return Err(invalid());
@@ -2463,12 +2748,13 @@ fn validate_cached_page_binding_parts(
         || page.tenant_id != manifest.tenant_id
         || page.program_id != manifest.program_id
         || page.view_id != manifest.view_id
-        || page.logical_epoch != manifest.logical_epoch
+        || page.logical_epoch != reference.effective_logical_epoch(manifest.logical_epoch)
         || (page.output_content_hash != manifest.output_content_hash
             && !(arrow && page.output_content_hash.is_empty()))
         || binding.family != index.family
         || binding.schema_fingerprint != index.schema.schema_fingerprint
-        || binding.checkpoint_content_hash != manifest.checkpoint_content_hash
+        || binding.checkpoint_content_hash
+            != reference.effective_checkpoint_content_hash(&manifest.checkpoint_content_hash)
         || (arrow && binding.schema.as_ref() != Some(&index.schema))
         || (!arrow && binding.schema.is_some())
         || binding.page_stats.as_ref()
@@ -2489,9 +2775,12 @@ fn validate_cached_page_binding_parts(
             )
             .map_err(ApiError::bad_request)?;
         } else {
-            velorix_runtime::materialized_view_runtime::materialized_canonical_output_batch(
+            let page_rows =
+                codec_spec(&reference.output_encoding).map_or(PAGE_ROWS, |s| s.page_rows);
+            velorix_runtime::materialized_view_runtime::materialized_canonical_output_batch_with_limit(
                 &index.schema,
                 rows,
+                page_rows,
             )
             .map_err(ApiError::bad_request)?;
         }
@@ -3598,13 +3887,14 @@ pub(crate) mod tests {
         checkpoint.state_payload.as_mut().unwrap().payload = state;
         let key = key(&checkpoint);
         let start = Instant::now();
-        let single = checkpoint_publication_batched(&checkpoint, &schema.relation_id, &key, 1)
-            .unwrap()
-            .unwrap();
+        let single =
+            checkpoint_publication_batched(&checkpoint, &schema.relation_id, &key, 1, None)
+                .unwrap()
+                .unwrap();
         let single_time = start.elapsed();
         let start = Instant::now();
         let batched =
-            checkpoint_publication_batched(&checkpoint, &schema.relation_id, &key, PAGE_ROWS)
+            checkpoint_publication_batched(&checkpoint, &schema.relation_id, &key, PAGE_ROWS, None)
                 .unwrap()
                 .unwrap();
         let batch_time = start.elapsed();
@@ -5307,7 +5597,7 @@ pub(crate) mod tests {
                 DeltaRecord::new(
                     DeltaKey::from_json(json!(id)),
                     DeltaValue::from_json(json!({"power":2.,"timestamp":t})),
-                    512,
+                    8_192,
                 )
             }));
         let (mut state, checkpoint, mut schema, _, _) =
@@ -5321,7 +5611,7 @@ pub(crate) mod tests {
             (
                 "SELECT count(*) AS n FROM purchases_by_user WHERE timestamp >= TIMESTAMP '1970-01-01 00:00:00.000000001' AND timestamp < TIMESTAMP '1970-01-01 00:00:00.000000002'",
                 vec![],
-                512,
+                8_192,
                 1,
             ),
             (
@@ -5329,13 +5619,13 @@ pub(crate) mod tests {
                 vec![QueryBindValue::Timestamp(
                     "1970-01-01T00:00:00.000000001".into(),
                 )],
-                512,
+                8_192,
                 1,
             ),
             (
                 "SELECT count(*) AS n FROM purchases_by_user WHERE id IN ('a','z')",
                 vec![],
-                1024,
+                16_384,
                 2,
             ),
         ] {
@@ -6838,6 +7128,7 @@ pub(crate) mod tests {
             &key(&checkpoint),
             schema,
             batches,
+            None,
         )
         .await
         .unwrap()

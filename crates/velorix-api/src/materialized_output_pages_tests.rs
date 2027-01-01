@@ -311,19 +311,19 @@ async fn materialized_public_large_snapshot_prunes_and_keeps_count_cte_null_and_
             request_rows(router, "row_output", sql).await,
             vec![json!({"count":10017})]
         );
-        assert_eq!(data_page_reads(&counts), 20);
+        assert_eq!(data_page_reads(&counts), 2);
         assert!(!counts
             .get_paths()
             .iter()
             .any(|path| path.starts_with("v1/standing-runtime-state-payloads/")));
     }
     for (predicate, count, max_pages) in [
-        ("key_col='k10016'", 1, 2),
-        ("key_col='k10016' AND abs(amount)>0", 1, 2),
-        ("key_col='k10016' OR amount IS NULL", 2, 3),
+        ("key_col='k10016'", 1, 1),
+        ("key_col='k10016' AND abs(amount)>0", 1, 1),
+        ("key_col='k10016' OR amount IS NULL", 2, 2),
         ("key_col='missing' AND amount>0", 0, 0),
         ("amount IS NULL", 1, 1),
-        ("key_col='missing' OR abs(amount)>0", 10016, 20),
+        ("key_col='missing' OR abs(amount)>0", 10016, 2),
     ] {
         counts.clear();
         let sql = format!("SELECT count(*) AS count FROM row_output WHERE {predicate}");
@@ -923,7 +923,7 @@ fn publication_rejects_invalid_typed_keys_and_negative_bags() {
 
 #[test]
 fn publication_page_capacity_boundary_retains_eligible_index() {
-    for count in [8192 * 512 - 1, 8192 * 512] {
+    for count in [8192 * 8192 - 1, 8192 * 8192] {
         let checkpoint = publication_checkpoint(SqlDataType::Int64, json!(1), count);
         let publication = pages::checkpoint_publication(
             &checkpoint,
@@ -943,7 +943,7 @@ async fn publication_above_page_capacity_preserves_bag_checkpoint_pointer_and_bo
     let meta = Arc::new(InMemoryMetaStore::default());
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let state = publication_state(store.clone(), meta.clone()).await;
-    let checkpoint = publication_checkpoint(SqlDataType::Int64, json!(1), 8192 * 512 + 1);
+    let checkpoint = publication_checkpoint(SqlDataType::Int64, json!(1), 8192 * 8192 + 1);
     assert!(pages::checkpoint_publication(
         &checkpoint,
         "synthetic_output",
@@ -996,7 +996,7 @@ async fn publication_above_page_capacity_preserves_bag_checkpoint_pointer_and_bo
     )
     .unwrap();
     assert_eq!(output.records().len(), 1);
-    assert_eq!(output.records()[0].weight, 8192 * 512 + 1);
+    assert_eq!(output.records()[0].weight, 8192 * 8192 + 1);
     let scoped = ScopedViewId {
         tenant_id: "synthetic_tenant".into(),
         program_id: "synthetic_program".into(),
@@ -1813,5 +1813,669 @@ async fn panel_5m_1m_distinct_groups_chunked_v3_pages_end_to_end() {
         output_pages.len() >= 100,
         "expected >=100 output pages, got {}",
         output_pages.len()
+    );
+}
+
+fn cow_bag_checkpoint(
+    view_id: &str,
+    schema: &RelationSchema,
+    logical_epoch: u64,
+    salt: &str,
+) -> (RuntimeCheckpoint, ObjectKey) {
+    let mut checkpoint = test_runtime_checkpoint(Vec::new());
+    checkpoint.identity.view_ids = vec![view_id.into()];
+    checkpoint.logical_epoch = logical_epoch;
+    let payload = json!({
+        "runtime_kind": "native_dag_v1",
+        "output_schema": schema,
+        "salt": salt,
+    });
+    let payload = velorix_core::arrow_state::to_state(&payload).unwrap();
+    checkpoint.state_root.content_hash = stable_bytes_hash(payload.as_bytes());
+    checkpoint.state_payload.as_mut().unwrap().payload = payload;
+    let key = ObjectKey::standing_runtime_checkpoint(
+        &checkpoint.identity.tenant_id,
+        &checkpoint.identity.program_id,
+        view_id,
+        checkpoint.logical_epoch,
+        &checkpoint.state_root.content_hash,
+    )
+    .unwrap();
+    (checkpoint, key)
+}
+
+fn cow_test_schema(view_id: &str) -> RelationSchema {
+    RelationSchema {
+        relation_id: view_id.into(),
+        relation_name: view_id.into(),
+        relation_version: "v1".into(),
+        schema_fingerprint: stable_bytes_hash(format!("cow-schema-{view_id}").as_bytes()),
+        columns: vec![
+            ColumnSchema {
+                name: "k".into(),
+                data_type: SqlDataType::Utf8,
+                nullable: false,
+            },
+            ColumnSchema {
+                name: "v".into(),
+                data_type: SqlDataType::Int64,
+                nullable: false,
+            },
+        ],
+        primary_key: vec!["k".into()],
+    }
+}
+
+fn cow_keyed_row(idx: usize, val: i64) -> DeltaRecord {
+    let k = format!("k{idx:06}");
+    DeltaRecord::new(
+        DeltaKey::from_json(json!({"k": k})),
+        DeltaValue::from_json(json!({"v": val})),
+        1,
+    )
+}
+
+#[test]
+fn general_codec_v4_activates_above_1024_and_roundtrips() {
+    let (checkpoint, schema, key) = page_fixture();
+    // 513 keyed rows stay on GENERAL_CODEC (512 rows/page -> 2 pages).
+    let small = DeltaBatch::from_records(
+        (0..513).map(|i| float_row(&format!("k{i:05}"), json!(i as f64), 1)),
+    );
+    let pub_v3 = pages::publication(&checkpoint, &schema.relation_id, &key, small).unwrap();
+    assert_eq!(pub_v3.manifest_record.output_encoding, pages::CODEC);
+    assert_eq!(pub_v3.page_records.len(), 2);
+    assert_eq!(pub_v3.page_records[0].1.row_count, 512);
+    assert_eq!(pub_v3.page_records[1].1.row_count, 1);
+
+    // 2,000 keyed rows activate GENERAL_CODEC_V4 (8,192 rows/page -> 1 page).
+    let large = DeltaBatch::from_records(
+        (0..2_000).map(|i| float_row(&format!("k{i:05}"), json!(i as f64), 1)),
+    );
+    let pub_v4 = pages::publication(&checkpoint, &schema.relation_id, &key, large).unwrap();
+    assert_eq!(
+        pub_v4.manifest_record.output_encoding,
+        pages::GENERAL_CODEC_V4
+    );
+    assert_eq!(pub_v4.manifest_record.schema_version, 6);
+    assert_eq!(pub_v4.page_records.len(), 1);
+    assert_eq!(pub_v4.page_records[0].1.row_count, 2_000);
+    pages::validate_manifest(&pub_v4.manifest_key, &pub_v4.manifest_record).unwrap();
+    let (pk, page) = &pub_v4.page_records[0];
+    pages::validate_page(pk, page).unwrap();
+    let decoded =
+        pages::decode_page(&pages::encode_page(page).unwrap(), pages::GENERAL_CODEC_V4).unwrap();
+    pages::validate_page_binding(&pub_v4.manifest_record, &decoded).unwrap();
+
+    // 2,000 bag rows activate BAG_CODEC_V3 (8,192 rows/page -> 1 page).
+    let bag_schema = cow_test_schema("cow_bag_threshold");
+    let (bag_cp, bag_key) = cow_bag_checkpoint("cow_bag_threshold", &bag_schema, 1, "e1");
+    let bag_2000 = DeltaBatch::from_records((0..2_000).map(|i| cow_keyed_row(i, i as i64)));
+    let bag_v3 = pages::publication(&bag_cp, "cow_bag_threshold", &bag_key, bag_2000).unwrap();
+    assert_eq!(bag_v3.manifest_record.output_encoding, pages::BAG_CODEC_V3);
+    assert_eq!(bag_v3.page_records.len(), 1);
+    assert_eq!(bag_v3.page_records[0].1.row_count, 2_000);
+
+    // 513 bag rows stay on BAG_CODEC v2 (512 rows/page -> 2 pages).
+    let bag_513 = DeltaBatch::from_records((0..513).map(|i| cow_keyed_row(i, i as i64)));
+    let bag_v2 = pages::publication(&bag_cp, "cow_bag_threshold", &bag_key, bag_513).unwrap();
+    assert_eq!(bag_v2.manifest_record.output_encoding, pages::BAG_CODEC);
+    assert_eq!(bag_v2.page_records.len(), 2);
+}
+
+#[tokio::test]
+async fn cow_empty_delta_reuses_all_pages_with_zero_page_puts() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let counts = ObjectStoreAccessCounts::default();
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(inner, counts.clone()));
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = materialized_read_cache::MaterializedReadCache::open(
+        materialized_read_cache::MaterializedReadCacheConfig {
+            directory: tmp.path().join("foyer"),
+            memory_bytes: 16 * 1024 * 1024,
+            disk_bytes: 64 * 1024 * 1024,
+        },
+    )
+    .await
+    .unwrap();
+    let state = test_api_state_with_store(store, "cow-empty-delta", false)
+        .await
+        .with_materialized_read_cache(Arc::new(cache));
+    let schema = cow_test_schema("cow_empty_view");
+    let (cp1, key1) = cow_bag_checkpoint("cow_empty_view", &schema, 1, "e1");
+    let rows1 = DeltaBatch::from_records((0..9_000).map(|i| cow_keyed_row(i, i as i64)));
+    let (m1_key, m1) =
+        pages::publish_bag_output_pages(&state, &cp1, "cow_empty_view", &key1, rows1, None)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(m1.pages.len(), 2);
+    assert_eq!(m1.output_encoding, pages::BAG_CODEC_V3);
+    pages::validate_manifest(&m1_key, &m1).unwrap();
+
+    let puts_before = counts.put_paths.lock().unwrap().len();
+    let (cp2, key2) = cow_bag_checkpoint("cow_empty_view", &schema, 2, "e2");
+    let (m2_key, m2) =
+        pages::reuse_unchanged_manifest_for_empty_delta(&state, &cp2, "cow_empty_view", &key2, &m1)
+            .await
+            .unwrap()
+            .unwrap();
+    let new_puts: Vec<_> = counts.put_paths.lock().unwrap()[puts_before..].to_vec();
+    let page_puts = new_puts
+        .iter()
+        .filter(|(p, _)| p.ends_with(".output-page.arrow"))
+        .count();
+    assert_eq!(
+        page_puts, 0,
+        "empty delta must perform 0 page PUTs: {new_puts:?}"
+    );
+    assert_eq!(
+        new_puts.len(),
+        1,
+        "only manifest JSON should be PUT: {new_puts:?}"
+    );
+    assert_eq!(m2.pages.len(), 2);
+    for (p1, p2) in m1.pages.iter().zip(&m2.pages) {
+        assert_eq!(p2.page_key, p1.page_key);
+        assert_eq!(p2.page_content_hash, p1.page_content_hash);
+        assert_eq!(p2.source_logical_epoch, Some(1));
+        assert_eq!(
+            p2.source_checkpoint_content_hash.as_deref(),
+            Some(cp1.state_root.content_hash.as_str())
+        );
+    }
+    pages::validate_manifest(&m2_key, &m2).unwrap();
+    for page_ref in &m2.pages {
+        let bytes = state
+            .store
+            .get(&ObjectPath::from(page_ref.page_key.as_str()))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let decoded = pages::decode_page(&bytes, &page_ref.output_encoding).unwrap();
+        pages::validate_page_binding(&m2, &decoded).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cow_per_page_reuse_skips_unchanged_pages_on_append() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let counts = ObjectStoreAccessCounts::default();
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(inner, counts.clone()));
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = materialized_read_cache::MaterializedReadCache::open(
+        materialized_read_cache::MaterializedReadCacheConfig {
+            directory: tmp.path().join("foyer"),
+            memory_bytes: 32 * 1024 * 1024,
+            disk_bytes: 64 * 1024 * 1024,
+        },
+    )
+    .await
+    .unwrap();
+    let state = test_api_state_with_store(store, "cow-per-page", false)
+        .await
+        .with_materialized_read_cache(Arc::new(cache));
+    let schema = cow_test_schema("cow_append_view");
+    let (cp1, key1) = cow_bag_checkpoint("cow_append_view", &schema, 1, "e1");
+    let rows1 = DeltaBatch::from_records((0..9_000).map(|i| cow_keyed_row(i, i as i64)));
+    let (_m1_key, m1) =
+        pages::publish_bag_output_pages(&state, &cp1, "cow_append_view", &key1, rows1, None)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(m1.pages.len(), 2);
+
+    let puts_before = counts.put_paths.lock().unwrap().len();
+    let (cp2, key2) = cow_bag_checkpoint("cow_append_view", &schema, 2, "e2");
+    // Append 100 rows sorting strictly into page 1 (leaving page 0 untouched).
+    let rows2 = DeltaBatch::from_records((0..9_100).map(|i| cow_keyed_row(i, i as i64)));
+    let (m2_key, m2) =
+        pages::publish_bag_output_pages(&state, &cp2, "cow_append_view", &key2, rows2, Some(&m1))
+            .await
+            .unwrap()
+            .unwrap();
+    let new_puts: Vec<_> = counts.put_paths.lock().unwrap()[puts_before..].to_vec();
+    let page_puts: Vec<_> = new_puts
+        .iter()
+        .filter(|(p, _)| p.ends_with(".output-page.arrow"))
+        .collect();
+    assert_eq!(
+        page_puts.len(),
+        1,
+        "only dirty page 1 should be uploaded: {page_puts:?}"
+    );
+    assert_eq!(m2.pages.len(), 2);
+    assert_eq!(m2.pages[0].page_key, m1.pages[0].page_key);
+    assert_eq!(m2.pages[0].source_logical_epoch, Some(1));
+    assert_eq!(
+        m2.pages[0].source_checkpoint_content_hash.as_deref(),
+        Some(cp1.state_root.content_hash.as_str())
+    );
+    assert_eq!(m2.pages[1].source_logical_epoch, None);
+    assert_eq!(m2.pages[1].source_checkpoint_content_hash, None);
+    assert_eq!(m2.pages[1].row_count, 9_100 - 8_192);
+    pages::validate_manifest(&m2_key, &m2).unwrap();
+    for page_ref in &m2.pages {
+        let bytes = state
+            .store
+            .get(&ObjectPath::from(page_ref.page_key.as_str()))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let decoded = pages::decode_page(&bytes, &page_ref.output_encoding).unwrap();
+        pages::validate_page_binding(&m2, &decoded).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cow_tampered_source_bindings_fail_closed() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let state = test_api_state_with_store(store, "cow-tamper", false).await;
+    let schema = cow_test_schema("cow_tamper_view");
+    let (cp1, key1) = cow_bag_checkpoint("cow_tamper_view", &schema, 1, "e1");
+    let rows1 = DeltaBatch::from_records((0..10).map(|i| cow_keyed_row(i, i as i64)));
+    let (_m1_key, m1) =
+        pages::publish_bag_output_pages(&state, &cp1, "cow_tamper_view", &key1, rows1, None)
+            .await
+            .unwrap()
+            .unwrap();
+    let (cp2, key2) = cow_bag_checkpoint("cow_tamper_view", &schema, 2, "e2");
+    let (_m2_key, valid_m2) = pages::reuse_unchanged_manifest_for_empty_delta(
+        &state,
+        &cp2,
+        "cow_tamper_view",
+        &key2,
+        &m1,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let resign = |mut m: StandingRuntimeOutputManifestRecord| {
+        let bytes = serde_json::to_vec(&(
+            &m.output_encoding,
+            m.schema_version,
+            &m.record_kind,
+            &m.tenant_id,
+            &m.program_id,
+            &m.view_id,
+            &m.checkpoint_key,
+            m.logical_epoch,
+            &m.checkpoint_content_hash,
+            &m.output_encoding,
+            m.output_row_count,
+            &m.source_kind,
+            &m.pages,
+            &m.published_output,
+        ))
+        .unwrap();
+        m.output_content_hash = stable_bytes_hash(&bytes);
+        let mk = ObjectKey::standing_runtime_output_manifest(
+            &m.tenant_id,
+            &m.program_id,
+            &m.view_id,
+            m.logical_epoch,
+            &m.output_content_hash,
+        )
+        .unwrap();
+        (mk, m)
+    };
+
+    // (a) source_logical_epoch without source_checkpoint_content_hash
+    let mut t = valid_m2.clone();
+    t.pages[0].source_checkpoint_content_hash = None;
+    let (tk, tm) = resign(t);
+    assert!(pages::validate_manifest(&tk, &tm).is_err());
+
+    // (b) source_checkpoint_content_hash without source_logical_epoch
+    let mut t = valid_m2.clone();
+    t.pages[0].source_logical_epoch = None;
+    let (tk, tm) = resign(t);
+    assert!(pages::validate_manifest(&tk, &tm).is_err());
+
+    // (c) source_logical_epoch >= manifest.logical_epoch
+    let mut t = valid_m2.clone();
+    t.pages[0].source_logical_epoch = Some(2);
+    let (tk, tm) = resign(t);
+    assert!(pages::validate_manifest(&tk, &tm).is_err());
+
+    // (d) empty source_checkpoint_content_hash
+    let mut t = valid_m2.clone();
+    t.pages[0].source_checkpoint_content_hash = Some(String::new());
+    let (tk, tm) = resign(t);
+    assert!(pages::validate_manifest(&tk, &tm).is_err());
+
+    // (e) wrong source_checkpoint_content_hash fails page binding check
+    let mut t = valid_m2.clone();
+    t.pages[0].source_checkpoint_content_hash = Some(stable_bytes_hash(b"wrong-hash"));
+    let (tk, tm) = resign(t);
+    pages::validate_manifest(&tk, &tm).unwrap();
+    let page_bytes = state
+        .store
+        .get(&ObjectPath::from(tm.pages[0].page_key.as_str()))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let decoded = pages::decode_page(&page_bytes, &tm.pages[0].output_encoding).unwrap();
+    assert!(pages::validate_page_binding(&tm, &decoded).is_err());
+
+    // (f) CoW fields on legacy JSON codec fail closed
+    let mut legacy = StandingRuntimeOutputManifestRecord {
+        schema_version: 1,
+        record_kind: "standing_runtime_output_manifest_v1".into(),
+        tenant_id: m1.tenant_id.clone(),
+        program_id: m1.program_id.clone(),
+        view_id: m1.view_id.clone(),
+        checkpoint_key: key2.as_str().into(),
+        logical_epoch: 2,
+        checkpoint_content_hash: cp2.state_root.content_hash.clone(),
+        output_content_hash: String::new(),
+        output_encoding: pages::GENERIC_ARROW_CODEC.into(),
+        output_row_count: 1,
+        source_kind: "standing_runtime_checkpoint_published_output".into(),
+        pages: vec![StandingRuntimeOutputPageRef {
+            page_index: 0,
+            page_key: m1.pages[0].page_key.clone(),
+            page_content_hash: m1.pages[0].page_content_hash.clone(),
+            row_count: 1,
+            output_encoding: pages::GENERIC_ARROW_CODEC.into(),
+            source_logical_epoch: Some(1),
+            source_checkpoint_content_hash: Some(cp1.state_root.content_hash.clone()),
+        }],
+        published_output: json!([{"k": "a", "v": 1}]),
+    };
+    let legacy_bytes = serde_json::to_vec(&legacy.published_output).unwrap();
+    legacy.output_content_hash = stable_bytes_hash(&legacy_bytes);
+    let legacy_key = ObjectKey::standing_runtime_output_manifest(
+        &legacy.tenant_id,
+        &legacy.program_id,
+        &legacy.view_id,
+        legacy.logical_epoch,
+        &legacy.output_content_hash,
+    )
+    .unwrap();
+    assert!(validate_standing_runtime_output_manifest_record(&legacy_key, &legacy).is_err());
+}
+
+#[tokio::test]
+#[ignore = "reproducible multi-view incremental S3/latency benchmark"]
+async fn bench_multi_view_incremental_s3_and_latency() {
+    use std::time::Instant;
+
+    const SEC: i64 = 1_000_000_000;
+    const BASE_DEVICES: usize = 500;
+    const BASE_TICKS: usize = 25;
+    // Stay within `#[cfg(test)] MAX_LINEAGE_HOPS = 8` (base + 2 inc + empty_delta = 4 ticks * <=2 commits).
+    const INC_TICKS: usize = 2;
+
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let counts = ObjectStoreAccessCounts::default();
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(inner, counts.clone()));
+    let meta: Arc<dyn MetaStore> =
+        Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = materialized_read_cache::MaterializedReadCache::open(
+        materialized_read_cache::MaterializedReadCacheConfig {
+            directory: tmp.path().join("foyer"),
+            memory_bytes: 64 * 1024 * 1024,
+            disk_bytes: 256 * 1024 * 1024,
+        },
+    )
+    .await
+    .unwrap();
+    let state = test_authoritative_api_state_with_store(store, "bench-wave1", meta)
+        .await
+        .with_materialized_read_cache(Arc::new(cache))
+        .with_request_limits(16 * 1024 * 1024, 20_000)
+        .with_standing_runtime_budget_limits(2_000_000, 512 * 1024 * 1024)
+        .with_standing_runtime_hot_state_bytes(16 * 1024 * 1024)
+        .unwrap()
+        .with_standing_runtime_work_byte_limits(512 * 1024 * 1024, 1024 * 1024 * 1024)
+        .unwrap();
+    let router = app(state);
+
+    let (st_r, body_r) = call_json(
+        &router,
+        Method::POST,
+        "/v1/relations",
+        json!({
+            "catalog": {
+                "relation_schema": {
+                    "relation_id": "telemetry_1m",
+                    "relation_name": "telemetry_1m",
+                    "relation_version": "v1",
+                    "columns": [
+                        {"column_id": "device_id", "name": "device_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                        {"column_id": "timestamp_ns", "name": "timestamp_ns", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                        {"column_id": "power", "name": "power", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 2}
+                    ],
+                    "primary_key_column_ids": ["device_id", "timestamp_ns"],
+                    "allowed_operations": ["insert"],
+                    "event_time_column_id": "timestamp_ns"
+                },
+                "adapter_id": "incremental-adapter-generic-v1"
+            }
+        }),
+    )
+    .await;
+    assert!(
+        st_r == StatusCode::OK || st_r == StatusCode::CREATED,
+        "{st_r} {body_r}"
+    );
+
+    let views = [
+        (
+            "v_clean",
+            "telemetry_1m",
+            "SELECT device_id, timestamp_ns, power FROM telemetry_1m WHERE power >= 0",
+        ),
+        (
+            "v_5m",
+            "v_clean",
+            "SELECT device_id, window_start, window_end, COUNT(*) AS cnt, SUM(power) AS total_p FROM TUMBLE(v_clean, timestamp_ns, INTERVAL '300 seconds') GROUP BY device_id, window_start, window_end",
+        ),
+        (
+            "v_rollup",
+            "v_5m",
+            "SELECT device_id, SUM(total_p) AS grand_total, COUNT(*) AS win_cnt FROM v_5m GROUP BY device_id",
+        ),
+    ];
+    for (view_id, input_id, sql) in views {
+        let (st, body) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": view_id,
+                "input_relation_id": input_id,
+                "input_relation_version": "v1",
+                "sql": sql,
+                "response_formats": ["json"]
+            }),
+        )
+        .await;
+        assert!(
+            st == StatusCode::OK || st == StatusCode::CREATED,
+            "{view_id}: {st} {body}"
+        );
+    }
+
+    let snapshot = |counts: &ObjectStoreAccessCounts| -> (usize, u64, usize, usize, u64) {
+        let puts = counts.put_paths.lock().unwrap();
+        let put_count = puts.len();
+        let put_bytes: u64 = puts.iter().map(|(_, len)| *len as u64).sum();
+        let page_puts = puts
+            .iter()
+            .filter(|(p, _)| p.ends_with(".output-page.arrow"))
+            .count();
+        let state_puts = puts
+            .iter()
+            .filter(|(p, _)| p.ends_with(".state-payload.arrow"))
+            .count();
+        let gets = counts.logical.lock().unwrap().get_attempts;
+        (put_count, put_bytes, page_puts, state_puts, gets)
+    };
+
+    let mut offset = 0usize;
+    let ingest_tick = |rows: Vec<Value>, wm: i64, start_offset: usize| {
+        let router = router.clone();
+        async move {
+            let (st, body) = call_json(
+                &router,
+                Method::POST,
+                "/v1/relations/telemetry_1m/ingest",
+                json!({
+                    "relation_id": "telemetry_1m",
+                    "relation_version": "v1",
+                    "stream_id": "telemetry_1m-s0",
+                    "partition_id": 0,
+                    "start_offset_inclusive": start_offset,
+                    "event_time_watermark": {
+                        "event_time_column_id": "timestamp_ns",
+                        "max_observed_event_time_ns": wm,
+                        "watermark_ns": wm
+                    },
+                    "rows": rows
+                }),
+            )
+            .await;
+            assert!(
+                st == StatusCode::OK || st == StatusCode::CREATED,
+                "{st} {body}"
+            );
+        }
+    };
+    let query_all = || {
+        let router = router.clone();
+        async move {
+            for (view_id, _, _) in views {
+                for _ in 0..10 {
+                    let (st, body) = call_json(
+                        &router,
+                        Method::POST,
+                        &format!("/v1/views/{view_id}/query"),
+                        json!({"response_format": "json", "max_rows": 1000}),
+                    )
+                    .await;
+                    if st == StatusCode::OK {
+                        break;
+                    }
+                    if st == StatusCode::ACCEPTED {
+                        let _ = call_json(
+                            &router,
+                            Method::POST,
+                            &format!("/v1/views/{view_id}/backfill"),
+                            json!({
+                                "budget": {
+                                    "batch_limit": 20,
+                                    "max_rows": 100_000,
+                                    "max_bytes": 67_108_864,
+                                    "max_duration_ms": 60_000
+                                }
+                            }),
+                        )
+                        .await;
+                        continue;
+                    }
+                    panic!("query {view_id}: {st} {body}");
+                }
+            }
+        }
+    };
+
+    // Base 25m load (12,500 rows)
+    let mut base_rows = Vec::with_capacity(BASE_DEVICES * BASE_TICKS);
+    for t in 0..BASE_TICKS {
+        let ts = (t as i64) * 60 * SEC + 10 * SEC;
+        for d in 0..BASE_DEVICES {
+            base_rows.push(json!({
+                "device_id": format!("DEV{d:04}"),
+                "timestamp_ns": ts,
+                "power": ((d + t) % 100) as i64 + 1
+            }));
+        }
+    }
+    let s0 = snapshot(&counts);
+    let t0 = Instant::now();
+    ingest_tick(base_rows, (BASE_TICKS as i64) * 60 * SEC + 20 * SEC, offset).await;
+    offset += BASE_DEVICES * BASE_TICKS;
+    query_all().await;
+    let base_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let s1 = snapshot(&counts);
+    println!(
+        "BENCH base_25m rows={} elapsed_ms={base_ms:.1} puts={} put_bytes={} page_puts={} state_puts={} gets={}",
+        BASE_DEVICES * BASE_TICKS,
+        s1.0 - s0.0,
+        s1.1 - s0.1,
+        s1.2 - s0.2,
+        s1.3 - s0.3,
+        s1.4 - s0.4,
+    );
+
+    // 5 x 1m incremental ticks (500 rows each)
+    for t in BASE_TICKS..(BASE_TICKS + INC_TICKS) {
+        let ts = (t as i64) * 60 * SEC + 10 * SEC;
+        let rows: Vec<Value> = (0..BASE_DEVICES)
+            .map(|d| {
+                json!({
+                    "device_id": format!("DEV{d:04}"),
+                    "timestamp_ns": ts,
+                    "power": ((d + t) % 100) as i64 + 1
+                })
+            })
+            .collect();
+        let before = snapshot(&counts);
+        let tick_t0 = Instant::now();
+        ingest_tick(rows, ((t + 1) as i64) * 60 * SEC + 20 * SEC, offset).await;
+        offset += BASE_DEVICES;
+        query_all().await;
+        let tick_ms = tick_t0.elapsed().as_secs_f64() * 1000.0;
+        let after = snapshot(&counts);
+        println!(
+            "BENCH inc_1m tick={} rows={} elapsed_ms={tick_ms:.1} puts={} put_bytes={} page_puts={} state_puts={} gets={}",
+            t - BASE_TICKS + 1,
+            BASE_DEVICES,
+            after.0 - before.0,
+            after.1 - before.1,
+            after.2 - before.2,
+            after.3 - before.3,
+            after.4 - before.4,
+        );
+    }
+
+    // Empty-delta tick (all filtered out by power >= 0)
+    let neg_rows: Vec<Value> = (0..10)
+        .map(|d| {
+            json!({
+                "device_id": format!("DEV{d:04}"),
+                "timestamp_ns": ((BASE_TICKS + INC_TICKS) as i64) * 60 * SEC + 10 * SEC,
+                "power": -1
+            })
+        })
+        .collect();
+    let before = snapshot(&counts);
+    let tick_t0 = Instant::now();
+    ingest_tick(
+        neg_rows,
+        ((BASE_TICKS + INC_TICKS + 1) as i64) * 60 * SEC + 20 * SEC,
+        offset,
+    )
+    .await;
+    query_all().await;
+    let tick_ms = tick_t0.elapsed().as_secs_f64() * 1000.0;
+    let after = snapshot(&counts);
+    println!(
+        "BENCH empty_delta rows=10_filtered elapsed_ms={tick_ms:.1} puts={} put_bytes={} page_puts={} state_puts={} gets={}",
+        after.0 - before.0,
+        after.1 - before.1,
+        after.2 - before.2,
+        after.3 - before.3,
+        after.4 - before.4,
     );
 }
