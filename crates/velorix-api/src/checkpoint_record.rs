@@ -117,6 +117,9 @@ mod tests {
             replay_checkpoints: Vec::new(),
             output_event_time_watermarks: Vec::new(),
             delta_checkpoint: None,
+            inline_output_manifest: None,
+            inline_output_deltas: None,
+            inline_output_pages: None,
             manifest_hash: String::new(),
         };
         let bytes = encode(&record, 16 * 1024 * 1024).unwrap();
@@ -201,6 +204,9 @@ mod tests {
             replay_checkpoints: Vec::new(),
             output_event_time_watermarks: Vec::new(),
             delta_checkpoint: None,
+            inline_output_manifest: None,
+            inline_output_deltas: None,
+            inline_output_pages: None,
             manifest_hash: String::new(),
         };
         let bytes = encode(&record, 16 * 1024 * 1024).unwrap();

@@ -218,6 +218,11 @@ const DEFAULT_MAX_STANDING_RUNTIME_STATE_PAYLOAD_BYTES: usize =
 const DEFAULT_MAX_STANDING_RUNTIME_HOT_STATE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_STANDING_RUNTIME_EXPANSION_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_CHECKPOINT_FULL_INTERVAL: u32 = 30;
+const DEFAULT_INLINE_SMALL_CHECKPOINT_ARTIFACTS: bool = true;
+const MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES: usize = 64 * 1024;
+const MAX_INLINE_CHECKPOINT_TOTAL_BYTES: usize = 128 * 1024;
+const MAX_INLINE_ARTIFACT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INLINE_ARTIFACT_CACHE_ENTRIES: usize = 8_192;
 const MAX_DELTA_CHECKPOINT_INPUT_BYTES: usize = 512 * 1024;
 const MAX_DELTA_CHAIN_REPLAY: usize = 128;
 const NATIVE_FAMILY_SPEC_PATH_ENV: &str = "VELORIX_NATIVE_FAMILY_SPEC_PATH";
@@ -288,6 +293,8 @@ pub struct ApiState {
     standing_runtime_resident_limit: usize,
     output_compaction_interval_epochs: u64,
     checkpoint_full_interval: u32,
+    inline_small_checkpoint_artifacts: bool,
+    inline_checkpoint_artifacts: InlineArtifactCache,
     experimental_advanced_view_features: bool,
     public_view_feature_policy: PublicViewFeaturePolicyV1,
     background_tasks: Arc<Mutex<BackgroundTaskStatus>>,
@@ -559,8 +566,69 @@ struct StandingRuntimeCheckpointRecord {
     output_event_time_watermarks: Vec<velorix_core::standing_program::InputEventTimeWatermark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delta_checkpoint: Option<Box<StandingRuntimeDeltaCheckpointV1>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inline_output_manifest: Option<Box<StandingRuntimeOutputManifestRecord>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inline_output_deltas: Option<Box<[InlineArtifactBytesV1]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inline_output_pages: Option<Box<[InlineArtifactBytesV1]>>,
     #[serde(skip)]
     manifest_hash: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InlineArtifactBytesV1 {
+    pub(crate) object_key: String,
+    #[serde(with = "raw_bytes")]
+    pub(crate) bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct InlineArtifactCacheState {
+    entries: HashMap<String, bytes::Bytes>,
+    order: std::collections::VecDeque<String>,
+    total_bytes: usize,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct InlineArtifactCache {
+    inner: Arc<Mutex<InlineArtifactCacheState>>,
+}
+
+impl InlineArtifactCache {
+    pub(crate) fn insert(&self, object_key: String, raw: bytes::Bytes) {
+        let size = raw.len();
+        if size > MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES {
+            return;
+        }
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        if let Some(prev) = state.entries.remove(&object_key) {
+            state.total_bytes = state.total_bytes.saturating_sub(prev.len());
+            state.order.retain(|k| k != &object_key);
+        }
+        while state.entries.len() >= MAX_INLINE_ARTIFACT_CACHE_ENTRIES
+            || state.total_bytes.saturating_add(size) > MAX_INLINE_ARTIFACT_CACHE_BYTES
+        {
+            let Some(oldest) = state.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = state.entries.remove(&oldest) {
+                state.total_bytes = state.total_bytes.saturating_sub(removed.len());
+            }
+        }
+        if state.total_bytes.saturating_add(size) <= MAX_INLINE_ARTIFACT_CACHE_BYTES {
+            state.total_bytes = state.total_bytes.saturating_add(size);
+            state.order.push_back(object_key.clone());
+            state.entries.insert(object_key, raw);
+        }
+    }
+
+    pub(crate) fn get(&self, object_key: &str) -> Option<bytes::Bytes> {
+        self.inner.lock().ok()?.entries.get(object_key).cloned()
+    }
 }
 
 pub(crate) mod raw_bytes {
@@ -1495,6 +1563,8 @@ impl ApiState {
             standing_runtime_resident_limit: runtime_residency::DEFAULT_RESIDENT_LIMIT,
             output_compaction_interval_epochs: 0,
             checkpoint_full_interval: DEFAULT_CHECKPOINT_FULL_INTERVAL,
+            inline_small_checkpoint_artifacts: DEFAULT_INLINE_SMALL_CHECKPOINT_ARTIFACTS,
+            inline_checkpoint_artifacts: InlineArtifactCache::default(),
             experimental_advanced_view_features: false,
             public_view_feature_policy: PublicViewFeaturePolicyV1::default(),
             background_tasks: Arc::new(Mutex::new(BackgroundTaskStatus::default())),
@@ -1794,6 +1864,11 @@ impl ApiState {
 
     pub fn with_checkpoint_full_interval(mut self, interval: u32) -> Self {
         self.checkpoint_full_interval = interval.max(1);
+        self
+    }
+
+    pub fn with_inline_small_checkpoint_artifacts(mut self, enabled: bool) -> Self {
+        self.inline_small_checkpoint_artifacts = enabled;
         self
     }
 
@@ -2679,6 +2754,7 @@ pub async fn run_from_env() -> anyhow::Result<()> {
         .with_legacy_rebuild_view_id(config.legacy_rebuild_view_id)
         .with_output_compaction_interval_epochs(config.output_compaction_interval_epochs)
         .with_checkpoint_full_interval(config.checkpoint_full_interval)
+        .with_inline_small_checkpoint_artifacts(config.inline_small_checkpoint_artifacts)
         .with_experimental_advanced_view_features(config.experimental_advanced_view_features)
         .with_standing_runtime_resident_limit(parse_positive_usize_env(
             "VELORIX_STANDING_RUNTIME_RESIDENT_LIMIT",
@@ -10240,6 +10316,7 @@ struct ApiConfig {
     max_standing_runtime_state_payload_bytes: usize,
     output_compaction_interval_epochs: u64,
     checkpoint_full_interval: u32,
+    inline_small_checkpoint_artifacts: bool,
     standing_runtime_fencing: StandingRuntimeFencingMode,
     standing_runtime_owner_ttl_ms: u64,
     legacy_rebuild_view_id: Option<String>,
@@ -10360,6 +10437,10 @@ impl ApiConfig {
             DEFAULT_CHECKPOINT_FULL_INTERVAL as usize,
         )?)
         .map_err(|_| anyhow!("VELORIX_CHECKPOINT_FULL_INTERVAL exceeds u32::MAX"))?;
+        let inline_small_checkpoint_artifacts = parse_bool_env(
+            "VELORIX_INLINE_SMALL_CHECKPOINT_ARTIFACTS",
+            DEFAULT_INLINE_SMALL_CHECKPOINT_ARTIFACTS,
+        )?;
         let service_role = worker_role::ServiceRole::parse(
             optional_nonempty_env("VELORIX_SERVICE_ROLE").as_deref(),
         )?;
@@ -10484,6 +10565,7 @@ impl ApiConfig {
             max_standing_runtime_state_payload_bytes,
             output_compaction_interval_epochs,
             checkpoint_full_interval,
+            inline_small_checkpoint_artifacts,
             standing_runtime_fencing,
             standing_runtime_owner_ttl_ms,
             legacy_rebuild_view_id,

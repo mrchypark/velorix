@@ -311,15 +311,17 @@ async fn persist_standing_runtime_checkpoint_inner(
     let delta_key = checkpoint_key.clone();
     let delta_binding = published_relation.clone();
     let delta_watermarks = output_event_time_watermarks.clone();
-    let output_delta_publications = tokio::task::spawn_blocking(move || {
-        standing_runtime_output_delta_records_for_checkpoint_with_binding_and_watermarks(
-            &delta_input_checkpoint,
-            &delta_view,
-            &delta_output,
-            &delta_key,
-            delta_binding.as_ref(),
-            &delta_watermarks,
-        )
+    let (output_delta_publications, delta_output) = tokio::task::spawn_blocking(move || {
+        let publications =
+            standing_runtime_output_delta_records_for_checkpoint_with_binding_and_watermarks(
+                &delta_input_checkpoint,
+                &delta_view,
+                &delta_output,
+                &delta_key,
+                delta_binding.as_ref(),
+                &delta_watermarks,
+            )?;
+        Ok::<_, ApiError>((publications, delta_output))
     })
     .await
     .map_err(ApiError::internal)??;
@@ -351,16 +353,43 @@ async fn persist_standing_runtime_checkpoint_inner(
         compaction_scheduled: 0,
         output_refs: Vec::new(),
     };
+    let allow_inline = state.inline_small_checkpoint_artifacts && existing_legacy_record.is_none();
     let delta_fut = async {
-        for publication in &output_delta_publications {
-            persist_standing_runtime_output_delta(
-                state,
-                &publication.delta_key,
-                &publication.delta_record,
-            )
-            .await?;
+        if allow_inline {
+            let mut deferred = Vec::with_capacity(output_delta_publications.len());
+            let mut persisted_writes = 0usize;
+            for publication in &output_delta_publications {
+                let record = publication.delta_record.clone();
+                let max_state_bytes = state.max_standing_runtime_state_payload_bytes;
+                let bytes = tokio::task::spawn_blocking(move || {
+                    output_delta_record::encode(&record, max_state_bytes)
+                })
+                .await
+                .map_err(ApiError::internal)??;
+                if bytes.len() <= MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES {
+                    deferred.push((publication.delta_key.clone(), bytes));
+                } else {
+                    persist_standing_runtime_output_delta_bytes(
+                        state,
+                        &publication.delta_key,
+                        bytes,
+                    )
+                    .await?;
+                    persisted_writes += 1;
+                }
+            }
+            Ok::<_, ApiError>((deferred, persisted_writes))
+        } else {
+            for publication in &output_delta_publications {
+                persist_standing_runtime_output_delta(
+                    state,
+                    &publication.delta_key,
+                    &publication.delta_record,
+                )
+                .await?;
+            }
+            Ok::<_, ApiError>((Vec::new(), output_delta_publications.len()))
         }
-        Ok::<(), ApiError>(())
     };
     let state_payload_fut = async {
         let Some(record) = state_payload_record else {
@@ -377,6 +406,12 @@ async fn persist_standing_runtime_checkpoint_inner(
         // All bag outputs stream through the single unified page-by-page publisher so
         // small and multi-million-row outputs share one path with bounded memory.
         let mut streamed_manifest_key: Option<ObjectKey> = None;
+        let mut deferred_manifest: Option<(
+            ObjectKey,
+            StandingRuntimeOutputManifestRecord,
+            Vec<u8>,
+        )> = None;
+        let mut deferred_pages: Vec<InlineArtifactBytesV1> = Vec::new();
         let can_empty_delta_reuse = existing_legacy_record.is_none()
             && !replace_replay_coverage
             && published_input_bootstrap
@@ -384,6 +419,26 @@ async fn persist_standing_runtime_checkpoint_inner(
                 .is_none_or(|b| b.is_complete())
             && !completed_demand
             && delta_output_is_empty
+            && (demand_materialization.is_none() || demand_publication_is_some)
+            && previous_record.as_ref().is_some_and(|prev| {
+                prev.checkpoint.logical_epoch < checkpoint.logical_epoch
+                    && (!demand_publication_is_some
+                        || demand_publication_baseline_key.as_deref()
+                            == Some(prev.checkpoint_key.as_str()))
+            });
+        let can_positive_delta_append = existing_legacy_record.is_none()
+            && !replace_replay_coverage
+            && published_input_bootstrap
+                .as_ref()
+                .is_none_or(|b| b.is_complete())
+            && !completed_demand
+            && !delta_output_is_empty
+            && delta_output.len() == 1
+            && delta_output[0].view_id == view_id
+            && delta_output[0]
+                .delta
+                .net_rows()
+                .is_ok_and(|rows| !rows.is_empty() && rows.iter().all(|r| r.weight > 0))
             && (demand_materialization.is_none() || demand_publication_is_some)
             && previous_record.as_ref().is_some_and(|prev| {
                 prev.checkpoint.logical_epoch < checkpoint.logical_epoch
@@ -409,7 +464,7 @@ async fn persist_standing_runtime_checkpoint_inner(
                 state,
                 prev_rec,
                 view_id,
-                can_empty_delta_reuse && supports_output_pages,
+                (can_empty_delta_reuse || can_positive_delta_append) && supports_output_pages,
             )
             .await
         } else {
@@ -419,30 +474,68 @@ async fn persist_standing_runtime_checkpoint_inner(
             if let Some(prev_manifest) = prev_manifest_for_cow.as_ref() {
                 let reused = if let Some(ref idx) = delta_page_index {
                     Box::pin(
-                        materialized_output_pages::reuse_unchanged_manifest_for_empty_delta_with_index(
+                        materialized_output_pages::reuse_unchanged_manifest_for_empty_delta_with_index_for_inline(
                             state,
                             &checkpoint,
                             view_id,
                             &checkpoint_key,
                             prev_manifest,
                             idx,
+                            allow_inline,
                         ),
                     )
                     .await
                 } else {
                     Box::pin(
-                        materialized_output_pages::reuse_unchanged_manifest_for_empty_delta(
+                        materialized_output_pages::reuse_unchanged_manifest_for_empty_delta_for_inline(
                             state,
                             &checkpoint,
                             view_id,
                             &checkpoint_key,
                             prev_manifest,
+                            allow_inline,
                         ),
                     )
                     .await
                 };
-                if let Ok(Some((manifest_key, _))) = reused {
+                if let Ok(Some((manifest_key, manifest, manifest_bytes))) = reused {
+                    if let Some(bytes) = manifest_bytes {
+                        deferred_manifest = Some((manifest_key.clone(), manifest, bytes));
+                    }
                     streamed_manifest_key = Some(manifest_key);
+                }
+            }
+        }
+        if streamed_manifest_key.is_none() && can_positive_delta_append && supports_output_pages {
+            if let Some(prev_manifest) = prev_manifest_for_cow.as_ref() {
+                let maybe_expected_index = delta_page_index.clone().or_else(|| {
+                    materialized_output_pages::is_bag_codec(&prev_manifest.output_encoding)
+                        .then(|| {
+                            serde_json::from_value(prev_manifest.published_output.clone()).ok()
+                        })
+                        .flatten()
+                });
+                if let Some(expected_index) = maybe_expected_index {
+                    if let Ok(Some((manifest_key, manifest, manifest_bytes, pages))) = Box::pin(
+                        materialized_output_pages::append_bag_delta_pages_with_index(
+                            state,
+                            &checkpoint,
+                            view_id,
+                            &checkpoint_key,
+                            prev_manifest,
+                            &expected_index,
+                            &delta_output[0].delta,
+                            allow_inline,
+                        ),
+                    )
+                    .await
+                    {
+                        if let Some(bytes) = manifest_bytes {
+                            deferred_manifest = Some((manifest_key.clone(), manifest, bytes));
+                        }
+                        deferred_pages = pages;
+                        streamed_manifest_key = Some(manifest_key);
+                    }
                 }
             }
         }
@@ -450,16 +543,42 @@ async fn persist_standing_runtime_checkpoint_inner(
             None
         } else if let (Some(meta), Some(page_index)) = (delta_output_meta.take(), delta_page_index)
         {
-            let meta = *meta;
+            let mut meta = *meta;
             if matches!(
                 meta.runtime_kind.as_str(),
                 "native_dag_v1" | "temporal_join_v1"
             ) {
-                let (schema, batches) = precomputed_native_dag_output.take().ok_or_else(|| {
-                    ApiError::internal("delta checkpoint missing precomputed native DAG output")
-                })?;
-                if let Some((manifest_key, _)) = Box::pin(
-                    materialized_output_pages::publish_bag_output_pages_from_batches_with_index(
+                let (schema, batches) = match precomputed_native_dag_output.take() {
+                    Some(precomputed) => precomputed,
+                    None => {
+                        let runtime = state
+                            .standing_runtime(&checkpoint.identity, view_id)?
+                            .ok_or_else(|| {
+                                ApiError::internal(
+                                    "delta checkpoint missing precomputed native DAG output",
+                                )
+                            })?;
+                        tokio::task::spawn_blocking(move || {
+                            let guard = runtime.lock().map_err(|_| {
+                                ApiError::internal("standing runtime lock poisoned")
+                            })?;
+                            velorix_runtime::materialized_view_runtime::native_dag_live_output_batches(
+                                guard.as_ref(),
+                            )
+                            .transpose()
+                            .map_err(ApiError::bad_request)?
+                            .ok_or_else(|| {
+                                ApiError::internal(
+                                    "delta checkpoint missing precomputed native DAG output",
+                                )
+                            })
+                        })
+                        .await
+                        .map_err(ApiError::internal)??
+                    }
+                };
+                if let Some((manifest_key, manifest, manifest_bytes, pages)) = Box::pin(
+                    materialized_output_pages::publish_bag_output_pages_from_batches_with_index_for_inline(
                         state,
                         &checkpoint,
                         view_id,
@@ -468,44 +587,77 @@ async fn persist_standing_runtime_checkpoint_inner(
                         schema,
                         batches,
                         prev_manifest_for_cow.as_ref(),
+                        allow_inline,
                     ),
                 )
                 .await?
                 {
+                    if let Some(bytes) = manifest_bytes {
+                        deferred_manifest = Some((manifest_key.clone(), manifest, bytes));
+                    }
+                    deferred_pages = pages;
                     streamed_manifest_key = Some(manifest_key);
                 }
                 None
-            } else if let Some(bag) = meta.live_bag_output {
-                if let Some((manifest_key, _)) = Box::pin(
-                    materialized_output_pages::publish_bag_output_pages_with_index(
+            } else {
+                if meta.live_bag_output.is_none() && meta.live_keyed_output.is_none() {
+                    // Fallback: append/reuse declined after `ingest_epoch` skipped live-output cloning.
+                    if let Some(runtime) = state.standing_runtime(&checkpoint.identity, view_id)? {
+                        let cp_hash = checkpoint.state_root.content_hash.clone();
+                        let refreshed = tokio::task::spawn_blocking(move || {
+                            let guard = runtime.lock().map_err(|_| {
+                                ApiError::internal("standing runtime lock poisoned")
+                            })?;
+                            guard
+                                .checkpoint_header_for_delta(cp_hash, true)
+                                .map_err(ApiError::bad_request)
+                        })
+                        .await
+                        .map_err(ApiError::internal)??;
+                        if let Some(header) = refreshed {
+                            meta.live_bag_output = header.live_bag_output;
+                            meta.live_keyed_output = header.live_keyed_output;
+                            meta.keyed_plan_json = header.keyed_plan_json;
+                        }
+                    }
+                }
+                if let Some(bag) = meta.live_bag_output {
+                    if let Some((manifest_key, manifest, manifest_bytes, pages)) = Box::pin(
+                        materialized_output_pages::publish_bag_output_pages_with_index_for_inline(
+                            state,
+                            &checkpoint,
+                            view_id,
+                            &checkpoint_key,
+                            page_index,
+                            bag,
+                            prev_manifest_for_cow.as_ref(),
+                            allow_inline,
+                        ),
+                    )
+                    .await?
+                    {
+                        if let Some(bytes) = manifest_bytes {
+                            deferred_manifest = Some((manifest_key.clone(), manifest, bytes));
+                        }
+                        deferred_pages = pages;
+                        streamed_manifest_key = Some(manifest_key);
+                    }
+                    None
+                } else if let Some(live_keyed) = meta.live_keyed_output {
+                    materialized_output_pages::checkpoint_publication_from_live_keyed_with_cow(
                         state,
                         &checkpoint,
                         view_id,
                         &checkpoint_key,
-                        page_index,
-                        bag,
+                        &meta.runtime_kind,
+                        &meta.output_schema,
+                        &live_keyed,
+                        meta.keyed_plan_json.as_ref(),
                         prev_manifest_for_cow.as_ref(),
-                    ),
-                )
-                .await?
-                {
-                    streamed_manifest_key = Some(manifest_key);
+                    )?
+                } else {
+                    None
                 }
-                None
-            } else if let Some(live_keyed) = meta.live_keyed_output {
-                materialized_output_pages::checkpoint_publication_from_live_keyed_with_cow(
-                    state,
-                    &checkpoint,
-                    view_id,
-                    &checkpoint_key,
-                    &meta.runtime_kind,
-                    &meta.output_schema,
-                    &live_keyed,
-                    meta.keyed_plan_json.as_ref(),
-                    prev_manifest_for_cow.as_ref(),
-                )?
-            } else {
-                None
             }
         } else {
             let generic = materialized_output_pages::generic_checkpoint_family(&checkpoint);
@@ -543,7 +695,7 @@ async fn persist_standing_runtime_checkpoint_inner(
                     };
                     has_bag_output = true;
                     Box::pin(
-                        materialized_output_pages::publish_bag_output_pages_from_batches(
+                        materialized_output_pages::publish_bag_output_pages_from_batches_for_inline(
                             state,
                             &checkpoint,
                             view_id,
@@ -551,6 +703,7 @@ async fn persist_standing_runtime_checkpoint_inner(
                             schema,
                             batches,
                             prev_manifest_for_cow.as_ref(),
+                            allow_inline,
                         ),
                     )
                     .await
@@ -568,21 +721,28 @@ async fn persist_standing_runtime_checkpoint_inner(
                     .map_err(ApiError::internal)??;
                     if let Some(bag) = maybe_bag {
                         has_bag_output = true;
-                        Box::pin(materialized_output_pages::publish_bag_output_pages(
-                            state,
-                            &checkpoint,
-                            view_id,
-                            &checkpoint_key,
-                            bag,
-                            prev_manifest_for_cow.as_ref(),
-                        ))
+                        Box::pin(
+                            materialized_output_pages::publish_bag_output_pages_for_inline(
+                                state,
+                                &checkpoint,
+                                view_id,
+                                &checkpoint_key,
+                                bag,
+                                prev_manifest_for_cow.as_ref(),
+                                allow_inline,
+                            ),
+                        )
                         .await
                     } else {
                         Ok(None)
                     }
                 };
                 match streamed {
-                    Ok(Some((manifest_key, _))) => {
+                    Ok(Some((manifest_key, manifest, manifest_bytes, pages))) => {
+                        if let Some(bytes) = manifest_bytes {
+                            deferred_manifest = Some((manifest_key.clone(), manifest, bytes));
+                        }
+                        deferred_pages = pages;
                         streamed_manifest_key = Some(manifest_key);
                     }
                     Ok(None) => {}
@@ -642,23 +802,127 @@ async fn persist_standing_runtime_checkpoint_inner(
             }
         };
         if let Some(publication) = &publication {
-            for (key, page) in &publication.page_records {
-                persist_standing_runtime_output_page(state, key, page).await?;
+            if allow_inline {
+                let mut deferred_page_bytes = 0usize;
+                for (key, page) in &publication.page_records {
+                    if !materialized_output_pages::is_materialized_codec(&page.output_encoding) {
+                        persist_standing_runtime_output_page(state, key, page).await?;
+                        continue;
+                    }
+                    let page = page.clone();
+                    let bytes = tokio::task::spawn_blocking(move || {
+                        materialized_output_pages::encode_page(&page)
+                    })
+                    .await
+                    .map_err(ApiError::internal)??;
+                    if bytes.len() <= MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES
+                        && deferred_page_bytes.saturating_add(bytes.len())
+                            <= MAX_INLINE_CHECKPOINT_TOTAL_BYTES
+                    {
+                        deferred_page_bytes = deferred_page_bytes.saturating_add(bytes.len());
+                        deferred_pages.push(InlineArtifactBytesV1 {
+                            object_key: key.as_str().to_owned(),
+                            bytes,
+                        });
+                    } else {
+                        persist_standing_runtime_output_page_bytes(state, key, bytes).await?;
+                    }
+                }
+            } else {
+                for (key, page) in &publication.page_records {
+                    persist_standing_runtime_output_page(state, key, page).await?;
+                }
             }
-            persist_standing_runtime_output_manifest(
-                state,
-                &publication.manifest_key,
-                &publication.manifest_record,
-            )
-            .await?;
+            if allow_inline {
+                let record = publication.manifest_record.clone();
+                let encoded = tokio::task::spawn_blocking(move || serde_json::to_vec(&record))
+                    .await
+                    .map_err(ApiError::internal)?
+                    .map_err(ApiError::internal)?;
+                if encoded.len() <= MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES {
+                    deferred_manifest = Some((
+                        publication.manifest_key.clone(),
+                        publication.manifest_record.clone(),
+                        encoded,
+                    ));
+                } else {
+                    persist_standing_runtime_output_manifest_bytes(
+                        state,
+                        &publication.manifest_key,
+                        encoded,
+                    )
+                    .await?;
+                }
+            } else {
+                persist_standing_runtime_output_manifest(
+                    state,
+                    &publication.manifest_key,
+                    &publication.manifest_record,
+                )
+                .await?;
+            }
         }
-        Ok::<_, ApiError>((streamed_manifest_key, publication))
+        Ok::<_, ApiError>((
+            streamed_manifest_key,
+            publication,
+            deferred_manifest,
+            deferred_pages,
+        ))
     };
     let (delta_res, state_payload_res, pages_res) =
         tokio::join!(delta_fut, state_payload_fut, pages_fut);
-    delta_res?;
+    let (deferred_deltas, mut persisted_delta_writes) = delta_res?;
     let state_payload_writes = state_payload_res?;
-    let (streamed_manifest_key, publication) = pages_res?;
+    let (streamed_manifest_key, publication, deferred_manifest, deferred_pages) = pages_res?;
+    let mut inline_total_bytes = 0usize;
+    let mut inline_output_deltas_vec = Vec::new();
+    for (delta_key, bytes) in deferred_deltas {
+        if bytes.len() <= MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES
+            && inline_total_bytes.saturating_add(bytes.len()) <= MAX_INLINE_CHECKPOINT_TOTAL_BYTES
+        {
+            inline_total_bytes = inline_total_bytes.saturating_add(bytes.len());
+            inline_output_deltas_vec.push(InlineArtifactBytesV1 {
+                object_key: delta_key.as_str().to_owned(),
+                bytes,
+            });
+        } else {
+            persist_standing_runtime_output_delta_bytes(state, &delta_key, bytes).await?;
+            persisted_delta_writes += 1;
+        }
+    }
+    let inline_output_manifest = if let Some((manifest_key, manifest, bytes)) = deferred_manifest {
+        if bytes.len() <= MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES
+            && inline_total_bytes.saturating_add(bytes.len()) <= MAX_INLINE_CHECKPOINT_TOTAL_BYTES
+        {
+            inline_total_bytes = inline_total_bytes.saturating_add(bytes.len());
+            Some(Box::new(manifest))
+        } else {
+            persist_standing_runtime_output_manifest_bytes(state, &manifest_key, bytes).await?;
+            None
+        }
+    } else {
+        None
+    };
+    let mut inline_output_pages_vec = Vec::new();
+    for page in deferred_pages {
+        if page.bytes.len() <= MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES
+            && inline_total_bytes.saturating_add(page.bytes.len())
+                <= MAX_INLINE_CHECKPOINT_TOTAL_BYTES
+        {
+            inline_total_bytes = inline_total_bytes.saturating_add(page.bytes.len());
+            inline_output_pages_vec.push(page);
+        } else {
+            let page_key = ObjectKey::parse_standing_runtime_output_page(&page.object_key)
+                .map_err(ApiError::bad_request)?
+                .0;
+            persist_standing_runtime_output_page_bytes(state, &page_key, page.bytes).await?;
+        }
+    }
+    let inline_output_deltas =
+        (!inline_output_deltas_vec.is_empty()).then(|| inline_output_deltas_vec.into_boxed_slice());
+    let inline_output_pages =
+        (!inline_output_pages_vec.is_empty()).then(|| inline_output_pages_vec.into_boxed_slice());
+    write_summary.output_delta_writes = persisted_delta_writes;
     write_summary.state_payload_writes = state_payload_writes;
     if let Some(timer) = timer.as_mut() {
         timer.mark("checkpoint_output_delta");
@@ -728,6 +992,9 @@ async fn persist_standing_runtime_checkpoint_inner(
         replay_checkpoints,
         output_event_time_watermarks,
         delta_checkpoint,
+        inline_output_manifest,
+        inline_output_deltas,
+        inline_output_pages,
         manifest_hash: String::new(),
     };
     let bytes = checkpoint_record::encode(&record, checkpoint_record::MAX_ENCODED_RECORD_BYTES)?;
@@ -752,6 +1019,7 @@ async fn persist_standing_runtime_checkpoint_inner(
             .await;
         match result {
             Ok(_) => {
+                validate_and_register_inline_checkpoint_artifacts(state, &record)?;
                 if let Some(cache) = state.materialized_read_cache.as_ref() {
                     if let Ok(key) = checkpoint_read_cache_key(state, &checkpoint_path) {
                         let encoded_size = bytes.len() as u64;
@@ -788,6 +1056,7 @@ async fn persist_standing_runtime_checkpoint_inner(
                     .await
                     .map_err(ApiError::internal)?;
                 if existing.as_ref() == bytes.as_slice() {
+                    validate_and_register_inline_checkpoint_artifacts(state, &record)?;
                     standing_runtime_checkpoint_pointer_from_record(&record)
                 } else if let Some(legacy) = Box::pin(read_validated_legacy_checkpoint_record(
                     state,
@@ -2262,6 +2531,14 @@ pub(super) async fn persist_standing_runtime_output_manifest(
         .await
         .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;
+    persist_standing_runtime_output_manifest_bytes(state, output_manifest_key, bytes).await
+}
+
+pub(super) async fn persist_standing_runtime_output_manifest_bytes(
+    state: &ApiState,
+    output_manifest_key: &ObjectKey,
+    bytes: Vec<u8>,
+) -> Result<(), ApiError> {
     let path = ObjectPath::from(output_manifest_key.as_str());
     let result = state
         .store
@@ -2908,6 +3185,14 @@ pub(super) async fn persist_standing_runtime_output_delta(
         tokio::task::spawn_blocking(move || output_delta_record::encode(&record, max_state_bytes))
             .await
             .map_err(ApiError::internal)??;
+    persist_standing_runtime_output_delta_bytes(state, output_delta_key, bytes).await
+}
+
+pub(super) async fn persist_standing_runtime_output_delta_bytes(
+    state: &ApiState,
+    output_delta_key: &ObjectKey,
+    bytes: Vec<u8>,
+) -> Result<(), ApiError> {
     let path = ObjectPath::from(output_delta_key.as_str());
     let result = state
         .store
@@ -3533,6 +3818,7 @@ async fn read_latest_standing_runtime_checkpoint_inner(
             .unwrap_or_default(),
     };
     validate_standing_runtime_checkpoint_record(identity, view_id, &pointer, &record)?;
+    validate_and_register_inline_checkpoint_artifacts(state, &record)?;
     if !hydrate {
         validate_standing_runtime_checkpoint_replay_frontiers(&record)?;
         return Ok(Some(record));
@@ -3761,6 +4047,7 @@ async fn read_standing_runtime_checkpoint_header_from_pointer_inner(
         )));
     }
     validate_standing_runtime_checkpoint_record(&identity, view_id, pointer, &record)?;
+    validate_and_register_inline_checkpoint_artifacts(state, &record)?;
     drop(record_timer);
     validate_standing_runtime_checkpoint_replay_frontiers(&record)?;
     Ok(record)
@@ -4359,7 +4646,9 @@ async fn validate_standing_runtime_checkpoint_output_manifest_records_with_delta
                         row.key.as_json(),
                         row.value.as_json(),
                     );
-                    if previous.as_ref().is_some_and(|last| last > &pair) {
+                    if previous.as_ref().is_some_and(|last| last > &pair)
+                        && manifest.output_encoding != materialized_output_pages::BAG_CODEC_V4
+                    {
                         return Err(ApiError::bad_request(
                             "materialized pages are not globally ordered",
                         ));
@@ -4432,6 +4721,225 @@ pub(super) async fn read_standing_runtime_output_manifest_record(
         })
 }
 
+pub(super) fn has_cached_appendable_bag_manifest(
+    state: &ApiState,
+    previous_record: &StandingRuntimeCheckpointRecord,
+    view_id: &str,
+) -> bool {
+    let Some(manifest_ref) = previous_record
+        .checkpoint
+        .output_manifest_refs
+        .iter()
+        .find(|entry| entry.starts_with(STANDING_RUNTIME_OUTPUT_MANIFEST_REF_PREFIX))
+    else {
+        return false;
+    };
+    let Some(manifest_key_str) =
+        manifest_ref.strip_prefix(STANDING_RUNTIME_OUTPUT_MANIFEST_REF_PREFIX)
+    else {
+        return false;
+    };
+    if let Some(inline_manifest) = previous_record.inline_output_manifest.as_deref() {
+        if inline_manifest.view_id == view_id
+            && materialized_output_pages::is_bag_codec(&inline_manifest.output_encoding)
+            && inline_manifest.published_output.get("page_stats").is_some()
+        {
+            return true;
+        }
+    }
+    if let Some(bytes) = state.inline_checkpoint_artifacts.get(manifest_key_str) {
+        if let (Ok(manifest), Ok((key, _))) = (
+            serde_json::from_slice::<StandingRuntimeOutputManifestRecord>(&bytes),
+            ObjectKey::parse_standing_runtime_output_manifest(manifest_key_str),
+        ) {
+            if manifest.view_id == view_id
+                && materialized_output_pages::is_bag_codec(&manifest.output_encoding)
+                && manifest.published_output.get("page_stats").is_some()
+                && validate_standing_runtime_output_manifest_record(&key, &manifest).is_ok()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn validate_and_register_inline_checkpoint_artifacts(
+    state: &ApiState,
+    record: &StandingRuntimeCheckpointRecord,
+) -> Result<(), ApiError> {
+    if record.inline_output_manifest.is_none()
+        && record.inline_output_deltas.is_none()
+        && record.inline_output_pages.is_none()
+    {
+        return Ok(());
+    }
+    let mut total_bytes = 0usize;
+    let mut validated: Vec<(String, bytes::Bytes)> = Vec::new();
+    let expected_tenant = &record.checkpoint.identity.tenant_id;
+    let expected_program = &record.checkpoint.identity.program_id;
+    let expected_view = &record.view_id;
+    let expected_epoch = record.checkpoint.logical_epoch;
+
+    if let Some(manifest) = record.inline_output_manifest.as_deref() {
+        let manifest_key = ObjectKey::standing_runtime_output_manifest(
+            &manifest.tenant_id,
+            &manifest.program_id,
+            &manifest.view_id,
+            manifest.logical_epoch,
+            &manifest.output_content_hash,
+        )
+        .map_err(ApiError::bad_request)?;
+        validate_standing_runtime_output_manifest_record(&manifest_key, manifest)?;
+        if manifest.tenant_id != *expected_tenant
+            || manifest.program_id != *expected_program
+            || manifest.view_id != *expected_view
+            || manifest.logical_epoch != expected_epoch
+            || manifest.checkpoint_content_hash != record.checkpoint.state_root.content_hash
+        {
+            return Err(ApiError::bad_request(
+                "inline output manifest does not match checkpoint identity",
+            ));
+        }
+        let expected_ref = format!(
+            "{STANDING_RUNTIME_OUTPUT_MANIFEST_REF_PREFIX}{}",
+            manifest_key.as_str()
+        );
+        if !record
+            .checkpoint
+            .output_manifest_refs
+            .iter()
+            .any(|r| r == &expected_ref)
+        {
+            return Err(ApiError::bad_request(
+                "inline output manifest is not referenced by checkpoint output_manifest_refs",
+            ));
+        }
+        let raw = serde_json::to_vec(manifest).map_err(ApiError::internal)?;
+        if raw.len() > MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES {
+            return Err(ApiError::bad_request(
+                "inline output manifest exceeds artifact byte budget",
+            ));
+        }
+        total_bytes = total_bytes
+            .checked_add(raw.len())
+            .filter(|n| *n <= MAX_INLINE_CHECKPOINT_TOTAL_BYTES)
+            .ok_or_else(|| {
+                ApiError::bad_request("inline checkpoint artifacts exceed total byte budget")
+            })?;
+        validated.push((manifest_key.as_str().to_owned(), bytes::Bytes::from(raw)));
+    }
+
+    if let Some(deltas) = record.inline_output_deltas.as_deref() {
+        for item in deltas {
+            if item.bytes.len() > MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES {
+                return Err(ApiError::bad_request(
+                    "inline output delta exceeds artifact byte budget",
+                ));
+            }
+            total_bytes = total_bytes
+                .checked_add(item.bytes.len())
+                .filter(|n| *n <= MAX_INLINE_CHECKPOINT_TOTAL_BYTES)
+                .ok_or_else(|| {
+                    ApiError::bad_request("inline checkpoint artifacts exceed total byte budget")
+                })?;
+            let (key, parts) = ObjectKey::parse_standing_runtime_output_delta(&item.object_key)
+                .map_err(ApiError::bad_request)?;
+            let decoded = output_delta_record::decode(
+                &item.bytes,
+                state.max_standing_runtime_state_payload_bytes,
+            )?;
+            validate_standing_runtime_output_delta_record(&key, &decoded)?;
+            if decoded.delta_content_hash != parts.delta_content_hash
+                || parts.tenant_id != *expected_tenant
+                || parts.program_id != *expected_program
+                || parts.view_id != *expected_view
+                || parts.logical_epoch != expected_epoch
+            {
+                return Err(ApiError::bad_request(
+                    "inline output delta failed integrity or scope check",
+                ));
+            }
+            let expected_delta_ref = format!(
+                "{STANDING_RUNTIME_OUTPUT_DELTA_REF_PREFIX}{}",
+                item.object_key
+            );
+            let expected_commit_ref = format!(
+                "{STANDING_RUNTIME_OUTPUT_COMMIT_REF_PREFIX}{}",
+                item.object_key
+            );
+            if !record
+                .checkpoint
+                .output_manifest_refs
+                .iter()
+                .any(|r| r == &expected_delta_ref || r == &expected_commit_ref)
+            {
+                return Err(ApiError::bad_request(
+                    "inline output delta is not referenced by checkpoint output_manifest_refs",
+                ));
+            }
+            validated.push((
+                item.object_key.clone(),
+                bytes::Bytes::from(item.bytes.clone()),
+            ));
+        }
+    }
+
+    if let Some(pages) = record.inline_output_pages.as_deref() {
+        for item in pages {
+            if item.bytes.len() > MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES {
+                return Err(ApiError::bad_request(
+                    "inline output page exceeds artifact byte budget",
+                ));
+            }
+            total_bytes = total_bytes
+                .checked_add(item.bytes.len())
+                .filter(|n| *n <= MAX_INLINE_CHECKPOINT_TOTAL_BYTES)
+                .ok_or_else(|| {
+                    ApiError::bad_request("inline checkpoint artifacts exceed total byte budget")
+                })?;
+            let (key, parts) = ObjectKey::parse_standing_runtime_output_page(&item.object_key)
+                .map_err(ApiError::bad_request)?;
+            let hash_ok = if stable_bytes_hash(&item.bytes) == parts.page_content_hash {
+                true
+            } else if let Ok(decoded) =
+                serde_json::from_slice::<StandingRuntimeOutputPageRecord>(&item.bytes)
+            {
+                validate_standing_runtime_output_page_record(&key, &decoded).is_ok()
+                    && decoded.page_content_hash == parts.page_content_hash
+            } else {
+                false
+            };
+            if !hash_ok
+                || parts.tenant_id != *expected_tenant
+                || parts.program_id != *expected_program
+                || parts.view_id != *expected_view
+                || parts.logical_epoch != expected_epoch
+            {
+                return Err(ApiError::bad_request(
+                    "inline output page failed content hash or scope check",
+                ));
+            }
+            if let Some(manifest) = record.inline_output_manifest.as_deref() {
+                if !manifest.pages.iter().any(|p| p.page_key == item.object_key) {
+                    return Err(ApiError::bad_request(
+                        "inline output page is not referenced by inline output manifest",
+                    ));
+                }
+            }
+            validated.push((
+                item.object_key.clone(),
+                bytes::Bytes::from(item.bytes.clone()),
+            ));
+        }
+    }
+
+    for (object_key, raw) in validated {
+        state.inline_checkpoint_artifacts.insert(object_key, raw);
+    }
+    Ok(())
+}
+
 async fn load_previous_materialized_manifest_for_cow(
     state: &ApiState,
     previous_record: &StandingRuntimeCheckpointRecord,
@@ -4445,6 +4953,27 @@ async fn load_previous_materialized_manifest_for_cow(
         .find(|entry| entry.starts_with(STANDING_RUNTIME_OUTPUT_MANIFEST_REF_PREFIX))?;
     let manifest_key_str =
         manifest_ref.strip_prefix(STANDING_RUNTIME_OUTPUT_MANIFEST_REF_PREFIX)?;
+    if let Some(inline_manifest) = previous_record.inline_output_manifest.as_deref() {
+        if let Ok((key, _)) = ObjectKey::parse_standing_runtime_output_manifest(manifest_key_str) {
+            if materialized_output_pages::is_materialized_codec(&inline_manifest.output_encoding)
+                && validate_standing_runtime_output_manifest_record(&key, inline_manifest).is_ok()
+            {
+                return Some(inline_manifest.clone());
+            }
+        }
+    }
+    if let Some(bytes) = state.inline_checkpoint_artifacts.get(manifest_key_str) {
+        if let (Ok(manifest), Ok((key, _))) = (
+            serde_json::from_slice::<StandingRuntimeOutputManifestRecord>(&bytes),
+            ObjectKey::parse_standing_runtime_output_manifest(manifest_key_str),
+        ) {
+            if materialized_output_pages::is_materialized_codec(&manifest.output_encoding)
+                && validate_standing_runtime_output_manifest_record(&key, &manifest).is_ok()
+            {
+                return Some(manifest);
+            }
+        }
+    }
     if let Some(cache) = state.materialized_read_cache.as_ref() {
         let path = ObjectPath::from(manifest_key_str);
         if let Ok(cache_key) = checkpoint_read_cache_key(state, &path) {
@@ -4495,16 +5024,21 @@ pub(super) async fn maybe_read_standing_runtime_output_manifest_record(
                 "unsupported standing runtime checkpoint output manifest ref for view `{view_id}`"
             ))
         })?;
-    let object = match state
-        .store
-        .get(&ObjectPath::from(output_manifest_key.to_string()))
-        .await
-    {
-        Ok(object) => object,
-        Err(object_store::Error::NotFound { .. }) => return Ok(None),
-        Err(error) => return Err(ApiError::internal(error)),
-    };
-    let bytes = object.bytes().await.map_err(ApiError::internal)?;
+    let bytes =
+        if let Some(inline_bytes) = state.inline_checkpoint_artifacts.get(output_manifest_key) {
+            inline_bytes
+        } else {
+            let object = match state
+                .store
+                .get(&ObjectPath::from(output_manifest_key.to_string()))
+                .await
+            {
+                Ok(object) => object,
+                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(error) => return Err(ApiError::internal(error)),
+            };
+            object.bytes().await.map_err(ApiError::internal)?
+        };
     let output_manifest_key = output_manifest_key.to_string();
     tokio::task::spawn_blocking(move || {
         let manifest: StandingRuntimeOutputManifestRecord = serde_json::from_slice(&bytes)
@@ -4567,6 +5101,25 @@ pub(super) async fn read_object_bytes_bounded(
     path: &ObjectPath,
     max_bytes: Option<u64>,
 ) -> Result<Vec<u8>, ApiError> {
+    if let Some(inline_bytes) = state.inline_checkpoint_artifacts.get(path.as_ref()) {
+        let object_path = path.to_string();
+        let expected_hash = checkpoint_read_cache_key(state, path)
+            .map(|k| k.content_hash)
+            .unwrap_or_default();
+        if expected_hash.is_empty()
+            || !checkpoint_cache_bytes_match(state, &object_path, &expected_hash, &inline_bytes)
+        {
+            return Err(ApiError::bad_request(format!(
+                "inline checkpoint artifact content hash mismatch for `{object_path}`"
+            )));
+        }
+        if max_bytes.is_some_and(|limit| inline_bytes.len() as u64 > limit) {
+            return Err(ApiError::bad_request(
+                "native read exceeds query scan or memory byte budget",
+            ));
+        }
+        return Ok(inline_bytes.to_vec());
+    }
     if let Some(cache) = &state.materialized_read_cache {
         if let Ok(key) = checkpoint_read_cache_key(state, path) {
             let content_hash = key.content_hash.clone();
@@ -4787,6 +5340,7 @@ pub(super) async fn read_uncached_checkpoint_record(
     let object_path = path.to_string();
     let record = decode_checkpoint_cache_record(&object_path, &key.content_hash, &bytes)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    validate_and_register_inline_checkpoint_artifacts(state, &record)?;
     let record = std::sync::Arc::new(record);
     let (_, parts) = ObjectKey::parse_standing_runtime_checkpoint(path.to_string())
         .map_err(ApiError::bad_request)?;
@@ -5194,6 +5748,48 @@ pub(super) fn checkpoint_record_heap_weight(
                                 .saturating_add(b.stream_id.capacity())
                                 .saturating_add(b.schema_fingerprint.capacity())
                                 .saturating_add(b.batches_ipc.capacity())
+                        })
+                        .sum::<usize>(),
+                ),
+        );
+    }
+    if let Some(manifest) = record.inline_output_manifest.as_deref() {
+        add(
+            &mut size,
+            std::mem::size_of_val(manifest)
+                .saturating_add(manifest.record_kind.capacity())
+                .saturating_add(manifest.tenant_id.capacity())
+                .saturating_add(manifest.program_id.capacity())
+                .saturating_add(manifest.view_id.capacity())
+                .saturating_add(manifest.checkpoint_key.capacity())
+                .saturating_add(manifest.checkpoint_content_hash.capacity())
+                .saturating_add(manifest.output_content_hash.capacity())
+                .saturating_add(manifest.output_encoding.capacity())
+                .saturating_add(
+                    manifest.pages.capacity() * std::mem::size_of::<StandingRuntimeOutputPageRef>(),
+                )
+                .saturating_add(
+                    serde_json::to_vec(&manifest.published_output).map_or(0, |v| v.len()),
+                ),
+        );
+    }
+    for list in [
+        record.inline_output_deltas.as_deref(),
+        record.inline_output_pages.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        add(
+            &mut size,
+            list.len()
+                .saturating_mul(std::mem::size_of::<InlineArtifactBytesV1>())
+                .saturating_add(
+                    list.iter()
+                        .map(|item| {
+                            item.object_key
+                                .capacity()
+                                .saturating_add(item.bytes.capacity())
                         })
                         .sum::<usize>(),
                 ),

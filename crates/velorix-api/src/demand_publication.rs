@@ -60,6 +60,40 @@ async fn read_budgeted(
     } else {
         remaining as u64
     };
+    if let Some(inline_bytes) = state.inline_checkpoint_artifacts.get(path.as_ref()) {
+        let expected_hash = super::checkpoint_publication::checkpoint_read_cache_key(state, path)
+            .map(|k| k.content_hash)
+            .unwrap_or_default();
+        if expected_hash.is_empty()
+            || !super::checkpoint_publication::checkpoint_cache_bytes_match(
+                state,
+                path.as_ref(),
+                &expected_hash,
+                &inline_bytes,
+            )
+        {
+            return Err(invalid("inline checkpoint artifact failed integrity check"));
+        }
+        let size = inline_bytes.len() as u64;
+        if header && size > HEADER_LIMIT {
+            return Err(budget_required(
+                "checkpoint_header_bytes",
+                HEADER_LIMIT,
+                0,
+                size,
+            ));
+        }
+        let consumed = (limit - remaining) as u64;
+        if size > remaining as u64 {
+            return Err(budget_required(
+                "serialized_bytes",
+                limit as u64,
+                consumed,
+                consumed.saturating_add(size),
+            ));
+        }
+        return Ok(inline_bytes.to_vec());
+    }
     if let Some(cache) = state.materialized_read_cache.as_ref() {
         if let Ok(key) = super::checkpoint_publication::checkpoint_read_cache_key(state, path) {
             if let Some(bytes) = cache
@@ -251,6 +285,9 @@ pub(super) async fn consolidate_demand_publication_deltas(
             view_id,
             &previous,
             &header,
+        )?;
+        super::checkpoint_publication::validate_and_register_inline_checkpoint_artifacts(
+            state, &header,
         )?;
         validate_standing_runtime_checkpoint_replay_frontiers(&header)?;
         if let Some(demand) = &header.demand_materialization {

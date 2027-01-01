@@ -2772,11 +2772,24 @@ async fn apply_standing_runtime_changes_and_checkpoint_with_delta_inner(
         } else {
             None
         };
-        let output_deltas_empty = output_deltas.iter().all(|d| {
+        let output_deltas_empty_or_positive = output_deltas.iter().all(|d| {
             d.delta.records().is_empty()
-                || d.delta.net_rows().is_ok_and(|rows| rows.is_empty())
+                || d.delta
+                    .net_rows()
+                    .is_ok_and(|rows| rows.iter().all(|r| r.weight > 0))
         });
-        let _ = output_deltas_empty;
+        let prev_has_appendable_bag_manifest = previous_record.is_some_and(|prev| {
+            evict_view_id.as_deref().is_some_and(|vid| {
+                super::checkpoint_publication::has_cached_appendable_bag_manifest(state, prev, vid)
+            })
+        });
+        let prev_bootstrap_complete = previous_record.is_some_and(|prev| {
+            prev.published_input_bootstrap
+                .as_ref()
+                .is_none_or(|b| b.is_complete())
+        });
+        let skip_live_output_clone =
+            delta_setup.is_some() && prev_has_appendable_bag_manifest && prev_bootstrap_complete && output_deltas_empty_or_positive;
         let output_deltas_for_hash = if delta_setup.is_some() {
             Some(output_deltas.clone())
         } else {
@@ -2837,10 +2850,12 @@ async fn apply_standing_runtime_changes_and_checkpoint_with_delta_inner(
                     ))
                     .map_err(ApiError::internal)?;
                     let delta_state_content_hash = stable_bytes_hash(&hash_bytes);
-                    // Always attach live output (zero-copy Arc for NativeDag/TemporalJoin)
-                    // so publication can fall back cleanly whenever empty-delta manifest
-                    // reuse declines; empty-delta reuse still runs first and skips all writes.
-                    let include_live_output = true;
+                    // Skip cloning live output (even zero-copy Arc wrappers) when a
+                    // cached appendable bag manifest can satisfy this tick via empty-delta
+                    // reuse or O(|Delta|) BAG_CODEC_V4 tail append. If append later
+                    // declines (e.g., tail-page cap reached), persistence fetches live
+                    // output from the resident runtime as a clean fallback.
+                    let include_live_output = !skip_live_output_clone;
                     if let Some(header) = guard
                         .checkpoint_header_for_delta(delta_state_content_hash, include_live_output)
                         .map_err(ApiError::bad_request)?

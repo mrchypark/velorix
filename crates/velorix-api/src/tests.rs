@@ -116,6 +116,7 @@ async fn full_checkpoint_proof_reuses_output_objects_and_rejects_changed_pointer
     let test_result = std::panic::AssertUnwindSafe(async {
         let state = test_public_api_state_with_store(store, "proof-cache", false)
             .await
+            .with_inline_small_checkpoint_artifacts(false)
             .with_materialized_read_cache(cache.clone());
         let router = app(state.clone());
         let (status, body) = call_json(
@@ -1690,7 +1691,9 @@ fn standing_runtime_output_manifest_record_hashes_published_output_payload() {
 
 #[tokio::test]
 async fn standing_runtime_checkpoint_persistence_writes_output_delta_manifest_ref() {
-    let state = test_api_state().await;
+    let state = test_api_state()
+        .await
+        .with_inline_small_checkpoint_artifacts(false);
     let checkpoint = test_runtime_checkpoint(Vec::new());
     let output_delta = ViewOutputDelta {
         view_id: "purchases_by_user".to_string(),
@@ -2383,7 +2386,8 @@ async fn authoritative_view_cursor_resolution_fails_closed_at_every_trust_bounda
         false,
     )
     .await
-    .with_meta_store(Arc::clone(&meta_store) as Arc<dyn MetaStore>);
+    .with_meta_store(Arc::clone(&meta_store) as Arc<dyn MetaStore>)
+    .with_inline_small_checkpoint_artifacts(false);
     let (producer_checkpoint, producer_binding, producer_empty_delta) =
         test_checkpoint_with_named_published_relation_contract("upstream_orders", 2, "upstream");
     let producer_owner = state
@@ -2895,7 +2899,8 @@ async fn orphan_output_commit_is_not_authoritative_progress() {
         false,
     )
     .await
-    .with_meta_store(Arc::new(InMemoryMetaStore::default()));
+    .with_meta_store(Arc::new(InMemoryMetaStore::default()))
+    .with_inline_small_checkpoint_artifacts(false);
     let (checkpoint, published_relation, empty_output_delta) =
         test_checkpoint_with_published_relation_contract();
     let owner = state
@@ -2943,7 +2948,8 @@ async fn assert_checkpoint_publication_failure_keeps_previous_pointer(failing_pr
         false,
     )
     .await
-    .with_meta_store(Arc::new(InMemoryMetaStore::default()));
+    .with_meta_store(Arc::new(InMemoryMetaStore::default()))
+    .with_inline_small_checkpoint_artifacts(false);
     let (checkpoint, published_relation, empty_output_delta) =
         test_checkpoint_with_published_relation_contract();
     let owner = state
@@ -3276,7 +3282,9 @@ fn test_checkpoint_with_named_published_relation_contract(
 
 #[tokio::test]
 async fn standing_runtime_checkpoint_read_fails_closed_when_output_delta_object_is_missing() {
-    let state = test_api_state().await;
+    let state = test_api_state()
+        .await
+        .with_inline_small_checkpoint_artifacts(false);
     let checkpoint = test_runtime_checkpoint(Vec::new());
     let output_delta = ViewOutputDelta {
         view_id: "purchases_by_user".to_string(),
@@ -3331,7 +3339,9 @@ async fn standing_runtime_checkpoint_read_fails_closed_when_output_delta_object_
 
 #[tokio::test]
 async fn standing_runtime_checkpoint_read_fails_closed_when_output_delta_object_is_corrupt() {
-    let state = test_api_state().await;
+    let state = test_api_state()
+        .await
+        .with_inline_small_checkpoint_artifacts(false);
     let checkpoint = test_runtime_checkpoint(Vec::new());
     let output_delta = ViewOutputDelta {
         view_id: "purchases_by_user".to_string(),
@@ -4097,6 +4107,9 @@ fn standing_runtime_replay_plan_uses_input_frontier_when_replay_checkpoints_are_
         replay_checkpoints: Vec::new(),
         output_event_time_watermarks: Vec::new(),
         delta_checkpoint: None,
+        inline_output_manifest: None,
+        inline_output_deltas: None,
+        inline_output_pages: None,
         manifest_hash: String::new(),
     };
 
@@ -4145,6 +4158,9 @@ fn empty_checkpoint_frontiers_require_empty_replay_claims() {
         replay_checkpoints: Vec::new(),
         output_event_time_watermarks: Vec::new(),
         delta_checkpoint: None,
+        inline_output_manifest: None,
+        inline_output_deltas: None,
+        inline_output_pages: None,
         manifest_hash: String::new(),
     };
     validate_standing_runtime_checkpoint_replay_frontiers(&record).unwrap();
@@ -4181,6 +4197,9 @@ fn standing_runtime_checkpoint_validation_allows_historical_replay_without_activ
         )],
         output_event_time_watermarks: Vec::new(),
         delta_checkpoint: None,
+        inline_output_manifest: None,
+        inline_output_deltas: None,
+        inline_output_pages: None,
         manifest_hash: String::new(),
     };
 
@@ -14507,6 +14526,9 @@ async fn authoritative_legacy_single_key_rebuild_replays_source_and_preserves_ol
     let content_hash = stable_bytes_hash(payload.as_bytes());
     legacy_record.checkpoint.logical_epoch += 1;
     legacy_record.checkpoint.output_manifest_refs.clear();
+    legacy_record.inline_output_manifest = None;
+    legacy_record.inline_output_deltas = None;
+    legacy_record.inline_output_pages = None;
     legacy_record.previous_checkpoint = Some(old_pointer.clone());
     legacy_record.manifest_hash.clear();
     for frontier in &mut legacy_record.checkpoint.output_frontiers {
@@ -20151,6 +20173,9 @@ fn test_checkpoint_record(
         replay_checkpoints: Vec::new(),
         output_event_time_watermarks: Vec::new(),
         delta_checkpoint: None,
+        inline_output_manifest: None,
+        inline_output_deltas: None,
+        inline_output_pages: None,
         manifest_hash: String::new(),
     }
 }

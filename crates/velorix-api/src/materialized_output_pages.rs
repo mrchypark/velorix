@@ -12,13 +12,19 @@ pub(super) const GENERAL_CODEC_V4: &str = "velorix-materialized-arrow-pages-v4";
 pub(super) const BAG_CODEC: &str = "velorix-materialized-bag-arrow-pages-v2";
 /// High-scale bag page codec (8,192 rows/page -> 67.1M rows within 8 MiB index).
 pub(super) const BAG_CODEC_V3: &str = "velorix-materialized-bag-arrow-pages-v3";
+/// Append-only variable-size bag page codec for O(|Delta|) incremental tail appends.
+pub(super) const BAG_CODEC_V4: &str = "velorix-materialized-bag-arrow-pages-v4";
 pub(super) const GENERIC_ARROW_CODEC: &str = "velorix-delta-batch-arrow-v1";
+const MAX_APPEND_TAIL_PAGES: usize = 64;
 //
 pub(super) fn is_materialized_codec(codec: &str) -> bool {
-    matches!(codec, CODEC | GENERAL_CODEC_V4 | BAG_CODEC | BAG_CODEC_V3)
+    matches!(
+        codec,
+        CODEC | GENERAL_CODEC_V4 | BAG_CODEC | BAG_CODEC_V3 | BAG_CODEC_V4
+    )
 }
 pub(super) fn is_bag_codec(codec: &str) -> bool {
-    matches!(codec, BAG_CODEC | BAG_CODEC_V3)
+    matches!(codec, BAG_CODEC | BAG_CODEC_V3 | BAG_CODEC_V4)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -42,6 +48,7 @@ struct CodecSpec {
     bag: bool,
     page_rows: usize,
     max_page_state_bytes: usize,
+    variable_page_sizes: bool,
 }
 
 const GENERAL_CODEC_SPEC: CodecSpec = CodecSpec {
@@ -53,6 +60,7 @@ const GENERAL_CODEC_SPEC: CodecSpec = CodecSpec {
     bag: false,
     page_rows: PAGE_ROWS,
     max_page_state_bytes: MAX_INDEX_BYTES,
+    variable_page_sizes: false,
 };
 
 const BAG_CODEC_SPEC: CodecSpec = CodecSpec {
@@ -64,6 +72,7 @@ const BAG_CODEC_SPEC: CodecSpec = CodecSpec {
     bag: true,
     page_rows: PAGE_ROWS,
     max_page_state_bytes: MAX_INDEX_BYTES,
+    variable_page_sizes: false,
 };
 
 const GENERAL_CODEC_V4_SPEC: CodecSpec = CodecSpec {
@@ -75,6 +84,7 @@ const GENERAL_CODEC_V4_SPEC: CodecSpec = CodecSpec {
     bag: false,
     page_rows: BAG_V3_PAGE_ROWS,
     max_page_state_bytes: MAX_BAG_V3_PAGE_STATE_BYTES,
+    variable_page_sizes: false,
 };
 
 const BAG_CODEC_V3_SPEC: CodecSpec = CodecSpec {
@@ -86,6 +96,19 @@ const BAG_CODEC_V3_SPEC: CodecSpec = CodecSpec {
     bag: true,
     page_rows: BAG_V3_PAGE_ROWS,
     max_page_state_bytes: MAX_BAG_V3_PAGE_STATE_BYTES,
+    variable_page_sizes: false,
+};
+
+const BAG_CODEC_V4_SPEC: CodecSpec = CodecSpec {
+    codec: BAG_CODEC_V4,
+    schema_version: 7,
+    manifest_kind: "standing_runtime_native_output_manifest_v7",
+    page_kind: "standing_runtime_native_output_page_v7",
+    ipc_header: "velorix.native.page.v4",
+    bag: true,
+    page_rows: BAG_V3_PAGE_ROWS,
+    max_page_state_bytes: MAX_BAG_V3_PAGE_STATE_BYTES,
+    variable_page_sizes: true,
 };
 
 fn codec_spec(codec: &str) -> Option<&'static CodecSpec> {
@@ -94,6 +117,7 @@ fn codec_spec(codec: &str) -> Option<&'static CodecSpec> {
         GENERAL_CODEC_V4 => Some(&GENERAL_CODEC_V4_SPEC),
         BAG_CODEC => Some(&BAG_CODEC_SPEC),
         BAG_CODEC_V3 => Some(&BAG_CODEC_V3_SPEC),
+        BAG_CODEC_V4 => Some(&BAG_CODEC_V4_SPEC),
         _ => None,
     }
 }
@@ -739,6 +763,7 @@ fn decode_ipc_bounded_with_expansion(
                 GENERAL_CODEC_V4_SPEC.ipc_header,
                 BAG_CODEC_SPEC.ipc_header,
                 BAG_CODEC_V3_SPEC.ipc_header,
+                BAG_CODEC_V4_SPEC.ipc_header,
             ]
             .contains(&key.as_str())
         })
@@ -1814,33 +1839,22 @@ pub(super) fn page_index_for_runtime_kind(runtime_kind: &str, schema: RelationSc
 
 /// Publish a new epoch manifest that CoW-reuses every page from `previous_manifest`
 /// when the epoch's materialized output delta is empty (0 page S3 PUTs, 0 encodes).
-pub(super) async fn reuse_unchanged_manifest_for_empty_delta(
-    state: &ApiState,
-    checkpoint: &RuntimeCheckpoint,
-    view_id: &str,
-    checkpoint_key: &ObjectKey,
-    previous_manifest: &StandingRuntimeOutputManifestRecord,
-) -> Result<Option<(ObjectKey, StandingRuntimeOutputManifestRecord)>, ApiError> {
-    let expected_index = checkpoint_index(checkpoint)?;
-    reuse_unchanged_manifest_for_empty_delta_with_index(
-        state,
-        checkpoint,
-        view_id,
-        checkpoint_key,
-        previous_manifest,
-        &expected_index,
-    )
-    .await
-}
-
-pub(super) async fn reuse_unchanged_manifest_for_empty_delta_with_index(
+pub(super) async fn reuse_unchanged_manifest_for_empty_delta_with_index_for_inline(
     state: &ApiState,
     checkpoint: &RuntimeCheckpoint,
     view_id: &str,
     checkpoint_key: &ObjectKey,
     previous_manifest: &StandingRuntimeOutputManifestRecord,
     expected_index: &PageIndex,
-) -> Result<Option<(ObjectKey, StandingRuntimeOutputManifestRecord)>, ApiError> {
+    allow_inline_manifest: bool,
+) -> Result<
+    Option<(
+        ObjectKey,
+        StandingRuntimeOutputManifestRecord,
+        Option<Vec<u8>>,
+    )>,
+    ApiError,
+> {
     if !is_materialized_codec(&previous_manifest.output_encoding)
         || previous_manifest.tenant_id != checkpoint.identity.tenant_id
         || previous_manifest.program_id != checkpoint.identity.program_id
@@ -1903,13 +1917,398 @@ pub(super) async fn reuse_unchanged_manifest_for_empty_delta_with_index(
     )
     .map_err(ApiError::bad_request)?;
     validate_manifest(&manifest_key, &manifest)?;
+    if allow_inline_manifest {
+        let encoded = serde_json::to_vec(&manifest).map_err(ApiError::internal)?;
+        if encoded.len() <= MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES {
+            return Ok(Some((manifest_key, manifest, Some(encoded))));
+        }
+        super::checkpoint_publication::persist_standing_runtime_output_manifest_bytes(
+            state,
+            &manifest_key,
+            encoded,
+        )
+        .await?;
+        return Ok(Some((manifest_key, manifest, None)));
+    }
     super::checkpoint_publication::persist_standing_runtime_output_manifest(
         state,
         &manifest_key,
         &manifest,
     )
     .await?;
-    Ok(Some((manifest_key, manifest)))
+    Ok(Some((manifest_key, manifest, None)))
+}
+
+pub(super) async fn reuse_unchanged_manifest_for_empty_delta_for_inline(
+    state: &ApiState,
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    checkpoint_key: &ObjectKey,
+    previous_manifest: &StandingRuntimeOutputManifestRecord,
+    allow_inline_manifest: bool,
+) -> Result<
+    Option<(
+        ObjectKey,
+        StandingRuntimeOutputManifestRecord,
+        Option<Vec<u8>>,
+    )>,
+    ApiError,
+> {
+    let expected_index = checkpoint_index(checkpoint)?;
+    reuse_unchanged_manifest_for_empty_delta_with_index_for_inline(
+        state,
+        checkpoint,
+        view_id,
+        checkpoint_key,
+        previous_manifest,
+        &expected_index,
+        allow_inline_manifest,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(super) async fn reuse_unchanged_manifest_for_empty_delta(
+    state: &ApiState,
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    checkpoint_key: &ObjectKey,
+    previous_manifest: &StandingRuntimeOutputManifestRecord,
+) -> Result<Option<(ObjectKey, StandingRuntimeOutputManifestRecord)>, ApiError> {
+    Ok(reuse_unchanged_manifest_for_empty_delta_for_inline(
+        state,
+        checkpoint,
+        view_id,
+        checkpoint_key,
+        previous_manifest,
+        false,
+    )
+    .await?
+    .map(|(k, m, _)| (k, m)))
+}
+
+/// Append consolidated positive bag delta rows as new `BAG_CODEC_V4` tail page(s)
+/// while CoW-reusing every previous page (`O(|Delta|)` publication work and bytes).
+/// Returns `Ok(None)` when compaction or full publish is required (retractions,
+/// incompatible codec/schema, missing page stats, or tail-page cap reached).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) async fn append_bag_delta_pages_with_index(
+    state: &ApiState,
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    checkpoint_key: &ObjectKey,
+    previous_manifest: &StandingRuntimeOutputManifestRecord,
+    expected_index: &PageIndex,
+    delta: &DeltaBatch,
+    allow_inline: bool,
+) -> Result<
+    Option<(
+        ObjectKey,
+        StandingRuntimeOutputManifestRecord,
+        Option<Vec<u8>>,
+        Vec<InlineArtifactBytesV1>,
+    )>,
+    ApiError,
+> {
+    if !is_bag_codec(&previous_manifest.output_encoding)
+        || expected_index.family.is_none()
+        || expected_index.schema.relation_id != view_id
+        || previous_manifest.tenant_id != checkpoint.identity.tenant_id
+        || previous_manifest.program_id != checkpoint.identity.program_id
+        || previous_manifest.view_id != view_id
+        || previous_manifest.logical_epoch >= checkpoint.logical_epoch
+    {
+        return Ok(None);
+    }
+    let Ok(mut prev_index) =
+        serde_json::from_value::<PageIndex>(previous_manifest.published_output.clone())
+    else {
+        return Ok(None);
+    };
+    if prev_index.family != expected_index.family || prev_index.schema != expected_index.schema {
+        return Ok(None);
+    }
+    let Some(mut page_stats) = prev_index.page_stats.take() else {
+        return Ok(None);
+    };
+    if page_stats.len() != previous_manifest.pages.len() {
+        return Ok(None);
+    }
+    let consolidated = delta.net_rows().map_err(ApiError::bad_request)?;
+    if consolidated.is_empty() || consolidated.iter().any(|row| row.weight <= 0) {
+        return Ok(None);
+    }
+    let added_rows = consolidated.iter().try_fold(0usize, |total, row| {
+        let weight = usize::try_from(row.weight)
+            .ok()
+            .filter(|w| *w > 0)
+            .ok_or_else(invalid)?;
+        total
+            .checked_add(weight)
+            .ok_or_else(|| ApiError::bad_request("native output cardinality overflow"))
+    })?;
+    let spec = &BAG_CODEC_V4_SPEC;
+    let new_total = previous_manifest
+        .output_row_count
+        .checked_add(added_rows)
+        .ok_or_else(|| ApiError::bad_request("native output cardinality overflow"))?;
+    let drop_empty_head =
+        previous_manifest.pages.len() == 1 && previous_manifest.output_row_count == 0;
+    let mut pages: Vec<StandingRuntimeOutputPageRef> = if drop_empty_head {
+        page_stats.clear();
+        Vec::new()
+    } else {
+        previous_manifest
+            .pages
+            .iter()
+            .map(|p| StandingRuntimeOutputPageRef {
+                page_index: p.page_index,
+                page_key: p.page_key.clone(),
+                page_content_hash: p.page_content_hash.clone(),
+                row_count: p.row_count,
+                output_encoding: p.output_encoding.clone(),
+                source_logical_epoch: Some(
+                    p.effective_logical_epoch(previous_manifest.logical_epoch),
+                ),
+                source_checkpoint_content_hash: Some(
+                    p.effective_checkpoint_content_hash(&previous_manifest.checkpoint_content_hash)
+                        .to_owned(),
+                ),
+            })
+            .collect()
+    };
+    let existing_v4_pages = pages
+        .iter()
+        .filter(|p| p.output_encoding == BAG_CODEC_V4)
+        .count();
+    let new_page_count = added_rows.div_ceil(spec.page_rows);
+    if existing_v4_pages.saturating_add(new_page_count) > MAX_APPEND_TAIL_PAGES
+        || pages.len().saturating_add(new_page_count) > MAX_PAGES
+    {
+        return Ok(None);
+    }
+
+    let mut deferred_pages = Vec::new();
+    let mut deferred_page_bytes = 0usize;
+    let mut chunk = Vec::with_capacity(spec.page_rows.min(added_rows.max(1)));
+    let mut used = 0usize;
+    for row in consolidated {
+        let mut remaining = usize::try_from(row.weight)
+            .ok()
+            .filter(|w| *w > 0)
+            .ok_or_else(invalid)?;
+        while remaining > 0 {
+            let take = remaining.min(spec.page_rows - used);
+            let mut part = row.clone();
+            part.weight = i64::try_from(take).map_err(ApiError::bad_request)?;
+            chunk.push(part);
+            used += take;
+            remaining -= take;
+            if used == spec.page_rows {
+                let mut flushed = std::mem::take(&mut chunk);
+                flushed
+                    .sort_by_cached_key(|r| encode_kv_ordered(r.key.as_json(), r.value.as_json()));
+                let page_index = u32::try_from(pages.len()).map_err(ApiError::bad_request)?;
+                let (page_ref, stats, deferred) = encode_cache_and_maybe_defer_bag_page(
+                    state,
+                    checkpoint,
+                    view_id,
+                    &prev_index,
+                    spec,
+                    page_index,
+                    DeltaBatch::from_records(flushed),
+                    allow_inline,
+                    &mut deferred_page_bytes,
+                )
+                .await?;
+                if let Some(inline_page) = deferred {
+                    deferred_pages.push(inline_page);
+                }
+                page_stats.push(stats);
+                pages.push(page_ref);
+                used = 0;
+            }
+        }
+    }
+    if !chunk.is_empty() {
+        chunk.sort_by_cached_key(|r| encode_kv_ordered(r.key.as_json(), r.value.as_json()));
+        let page_index = u32::try_from(pages.len()).map_err(ApiError::bad_request)?;
+        let (page_ref, stats, deferred) = encode_cache_and_maybe_defer_bag_page(
+            state,
+            checkpoint,
+            view_id,
+            &prev_index,
+            spec,
+            page_index,
+            DeltaBatch::from_records(chunk),
+            allow_inline,
+            &mut deferred_page_bytes,
+        )
+        .await?;
+        if let Some(inline_page) = deferred {
+            deferred_pages.push(inline_page);
+        }
+        page_stats.push(stats);
+        pages.push(page_ref);
+    }
+
+    prev_index.page_stats = Some(page_stats);
+    let mut manifest = StandingRuntimeOutputManifestRecord {
+        schema_version: spec.schema_version,
+        record_kind: spec.manifest_kind.into(),
+        tenant_id: checkpoint.identity.tenant_id.clone(),
+        program_id: checkpoint.identity.program_id.clone(),
+        view_id: view_id.into(),
+        checkpoint_key: checkpoint_key.as_str().into(),
+        logical_epoch: checkpoint.logical_epoch,
+        checkpoint_content_hash: checkpoint.state_root.content_hash.clone(),
+        output_content_hash: String::new(),
+        output_encoding: spec.codec.into(),
+        output_row_count: new_total,
+        source_kind: SOURCE.into(),
+        pages,
+        published_output: serde_json::to_value(prev_index).map_err(ApiError::internal)?,
+    };
+    manifest.output_content_hash = root_hash(&manifest)?;
+    let manifest_key = ObjectKey::standing_runtime_output_manifest(
+        &manifest.tenant_id,
+        &manifest.program_id,
+        view_id,
+        manifest.logical_epoch,
+        &manifest.output_content_hash,
+    )
+    .map_err(ApiError::bad_request)?;
+    validate_manifest(&manifest_key, &manifest)?;
+    let deferred_manifest = if allow_inline {
+        let encoded = serde_json::to_vec(&manifest).map_err(ApiError::internal)?;
+        if encoded.len() <= MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES {
+            Some(encoded)
+        } else {
+            super::checkpoint_publication::persist_standing_runtime_output_manifest_bytes(
+                state,
+                &manifest_key,
+                encoded,
+            )
+            .await?;
+            None
+        }
+    } else {
+        super::checkpoint_publication::persist_standing_runtime_output_manifest(
+            state,
+            &manifest_key,
+            &manifest,
+        )
+        .await?;
+        None
+    };
+    Ok(Some((
+        manifest_key,
+        manifest,
+        deferred_manifest,
+        deferred_pages,
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn encode_cache_and_maybe_defer_bag_page(
+    state: &ApiState,
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    index: &PageIndex,
+    spec: &'static CodecSpec,
+    page_index: u32,
+    rows_batch: DeltaBatch,
+    allow_inline: bool,
+    deferred_bytes_total: &mut usize,
+) -> Result<
+    (
+        StandingRuntimeOutputPageRef,
+        Vec<ColumnStats>,
+        Option<InlineArtifactBytesV1>,
+    ),
+    ApiError,
+> {
+    let schema = index.schema.clone();
+    let family = index.family.clone();
+    let tenant_id = checkpoint.identity.tenant_id.clone();
+    let program_id = checkpoint.identity.program_id.clone();
+    let view_id_owned = view_id.to_string();
+    let logical_epoch = checkpoint.logical_epoch;
+    let cp_hash = checkpoint.state_root.content_hash.clone();
+    let (key, page_ref, stats, bytes, decoded_page) = tokio::task::spawn_blocking(move || {
+        let chunk = encode_bag_page_chunk(
+            PageChunkMeta {
+                spec,
+                schema: &schema,
+                family: family.as_deref(),
+                tenant_id: &tenant_id,
+                program_id: &program_id,
+                view_id: &view_id_owned,
+                logical_epoch,
+                checkpoint_content_hash: &cp_hash,
+            },
+            page_index,
+            rows_batch,
+            true,
+        )?;
+        Ok::<_, ApiError>((
+            chunk.key,
+            chunk.page_ref,
+            chunk.stats,
+            chunk.encoded.expect("encoded page bytes"),
+            chunk.decoded_page,
+        ))
+    })
+    .await
+    .map_err(ApiError::internal)??;
+    let deferred = if allow_inline
+        && bytes.len() <= MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES
+        && deferred_bytes_total.saturating_add(bytes.len()) <= MAX_INLINE_CHECKPOINT_TOTAL_BYTES
+    {
+        *deferred_bytes_total = deferred_bytes_total.saturating_add(bytes.len());
+        Some(InlineArtifactBytesV1 {
+            object_key: key.as_str().to_owned(),
+            bytes: bytes.clone(),
+        })
+    } else {
+        super::checkpoint_publication::persist_standing_runtime_output_page_bytes(
+            state,
+            &key,
+            bytes.clone(),
+        )
+        .await?;
+        None
+    };
+    if let Some(cache) = state.materialized_read_cache.as_ref() {
+        let cache_key = super::materialized_read_cache::MaterializedReadCacheKey {
+            store_id: state.materialized_read_cache_store_id.clone(),
+            namespace: state.materialized_read_cache_namespace().to_owned(),
+            tenant_id: checkpoint.identity.tenant_id.clone(),
+            program_id: checkpoint.identity.program_id.clone(),
+            output_id: view_id.to_owned(),
+            object_path: key.as_str().to_owned(),
+            content_hash: page_ref.page_content_hash.clone(),
+            codec: page_ref.output_encoding.clone(),
+            checkpoint_epoch: checkpoint.logical_epoch,
+            root_hash: String::new(),
+        };
+        cache.insert_validated(cache_key.clone(), bytes).await;
+        if let Some(decoded_page) = decoded_page {
+            if cache.decoded_output_page_weight_bytes(
+                &cache_key,
+                &index.schema.schema_fingerprint,
+                &decoded_page,
+            ) <= cache.decoded_output_page_capacity_bytes()
+            {
+                cache.cache_decoded_output_page(
+                    &cache_key,
+                    &index.schema.schema_fingerprint,
+                    Arc::new(decoded_page),
+                );
+            }
+        }
+    }
+    Ok((page_ref, stats, deferred))
 }
 
 pub(super) fn publication(
@@ -2080,6 +2479,9 @@ struct StreamingBagPageWriter<'a> {
     previous: Option<(&'a StandingRuntimeOutputManifestRecord, PageIndex)>,
     pages: Vec<StandingRuntimeOutputPageRef>,
     page_stats: Vec<Vec<ColumnStats>>,
+    allow_inline: bool,
+    deferred_pages: Vec<InlineArtifactBytesV1>,
+    deferred_page_bytes: usize,
 }
 
 impl<'a> StreamingBagPageWriter<'a> {
@@ -2104,7 +2506,15 @@ impl<'a> StreamingBagPageWriter<'a> {
             previous: None,
             pages: Vec::with_capacity(cap),
             page_stats: Vec::with_capacity(cap),
+            allow_inline: false,
+            deferred_pages: Vec::new(),
+            deferred_page_bytes: 0,
         }
+    }
+
+    fn with_inline_mode(mut self, allow_inline: bool) -> Self {
+        self.allow_inline = allow_inline;
+        self
     }
 
     fn with_previous_manifest(
@@ -2194,12 +2604,24 @@ impl<'a> StreamingBagPageWriter<'a> {
         })
         .await
         .map_err(ApiError::internal)??;
-        super::checkpoint_publication::persist_standing_runtime_output_page_bytes(
-            self.state,
-            &key,
-            bytes.clone(),
-        )
-        .await?;
+        if self.allow_inline
+            && bytes.len() <= MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES
+            && self.deferred_page_bytes.saturating_add(bytes.len())
+                <= MAX_INLINE_CHECKPOINT_TOTAL_BYTES
+        {
+            self.deferred_page_bytes = self.deferred_page_bytes.saturating_add(bytes.len());
+            self.deferred_pages.push(InlineArtifactBytesV1 {
+                object_key: key.as_str().to_owned(),
+                bytes: bytes.clone(),
+            });
+        } else {
+            super::checkpoint_publication::persist_standing_runtime_output_page_bytes(
+                self.state,
+                &key,
+                bytes.clone(),
+            )
+            .await?;
+        }
         if let Some(cache) = self.state.materialized_read_cache.as_ref() {
             let cache_key = super::materialized_read_cache::MaterializedReadCacheKey {
                 store_id: self.state.materialized_read_cache_store_id.clone(),
@@ -2234,9 +2656,18 @@ impl<'a> StreamingBagPageWriter<'a> {
         Ok(())
     }
 
-    async fn finish(
+    #[allow(clippy::type_complexity)]
+    async fn finish_deferred(
         mut self,
-    ) -> Result<(ObjectKey, StandingRuntimeOutputManifestRecord), ApiError> {
+    ) -> Result<
+        (
+            ObjectKey,
+            StandingRuntimeOutputManifestRecord,
+            Option<Vec<u8>>,
+            Vec<InlineArtifactBytesV1>,
+        ),
+        ApiError,
+    > {
         self.index.page_stats = Some(self.page_stats);
         let mut manifest = StandingRuntimeOutputManifestRecord {
             schema_version: self.spec.schema_version,
@@ -2264,13 +2695,34 @@ impl<'a> StreamingBagPageWriter<'a> {
         )
         .map_err(ApiError::bad_request)?;
         validate_manifest(&manifest_key, &manifest)?;
-        super::checkpoint_publication::persist_standing_runtime_output_manifest(
-            self.state,
-            &manifest_key,
-            &manifest,
-        )
-        .await?;
-        Ok((manifest_key, manifest))
+        let deferred_manifest = if self.allow_inline {
+            let encoded = serde_json::to_vec(&manifest).map_err(ApiError::internal)?;
+            if encoded.len() <= MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES {
+                Some(encoded)
+            } else {
+                super::checkpoint_publication::persist_standing_runtime_output_manifest_bytes(
+                    self.state,
+                    &manifest_key,
+                    encoded,
+                )
+                .await?;
+                None
+            }
+        } else {
+            super::checkpoint_publication::persist_standing_runtime_output_manifest(
+                self.state,
+                &manifest_key,
+                &manifest,
+            )
+            .await?;
+            None
+        };
+        Ok((
+            manifest_key,
+            manifest,
+            deferred_manifest,
+            self.deferred_pages,
+        ))
     }
 }
 
@@ -2388,6 +2840,14 @@ pub(super) fn checkpoint_publication_from_live_keyed_with_cow(
     .map(Some)
 }
 
+pub(super) type DeferredBagPublication = (
+    ObjectKey,
+    StandingRuntimeOutputManifestRecord,
+    Option<Vec<u8>>,
+    Vec<InlineArtifactBytesV1>,
+);
+
+#[cfg(test)]
 pub(super) async fn publish_bag_output_pages(
     state: &ApiState,
     checkpoint: &RuntimeCheckpoint,
@@ -2397,7 +2857,7 @@ pub(super) async fn publish_bag_output_pages(
     previous_manifest: Option<&StandingRuntimeOutputManifestRecord>,
 ) -> Result<Option<(ObjectKey, StandingRuntimeOutputManifestRecord)>, ApiError> {
     let index = checkpoint_index(checkpoint)?;
-    publish_bag_output_pages_with_index(
+    Ok(publish_bag_output_pages_with_index_for_inline(
         state,
         checkpoint,
         view_id,
@@ -2405,11 +2865,37 @@ pub(super) async fn publish_bag_output_pages(
         index,
         output,
         previous_manifest,
+        false,
+    )
+    .await?
+    .map(|(k, m, _, _)| (k, m)))
+}
+
+pub(super) async fn publish_bag_output_pages_for_inline(
+    state: &ApiState,
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    checkpoint_key: &ObjectKey,
+    output: DeltaBatch,
+    previous_manifest: Option<&StandingRuntimeOutputManifestRecord>,
+    allow_inline: bool,
+) -> Result<Option<DeferredBagPublication>, ApiError> {
+    let index = checkpoint_index(checkpoint)?;
+    publish_bag_output_pages_with_index_for_inline(
+        state,
+        checkpoint,
+        view_id,
+        checkpoint_key,
+        index,
+        output,
+        previous_manifest,
+        allow_inline,
     )
     .await
 }
 
-pub(super) async fn publish_bag_output_pages_with_index(
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn publish_bag_output_pages_with_index_for_inline(
     state: &ApiState,
     checkpoint: &RuntimeCheckpoint,
     view_id: &str,
@@ -2417,7 +2903,8 @@ pub(super) async fn publish_bag_output_pages_with_index(
     index: PageIndex,
     output: DeltaBatch,
     previous_manifest: Option<&StandingRuntimeOutputManifestRecord>,
-) -> Result<Option<(ObjectKey, StandingRuntimeOutputManifestRecord)>, ApiError> {
+    allow_inline: bool,
+) -> Result<Option<DeferredBagPublication>, ApiError> {
     if index.schema.relation_id != view_id {
         return Err(invalid());
     }
@@ -2450,7 +2937,8 @@ pub(super) async fn publish_bag_output_pages_with_index(
         spec,
         total,
     )
-    .with_previous_manifest(previous_manifest);
+    .with_previous_manifest(previous_manifest)
+    .with_inline_mode(allow_inline);
     let mut chunk = Vec::with_capacity(page_rows.min(total.max(1)));
     let mut used = 0usize;
     let mut ordinal = 0usize;
@@ -2477,9 +2965,10 @@ pub(super) async fn publish_bag_output_pages_with_index(
     if !chunk.is_empty() || ordinal == 0 {
         writer.flush_chunk(chunk, ordinal).await?;
     }
-    Ok(Some(writer.finish().await?))
+    Ok(Some(writer.finish_deferred().await?))
 }
 
+#[cfg(test)]
 pub(super) async fn publish_bag_output_pages_from_batches(
     state: &ApiState,
     checkpoint: &RuntimeCheckpoint,
@@ -2490,7 +2979,7 @@ pub(super) async fn publish_bag_output_pages_from_batches(
     previous_manifest: Option<&StandingRuntimeOutputManifestRecord>,
 ) -> Result<Option<(ObjectKey, StandingRuntimeOutputManifestRecord)>, ApiError> {
     let index = checkpoint_index(checkpoint)?;
-    publish_bag_output_pages_from_batches_with_index(
+    Ok(publish_bag_output_pages_from_batches_with_index_for_inline(
         state,
         checkpoint,
         view_id,
@@ -2499,12 +2988,40 @@ pub(super) async fn publish_bag_output_pages_from_batches(
         schema,
         batches,
         previous_manifest,
+        false,
+    )
+    .await?
+    .map(|(k, m, _, _)| (k, m)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn publish_bag_output_pages_from_batches_for_inline(
+    state: &ApiState,
+    checkpoint: &RuntimeCheckpoint,
+    view_id: &str,
+    checkpoint_key: &ObjectKey,
+    schema: RelationSchema,
+    batches: Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
+    previous_manifest: Option<&StandingRuntimeOutputManifestRecord>,
+    allow_inline: bool,
+) -> Result<Option<DeferredBagPublication>, ApiError> {
+    let index = checkpoint_index(checkpoint)?;
+    publish_bag_output_pages_from_batches_with_index_for_inline(
+        state,
+        checkpoint,
+        view_id,
+        checkpoint_key,
+        index,
+        schema,
+        batches,
+        previous_manifest,
+        allow_inline,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn publish_bag_output_pages_from_batches_with_index(
+pub(super) async fn publish_bag_output_pages_from_batches_with_index_for_inline(
     state: &ApiState,
     checkpoint: &RuntimeCheckpoint,
     view_id: &str,
@@ -2513,7 +3030,8 @@ pub(super) async fn publish_bag_output_pages_from_batches_with_index(
     schema: RelationSchema,
     batches: Vec<(arrow::record_batch::RecordBatch, arrow::array::Int64Array)>,
     previous_manifest: Option<&StandingRuntimeOutputManifestRecord>,
-) -> Result<Option<(ObjectKey, StandingRuntimeOutputManifestRecord)>, ApiError> {
+    allow_inline: bool,
+) -> Result<Option<DeferredBagPublication>, ApiError> {
     if index.schema.relation_id != view_id {
         return Err(invalid());
     }
@@ -2552,7 +3070,7 @@ pub(super) async fn publish_bag_output_pages_from_batches_with_index(
                 .map_err(|e| ApiError::internal(e.to_string()))?;
             records.extend(part);
         }
-        return publish_bag_output_pages_with_index(
+        return publish_bag_output_pages_with_index_for_inline(
             state,
             checkpoint,
             view_id,
@@ -2560,6 +3078,7 @@ pub(super) async fn publish_bag_output_pages_from_batches_with_index(
             index,
             DeltaBatch::from_records(records),
             previous_manifest,
+            allow_inline,
         )
         .await;
     }
@@ -2574,7 +3093,8 @@ pub(super) async fn publish_bag_output_pages_from_batches_with_index(
         spec,
         total,
     )
-    .with_previous_manifest(previous_manifest);
+    .with_previous_manifest(previous_manifest)
+    .with_inline_mode(allow_inline);
     let mut chunk = Vec::with_capacity(page_rows);
     let mut used = 0usize;
     let mut ordinal = 0usize;
@@ -2620,7 +3140,7 @@ pub(super) async fn publish_bag_output_pages_from_batches_with_index(
         chunk.sort_by_cached_key(|r| encode_kv_ordered(r.key.as_json(), r.value.as_json()));
         writer.flush_chunk(chunk, ordinal).await?;
     }
-    Ok(Some(writer.finish().await?))
+    Ok(Some(writer.finish_deferred().await?))
 }
 
 pub(super) fn validate_manifest(
@@ -2661,6 +3181,21 @@ pub(super) fn validate_manifest(
     for (ordinal, page) in manifest.pages.iter().enumerate() {
         let (_, parts) = ObjectKey::parse_standing_runtime_output_page(page.page_key.clone())
             .map_err(ApiError::bad_request)?;
+        let (encoding_ok, row_bounds_ok) = if spec.variable_page_sizes {
+            let page_spec = codec_spec(&page.output_encoding).filter(|s| s.bag);
+            let ok = page_spec.is_some_and(|ps| {
+                page.row_count <= ps.page_rows
+                    && (page.row_count > 0
+                        || (manifest.pages.len() == 1 && manifest.output_row_count == 0))
+            });
+            (page_spec.is_some(), ok)
+        } else {
+            let ok = page.row_count <= spec.page_rows
+                && (ordinal + 1 == manifest.pages.len() || page.row_count == spec.page_rows)
+                && (page.row_count > 0
+                    || (manifest.pages.len() == 1 && manifest.output_row_count == 0));
+            (page.output_encoding == manifest.output_encoding, ok)
+        };
         if page.source_logical_epoch.is_some() != page.source_checkpoint_content_hash.is_some()
             || page
                 .source_logical_epoch
@@ -2670,17 +3205,14 @@ pub(super) fn validate_manifest(
                 .as_deref()
                 .is_some_and(str::is_empty)
             || usize::try_from(page.page_index).map_err(ApiError::bad_request)? != ordinal
-            || page.output_encoding != manifest.output_encoding
+            || !encoding_ok
             || parts.tenant_id != manifest.tenant_id
             || parts.program_id != manifest.program_id
             || parts.view_id != manifest.view_id
             || parts.logical_epoch != page.effective_logical_epoch(manifest.logical_epoch)
             || parts.page_index != page.page_index
             || parts.page_content_hash != page.page_content_hash
-            || page.row_count > spec.page_rows
-            || (ordinal + 1 < manifest.pages.len() && page.row_count != spec.page_rows)
-            || (page.row_count == 0
-                && (manifest.pages.len() != 1 || manifest.output_row_count != 0))
+            || !row_bounds_ok
         {
             return Err(invalid());
         }
@@ -5530,6 +6062,9 @@ pub(crate) mod tests {
             replay_checkpoints: vec![],
             output_event_time_watermarks: Vec::new(),
             delta_checkpoint: None,
+            inline_output_manifest: None,
+            inline_output_deltas: None,
+            inline_output_pages: None,
             manifest_hash: String::new(),
         };
         let bytes = checkpoint_record::encode(&record, checkpoint_record::MAX_ENCODED_RECORD_BYTES)
@@ -6718,6 +7253,9 @@ pub(crate) mod tests {
             replay_checkpoints: vec![],
             output_event_time_watermarks: Vec::new(),
             delta_checkpoint: None,
+            inline_output_manifest: None,
+            inline_output_deltas: None,
+            inline_output_pages: None,
             manifest_hash: String::new(),
         };
         assert!(
@@ -6798,6 +7336,9 @@ pub(crate) mod tests {
             replay_checkpoints: vec![],
             output_event_time_watermarks: Vec::new(),
             delta_checkpoint: None,
+            inline_output_manifest: None,
+            inline_output_deltas: None,
+            inline_output_pages: None,
             manifest_hash: String::new(),
         };
         let error = validate_standing_runtime_checkpoint_output_manifest_records(&state, &record)

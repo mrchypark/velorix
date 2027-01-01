@@ -124,7 +124,8 @@ async fn historical_derived_pages_pause_restart_and_resume_the_captured_cut() {
     let state =
         test_authoritative_api_state_with_store(store.clone(), "derived-owner", meta.clone())
             .await
-            .with_experimental_advanced_view_features(true);
+            .with_experimental_advanced_view_features(true)
+            .with_inline_small_checkpoint_artifacts(false);
     let router = app(state.clone());
     post(
         &router,
@@ -539,7 +540,8 @@ async fn legacy_derived_checkpoint_upgrade_case(late_catchup: bool) {
     let state =
         test_authoritative_api_state_with_store(store, "legacy-baseline-owner", meta.clone())
             .await
-            .with_experimental_advanced_view_features(true);
+            .with_experimental_advanced_view_features(true)
+            .with_inline_small_checkpoint_artifacts(false);
     let router = app(state.clone());
     post(
         &router,

@@ -140,6 +140,33 @@ impl ReadBudget {
     async fn read(&mut self, state: &ApiState, key: &str) -> Result<Vec<u8>, ApiError> {
         let path = ObjectPath::from(key);
         let remaining = self.supplied.saturating_sub(self.used) as u64;
+        if let Some(inline_bytes) = state.inline_checkpoint_artifacts.get(key) {
+            let expected_hash = publication::checkpoint_read_cache_key(state, &path)
+                .map(|c_key| c_key.content_hash)
+                .unwrap_or_default();
+            if expected_hash.is_empty()
+                || !publication::checkpoint_cache_bytes_match(
+                    state,
+                    key,
+                    &expected_hash,
+                    &inline_bytes,
+                )
+            {
+                return Err(invalid("inline checkpoint artifact failed integrity check"));
+            }
+            let size = inline_bytes.len() as u64;
+            let required = (self.used as u64)
+                .checked_add(size)
+                .ok_or_else(|| invalid("published read size overflow"))?;
+            if required > self.supplied as u64 || size > remaining {
+                return Err(required_budget(required, self.supplied));
+            }
+            self.used = self
+                .used
+                .checked_add(inline_bytes.len())
+                .ok_or_else(|| invalid("published budget overflow"))?;
+            return Ok(inline_bytes.to_vec());
+        }
         let cache_key = if state.materialized_read_cache.is_some() {
             publication::checkpoint_read_cache_key(state, &path).ok()
         } else {
@@ -290,6 +317,7 @@ impl ReadBudget {
         if required > self.supplied as u64 {
             return Err(required_budget(required, self.supplied));
         }
+        publication::validate_and_register_inline_checkpoint_artifacts(state, &record)?;
         self.used = self
             .used
             .checked_add(usize::try_from(size).map_err(ApiError::internal)?)
@@ -1229,6 +1257,9 @@ mod tests {
             replay_checkpoints: Vec::new(),
             output_event_time_watermarks: Vec::new(),
             delta_checkpoint: None,
+            inline_output_manifest: None,
+            inline_output_deltas: None,
+            inline_output_pages: None,
             manifest_hash: String::new(),
         };
         let arrow = checkpoint_record::encode(&record, 16 * 1024 * 1024).unwrap();
