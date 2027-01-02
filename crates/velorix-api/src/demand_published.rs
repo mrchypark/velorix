@@ -745,7 +745,7 @@ pub(super) async fn load_demand_published_artifact(
                 .iter()
                 .find(|w| w.stream_id == artifact.binding.output_stream_id && w.partition_id == 0)
                 .cloned();
-            (DeltaBatch::from_records([]), wm)
+            (Arc::new(DeltaBatch::from_records([])), wm)
         }
         ArtifactPayload::Page {
             manifest,
@@ -795,39 +795,74 @@ pub(super) async fn load_demand_published_artifact(
             } else {
                 None
             };
-            (delta, wm)
+            (Arc::new(delta), wm)
         }
         ArtifactPayload::Delta { object_key } => {
             let bytes = budget.read(state, object_key).await?;
-            let record = output_delta_record::decode(
-                &bytes,
-                state.max_standing_runtime_state_payload_bytes,
-            )?;
-            let (key, _) = ObjectKey::parse_standing_runtime_output_delta(object_key.clone())
-                .map_err(ApiError::bad_request)?;
-            publication::validate_standing_runtime_output_delta_record(&key, &record)?;
-            let commit = record
-                .producer_commit
-                .as_ref()
-                .ok_or_else(|| invalid("published signed commit missing"))?;
-            if record.logical_epoch != artifact.cursor.output_epoch
-                || record.schema_fingerprint != artifact.binding.relation.schema_fingerprint
-                || commit.checkpoint_key != header.checkpoint_key
-                || commit.checkpoint_content_hash != header.checkpoint.state_root.content_hash
-                || commit.producer_commit_digest != artifact.cursor.commit_digest
-                || record.output_event_time_watermarks != header.output_event_time_watermarks
+            let (parsed_delta, wm) = if let Some((record, cached_delta)) =
+                state.parsed_output_delta_cache.get(object_key, &bytes)
             {
-                return Err(invalid("published commit/header mismatch"));
-            }
-            let wm = record
-                .output_event_time_watermarks
-                .iter()
-                .find(|w| w.stream_id == artifact.binding.output_stream_id && w.partition_id == 0)
-                .cloned();
-            (
-                serde_json::from_value(record.output_delta).map_err(ApiError::bad_request)?,
-                wm,
-            )
+                let commit = record
+                    .producer_commit
+                    .as_ref()
+                    .ok_or_else(|| invalid("published signed commit missing"))?;
+                if record.logical_epoch != artifact.cursor.output_epoch
+                    || record.schema_fingerprint != artifact.binding.relation.schema_fingerprint
+                    || commit.checkpoint_key != header.checkpoint_key
+                    || commit.checkpoint_content_hash != header.checkpoint.state_root.content_hash
+                    || commit.producer_commit_digest != artifact.cursor.commit_digest
+                    || record.output_event_time_watermarks != header.output_event_time_watermarks
+                {
+                    return Err(invalid("published commit/header mismatch"));
+                }
+                let wm = record
+                    .output_event_time_watermarks
+                    .iter()
+                    .find(|w| {
+                        w.stream_id == artifact.binding.output_stream_id && w.partition_id == 0
+                    })
+                    .cloned();
+                (cached_delta, wm)
+            } else {
+                let record = output_delta_record::decode(
+                    &bytes,
+                    state.max_standing_runtime_state_payload_bytes,
+                )?;
+                let (key, _) = ObjectKey::parse_standing_runtime_output_delta(object_key.clone())
+                    .map_err(ApiError::bad_request)?;
+                publication::validate_standing_runtime_output_delta_record(&key, &record)?;
+                let commit = record
+                    .producer_commit
+                    .as_ref()
+                    .ok_or_else(|| invalid("published signed commit missing"))?;
+                if record.logical_epoch != artifact.cursor.output_epoch
+                    || record.schema_fingerprint != artifact.binding.relation.schema_fingerprint
+                    || commit.checkpoint_key != header.checkpoint_key
+                    || commit.checkpoint_content_hash != header.checkpoint.state_root.content_hash
+                    || commit.producer_commit_digest != artifact.cursor.commit_digest
+                    || record.output_event_time_watermarks != header.output_event_time_watermarks
+                {
+                    return Err(invalid("published commit/header mismatch"));
+                }
+                let wm = record
+                    .output_event_time_watermarks
+                    .iter()
+                    .find(|w| {
+                        w.stream_id == artifact.binding.output_stream_id && w.partition_id == 0
+                    })
+                    .cloned();
+                let parsed: DeltaBatch = serde_json::from_value(record.output_delta.clone())
+                    .map_err(ApiError::bad_request)?;
+                let parsed = Arc::new(parsed);
+                state.parsed_output_delta_cache.insert(
+                    object_key.clone(),
+                    &bytes,
+                    Arc::new(record),
+                    Arc::clone(&parsed),
+                );
+                (parsed, wm)
+            };
+            (parsed_delta, wm)
         }
     };
     // Convert all rows into a single vectorized RecordBatch while preserving

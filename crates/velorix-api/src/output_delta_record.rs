@@ -44,13 +44,28 @@ pub(super) fn encode(
     record: &StandingRuntimeOutputDeltaRecord,
     max_state_bytes: usize,
 ) -> Result<Vec<u8>, ApiError> {
-    let delta: DeltaBatch = serde_json::from_value(record.output_delta.clone())
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    encode_with_delta(record, None, max_state_bytes)
+}
+
+pub(super) fn encode_with_delta(
+    record: &StandingRuntimeOutputDeltaRecord,
+    pre_parsed_delta: Option<&DeltaBatch>,
+    max_state_bytes: usize,
+) -> Result<Vec<u8>, ApiError> {
+    let owned_delta;
+    let delta: &DeltaBatch = match pre_parsed_delta {
+        Some(delta) => delta,
+        None => {
+            owned_delta = serde_json::from_value(record.output_delta.clone())
+                .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            &owned_delta
+        }
+    };
     let mut metadata = record.clone();
     metadata.output_delta = Value::Null;
     let envelope = if delta.records().len() > COMPACT_DELTA_ROW_THRESHOLD {
         let raw =
-            serde_json::to_vec(&delta).map_err(|error| ApiError::internal(error.to_string()))?;
+            serde_json::to_vec(delta).map_err(|error| ApiError::internal(error.to_string()))?;
         if raw.len() > max_state_bytes {
             return Err(ApiError::bad_request(
                 "invalid Arrow runtime state: runtime_checkpoint_bytes",
@@ -64,7 +79,7 @@ pub(super) fn encode(
     } else {
         OutputDeltaArrowEnvelope {
             record: metadata,
-            delta: Some(delta),
+            delta: Some(delta.clone()),
             delta_bytes: None,
         }
     };
@@ -161,6 +176,63 @@ mod tests {
         let mut corrupt = bytes;
         corrupt.push(0);
         assert!(decode(&corrupt, 1024 * 1024).is_err());
+    }
+
+    #[test]
+    fn parsed_output_delta_cache_hits_rejects_tamper_and_clears() {
+        let delta = DeltaBatch::from_records([velorix_core::delta::DeltaRecord {
+            key: velorix_core::delta::DeltaKey::from_json(json!("dev-1")),
+            value: velorix_core::delta::DeltaValue::from_json(json!({"p": 42})),
+            weight: 1,
+        }]);
+        let mut output_delta = serde_json::to_value(&delta).unwrap();
+        output_delta.sort_all_objects();
+        let record = StandingRuntimeOutputDeltaRecord {
+            schema_version: 1,
+            record_kind: "standing_runtime_output_delta_v1".into(),
+            tenant_id: "tenant".into(),
+            program_id: "program".into(),
+            view_id: "view".into(),
+            logical_epoch: 7,
+            schema_fingerprint: "schema".into(),
+            delta_content_hash: stable_bytes_hash(&serde_json::to_vec(&output_delta).unwrap()),
+            delta_encoding: "velorix-arrow-ipc-zstd3-v1".into(),
+            delta_row_count: 1,
+            source_kind: "standing_runtime_epoch_output_delta".into(),
+            output_delta,
+            producer_commit: None,
+            output_event_time_watermarks: Vec::new(),
+        };
+        let bytes_via_json = encode(&record, 1024 * 1024).unwrap();
+        let bytes_via_delta = encode_with_delta(&record, Some(&delta), 1024 * 1024).unwrap();
+        assert_eq!(bytes_via_json, bytes_via_delta);
+
+        let cache = ParsedOutputDeltaCache::default();
+        let key = "v1/standing-runtime-output-deltas/tenant/program/view/epochs/7/delta.arrow";
+        cache.insert(
+            key.into(),
+            &bytes_via_delta,
+            Arc::new(record.clone()),
+            Arc::new(delta.clone()),
+        );
+        let (hit_rec, hit_delta) = cache.get(key, &bytes_via_delta).expect("cache hit");
+        assert_eq!(hit_rec.delta_content_hash, record.delta_content_hash);
+        assert_eq!(hit_delta.records(), delta.records());
+        assert_eq!(cache.stats(), (1, 0, 1));
+
+        // Tampered bytes with the same key must miss cache and fail decode.
+        let mut tampered = bytes_via_delta.clone();
+        if let Some(last) = tampered.last_mut() {
+            *last ^= 0xff;
+        }
+        assert!(cache.get(key, &tampered).is_none());
+        assert!(decode(&tampered, 1024 * 1024).is_err());
+        assert_eq!(cache.stats(), (1, 1, 1));
+
+        // Clear forces a cold miss.
+        cache.clear();
+        assert!(cache.get(key, &bytes_via_delta).is_none());
+        assert_eq!(cache.stats(), (1, 2, 0));
     }
 
     #[test]
