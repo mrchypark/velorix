@@ -20,11 +20,114 @@
 use super::*;
 use arrow::array::{Int64Array, UInt32Array};
 use arrow::compute::take;
+use std::collections::VecDeque;
 use velorix_core::delta::DeltaBatch;
 use velorix_core::standing_program::{
     InputEventTimeWatermark, RelationFrontier, RelationInputBatch, RelationInputEncodingV1,
     RuntimeCheckpoint, StandingProgramIdentity, ViewOutputDelta,
 };
+
+const MAX_RESIDENT_PAGE_SNAPSHOTS: usize = 16;
+const MAX_RESIDENT_PAGE_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+const RESIDENT_PAGE_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub(crate) struct PinnedResidentPageSnapshot {
+    pub(crate) schema: arrow::datatypes::SchemaRef,
+    pub(crate) batches: Arc<Vec<RecordBatch>>,
+    pub(crate) approx_bytes: usize,
+    pub(crate) created_at: std::time::Instant,
+}
+
+#[derive(Default)]
+struct ResidentPageSnapshotCache {
+    next_seq: u64,
+    total_bytes: usize,
+    order: VecDeque<String>,
+    entries: BTreeMap<String, Arc<PinnedResidentPageSnapshot>>,
+}
+
+impl ResidentPageSnapshotCache {
+    fn evict_expired(&mut self) {
+        let now = std::time::Instant::now();
+        let expired: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, snap)| now.duration_since(snap.created_at) > RESIDENT_PAGE_SNAPSHOT_TTL)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        for id in &expired {
+            if let Some(removed) = self.entries.remove(id) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+        }
+        self.order.retain(|id| self.entries.contains_key(id));
+    }
+
+    fn insert(
+        &mut self,
+        schema: arrow::datatypes::SchemaRef,
+        batches: Vec<RecordBatch>,
+    ) -> Option<(String, usize)> {
+        self.evict_expired();
+        let total_rows = batches
+            .iter()
+            .try_fold(0usize, |acc, b| acc.checked_add(b.num_rows()))?;
+        let approx_bytes = batches.iter().fold(0usize, |acc, b| {
+            acc.saturating_add(b.get_array_memory_size())
+        });
+        if approx_bytes > MAX_RESIDENT_PAGE_SNAPSHOT_BYTES {
+            return None;
+        }
+        while self.entries.len() >= MAX_RESIDENT_PAGE_SNAPSHOTS
+            || self.total_bytes.saturating_add(approx_bytes) > MAX_RESIDENT_PAGE_SNAPSHOT_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+        }
+        let id = format!("rp-{}", self.next_seq);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.order.push_back(id.clone());
+        self.entries.insert(
+            id.clone(),
+            Arc::new(PinnedResidentPageSnapshot {
+                schema,
+                batches: Arc::new(batches),
+                approx_bytes,
+                created_at: std::time::Instant::now(),
+            }),
+        );
+        Some((id, total_rows))
+    }
+
+    fn get(&mut self, snapshot_id: &str) -> Option<Arc<PinnedResidentPageSnapshot>> {
+        let expired = self
+            .entries
+            .get(snapshot_id)
+            .is_some_and(|snap| snap.created_at.elapsed() > RESIDENT_PAGE_SNAPSHOT_TTL);
+        if expired {
+            if let Some(removed) = self.entries.remove(snapshot_id) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+            self.order.retain(|id| id != snapshot_id);
+            return None;
+        }
+        self.entries.get(snapshot_id).cloned()
+    }
+
+    fn clear(&mut self) {
+        self.total_bytes = 0;
+        self.order.clear();
+        self.entries.clear();
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct BufferedResidentViewState {
@@ -73,6 +176,7 @@ impl BufferedResidentViewState {
 #[derive(Clone, Default)]
 pub(crate) struct BufferedResidentViewRegistry {
     inner: Arc<Mutex<BTreeMap<String, BufferedResidentViewState>>>,
+    page_snapshots: Arc<Mutex<ResidentPageSnapshotCache>>,
 }
 
 impl BufferedResidentViewRegistry {
@@ -94,6 +198,24 @@ impl BufferedResidentViewRegistry {
         if let Ok(mut map) = self.inner.lock() {
             map.clear();
         }
+        if let Ok(mut cache) = self.page_snapshots.lock() {
+            cache.clear();
+        }
+    }
+
+    pub(crate) fn insert_page_snapshot(
+        &self,
+        schema: arrow::datatypes::SchemaRef,
+        batches: Vec<RecordBatch>,
+    ) -> Option<(String, usize)> {
+        self.page_snapshots.lock().ok()?.insert(schema, batches)
+    }
+
+    pub(crate) fn get_page_snapshot(
+        &self,
+        snapshot_id: &str,
+    ) -> Option<Arc<PinnedResidentPageSnapshot>> {
+        self.page_snapshots.lock().ok()?.get(snapshot_id)
     }
 
     pub(crate) fn view_ids(&self) -> Vec<String> {
@@ -918,5 +1040,333 @@ mod tests {
         let fresh_router = app(fresh_state);
         assert_eq!(query_rows(&fresh_router, "c_clean").await.len(), 2);
         assert_eq!(query_rows(&fresh_router, "c_sum").await, sum_live);
+    }
+
+    async fn query_page_until_ok(router: &axum::Router, view_id: &str, body: Value) -> Value {
+        for _ in 0..16 {
+            let (st, resp) = call_json(
+                router,
+                Method::POST,
+                &format!("/v1/views/{view_id}/query"),
+                body.clone(),
+            )
+            .await;
+            if st == StatusCode::OK {
+                return resp;
+            }
+            if st == StatusCode::ACCEPTED {
+                let (sb, bb) = call_json(
+                    router,
+                    Method::POST,
+                    &format!("/v1/views/{view_id}/backfill"),
+                    json!({"budget": {"batch_limit": 32, "max_rows": 100_000, "max_bytes": 67_108_864, "max_duration_ms": 60_000}}),
+                )
+                .await;
+                assert!(
+                    sb == StatusCode::OK || sb == StatusCode::CREATED || sb == StatusCode::ACCEPTED,
+                    "{bb}"
+                );
+                continue;
+            }
+            panic!("query {view_id}: {st} {resp}");
+        }
+        panic!("query {view_id} did not complete");
+    }
+
+    #[tokio::test]
+    async fn resident_live_pagination_slices_max_rows_and_isolates_pinned_snapshot_across_ticks() {
+        let (state, router, _store, _meta, counts) = setup_app(30, "res-page-iso").await;
+        register_relation_and_views(
+            &router,
+            &[(
+                "clean_paged",
+                "metrics",
+                "SELECT device_id, ts, power FROM metrics WHERE power >= 0",
+            )],
+        )
+        .await;
+
+        // Tick 1: durable base checkpoint (epoch 1, 2 rows).
+        ingest_tick(
+            &router,
+            0,
+            vec![
+                json!({"device_id": "d1", "ts": 100, "power": 1}),
+                json!({"device_id": "d2", "ts": 101, "power": 2}),
+            ],
+            101,
+        )
+        .await;
+        assert_eq!(query_rows(&router, "clean_paged").await.len(), 2);
+
+        // Tick 2: buffered in memory (epoch 2, 5 total rows).
+        let before_t2 = counts.put_paths().len();
+        ingest_tick(
+            &router,
+            2,
+            vec![
+                json!({"device_id": "d3", "ts": 200, "power": 3}),
+                json!({"device_id": "d4", "ts": 201, "power": 4}),
+                json!({"device_id": "d5", "ts": 202, "power": 5}),
+            ],
+            202,
+        )
+        .await;
+        let page1 = query_page_until_ok(&router, "clean_paged", json!({"max_rows": 2})).await;
+        assert_eq!(page1["logical_epoch"], 2);
+        let p1_rows = page1["rows"].as_array().unwrap();
+        assert_eq!(p1_rows.len(), 2);
+        let token1 = page1["next_page_token"]
+            .as_str()
+            .expect("expected resident continuation token");
+        assert!(
+            token1.starts_with("resident-page-v1:"),
+            "unexpected token: {token1}"
+        );
+        assert_eq!(
+            view_puts_since(&counts, before_t2),
+            0,
+            "buffered tick + first resident page must perform 0 view S3 PUTs"
+        );
+        assert!(state.buffered_resident_views.get("clean_paged").is_some());
+
+        // Advance view to buffered epoch 3 (8 total rows) between Page 1 and Page 2.
+        let before_t3 = counts.put_paths().len();
+        ingest_tick(
+            &router,
+            5,
+            vec![
+                json!({"device_id": "d6", "ts": 300, "power": 6}),
+                json!({"device_id": "d7", "ts": 301, "power": 7}),
+                json!({"device_id": "d8", "ts": 302, "power": 8}),
+            ],
+            302,
+        )
+        .await;
+        // Materialize epoch 3 via a fresh query so the live runtime has all 8 rows.
+        let full_e3 = query_page_until_ok(&router, "clean_paged", json!({"max_rows": 20})).await;
+        assert_eq!(full_e3["logical_epoch"], 3);
+        assert_eq!(full_e3["rows"].as_array().unwrap().len(), 8);
+        assert!(full_e3.get("next_page_token").is_none() || full_e3["next_page_token"].is_null());
+        assert_eq!(view_puts_since(&counts, before_t3), 0);
+
+        // Continue paging using Page 1's token — must remain pinned to epoch 2 (5 rows total).
+        let (st2, page2) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views/clean_paged/query",
+            json!({"page_token": token1, "max_rows": 2}),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "{page2}");
+        assert_eq!(page2["logical_epoch"], 2);
+        let p2_rows = page2["rows"].as_array().unwrap();
+        assert_eq!(p2_rows.len(), 2);
+        let token2 = page2["next_page_token"].as_str().unwrap();
+        assert!(token2.starts_with("resident-page-v1:"));
+
+        let (st3, page3) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views/clean_paged/query",
+            json!({"page_token": token2, "max_rows": 2}),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK, "{page3}");
+        assert_eq!(page3["logical_epoch"], 2);
+        let p3_rows = page3["rows"].as_array().unwrap();
+        assert_eq!(p3_rows.len(), 1);
+        assert!(page3.get("next_page_token").is_none() || page3["next_page_token"].is_null());
+
+        let mut seen_devices: BTreeSet<String> = BTreeSet::new();
+        for row in p1_rows.iter().chain(p2_rows).chain(p3_rows) {
+            seen_devices.insert(row["device_id"].as_str().unwrap().to_string());
+        }
+        assert_eq!(
+            seen_devices,
+            ["d1", "d2", "d3", "d4", "d5"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<BTreeSet<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn resident_live_pagination_enforces_limits_and_rejects_tampered_mismatched_or_evicted_tokens(
+    ) {
+        let (state, router, _store, _meta, _counts) = setup_app(30, "res-page-sec").await;
+        let (st_pol, body_pol) = call_json(
+            &router,
+            Method::POST,
+            "/v1/query-policies",
+            json!({
+                "query_policy_id": "res-cap-3",
+                "policy": {
+                    "max_sql_bytes": 16384,
+                    "planning_timeout_ms": 5000,
+                    "execution_timeout_ms": 5000,
+                    "max_output_rows": 3,
+                    "max_output_bytes": 1048576,
+                    "max_scan_files": 16,
+                    "max_scan_bytes": 1048576,
+                    "max_object_requests": 64,
+                    "max_concurrent_queries": 4,
+                    "memory_limit_bytes": 16777216,
+                    "spill_limit_bytes": 16777216
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_pol, StatusCode::CREATED, "{body_pol}");
+
+        let (st_rel, body_rel) = call_json(
+            &router,
+            Method::POST,
+            "/v1/relations",
+            json!({
+                "catalog": {
+                    "relation_schema": {
+                        "relation_id": "metrics",
+                        "relation_name": "metrics",
+                        "relation_version": "v1",
+                        "columns": [
+                            {"column_id": "device_id", "name": "device_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                            {"column_id": "ts", "name": "ts", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                            {"column_id": "power", "name": "power", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 2}
+                        ],
+                        "primary_key_column_ids": ["device_id", "ts"],
+                        "allowed_operations": ["insert"],
+                        "event_time_column_id": "ts"
+                    },
+                    "adapter_id": "incremental-adapter-generic-v1"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_rel, StatusCode::CREATED, "{body_rel}");
+
+        let (st_v, body_v) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views",
+            json!({
+                "view_id": "clean_cap",
+                "input_relation_id": "metrics",
+                "input_relation_version": "v1",
+                "sql": "SELECT device_id, ts, power FROM metrics WHERE power >= 0",
+                "query_policy_id": "res-cap-3",
+                "response_formats": ["json"]
+            }),
+        )
+        .await;
+        assert!(
+            st_v == StatusCode::OK || st_v == StatusCode::CREATED,
+            "{body_v}"
+        );
+
+        // Tick 1: durable base checkpoint (epoch 1, 1 row).
+        ingest_tick(
+            &router,
+            0,
+            vec![json!({"device_id": "d1", "ts": 100, "power": 1})],
+            100,
+        )
+        .await;
+        assert_eq!(
+            query_page_until_ok(&router, "clean_cap", json!({})).await["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Tick 2: buffered epoch 2 (5 total rows > policy max_output_rows=3).
+        ingest_tick(
+            &router,
+            1,
+            vec![
+                json!({"device_id": "d2", "ts": 200, "power": 2}),
+                json!({"device_id": "d3", "ts": 201, "power": 3}),
+                json!({"device_id": "d4", "ts": 202, "power": 4}),
+                json!({"device_id": "d5", "ts": 203, "power": 5}),
+            ],
+            203,
+        )
+        .await;
+
+        // max_rows: 0 must fail closed with HTTP 400.
+        let (st_zero, _) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views/clean_cap/query",
+            json!({"max_rows": 0}),
+        )
+        .await;
+        assert_eq!(st_zero, StatusCode::BAD_REQUEST);
+
+        // No explicit max_rows: capped automatically to policy max_output_rows=3 (NOT HTTP 400).
+        let page1 = query_page_until_ok(&router, "clean_cap", json!({})).await;
+        assert_eq!(page1["logical_epoch"], 2);
+        assert_eq!(page1["rows"].as_array().unwrap().len(), 3);
+        let token = page1["next_page_token"]
+            .as_str()
+            .expect("expected resident token")
+            .to_string();
+        assert!(token.starts_with("resident-page-v1:"));
+
+        // Tampered token -> HTTP 400.
+        let tampered = format!("{token}x");
+        let (st_tamp, _) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views/clean_cap/query",
+            json!({"page_token": tampered}),
+        )
+        .await;
+        assert_eq!(st_tamp, StatusCode::BAD_REQUEST);
+
+        // Mismatched SQL -> HTTP 400.
+        let (st_sql, _) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views/clean_cap/query",
+            json!({"page_token": token, "sql": "SELECT device_id FROM clean_cap"}),
+        )
+        .await;
+        assert_eq!(st_sql, StatusCode::BAD_REQUEST);
+
+        // Mismatched epoch -> HTTP 400.
+        let (st_ep, _) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views/clean_cap/query",
+            json!({"page_token": token, "epoch": 1}),
+        )
+        .await;
+        assert_eq!(st_ep, StatusCode::BAD_REQUEST);
+
+        // Valid continuation returns remaining 2 rows.
+        let (st_p2, page2) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views/clean_cap/query",
+            json!({"page_token": token}),
+        )
+        .await;
+        assert_eq!(st_p2, StatusCode::OK, "{page2}");
+        assert_eq!(page2["logical_epoch"], 2);
+        assert_eq!(page2["rows"].as_array().unwrap().len(), 2);
+        assert!(page2.get("next_page_token").is_none() || page2["next_page_token"].is_null());
+
+        // Simulated restart evicts pinned snapshots -> reusing token fails closed with HTTP 400.
+        state.clear_standing_runtimes().unwrap();
+        let (st_evicted, _) = call_json(
+            &router,
+            Method::POST,
+            "/v1/views/clean_cap/query",
+            json!({"page_token": token}),
+        )
+        .await;
+        assert_eq!(st_evicted, StatusCode::BAD_REQUEST);
     }
 }
