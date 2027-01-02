@@ -3558,7 +3558,7 @@ async fn plan_datafusion_generic_dag(
         query: &mut sqlparser::ast::Query,
         reg_catalogs: &BTreeMap<String, (&VelorixRelationCatalogV1, RelationSchema, SchemaRef)>,
         window_sources: &mut BTreeMap<String, WindowSourceSpec>,
-        cte_defs: &mut BTreeMap<String, String>,
+        cte_defs: &mut Vec<(String, String)>,
         next_idx: &mut usize,
     ) -> Result<bool, ()> {
         if let Some(with) = &mut query.with {
@@ -3573,17 +3573,11 @@ async fn plan_datafusion_generic_dag(
                     return Ok(false);
                 }
                 let cte_name = cte.alias.name.value.to_ascii_lowercase();
-                let prefix_sql = if cte_defs.is_empty() {
-                    cte.query.to_string()
+                if let Some(slot) = cte_defs.iter_mut().find(|(n, _)| n == &cte_name) {
+                    slot.1 = cte.query.to_string();
                 } else {
-                    let parts: Vec<String> = cte_defs
-                        .iter()
-                        .map(|(n, q)| format!("\"{n}\" AS ({q})"))
-                        .collect();
-                    format!("WITH {} {}", parts.join(", "), cte.query)
-                };
-                cte_defs.insert(cte_name, cte.query.to_string());
-                let _ = prefix_sql;
+                    cte_defs.push((cte_name, cte.query.to_string()));
+                }
             }
         }
         rewrite_set_expr_window_tvfs(
@@ -3599,7 +3593,7 @@ async fn plan_datafusion_generic_dag(
         body: &mut sqlparser::ast::SetExpr,
         reg_catalogs: &BTreeMap<String, (&VelorixRelationCatalogV1, RelationSchema, SchemaRef)>,
         window_sources: &mut BTreeMap<String, WindowSourceSpec>,
-        cte_defs: &mut BTreeMap<String, String>,
+        cte_defs: &mut Vec<(String, String)>,
         next_idx: &mut usize,
     ) -> Result<bool, ()> {
         use sqlparser::ast::SetExpr;
@@ -3653,7 +3647,7 @@ async fn plan_datafusion_generic_dag(
         tf: &mut sqlparser::ast::TableFactor,
         reg_catalogs: &BTreeMap<String, (&VelorixRelationCatalogV1, RelationSchema, SchemaRef)>,
         window_sources: &mut BTreeMap<String, WindowSourceSpec>,
-        cte_defs: &mut BTreeMap<String, String>,
+        cte_defs: &mut Vec<(String, String)>,
         next_idx: &mut usize,
     ) -> Result<bool, ()> {
         use sqlparser::ast::{Ident, ObjectName, ObjectNamePart, TableFactor, TableObject};
@@ -3722,7 +3716,7 @@ async fn plan_datafusion_generic_dag(
                             sample: None,
                             index_hints: Vec::new(),
                         };
-                    } else if cte_defs.contains_key(&rel_key) {
+                    } else if cte_defs.iter().any(|(n, _)| n == &rel_key) {
                         let synth = format!("__velorix_win_src_{}", *next_idx);
                         *next_idx += 1;
                         window_sources.insert(
@@ -3891,7 +3885,7 @@ async fn plan_datafusion_generic_dag(
             return Ok(None);
         }
         let mut next_idx = 0usize;
-        let mut cte_defs: BTreeMap<String, String> = BTreeMap::new();
+        let mut cte_defs: Vec<(String, String)> = Vec::new();
         if !rewrite_query_window_tvfs(
             query,
             &reg_catalogs,
@@ -3912,17 +3906,19 @@ async fn plan_datafusion_generic_dag(
                         let Some((cte_name, ts_col)) = rest.split_once(':') else {
                             return Ok(None);
                         };
-                        let Some(cte_sql) = cte_defs.get(cte_name) else {
+                        let Some(pos) = cte_defs.iter().position(|(n, _)| n == cte_name) else {
                             return Ok(None);
                         };
-                        let mut parts = Vec::new();
-                        for (n, q) in &cte_defs {
-                            parts.push(format!("\"{n}\" AS ({q})"));
-                            if n == cte_name {
-                                break;
-                            }
-                        }
-                        let full_cte_sql = format!("WITH {} {cte_sql}", parts.join(", "));
+                        let cte_sql = &cte_defs[pos].1;
+                        let full_cte_sql = if pos == 0 {
+                            cte_sql.clone()
+                        } else {
+                            let parts: Vec<String> = cte_defs[..pos]
+                                .iter()
+                                .map(|(n, q)| format!("\"{n}\" AS ({q})"))
+                                .collect();
+                            format!("WITH {} {cte_sql}", parts.join(", "))
+                        };
                         let Ok(plan) = checked_logical_plan(&ctx, &full_cte_sql).await else {
                             return Ok(None);
                         };
@@ -4263,6 +4259,9 @@ async fn plan_datafusion_generic_dag(
         seen_inputs: std::collections::BTreeSet<String>,
         watermark_sources: std::collections::BTreeSet<String>,
         windowed_nodes: std::collections::BTreeSet<String>,
+        ungated_window_nodes: BTreeMap<String, Vec<String>>,
+        correction_horizon_ns: Option<i64>,
+        emitted_watermark_gate: bool,
     }
 
     type LowerPlanFuture<'b> = std::pin::Pin<
@@ -4286,6 +4285,7 @@ async fn plan_datafusion_generic_dag(
             window_sources: &'a BTreeMap<String, WindowSourceSpec>,
             policy: StatelessExprPolicy,
             has_in_subquery: bool,
+            correction_horizon_ns: Option<i64>,
         ) -> Self {
             Self {
                 has_in_subquery,
@@ -4298,6 +4298,91 @@ async fn plan_datafusion_generic_dag(
                 seen_inputs: std::collections::BTreeSet::new(),
                 watermark_sources: std::collections::BTreeSet::new(),
                 windowed_nodes: std::collections::BTreeSet::new(),
+                ungated_window_nodes: BTreeMap::new(),
+                correction_horizon_ns,
+                emitted_watermark_gate: false,
+            }
+        }
+
+        fn find_window_end_ordinal(fields: &[GenericDagFieldV1]) -> Option<usize> {
+            fields.iter().enumerate().find_map(|(idx, f)| {
+                (f.name.eq_ignore_ascii_case("window_end")
+                    && matches!(
+                        f.data_type,
+                        SqlDataType::Timestamp { timezone: None } | SqlDataType::Int64
+                    ))
+                .then_some(idx)
+            })
+        }
+
+        fn df_schema_has_window_end(schema: &datafusion::common::DFSchema) -> bool {
+            schema.fields().iter().any(|f| {
+                f.name().eq_ignore_ascii_case("window_end")
+                    && matches!(
+                        f.data_type(),
+                        arrow::datatypes::DataType::Timestamp(
+                            arrow::datatypes::TimeUnit::Nanosecond,
+                            None
+                        ) | arrow::datatypes::DataType::Int64
+                    )
+            })
+        }
+
+        fn maybe_gate_before_drop(
+            &mut self,
+            in_id: String,
+            in_fields: Vec<GenericDagFieldV1>,
+            output_keeps_window_end: bool,
+        ) -> (String, Vec<GenericDagFieldV1>) {
+            if output_keeps_window_end {
+                return (in_id, in_fields);
+            }
+            let Some(sources) = self.ungated_window_nodes.get(&in_id).cloned() else {
+                return (in_id, in_fields);
+            };
+            let Some(window_end_ordinal) = Self::find_window_end_ordinal(&in_fields) else {
+                return (in_id, in_fields);
+            };
+            let gate_id = self.fresh_id("wm_gate");
+            let gate_fields = self.make_unique_fields_with_physical(
+                &gate_id,
+                in_fields
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.name.clone(),
+                            f.data_type.clone(),
+                            f.nullable,
+                            f.physical_arrow_type.clone(),
+                        )
+                    })
+                    .collect(),
+            );
+            self.nodes.push(GenericDagNodeV1 {
+                node_id: gate_id.clone(),
+                fields: gate_fields.clone(),
+                kind: GenericDagNodeKindV1::WatermarkGate {
+                    input: in_id,
+                    window_end_ordinal,
+                    watermark_sources: sources,
+                    lateness_allowance_ns: 0,
+                    correction_horizon_ns: self.correction_horizon_ns,
+                },
+            });
+            self.emitted_watermark_gate = true;
+            (gate_id, gate_fields)
+        }
+
+        fn propagate_ungated(
+            &mut self,
+            from_id: &str,
+            to_id: &str,
+            to_fields: &[GenericDagFieldV1],
+        ) {
+            if let Some(sources) = self.ungated_window_nodes.get(from_id).cloned() {
+                if Self::find_window_end_ordinal(to_fields).is_some() {
+                    self.ungated_window_nodes.insert(to_id.to_string(), sources);
+                }
             }
         }
 
@@ -4763,6 +4848,7 @@ async fn plan_datafusion_generic_dag(
             Box::pin(async move {
                 let key = scan.table_name.table().to_ascii_lowercase();
                 let win_spec = self.window_sources.get(&key).cloned();
+                let mut assign_sources: Vec<String> = Vec::new();
                 let (mut cur_id, mut cur_fields) = if let Some(ref ws) = win_spec {
                     if let Some(ref cte_plan) = ws.cte_plan {
                         let before_scans: std::collections::BTreeSet<String> =
@@ -4770,9 +4856,19 @@ async fn plan_datafusion_generic_dag(
                         let Some((cte_id, cte_fields)) = self.lower(cte_plan).await? else {
                             return Ok(None);
                         };
-                        for rel_id in self.seen_inputs.difference(&before_scans) {
+                        let added: Vec<String> = self
+                            .seen_inputs
+                            .difference(&before_scans)
+                            .cloned()
+                            .collect();
+                        for rel_id in &added {
                             self.watermark_sources.insert(rel_id.clone());
                         }
+                        assign_sources = if !added.is_empty() {
+                            added
+                        } else {
+                            self.watermark_sources.iter().cloned().collect()
+                        };
                         (cte_id, cte_fields)
                     } else {
                         let Some((cat, input_rel, _)) = self.reg_catalogs.get(ws.real_key.as_str())
@@ -4787,6 +4883,7 @@ async fn plan_datafusion_generic_dag(
                         }
                         self.watermark_sources
                             .insert(cat.relation_schema.relation_id.clone());
+                        assign_sources = vec![cat.relation_schema.relation_id.clone()];
                         let scan_id = self.fresh_id("scan");
                         let visible_cols: Vec<_> = cat
                             .relation_schema
@@ -4904,6 +5001,12 @@ async fn plan_datafusion_generic_dag(
                         },
                     });
                     self.windowed_nodes.insert(assign_id.clone());
+                    if !assign_sources.is_empty() {
+                        assign_sources.sort();
+                        assign_sources.dedup();
+                        self.ungated_window_nodes
+                            .insert(assign_id.clone(), assign_sources);
+                    }
                     cur_id = assign_id;
                     cur_fields = w_fields;
                 }
@@ -4925,12 +5028,14 @@ async fn plan_datafusion_generic_dag(
                         };
                         parts.push(format!("({ast})"));
                     }
+                    let prev_id = cur_id.clone();
                     let Some((fid, ff)) = self
                         .emit_df_filter(cur_id, cur_fields, parts.join(" AND "))
                         .await?
                     else {
                         return Ok(None);
                     };
+                    self.propagate_ungated(&prev_id, &fid, &ff);
                     cur_id = fid;
                     cur_fields = ff;
                 }
@@ -4938,16 +5043,32 @@ async fn plan_datafusion_generic_dag(
                     if proj.len() != cur_fields.len()
                         || proj.iter().enumerate().any(|(i, &p)| i != p)
                     {
+                        let keeps_window_end = proj.iter().any(|&idx| {
+                            cur_fields.get(idx).is_some_and(|f| {
+                                f.name.eq_ignore_ascii_case("window_end")
+                                    && matches!(
+                                        f.data_type,
+                                        SqlDataType::Timestamp { timezone: None }
+                                            | SqlDataType::Int64
+                                    )
+                            })
+                        });
+                        let (gated_id, gated_fields) =
+                            self.maybe_gate_before_drop(cur_id, cur_fields, keeps_window_end);
+                        cur_id = gated_id;
+                        cur_fields = gated_fields;
                         let sql_items: Vec<String> = proj
                             .iter()
                             .map(|&idx| quote_sql_ident(&cur_fields[idx].name))
                             .collect();
+                        let prev_id = cur_id.clone();
                         let Some((pid, pf)) = self
                             .emit_df_project(cur_id, &cur_fields, sql_items.join(", "))
                             .await?
                         else {
                             return Ok(None);
                         };
+                        self.propagate_ungated(&prev_id, &pid, &pf);
                         cur_id = pid;
                         cur_fields = pf;
                     }
@@ -4976,18 +5097,28 @@ async fn plan_datafusion_generic_dag(
                     else {
                         return Ok(None);
                     };
+                    let base_id = lowered.node_id.clone();
                     let Some((fid, ff)) = self
                         .emit_df_filter(lowered.node_id, lowered.fields, predicate)
                         .await?
                     else {
                         return Ok(None);
                     };
+                    self.propagate_ungated(&base_id, &fid, &ff);
                     let Some(visible) = ff.get(..lowered.input_width) else {
                         return Ok(None);
                     };
                     let keep_items: Vec<String> =
                         visible.iter().map(|f| quote_sql_ident(&f.name)).collect();
-                    return self.emit_df_project(fid, &ff, keep_items.join(", ")).await;
+                    let prev_id = fid.clone();
+                    let Some((pid, pf)) = self
+                        .emit_df_project(fid, &ff, keep_items.join(", "))
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    self.propagate_ungated(&prev_id, &pid, &pf);
+                    return Ok(Some((pid, pf)));
                 }
                 let Some((in_id, in_fields)) = self.lower(&filter.input).await? else {
                     return Ok(None);
@@ -5000,7 +5131,15 @@ async fn plan_datafusion_generic_dag(
                 let Ok(ast) = expr_to_sql(&rewritten) else {
                     return Ok(None);
                 };
-                self.emit_df_filter(in_id, in_fields, ast.to_string()).await
+                let prev_id = in_id.clone();
+                let Some((fid, ff)) = self
+                    .emit_df_filter(in_id, in_fields, ast.to_string())
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                self.propagate_ungated(&prev_id, &fid, &ff);
+                Ok(Some((fid, ff)))
             })
         }
 
@@ -5031,6 +5170,9 @@ async fn plan_datafusion_generic_dag(
                 let Some((in_id, in_fields)) = self.lower(&proj.input).await? else {
                     return Ok(None);
                 };
+                let keeps_window_end = Self::df_schema_has_window_end(&proj.schema);
+                let (in_id, in_fields) =
+                    self.maybe_gate_before_drop(in_id, in_fields, keeps_window_end);
                 let mut items = Vec::with_capacity(proj.expr.len());
                 for (expr, out_field) in proj.expr.iter().zip(proj.schema.fields()) {
                     let Some(rewritten) =
@@ -5049,8 +5191,15 @@ async fn plan_datafusion_generic_dag(
                     };
                     items.push(format!("{sql} AS {}", quote_sql_ident(out_field.name())));
                 }
-                self.emit_df_project(in_id, &in_fields, items.join(", "))
-                    .await
+                let prev_id = in_id.clone();
+                let Some((pid, pf)) = self
+                    .emit_df_project(in_id, &in_fields, items.join(", "))
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                self.propagate_ungated(&prev_id, &pid, &pf);
+                Ok(Some((pid, pf)))
             })
         }
 
@@ -5157,6 +5306,15 @@ async fn plan_datafusion_generic_dag(
                 else {
                     return Ok(None);
                 };
+                let join_keeps_window_end = Self::df_schema_has_window_end(&join.schema);
+                let (lg_id, lg_fields) =
+                    self.maybe_gate_before_drop(left_id, left_fields, join_keeps_window_end);
+                left_id = lg_id;
+                left_fields = lg_fields;
+                let (rg_id, rg_fields) =
+                    self.maybe_gate_before_drop(right_id, right_fields, join_keeps_window_end);
+                right_id = rg_id;
+                right_fields = rg_fields;
                 let mut left_keys = Vec::with_capacity(on_pairs.len().max(1));
                 let mut right_keys = Vec::with_capacity(on_pairs.len().max(1));
                 let mut left_extra = Vec::new();
@@ -5437,6 +5595,20 @@ async fn plan_datafusion_generic_dag(
                 };
                 let mut cur_id = join_id.clone();
                 let mut cur_fields = self.make_unique_fields(&join_id, specs);
+                let join_ungated_sources = if join_keeps_window_end {
+                    let mut merged = Vec::new();
+                    if let Some(s) = self.ungated_window_nodes.get(&left_id) {
+                        merged.extend(s.iter().cloned());
+                    }
+                    if let Some(s) = self.ungated_window_nodes.get(&right_id) {
+                        merged.extend(s.iter().cloned());
+                    }
+                    merged.sort();
+                    merged.dedup();
+                    (!merged.is_empty()).then_some(merged)
+                } else {
+                    None
+                };
                 self.nodes.push(GenericDagNodeV1 {
                     node_id: join_id,
                     fields: cur_fields.clone(),
@@ -5450,6 +5622,11 @@ async fn plan_datafusion_generic_dag(
                         filter_backend_id: join_filter_backend,
                     },
                 });
+                if let Some(sources) = join_ungated_sources {
+                    if Self::find_window_end_ordinal(&cur_fields).is_some() {
+                        self.ungated_window_nodes.insert(cur_id.clone(), sources);
+                    }
+                }
                 if !has_join_filter && !residual_parts.is_empty() {
                     let mut combined_filter = residual_parts.remove(0);
                     for next_f in residual_parts {
@@ -5470,12 +5647,14 @@ async fn plan_datafusion_generic_dag(
                     let Ok(ast) = expr_to_sql(&rw) else {
                         return Ok(None);
                     };
+                    let prev_id = cur_id.clone();
                     let Some((fid, ff)) = self
                         .emit_df_filter(cur_id, cur_fields, ast.to_string())
                         .await?
                     else {
                         return Ok(None);
                     };
+                    self.propagate_ungated(&prev_id, &fid, &ff);
                     cur_id = fid;
                     cur_fields = ff;
                 }
@@ -5498,12 +5677,14 @@ async fn plan_datafusion_generic_dag(
                             keep_items.push(quote_sql_ident(&f.name));
                         }
                     }
+                    let prev_id = cur_id.clone();
                     let Some((pid, pf)) = self
                         .emit_df_project(cur_id, &cur_fields, keep_items.join(", "))
                         .await?
                     else {
                         return Ok(None);
                     };
+                    self.propagate_ungated(&prev_id, &pid, &pf);
                     cur_id = pid;
                     cur_fields = pf;
                 }
@@ -5682,9 +5863,12 @@ async fn plan_datafusion_generic_dag(
                     }
                     return Ok(Some((cur_id, cur_fields)));
                 }
-                let Some((mut in_id, mut in_fields)) = self.lower(&agg.input).await? else {
+                let Some((in_id, in_fields)) = self.lower(&agg.input).await? else {
                     return Ok(None);
                 };
+                let keeps_window_end = Self::df_schema_has_window_end(&agg.schema);
+                let (mut in_id, mut in_fields) =
+                    self.maybe_gate_before_drop(in_id, in_fields, keeps_window_end);
                 // Materialize any non-column group/agg expressions via a pre-agg DataFusionProject
                 let mut pre_items: Vec<String> =
                     in_fields.iter().map(|f| quote_sql_ident(&f.name)).collect();
@@ -5976,12 +6160,14 @@ async fn plan_datafusion_generic_dag(
                     agg_kinds.push(kind);
                 }
                 if pre_items.len() > in_fields.len() {
+                    let prev_id = in_id.clone();
                     let Some((pid, pf)) = self
                         .emit_df_project(in_id, &in_fields, pre_items.join(", "))
                         .await?
                     else {
                         return Ok(None);
                     };
+                    self.propagate_ungated(&prev_id, &pid, &pf);
                     in_id = pid;
                     in_fields = pf;
                 }
@@ -6178,6 +6364,7 @@ async fn plan_datafusion_generic_dag(
                 }
                 let agg_id = self.fresh_id("agg");
                 let agg_fields = self.make_unique_fields(&agg_id, specs);
+                let prev_id = in_id.clone();
                 self.nodes.push(GenericDagNodeV1 {
                     node_id: agg_id.clone(),
                     fields: agg_fields.clone(),
@@ -6188,6 +6375,7 @@ async fn plan_datafusion_generic_dag(
                         output: outputs,
                     },
                 });
+                self.propagate_ungated(&prev_id, &agg_id, &agg_fields);
                 Ok(Some((agg_id, agg_fields)))
             })
         }
@@ -6997,12 +7185,14 @@ async fn plan_datafusion_generic_dag(
                     select_ordinals.push(ord);
                 }
                 if pre_items.len() > in_fields.len() {
+                    let prev_id = in_id.clone();
                     let Some((pid, pf)) = self
                         .emit_df_project(in_id, &in_fields, pre_items.join(", "))
                         .await?
                     else {
                         return Ok(None);
                     };
+                    self.propagate_ungated(&prev_id, &pid, &pf);
                     in_id = pid;
                     in_fields = pf;
                 }
@@ -7092,8 +7282,13 @@ async fn plan_datafusion_generic_dag(
                             LogicalPlan::Sort(sort) if sort.fetch.is_none() => sort.input.as_ref(),
                             input => input,
                         };
-                        let mut validation =
-                            Self::new(self.reg_catalogs, self.window_sources, self.policy, true);
+                        let mut validation = Self::new(
+                            self.reg_catalogs,
+                            self.window_sources,
+                            self.policy,
+                            true,
+                            self.correction_horizon_ns,
+                        );
                         if validation.lower(input).await?.is_none() {
                             return Ok(None);
                         }
@@ -7387,7 +7582,13 @@ async fn plan_datafusion_generic_dag(
         _ => (&df_plan, None),
     };
     let mut chosen_plan = body.clone();
-    let mut builder = Builder::new(&reg_catalogs, &window_sources, policy, has_in_subquery);
+    let mut builder = Builder::new(
+        &reg_catalogs,
+        &window_sources,
+        policy,
+        has_in_subquery,
+        correction_horizon_ns,
+    );
     let mut lowered = if let Some(projection_sql) = list_projection.as_ref() {
         // Keep the SQL-to-expression binding verifiable without DataFusion's
         // unparser. Only the original, unoptimized direct scan is admissible.
@@ -7459,7 +7660,13 @@ async fn plan_datafusion_generic_dag(
         // INTERSECT / EXCEPT, and single-distinct aggregates
         // (COUNT/SUM/AVG(DISTINCT x)) through existing incremental operators.
         if let Ok(opt_plan) = ctx.state().optimize(body) {
-            let mut opt_builder = Builder::new(&reg_catalogs, &window_sources, policy, false);
+            let mut opt_builder = Builder::new(
+                &reg_catalogs,
+                &window_sources,
+                policy,
+                false,
+                correction_horizon_ns,
+            );
             if let Some(res) = opt_builder.lower(&opt_plan).await? {
                 chosen_plan = opt_plan;
                 builder = opt_builder;
@@ -7471,42 +7678,83 @@ async fn plan_datafusion_generic_dag(
         return Ok(None);
     };
     if !builder.watermark_sources.is_empty() {
-        let Some((window_end_ordinal, _)) = root_fields.iter().enumerate().find(|(_, f)| {
-            f.name.eq_ignore_ascii_case("window_end")
-                && matches!(
-                    f.data_type,
-                    SqlDataType::Timestamp { timezone: None } | SqlDataType::Int64
-                )
-        }) else {
+        if builder.ungated_window_nodes.contains_key(&root_id) {
+            let Some(window_end_ordinal) = Builder::find_window_end_ordinal(&root_fields) else {
+                return Ok(None);
+            };
+            let gate_id = builder.fresh_id("wm_gate");
+            let gate_fields = builder.make_unique_fields_with_physical(
+                &gate_id,
+                root_fields
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.name.clone(),
+                            f.data_type.clone(),
+                            f.nullable,
+                            f.physical_arrow_type.clone(),
+                        )
+                    })
+                    .collect(),
+            );
+            builder.nodes.push(GenericDagNodeV1 {
+                node_id: gate_id.clone(),
+                fields: gate_fields,
+                kind: GenericDagNodeKindV1::WatermarkGate {
+                    input: root_id,
+                    window_end_ordinal,
+                    watermark_sources: builder.watermark_sources.iter().cloned().collect(),
+                    lateness_allowance_ns: 0,
+                    correction_horizon_ns,
+                },
+            });
+            builder.emitted_watermark_gate = true;
+            root_id = gate_id;
+        } else if !builder.emitted_watermark_gate {
             return Ok(None);
-        };
-        let gate_id = builder.fresh_id("wm_gate");
-        let gate_fields = builder.make_unique_fields_with_physical(
-            &gate_id,
-            root_fields
-                .iter()
-                .map(|f| {
-                    (
-                        f.name.clone(),
-                        f.data_type.clone(),
-                        f.nullable,
-                        f.physical_arrow_type.clone(),
-                    )
-                })
-                .collect(),
-        );
-        builder.nodes.push(GenericDagNodeV1 {
-            node_id: gate_id.clone(),
-            fields: gate_fields,
-            kind: GenericDagNodeKindV1::WatermarkGate {
-                input: root_id,
-                window_end_ordinal,
-                watermark_sources: builder.watermark_sources.iter().cloned().collect(),
-                lateness_allowance_ns: 0,
-                correction_horizon_ns,
-            },
-        });
-        root_id = gate_id;
+        }
+        // Fail-closed: verify no EventTimeWindowAssign is reachable from root_id
+        // without crossing a WatermarkGate.
+        let node_map: BTreeMap<&str, &GenericDagNodeV1> = builder
+            .nodes
+            .iter()
+            .map(|n| (n.node_id.as_str(), n))
+            .collect();
+        let mut stack: Vec<&str> = vec![root_id.as_str()];
+        let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if builder.windowed_nodes.contains(id) {
+                return Ok(None);
+            }
+            let Some(node) = node_map.get(id) else {
+                continue;
+            };
+            match &node.kind {
+                GenericDagNodeKindV1::WatermarkGate { .. }
+                | GenericDagNodeKindV1::Scan { .. }
+                | GenericDagNodeKindV1::Values { .. } => {}
+                GenericDagNodeKindV1::Filter { input, .. }
+                | GenericDagNodeKindV1::Project { input, .. }
+                | GenericDagNodeKindV1::DataFusionFilter { input, .. }
+                | GenericDagNodeKindV1::DataFusionProject { input, .. }
+                | GenericDagNodeKindV1::Aggregate { input, .. }
+                | GenericDagNodeKindV1::AnalyticWindow { input, .. }
+                | GenericDagNodeKindV1::EventTimeWindowAssign { input, .. }
+                | GenericDagNodeKindV1::Output { input } => stack.push(input.as_str()),
+                GenericDagNodeKindV1::Join { left, right, .. } => {
+                    stack.push(left.as_str());
+                    stack.push(right.as_str());
+                }
+                GenericDagNodeKindV1::UnionAll { inputs } => {
+                    for i in inputs {
+                        stack.push(i.as_str());
+                    }
+                }
+            }
+        }
     } else if correction_horizon_ns.is_some() {
         return Ok(None);
     }

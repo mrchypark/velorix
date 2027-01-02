@@ -157,6 +157,9 @@ pub(super) async fn create_view(
     initialize_empty_active_view_registry_for_admission(&state).await?;
     let _admission_timer =
         checkpoint_publication::CursorPhaseTimer::new(&request.view_id, 0, "admission_total");
+    let is_virtual = request.materialization_mode == ViewMaterializationMode::Virtual;
+    let (request, fused_virtual_views) =
+        virtual_views::expand_virtual_view_inputs(&state, &request).await?;
     let resolved_inputs = resolve_standing_inputs_for_view_request(&state, &request).await?;
     let catalogs = resolved_inputs
         .iter()
@@ -172,6 +175,89 @@ pub(super) async fn create_view(
         spec,
         datafusion_planned,
     } = plan_on_admission_workers(slot, plan).await?;
+    if is_virtual {
+        let mut api_metadata = api_metadata_from_create_view_request(&request);
+        api_metadata.materialization_mode = Some(virtual_views::VIRTUAL_MODE.to_string());
+        api_metadata.fused_virtual_views = fused_virtual_views;
+        let spec_hash = view_spec_hash(&spec).map_err(ApiError::bad_request)?;
+        let registry = state.view_registry()?;
+        let object_key = registry
+            .object_key(&spec.view_id, &spec_hash)
+            .map_err(materialized_view_registry_error_to_api)?;
+        let bytes = serde_json::to_vec(&spec).map_err(ApiError::internal)?;
+        let stored_spec_bytes = match state
+            .store
+            .put_opts(
+                &ObjectPath::from(object_key.as_str()),
+                bytes.clone().into(),
+                PutMode::Create.into(),
+            )
+            .await
+        {
+            Ok(_) => bytes,
+            Err(object_store::Error::AlreadyExists { .. }) => registry
+                .read_spec_bytes(&spec.view_id, &spec_hash)
+                .await
+                .map_err(materialized_view_registry_error_to_api)?,
+            Err(error) => return Err(ApiError::internal(error)),
+        };
+        let lifecycle = virtual_views::virtual_view_lifecycle();
+        let record = ActiveMaterializedViewRecord {
+            schema_version: 3,
+            view_id: spec.view_id.clone(),
+            spec_hash: spec_hash.clone(),
+            execution_mode: Some(MaterializedViewExecutionMode::StandingRuntime),
+            api: Some(api_metadata.clone()),
+            artifact: None,
+            runtime: None,
+            lifecycle: Some(lifecycle.clone()),
+        };
+        registry
+            .active_view_from_spec_bytes(record.clone(), &stored_spec_bytes)
+            .map_err(materialized_view_registry_error_to_api)?;
+        let meta_store = state.meta_store.as_ref().ok_or_else(|| {
+            ApiError::internal("active-view Meta registry is required; S3 fallback is disabled")
+        })?;
+        let outcome = meta_store
+            .create_active_view_record(CreateActiveViewRecordRequestV1 {
+                scope: view_dependencies::active_view_registry_scope(&state),
+                record: record.clone(),
+            })
+            .await
+            .map_err(view_registration_meta_error)?;
+        let status = match outcome {
+            CreateActiveViewRecordOutcomeV1::Created(_) => StatusCode::CREATED,
+            CreateActiveViewRecordOutcomeV1::Duplicate(existing)
+                if existing.record.spec_hash == record.spec_hash
+                    && existing.record.api == record.api =>
+            {
+                StatusCode::OK
+            }
+            CreateActiveViewRecordOutcomeV1::Duplicate(_)
+            | CreateActiveViewRecordOutcomeV1::Conflict => {
+                return Err(ApiError::conflict(
+                    "existing active view conflicts with virtual view declaration",
+                ));
+            }
+        };
+        return Ok((
+            status,
+            Json(view_response(
+                &spec,
+                spec_hash,
+                MaterializedViewExecutionMode::StandingRuntime,
+                lifecycle,
+                Some(api_metadata),
+                Some(if status == StatusCode::CREATED {
+                    "created"
+                } else {
+                    "duplicate"
+                }),
+                state.experimental_advanced_view_features,
+            )?),
+        )
+            .into_response());
+    }
     let has_published_inputs = resolved_inputs
         .iter()
         .any(ResolvedAdmissionInputV1::is_published_view);
@@ -344,7 +430,8 @@ pub(super) async fn create_view(
             preflight_source_free_projection(&state, &spec, &runtime_binding, logical_plan)?;
         }
     }
-    let api_metadata = api_metadata_from_create_view_request(&request);
+    let mut api_metadata = api_metadata_from_create_view_request(&request);
+    api_metadata.fused_virtual_views = fused_virtual_views;
     validate_view_api_metadata(&api_metadata)?;
     validate_query_policy_reference(&state, &api_metadata).await?;
     validate_view_api_output_binding(&spec.view_id, &api_metadata, &spec.output_relations)?;
@@ -423,6 +510,7 @@ pub(super) async fn create_view(
     runtime_binding.published_relations = published_relation_bindings_for_spec(
         &spec,
         &runtime_binding,
+        &catalogs,
         bootstrap.bootstrap_generation,
     )?;
     // Declaration establishes bindings, not checkpoint coverage, even for empty input.
@@ -1225,9 +1313,138 @@ pub(super) fn materialized_view_runtime_binding_for_spec(
     })
 }
 
+fn passthrough_event_time_output_column(
+    dag: &velorix_core::view_plan::generic_dag::GenericDagPlanV1,
+    catalogs: &[velorix_core::relation::VelorixRelationCatalogV1],
+) -> Option<String> {
+    use sqlparser::{
+        ast::{Expr, SelectItem, SetExpr, Statement},
+        dialect::GenericDialect,
+        parser::Parser,
+    };
+    use velorix_core::view_plan::generic_dag::GenericDagNodeKindV1;
+    use velorix_core::view_plan::TypedExprKindV1;
+
+    if catalogs.len() != 1 {
+        return None;
+    }
+    let catalog = &catalogs[0];
+    let ev_col_id = catalog.relation_schema.event_time_column_id.as_deref()?;
+    let ev_name = catalog
+        .relation_schema
+        .columns
+        .iter()
+        .find(|c| c.column_id == ev_col_id)
+        .map(|c| c.name.as_str())?;
+
+    // Every node in the DAG must be strictly stateless pass-through.
+    let mut node_map = BTreeMap::new();
+    let mut scan_id: Option<&str> = None;
+    for node in &dag.nodes {
+        match &node.kind {
+            GenericDagNodeKindV1::Scan { .. } => {
+                if scan_id.is_some() {
+                    return None;
+                }
+                scan_id = Some(node.node_id.as_str());
+            }
+            GenericDagNodeKindV1::Filter { .. }
+            | GenericDagNodeKindV1::DataFusionFilter { .. }
+            | GenericDagNodeKindV1::Project { .. }
+            | GenericDagNodeKindV1::DataFusionProject { .. }
+            | GenericDagNodeKindV1::Output { .. } => {}
+            _ => return None,
+        }
+        node_map.insert(node.node_id.as_str(), node);
+    }
+    let scan_node = node_map.get(scan_id?)?;
+    let mut tracked_ord = scan_node
+        .fields
+        .iter()
+        .position(|f| f.name.eq_ignore_ascii_case(ev_name))?;
+    let mut tracked_name = scan_node.fields[tracked_ord].name.clone();
+    let mut cur_id = scan_node.node_id.as_str();
+
+    // Follow linear chain from Scan to Output verifying the tracked column is unmutated.
+    let mut visited = 0usize;
+    while cur_id != dag.output_node_id {
+        visited += 1;
+        if visited > dag.nodes.len() {
+            return None;
+        }
+        let next = dag.nodes.iter().find(|n| match &n.kind {
+            GenericDagNodeKindV1::Filter { input, .. }
+            | GenericDagNodeKindV1::DataFusionFilter { input, .. }
+            | GenericDagNodeKindV1::Project { input, .. }
+            | GenericDagNodeKindV1::DataFusionProject { input, .. }
+            | GenericDagNodeKindV1::Output { input } => input == cur_id,
+            _ => false,
+        })?;
+        match &next.kind {
+            GenericDagNodeKindV1::Filter { .. }
+            | GenericDagNodeKindV1::DataFusionFilter { .. }
+            | GenericDagNodeKindV1::Output { .. } => {
+                let f = next.fields.get(tracked_ord)?;
+                tracked_name = f.name.clone();
+            }
+            GenericDagNodeKindV1::Project { expressions, .. } => {
+                let mut found = None;
+                for (idx, expr) in expressions.iter().enumerate() {
+                    if let TypedExprKindV1::Column { column_id } = &expr.program.root.kind {
+                        if let Some(binding) =
+                            expr.bindings.iter().find(|b| &b.column_id == column_id)
+                        {
+                            if binding.field.node_id == cur_id
+                                && binding.field.ordinal as usize == tracked_ord
+                            {
+                                found = Some(idx);
+                                break;
+                            }
+                        }
+                    }
+                }
+                let out_idx = found?;
+                tracked_ord = out_idx;
+                tracked_name = next.fields.get(out_idx)?.name.clone();
+            }
+            GenericDagNodeKindV1::DataFusionProject { projection_sql, .. } => {
+                let stmts =
+                    Parser::parse_sql(&GenericDialect {}, &format!("SELECT {projection_sql}"))
+                        .ok()?;
+                let [Statement::Query(query)] = stmts.as_slice() else {
+                    return None;
+                };
+                let SetExpr::Select(select) = query.body.as_ref() else {
+                    return None;
+                };
+                let mut found = None;
+                for (idx, item) in select.projection.iter().enumerate() {
+                    let expr = match item {
+                        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
+                        _ => return None,
+                    };
+                    if let Expr::Identifier(ident) = expr {
+                        if ident.value.eq_ignore_ascii_case(&tracked_name) {
+                            found = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                let out_idx = found?;
+                tracked_ord = out_idx;
+                tracked_name = next.fields.get(out_idx)?.name.clone();
+            }
+            _ => return None,
+        }
+        cur_id = next.node_id.as_str();
+    }
+    Some(tracked_name)
+}
+
 pub(super) fn published_relation_bindings_for_spec(
     spec: &StandingViewSpec,
     runtime: &MaterializedViewRuntimeBinding,
+    input_catalogs: &[VelorixRelationCatalogV1],
     producer_view_generation: u64,
 ) -> Result<Vec<velorix_core::view_contract::PublishedRelationBindingV1>, ApiError> {
     let plan_hash = runtime
@@ -1237,34 +1454,97 @@ pub(super) fn published_relation_bindings_for_spec(
         .ok_or_else(|| {
             ApiError::bad_request("materialized view logical plan is missing plan_hash")
         })?;
-    let producer_event_time_col = runtime.logical_plan.as_ref().and_then(|plan| match &plan.execution {
-        VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { plan } => {
-            if !plan.window_end_output_column_id.is_empty() {
-                Some(plan.window_end_output_column_id.clone())
-            } else {
-                None
-            }
-        }
-        VelorixLogicalViewExecutionV1::NativeDag { plan: dag, .. } => dag.nodes.iter().rev().find_map(|n| {
-            if let velorix_core::view_plan::generic_dag::GenericDagNodeKindV1::WatermarkGate {
-                window_end_ordinal,
-                ..
-            } = &n.kind
-            {
-                n.fields.get(*window_end_ordinal).map(|f| f.name.clone())
-            } else {
-                None
-            }
-        }),
-        VelorixLogicalViewExecutionV1::TemporalJoin { plan } => {
-            plan.output_columns.iter().find_map(|col| {
-                (col.side == velorix_core::view_plan::TemporalJoinSideV1::Left
-                    && col.column_id == plan.left_event_time_column_id)
-                    .then(|| col.output_name.clone())
-            })
-        }
-        _ => None,
-    });
+    let producer_event_time_col =
+        runtime
+            .logical_plan
+            .as_ref()
+            .and_then(|plan| match &plan.execution {
+                VelorixLogicalViewExecutionV1::TumblingEventTimeAggregate { plan } => {
+                    if !plan.window_end_output_column_id.is_empty() {
+                        Some(plan.window_end_output_column_id.clone())
+                    } else {
+                        None
+                    }
+                }
+                VelorixLogicalViewExecutionV1::TypedMap { plan } => {
+                    if input_catalogs.len() != 1
+                        || plan.global_group
+                        || !plan.group_key_column_ids.is_empty()
+                    {
+                        return None;
+                    }
+                    let ev_col_id = input_catalogs[0]
+                        .relation_schema
+                        .event_time_column_id
+                        .as_deref()?;
+                    plan.projection
+                        .iter()
+                        .zip(&plan.output_columns)
+                        .find_map(|(expr, out_col)| {
+                            matches!(
+                                &expr.root.kind,
+                                velorix_core::view_plan::TypedExprKindV1::Column { column_id }
+                                    if column_id == ev_col_id
+                            )
+                            .then(|| out_col.name.clone())
+                        })
+                }
+                VelorixLogicalViewExecutionV1::FilterProject { plan } => {
+                    if input_catalogs.len() != 1 {
+                        return None;
+                    }
+                    let ev_col_id = input_catalogs[0]
+                        .relation_schema
+                        .event_time_column_id
+                        .as_deref()?;
+                    if plan.key_column_id == ev_col_id
+                        || plan.output_key_input_column_id.as_deref() == Some(ev_col_id)
+                    {
+                        let out = if !plan.output_key_column_id.is_empty() {
+                            &plan.output_key_column_id
+                        } else {
+                            &plan.key_column_id
+                        };
+                        Some(out.clone())
+                    } else {
+                        plan.typed_value_columns.iter().find_map(|col| {
+                            matches!(
+                                &col.program.root.kind,
+                                velorix_core::view_plan::TypedExprKindV1::Column { column_id }
+                                    if column_id == ev_col_id
+                            )
+                            .then(|| col.output_column_id.clone())
+                        })
+                    }
+                }
+                VelorixLogicalViewExecutionV1::NativeDag {
+                    plan: dag,
+                    catalogs,
+                } => dag
+                    .nodes
+                    .iter()
+                    .rev()
+                    .find_map(|n| {
+                        if let velorix_core::view_plan::generic_dag::GenericDagNodeKindV1::WatermarkGate {
+                            window_end_ordinal,
+                            ..
+                        } = &n.kind
+                        {
+                            n.fields.get(*window_end_ordinal).map(|f| f.name.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| passthrough_event_time_output_column(dag, catalogs)),
+                VelorixLogicalViewExecutionV1::TemporalJoin { plan } => {
+                    plan.output_columns.iter().find_map(|col| {
+                        (col.side == velorix_core::view_plan::TemporalJoinSideV1::Left
+                            && col.column_id == plan.left_event_time_column_id)
+                            .then(|| col.output_name.clone())
+                    })
+                }
+                _ => None,
+            });
     spec.output_relations
         .iter()
         .map(|relation| {

@@ -121,5 +121,6 @@ pub(crate) fn default_positive_scores_view_request(
         response_formats: vec!["json".to_string()],
         query_policy_id: None,
         correction_horizon_ns: None,
+        materialization_mode: ViewMaterializationMode::default(),
     })
 }
