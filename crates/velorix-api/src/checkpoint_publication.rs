@@ -1491,6 +1491,7 @@ pub(super) struct ResolvedCausalViewCursorV1 {
 
 /// Request-local authenticated cursor lineage proof. It does not certify
 /// snapshot payload validation and is never installed in a cross-request cache.
+#[derive(Clone)]
 pub(super) struct ValidatedCursorProof {
     binding: PublishedRelationBindingV1,
     head: StandingRuntimeCheckpointPointer,

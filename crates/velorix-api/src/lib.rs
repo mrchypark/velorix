@@ -177,6 +177,7 @@ use velorix_runtime::{
     },
 };
 
+mod buffered_checkpoints;
 mod checkpoint_arrow;
 mod checkpoint_fragments;
 mod checkpoint_gc;
@@ -219,6 +220,7 @@ const DEFAULT_MAX_STANDING_RUNTIME_STATE_PAYLOAD_BYTES: usize =
 const DEFAULT_MAX_STANDING_RUNTIME_HOT_STATE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_STANDING_RUNTIME_EXPANSION_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_CHECKPOINT_FULL_INTERVAL: u32 = 30;
+const DEFAULT_CHECKPOINT_PERSIST_INTERVAL_EPOCHS: u32 = 1;
 const DEFAULT_INLINE_SMALL_CHECKPOINT_ARTIFACTS: bool = true;
 const MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES: usize = 64 * 1024;
 const MAX_INLINE_CHECKPOINT_TOTAL_BYTES: usize = 128 * 1024;
@@ -294,9 +296,11 @@ pub struct ApiState {
     standing_runtime_resident_limit: usize,
     output_compaction_interval_epochs: u64,
     checkpoint_full_interval: u32,
+    checkpoint_persist_interval_epochs: u32,
     inline_small_checkpoint_artifacts: bool,
     inline_checkpoint_artifacts: InlineArtifactCache,
     parsed_output_delta_cache: ParsedOutputDeltaCache,
+    buffered_resident_views: buffered_checkpoints::BufferedResidentViewRegistry,
     checkpoint_gc_retain_epochs: Option<u64>,
     experimental_advanced_view_features: bool,
     public_view_feature_policy: PublicViewFeaturePolicyV1,
@@ -1681,9 +1685,11 @@ impl ApiState {
             standing_runtime_resident_limit: runtime_residency::DEFAULT_RESIDENT_LIMIT,
             output_compaction_interval_epochs: 0,
             checkpoint_full_interval: DEFAULT_CHECKPOINT_FULL_INTERVAL,
+            checkpoint_persist_interval_epochs: DEFAULT_CHECKPOINT_PERSIST_INTERVAL_EPOCHS,
             inline_small_checkpoint_artifacts: DEFAULT_INLINE_SMALL_CHECKPOINT_ARTIFACTS,
             inline_checkpoint_artifacts: InlineArtifactCache::default(),
             parsed_output_delta_cache: ParsedOutputDeltaCache::default(),
+            buffered_resident_views: buffered_checkpoints::BufferedResidentViewRegistry::default(),
             checkpoint_gc_retain_epochs: None,
             experimental_advanced_view_features: false,
             public_view_feature_policy: PublicViewFeaturePolicyV1::default(),
@@ -1985,6 +1991,11 @@ impl ApiState {
 
     pub fn with_checkpoint_full_interval(mut self, interval: u32) -> Self {
         self.checkpoint_full_interval = interval.max(1);
+        self
+    }
+
+    pub fn with_checkpoint_persist_interval_epochs(mut self, interval: u32) -> Self {
+        self.checkpoint_persist_interval_epochs = interval.max(1);
         self
     }
 
@@ -2394,6 +2405,7 @@ impl ApiState {
             .map_err(|_| ApiError::internal("standing runtime local state lock poisoned"))?
             .clear();
         self.parsed_output_delta_cache.clear();
+        self.buffered_resident_views.clear();
         Ok(())
     }
 
@@ -2705,6 +2717,10 @@ pub fn app(state: ApiState) -> Router {
             get(get_view_backfill_status).post(run_view_backfill),
         )
         .route(
+            "/v1/views/{view_id}/checkpoint/flush",
+            post(buffered_checkpoints::flush_view_checkpoint_http),
+        )
+        .route(
             "/v1/views/{view_id}/query",
             get(query_view_rows_get).post(query_view_rows_post),
         )
@@ -2736,6 +2752,10 @@ pub fn app(state: ApiState) -> Router {
         .route(
             "/v1/admin/gc/checkpoints",
             post(checkpoint_gc::run_admin_checkpoint_gc),
+        )
+        .route(
+            "/v1/admin/checkpoints/flush",
+            post(buffered_checkpoints::flush_admin_checkpoints_http),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -2886,6 +2906,7 @@ pub async fn run_from_env() -> anyhow::Result<()> {
         .with_legacy_rebuild_view_id(config.legacy_rebuild_view_id)
         .with_output_compaction_interval_epochs(config.output_compaction_interval_epochs)
         .with_checkpoint_full_interval(config.checkpoint_full_interval)
+        .with_checkpoint_persist_interval_epochs(config.checkpoint_persist_interval_epochs)
         .with_inline_small_checkpoint_artifacts(config.inline_small_checkpoint_artifacts)
         .with_checkpoint_gc_retain_epochs(config.checkpoint_gc_retain_epochs)
         .with_experimental_advanced_view_features(config.experimental_advanced_view_features)
@@ -10449,6 +10470,7 @@ struct ApiConfig {
     max_standing_runtime_state_payload_bytes: usize,
     output_compaction_interval_epochs: u64,
     checkpoint_full_interval: u32,
+    checkpoint_persist_interval_epochs: u32,
     inline_small_checkpoint_artifacts: bool,
     checkpoint_gc_retain_epochs: Option<u64>,
     standing_runtime_fencing: StandingRuntimeFencingMode,
@@ -10571,6 +10593,11 @@ impl ApiConfig {
             DEFAULT_CHECKPOINT_FULL_INTERVAL as usize,
         )?)
         .map_err(|_| anyhow!("VELORIX_CHECKPOINT_FULL_INTERVAL exceeds u32::MAX"))?;
+        let checkpoint_persist_interval_epochs = u32::try_from(parse_positive_usize_env(
+            "VELORIX_CHECKPOINT_PERSIST_INTERVAL_EPOCHS",
+            DEFAULT_CHECKPOINT_PERSIST_INTERVAL_EPOCHS as usize,
+        )?)
+        .map_err(|_| anyhow!("VELORIX_CHECKPOINT_PERSIST_INTERVAL_EPOCHS exceeds u32::MAX"))?;
         let inline_small_checkpoint_artifacts = parse_bool_env(
             "VELORIX_INLINE_SMALL_CHECKPOINT_ARTIFACTS",
             DEFAULT_INLINE_SMALL_CHECKPOINT_ARTIFACTS,
@@ -10716,6 +10743,7 @@ impl ApiConfig {
             max_standing_runtime_state_payload_bytes,
             output_compaction_interval_epochs,
             checkpoint_full_interval,
+            checkpoint_persist_interval_epochs,
             inline_small_checkpoint_artifacts,
             checkpoint_gc_retain_epochs,
             standing_runtime_fencing,

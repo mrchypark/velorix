@@ -1030,6 +1030,29 @@ pub(super) async fn capture_producer_head_cursor(
     Ok(cursor)
 }
 
+pub(super) fn cursor_from_producer_header(
+    edge_id: &str,
+    binding: &PublishedRelationBindingV1,
+    header: &StandingRuntimeCheckpointRecord,
+) -> Result<CausalViewCursorV1, ApiError> {
+    let commit_digest =
+        checkpoint_publication::producer_cursor_digest_from_header(header, binding)?;
+    let cursor = CausalViewCursorV1 {
+        input_edge: edge_id.to_string(),
+        producer_tenant_id: header.checkpoint.identity.tenant_id.clone(),
+        producer_program_id: header.checkpoint.identity.program_id.clone(),
+        producer_view_id: binding.producer_view_id.clone(),
+        producer_generation: binding.producer_view_generation,
+        output_stream: binding.output_stream_id.clone(),
+        output_epoch: header.checkpoint.logical_epoch,
+        commit_digest,
+    };
+    cursor
+        .validate()
+        .map_err(|_| ApiError::bad_request("captured producer head cursor is invalid"))?;
+    Ok(cursor)
+}
+
 /// Reads and fully validates the single authoritative output commit of a
 /// producer checkpoint: identity fields, delta content hash, and the
 /// recomputed producer commit digest.
