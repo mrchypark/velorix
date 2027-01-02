@@ -1191,6 +1191,44 @@ async fn query_physical_demand(
         .page_token
         .as_deref()
         .is_some_and(demand_pagination::is_continuation);
+    if let Some(token) = request
+        .page_token
+        .as_deref()
+        .filter(|token| demand_pagination::is_resident_continuation(token))
+    {
+        let (result_schema, batches, logical_epoch, next_page_token) =
+            demand_pagination::serve_resident_continuation(
+                &state,
+                &active,
+                &output,
+                schema,
+                &request,
+                demand.scope.as_ref().map(|scope| scope.predicate.as_str()),
+                token,
+                query_policy.policy,
+            )?;
+        return ViewQueryBatches {
+            response: QueryBatchResponse {
+                schema: result_schema,
+                batches,
+                logical_epoch,
+                next_page_token,
+            },
+            policy: query_policy.policy,
+            json_view_schema: if request.sql.is_none() && api.sql_template.is_none() {
+                Some(schema.clone())
+            } else {
+                None
+            },
+            response_schema: if request.sql.is_none() {
+                api.response_schema
+            } else {
+                None
+            },
+            permit,
+        }
+        .into_http(format);
+    }
     let first_record = if continuation {
         None
     } else {
@@ -1201,7 +1239,7 @@ async fn query_physical_demand(
         // Demand work has its own budget. Pause, but do not reset, a warm miss deadline.
         remaining_query_execution_policy(query_policy.policy, query_policy.warm_deadline)?;
         let started = tokio::time::Instant::now();
-        let outcome = Box::pin(demand_materialization::materialize_demand_with_snapshot(
+        let mut outcome = Box::pin(demand_materialization::materialize_demand_with_snapshot(
             &state,
             &active,
             &demand,
@@ -1265,31 +1303,52 @@ async fn query_physical_demand(
                                 batches.first().map(RecordBatch::schema).ok_or_else(|| {
                                     ApiError::internal("resident query returned no schema")
                                 })?;
-                            drop(foreground);
-                            drop(foreground_timer);
-                            return ViewQueryBatches {
-                                response: QueryBatchResponse {
-                                    schema: result_schema,
+                            if let Some((paged_batches, next_page_token)) =
+                                demand_pagination::paginate_resident_first_page(
+                                    &state,
+                                    &active,
+                                    &output,
+                                    schema,
+                                    &request,
+                                    demand.scope.as_ref().map(|scope| scope.predicate.as_str()),
+                                    query_policy.policy,
+                                    buffered.logical_epoch,
+                                    &result_schema,
                                     batches,
-                                    logical_epoch: buffered.logical_epoch,
-                                    next_page_token: None,
-                                },
-                                policy: query_policy.policy,
-                                json_view_schema: if request.sql.is_none()
-                                    && api.sql_template.is_none()
-                                {
-                                    Some(schema.clone())
-                                } else {
-                                    None
-                                },
-                                response_schema: if request.sql.is_none() {
-                                    api.response_schema
-                                } else {
-                                    None
-                                },
-                                permit,
+                                )?
+                            {
+                                drop(foreground);
+                                drop(foreground_timer);
+                                return ViewQueryBatches {
+                                    response: QueryBatchResponse {
+                                        schema: result_schema,
+                                        batches: paged_batches,
+                                        logical_epoch: buffered.logical_epoch,
+                                        next_page_token,
+                                    },
+                                    policy: query_policy.policy,
+                                    json_view_schema: if request.sql.is_none()
+                                        && api.sql_template.is_none()
+                                    {
+                                        Some(schema.clone())
+                                    } else {
+                                        None
+                                    },
+                                    response_schema: if request.sql.is_none() {
+                                        api.response_schema
+                                    } else {
+                                        None
+                                    },
+                                    permit,
+                                }
+                                .into_http(format);
                             }
-                            .into_http(format);
+                            let _ = buffered_checkpoints::flush_view_checkpoint(
+                                &state,
+                                &active.spec.view_id,
+                            )
+                            .await?;
+                            outcome.checkpoint_record = None;
                         }
                     }
                 }

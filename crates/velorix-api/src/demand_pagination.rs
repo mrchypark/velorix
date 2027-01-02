@@ -5,6 +5,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 const PREFIX: &str = "demand-page-v1:";
+const RESIDENT_PREFIX: &str = "resident-page-v1:";
 const MAX_TOKEN_BYTES: usize = 32 * 1024;
 const MAX_LINEAGE_HOPS: usize = 1024;
 
@@ -31,6 +32,29 @@ struct Cursor {
 #[serde(deny_unknown_fields)]
 struct Envelope {
     cursor: Cursor,
+    mac: Vec<u8>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResidentCursor {
+    snapshot_id: String,
+    view_id: String,
+    epoch: u64,
+    spec_hash: String,
+    output_id: String,
+    output_schema_hash: String,
+    scope_hash: String,
+    #[serde(default)]
+    scope_sql: Option<String>,
+    query_hash: String,
+    offset: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResidentEnvelope {
+    cursor: ResidentCursor,
     mac: Vec<u8>,
 }
 
@@ -348,7 +372,11 @@ fn mac_with_key(key: &[u8], bytes: &[u8]) -> Vec<u8> {
 }
 
 pub(super) fn is_continuation(token: &str) -> bool {
-    token.starts_with(PREFIX)
+    token.starts_with(PREFIX) || token.starts_with(RESIDENT_PREFIX)
+}
+
+pub(super) fn is_resident_continuation(token: &str) -> bool {
+    token.starts_with(RESIDENT_PREFIX)
 }
 
 /// Recover the scope predicate certified by a signed continuation token.
@@ -358,7 +386,25 @@ pub(super) fn is_continuation(token: &str) -> bool {
 /// authority for that predicate: the server replays it instead of
 /// re-inferring one, which would otherwise widen the certified result.
 pub(super) fn continuation_scope_sql(token: &str) -> Result<Option<String>, ApiError> {
-    Ok(decode(token)?.scope_sql)
+    if is_resident_continuation(token) {
+        Ok(decode_resident(token)?.scope_sql)
+    } else {
+        Ok(decode(token)?.scope_sql)
+    }
+}
+
+fn verify_envelope_mac(bytes: &[u8], provided: &[u8], key: &[u8; 32]) -> Result<(), ApiError> {
+    let expected = mac_with_key(key, bytes);
+    if provided.len() != expected.len()
+        || provided
+            .iter()
+            .zip(&expected)
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            != 0
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn decode(token: &str) -> Result<Cursor, ApiError> {
@@ -372,18 +418,220 @@ fn decode_with_key(token: &str, key: &[u8; 32]) -> Result<Cursor, ApiError> {
     let envelope: Envelope = serde_json::from_str(token.strip_prefix(PREFIX).ok_or_else(invalid)?)
         .map_err(|_| invalid())?;
     let bytes = serde_json::to_vec(&envelope.cursor).map_err(ApiError::internal)?;
-    let expected = mac_with_key(key, &bytes);
-    if envelope.mac.len() != expected.len()
-        || envelope
-            .mac
-            .iter()
-            .zip(&expected)
-            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-            != 0
+    verify_envelope_mac(&bytes, &envelope.mac, key)?;
+    Ok(envelope.cursor)
+}
+
+fn decode_resident(token: &str) -> Result<ResidentCursor, ApiError> {
+    if token.len() > MAX_TOKEN_BYTES {
+        return Err(invalid());
+    }
+    let envelope: ResidentEnvelope =
+        serde_json::from_str(token.strip_prefix(RESIDENT_PREFIX).ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+    let bytes = serde_json::to_vec(&envelope.cursor).map_err(ApiError::internal)?;
+    verify_envelope_mac(&bytes, &envelope.mac, signing_key()?)?;
+    Ok(envelope.cursor)
+}
+
+fn encode_resident_token(cursor: &ResidentCursor) -> Result<String, ApiError> {
+    let bytes = serde_json::to_vec(cursor).map_err(ApiError::internal)?;
+    let envelope = ResidentEnvelope {
+        cursor: cursor.clone(),
+        mac: mac(&bytes)?,
+    };
+    let token = format!(
+        "{RESIDENT_PREFIX}{}",
+        serde_json::to_string(&envelope).map_err(ApiError::internal)?
+    );
+    if token.len() > MAX_TOKEN_BYTES {
+        return Err(ApiError::bad_request(
+            "certified pagination scope is too large to paginate",
+        ));
+    }
+    Ok(token)
+}
+
+fn ensure_resident_token_fits(cursor: &ResidentCursor) -> Result<(), ApiError> {
+    let mut largest_cursor = cursor.clone();
+    largest_cursor.offset = usize::MAX;
+    encode_resident_token(&largest_cursor).map(|_| ())
+}
+
+pub(super) fn page_row_limit(
+    request: &QueryViewRequest,
+    policy: QueryPolicy,
+) -> Result<usize, ApiError> {
+    let limit = request
+        .max_rows
+        .unwrap_or(10_000)
+        .min(policy.max_output_rows.unwrap_or(usize::MAX));
+    if limit == 0 {
+        return Err(ApiError::bad_request("page max_rows must be positive"));
+    }
+    Ok(limit)
+}
+
+fn query_hash_for_request(
+    state: &ApiState,
+    identity: &StandingProgramIdentity,
+    request: &QueryViewRequest,
+) -> Result<String, ApiError> {
+    Ok(stable_bytes_hash(
+        &serde_json::to_vec(&(
+            &request.sql,
+            &request.parameters,
+            &identity.tenant_id,
+            &identity.program_id,
+            state.materialized_read_cache_store_id(),
+            state.materialized_read_cache_namespace(),
+        ))
+        .map_err(ApiError::internal)?,
+    ))
+}
+
+pub(super) fn slice_batches(
+    schema: &arrow::datatypes::SchemaRef,
+    batches: &[RecordBatch],
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<RecordBatch>, usize, usize), ApiError> {
+    let total = batches.iter().try_fold(0usize, |sum, batch| {
+        sum.checked_add(batch.num_rows()).ok_or_else(invalid)
+    })?;
+    if offset > total {
+        return Err(invalid());
+    }
+    let end = offset.saturating_add(limit).min(total);
+    let mut base = 0usize;
+    let mut out = Vec::new();
+    for batch in batches {
+        let next = base.checked_add(batch.num_rows()).ok_or_else(invalid)?;
+        let lo = base.max(offset);
+        let hi = next.min(end);
+        if lo < hi {
+            out.push(batch.slice(lo - base, hi - lo));
+        }
+        base = next;
+    }
+    if out.is_empty() {
+        out.push(RecordBatch::new_empty(schema.clone()));
+    }
+    Ok((out, end, total))
+}
+
+pub(super) type ResidentFirstPage = (Vec<RecordBatch>, Option<String>);
+pub(super) type ResidentContinuationPage = (
+    arrow::datatypes::SchemaRef,
+    Vec<RecordBatch>,
+    u64,
+    Option<String>,
+);
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paginate_resident_first_page(
+    state: &ApiState,
+    active: &ActiveMaterializedView,
+    output_id: &str,
+    schema: &RelationSchema,
+    request: &QueryViewRequest,
+    scope_sql: Option<&str>,
+    policy: QueryPolicy,
+    logical_epoch: u64,
+    result_schema: &arrow::datatypes::SchemaRef,
+    batches: Vec<RecordBatch>,
+) -> Result<Option<ResidentFirstPage>, ApiError> {
+    let limit = page_row_limit(request, policy)?;
+    let total_rows = batches.iter().try_fold(0usize, |sum, batch| {
+        sum.checked_add(batch.num_rows()).ok_or_else(invalid)
+    })?;
+    if total_rows <= limit {
+        return Ok(Some((batches, None)));
+    }
+    let identity = active_standing_runtime_identity(active).ok_or_else(invalid)?;
+    let scope_hash = demand_materialization::scope_hash(scope_sql)?;
+    let query_hash = query_hash_for_request(state, identity, request)?;
+    let Some((snapshot_id, _)) = state
+        .buffered_resident_views
+        .insert_page_snapshot(result_schema.clone(), batches)
+    else {
+        return Ok(None);
+    };
+    let Some(snapshot) = state
+        .buffered_resident_views
+        .get_page_snapshot(&snapshot_id)
+    else {
+        return Ok(None);
+    };
+    let (paged_batches, end, total) = slice_batches(result_schema, &snapshot.batches, 0, limit)?;
+    let token = if end < total {
+        let cursor = ResidentCursor {
+            snapshot_id,
+            view_id: active.spec.view_id.clone(),
+            epoch: logical_epoch,
+            spec_hash: active.spec_hash.clone(),
+            output_id: output_id.into(),
+            output_schema_hash: schema.schema_fingerprint.clone(),
+            scope_hash,
+            scope_sql: scope_sql.map(str::to_owned),
+            query_hash,
+            offset: end,
+        };
+        ensure_resident_token_fits(&cursor)?;
+        Some(encode_resident_token(&cursor)?)
+    } else {
+        None
+    };
+    Ok(Some((paged_batches, token)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn serve_resident_continuation(
+    state: &ApiState,
+    active: &ActiveMaterializedView,
+    output_id: &str,
+    schema: &RelationSchema,
+    request: &QueryViewRequest,
+    scope_sql: Option<&str>,
+    token: &str,
+    policy: QueryPolicy,
+) -> Result<ResidentContinuationPage, ApiError> {
+    let limit = page_row_limit(request, policy)?;
+    let identity = active_standing_runtime_identity(active).ok_or_else(invalid)?;
+    let scope_hash = demand_materialization::scope_hash(scope_sql)?;
+    let query_hash = query_hash_for_request(state, identity, request)?;
+    let mut cursor = decode_resident(token)?;
+    if scope_sql.is_some() && scope_sql != cursor.scope_sql.as_deref() {
+        return Err(invalid());
+    }
+    if cursor.view_id != active.spec.view_id
+        || cursor.spec_hash != active.spec_hash
+        || cursor.output_id != output_id
+        || cursor.output_schema_hash != schema.schema_fingerprint
+        || cursor.scope_hash != scope_hash
+        || cursor.query_hash != query_hash
+        || request.epoch.is_some_and(|epoch| epoch != cursor.epoch)
     {
         return Err(invalid());
     }
-    Ok(envelope.cursor)
+    let snapshot = state
+        .buffered_resident_views
+        .get_page_snapshot(&cursor.snapshot_id)
+        .ok_or_else(invalid)?;
+    let (paged_batches, end, total) =
+        slice_batches(&snapshot.schema, &snapshot.batches, cursor.offset, limit)?;
+    let next_token = if end < total {
+        cursor.offset = end;
+        Some(encode_resident_token(&cursor)?)
+    } else {
+        None
+    };
+    Ok((
+        snapshot.schema.clone(),
+        paged_batches,
+        cursor.epoch,
+        next_token,
+    ))
 }
 
 fn encode_token(cursor: &Cursor) -> Result<String, ApiError> {
@@ -454,24 +702,8 @@ async fn prepare_page_inner(
         .find(|schema| schema.relation_id == output_id)
         .ok_or_else(invalid)?;
     let scope_hash = demand_materialization::scope_hash(scope_sql)?;
-    let query_hash = stable_bytes_hash(
-        &serde_json::to_vec(&(
-            &request.sql,
-            &request.parameters,
-            &identity.tenant_id,
-            &identity.program_id,
-            state.materialized_read_cache_store_id(),
-            state.materialized_read_cache_namespace(),
-        ))
-        .map_err(ApiError::internal)?,
-    );
-    let limit = request
-        .max_rows
-        .unwrap_or(10_000)
-        .min(policy.max_output_rows.unwrap_or(usize::MAX));
-    if limit == 0 {
-        return Err(ApiError::bad_request("page max_rows must be positive"));
-    }
+    let query_hash = query_hash_for_request(state, identity, request)?;
+    let limit = page_row_limit(request, policy)?;
     let (record, cursor) = if let Some(token) = request.page_token.as_deref() {
         let cursor = decode(token)?;
         // The signed cursor is the only authority for the certified scope on a
@@ -650,35 +882,12 @@ pub(super) fn finish_page(
             "certified pagination requires the complete pinned bounded result",
         ));
     }
-    let total = result
-        .response
-        .batches
-        .iter()
-        .try_fold(0usize, |sum, batch| {
-            sum.checked_add(batch.num_rows()).ok_or_else(invalid)
-        })?;
-    if prepared.cursor.offset > total {
-        return Err(invalid());
-    }
-    let end = prepared
-        .cursor
-        .offset
-        .saturating_add(prepared.limit)
-        .min(total);
-    let mut base = 0usize;
-    let mut batches = Vec::new();
-    for batch in &result.response.batches {
-        let next = base.checked_add(batch.num_rows()).ok_or_else(invalid)?;
-        let lo = base.max(prepared.cursor.offset);
-        let hi = next.min(end);
-        if lo < hi {
-            batches.push(batch.slice(lo - base, hi - lo));
-        }
-        base = next;
-    }
-    if batches.is_empty() {
-        batches.push(RecordBatch::new_empty(result.response.schema.clone()));
-    }
+    let (batches, end, total) = slice_batches(
+        &result.response.schema,
+        &result.response.batches,
+        prepared.cursor.offset,
+        prepared.limit,
+    )?;
     result.response.batches = batches;
     if end < total {
         prepared.cursor.offset = end;
