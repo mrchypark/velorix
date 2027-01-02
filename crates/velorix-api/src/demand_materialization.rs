@@ -434,6 +434,10 @@ pub(super) struct DemandOutcome {
     pub(super) read_bytes: usize,
     pub(super) remaining_rows: u64,
     pub(super) dependency_mode: String,
+    #[serde(default)]
+    pub(super) buffered_resident: bool,
+    #[serde(skip)]
+    pub(super) remote_owner_endpoint: Option<String>,
     #[serde(skip)]
     pub(super) checkpoint_record: Option<Arc<StandingRuntimeCheckpointRecord>>,
 }
@@ -583,6 +587,8 @@ pub(super) async fn materialize_demand_with_snapshot(
                 read_bytes: 0,
                 remaining_rows: 1,
                 dependency_mode: "full_closure".into(),
+                buffered_resident: false,
+                remote_owner_endpoint: None,
                 checkpoint_record: None,
             }),
         }
@@ -675,6 +681,8 @@ async fn materialize_demand_with_snapshot_inner(
                 read_bytes: used_bytes,
                 remaining_rows: 1,
                 dependency_mode: "full_closure".into(),
+                buffered_resident: false,
+                remote_owner_endpoint: None,
                 checkpoint_record: None,
             });
         }
@@ -715,6 +723,42 @@ async fn materialize_demand_with_snapshot_inner(
     Err(ApiError::bad_request(
         "demand dependency closure omitted target",
     ))
+}
+
+/// Read-only preflight for a buffered resident view owned by this process.
+/// Allows concurrent cross-instance queries to confirm freshness without
+/// consuming a finite compute slot when zero materialization work is needed.
+pub(super) async fn fresh_complete_buffered_preflight(
+    state: &ApiState,
+    active: &ActiveMaterializedView,
+    request: &DemandRequest,
+) -> Result<Option<DemandOutcome>, ApiError> {
+    if state
+        .buffered_resident_views
+        .get(&active.spec.view_id)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let snapshot = ActiveViewReadSnapshot::load_demand_closure(state, &active.spec.view_id).await?;
+    let Some(mut outcome) = Box::pin(fresh_complete_demand_preflight(
+        state, active, request, &snapshot,
+    ))
+    .await?
+    else {
+        return Ok(None);
+    };
+    if outcome.complete
+        && state
+            .buffered_resident_views
+            .get(&active.spec.view_id)
+            .is_some_and(|b| Some(b.logical_epoch) == outcome.checkpoint_epoch)
+    {
+        outcome.buffered_resident = true;
+        Ok(Some(outcome))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Prove a completed demand certificate against a fresh, metadata-only cut.
@@ -773,6 +817,8 @@ async fn fresh_complete_demand_preflight(
             read_bytes: 0,
             remaining_rows: 0,
             dependency_mode: "full_closure".into(),
+            buffered_resident: false,
+            remote_owner_endpoint: None,
             checkpoint_record: Some(Arc::new(record)),
         }));
     }
@@ -1033,6 +1079,8 @@ async fn fresh_complete_demand_preflight(
         read_bytes: 0,
         remaining_rows: 0,
         dependency_mode: if narrow { "scope" } else { "full_closure" }.into(),
+        buffered_resident: false,
+        remote_owner_endpoint: None,
         checkpoint_record: Some(previous),
     }))
 }
@@ -1179,6 +1227,8 @@ async fn materialize_no_input_demand(
             read_bytes: 0,
             remaining_rows: 0,
             dependency_mode: "full_closure".into(),
+            buffered_resident: false,
+            remote_owner_endpoint: None,
             checkpoint_record: Some(Arc::new(record)),
         });
     }
@@ -1224,6 +1274,8 @@ async fn materialize_no_input_demand(
         read_bytes: 0,
         remaining_rows: 0,
         dependency_mode: "full_closure".into(),
+        buffered_resident: false,
+        remote_owner_endpoint: None,
         checkpoint_record: Some(Arc::new(checkpoint)),
     })
 }
@@ -1715,6 +1767,8 @@ pub(super) async fn materialize_source_demand(
             read_bytes: migration_bytes,
             remaining_rows: 0,
             dependency_mode: mode.into(),
+            buffered_resident: false,
+            remote_owner_endpoint: None,
             checkpoint_record: previous.clone().map(Arc::new),
         });
     }
@@ -2094,6 +2148,8 @@ pub(super) async fn materialize_source_demand(
         read_bytes,
         remaining_rows,
         dependency_mode: mode.into(),
+        buffered_resident: false,
+        remote_owner_endpoint: None,
         checkpoint_record: None,
     })
 }
