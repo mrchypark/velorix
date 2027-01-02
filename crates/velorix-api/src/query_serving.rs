@@ -211,6 +211,7 @@ async fn execute_view_query(
         .as_ref()
         .and_then(|cache| cache.current_watch_generation());
     let (active, registry_snapshot) = ActiveViewReadSnapshot::load_one(&state, &view_id).await?;
+    virtual_views::ensure_not_virtual_for_execution(&active)?;
     validate_explicit_materialization(
         &state,
         &active,
@@ -869,6 +870,7 @@ async fn execute_multi_view_query(
                     err
                 }
             })?;
+        virtual_views::ensure_not_virtual_for_execution(&active)?;
         if active.lifecycle.admission_status != MaterializedViewAdmissionStatus::Admitted {
             return Err(ApiError::service_unavailable(format!(
                 "materialized view `{view_name}` is not admitted"

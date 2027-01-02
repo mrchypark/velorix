@@ -202,6 +202,7 @@ mod runtime_residency;
 mod scope_dependencies;
 mod view_admission;
 mod view_dependencies;
+mod virtual_views;
 mod worker_role;
 
 use checkpoint_publication::*;
@@ -3405,6 +3406,16 @@ pub struct CreateViewRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub correction_horizon_ns: Option<i64>,
+    #[serde(default, alias = "materializationMode")]
+    pub materialization_mode: ViewMaterializationMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewMaterializationMode {
+    #[default]
+    Materialized,
+    Virtual,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -3710,6 +3721,10 @@ struct ViewResponse {
     response_formats: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     query_policy_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    materialization_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fused_virtual_views: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     outcome: Option<String>,
 }
@@ -4170,6 +4185,7 @@ async fn get_view_backfill_status(
     AxumPath(view_id): AxumPath<String>,
 ) -> Result<Json<BackfillViewResponse>, ApiError> {
     let active = view_dependencies::read_active_from_meta(&state, &view_id).await?;
+    virtual_views::ensure_not_virtual_for_execution(&active)?;
     let progress = committed_backfill_progress(&state, &active).await?;
     Ok(Json(backfill_view_response(
         &active,
@@ -4188,6 +4204,7 @@ async fn run_view_backfill(
     Json(request): Json<BackfillViewRequest>,
 ) -> Result<Response, ApiError> {
     let active = view_dependencies::read_active_from_meta(&state, &view_id).await?;
+    virtual_views::ensure_not_virtual_for_execution(&active)?;
     if !ingest_epoch::is_demand_managed_view(&state, &active).await? {
         if request.scope.is_some()
             || request.budget.is_some()
@@ -7740,6 +7757,11 @@ fn api_metadata_from_create_view_request(
             request.response_formats.clone()
         },
         query_policy_id: request.query_policy_id.clone(),
+        materialization_mode: match request.materialization_mode {
+            ViewMaterializationMode::Materialized => None,
+            ViewMaterializationMode::Virtual => Some(virtual_views::VIRTUAL_MODE.to_string()),
+        },
+        fused_virtual_views: Vec::new(),
     }
 }
 
@@ -7812,6 +7834,8 @@ fn view_response(
         sql_template: api.sql_template,
         response_formats: vec!["arrow".to_string(), "json".to_string()],
         query_policy_id: api.query_policy_id,
+        materialization_mode: api.materialization_mode,
+        fused_virtual_views: api.fused_virtual_views,
         outcome: outcome.map(ToString::to_string),
     })
 }

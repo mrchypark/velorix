@@ -3726,6 +3726,7 @@ async fn standing_runtime_output_compaction_publishes_checkpoint_bound_snapshot_
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED);
@@ -5499,6 +5500,7 @@ async fn rest_latest_by_key_cte_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -5804,6 +5806,7 @@ async fn rest_latest_by_key_order_by_limit_top_k_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -5896,6 +5899,7 @@ async fn rest_latest_by_key_order_by_limit_offset_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -6074,6 +6078,7 @@ async fn rest_tumbling_window_cte_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -6167,6 +6172,7 @@ async fn rest_tumbling_window_order_by_limit_top_k_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -6258,6 +6264,7 @@ async fn rest_tumbling_window_order_by_sum_function_top_k_view_materializes_outp
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -6357,6 +6364,7 @@ async fn rest_tumbling_window_count_distinct_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -6484,6 +6492,7 @@ async fn rest_tumbling_window_filtered_count_distinct_view_materializes_outputs(
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -6623,6 +6632,7 @@ async fn rest_tumbling_window_nullable_column_count_view_materializes_outputs() 
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -6762,6 +6772,7 @@ async fn rest_tumbling_window_filtered_nullable_column_count_view_materializes_o
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -7286,6 +7297,7 @@ async fn rest_hopping_window_advanced_aggregate_view_survives_api_restart() {
         response_formats: vec!["json".to_string()],
         query_policy_id: None,
         correction_horizon_ns: None,
+        materialization_mode: ViewMaterializationMode::default(),
     };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -7420,6 +7432,7 @@ async fn rest_hopping_and_session_window_views_materialize_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
         let view_response =
             call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
@@ -7543,6 +7556,7 @@ async fn rest_session_window_view_materialized_output_survives_api_restart() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -7663,6 +7677,7 @@ async fn rest_unsupported_single_input_sql_admission_fails_closed_without_creati
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
         let response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
         assert!(
@@ -7740,6 +7755,7 @@ async fn rest_unsupported_join_sql_admission_fails_closed_without_creating_view(
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
         let response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
         assert_eq!(
@@ -7788,6 +7804,7 @@ async fn rest_materialization_rejects_output_delta_over_runtime_budget() {
         response_formats: vec!["json".to_string()],
         query_policy_id: None,
         correction_horizon_ns: None,
+        materialization_mode: ViewMaterializationMode::default(),
     };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED);
@@ -7904,6 +7921,7 @@ async fn rest_late_view_query_reports_materialization_lag_without_blocking_later
         response_formats: vec!["json".to_string()],
         query_policy_id: None,
         correction_horizon_ns: None,
+        materialization_mode: ViewMaterializationMode::default(),
     };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(
@@ -8057,6 +8075,7 @@ async fn rest_late_view_backfill_rejects_offset_range_scope() {
         response_formats: vec!["json".to_string()],
         query_policy_id: None,
         correction_horizon_ns: None,
+        materialization_mode: ViewMaterializationMode::default(),
     };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED);
@@ -8188,6 +8207,7 @@ async fn rest_late_view_backfill_rejects_predicate_request_scope() {
         response_formats: vec!["json".to_string()],
         query_policy_id: None,
         correction_horizon_ns: None,
+        materialization_mode: ViewMaterializationMode::default(),
     };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED);
@@ -8313,6 +8333,7 @@ async fn rest_late_view_background_backfill_request_fails_closed() {
         response_formats: vec!["json".to_string()],
         query_policy_id: None,
         correction_horizon_ns: None,
+        materialization_mode: ViewMaterializationMode::default(),
     };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED);
@@ -8451,6 +8472,7 @@ async fn rest_sql_admission_corpus_fails_closed_without_metadata_or_runtime_bind
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
 
         let create_response =
@@ -9548,6 +9570,7 @@ async fn rest_row_number_view_materializes_relation_scoped_ingest_and_survives_r
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -9658,6 +9681,7 @@ async fn rest_between_predicate_aggregate_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -9740,6 +9764,7 @@ async fn rest_sum_arithmetic_expression_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -9829,6 +9854,7 @@ async fn rest_cast_int64_aggregate_expression_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -9914,6 +9940,7 @@ async fn rest_nested_double_colon_cast_int64_aggregate_expression_view_materiali
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -10002,6 +10029,7 @@ async fn rest_try_and_safe_cast_int64_aggregate_expression_view_materializes_out
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -10090,6 +10118,7 @@ async fn rest_abs_int64_aggregate_expression_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -10178,6 +10207,7 @@ async fn rest_greatest_least_int64_aggregate_expression_view_materializes_output
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -10267,6 +10297,7 @@ async fn rest_coalesce_nullable_int64_aggregate_expression_view_materializes_out
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -10356,6 +10387,7 @@ async fn rest_is_not_distinct_from_null_predicate_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -10444,6 +10476,7 @@ async fn rest_case_when_distinct_from_null_predicate_view_materializes_outputs()
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -10534,6 +10567,7 @@ async fn rest_case_when_is_null_predicate_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -10624,6 +10658,7 @@ async fn rest_case_when_int64_aggregate_expression_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -10713,6 +10748,7 @@ async fn rest_case_when_between_and_in_predicate_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -10805,6 +10841,7 @@ async fn rest_if_int64_aggregate_expression_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -10894,6 +10931,7 @@ async fn rest_multi_branch_case_when_int64_aggregate_expression_view_materialize
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -10982,6 +11020,7 @@ async fn rest_simple_case_when_int64_aggregate_expression_view_materializes_outp
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -11070,6 +11109,7 @@ async fn rest_min_max_arithmetic_expression_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -11159,6 +11199,7 @@ async fn rest_avg_arithmetic_expression_view_materializes_outputs() {
         response_formats: vec!["json".to_string()],
         query_policy_id: None,
         correction_horizon_ns: None,
+        materialization_mode: ViewMaterializationMode::default(),
     };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -11245,6 +11286,7 @@ async fn rest_filter_project_view_materializes_outputs() {
         response_formats: vec!["json".to_string()],
         query_policy_id: None,
         correction_horizon_ns: None,
+        materialization_mode: ViewMaterializationMode::default(),
     };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -11320,6 +11362,7 @@ async fn rest_filter_project_union_distinct_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -11402,6 +11445,7 @@ async fn rest_filter_project_order_by_limit_view_materializes_top_k_outputs() {
         response_formats: vec!["json".to_string()],
         query_policy_id: None,
         correction_horizon_ns: None,
+        materialization_mode: ViewMaterializationMode::default(),
     };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -11726,6 +11770,7 @@ async fn rest_filter_project_case_over_bool_predicate_materializes_relation_scop
         response_formats: vec!["json".to_string()],
         query_policy_id: None,
         correction_horizon_ns: None,
+        materialization_mode: ViewMaterializationMode::default(),
     };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -11806,6 +11851,7 @@ async fn rest_filter_project_cte_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -11882,6 +11928,7 @@ async fn rest_filter_project_derived_table_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -11958,6 +12005,7 @@ async fn rest_filter_project_view_materializes_nullable_value_outputs() {
         response_formats: vec!["json".to_string()],
         query_policy_id: None,
         correction_horizon_ns: None,
+        materialization_mode: ViewMaterializationMode::default(),
     };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -12040,6 +12088,7 @@ async fn rest_computed_filter_project_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -12114,6 +12163,7 @@ async fn rest_aggregate_having_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -12192,6 +12242,7 @@ async fn rest_count_distinct_view_materializes_outputs() {
         response_formats: vec!["json".to_string()],
         query_policy_id: None,
         correction_horizon_ns: None,
+        materialization_mode: ViewMaterializationMode::default(),
     };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -12338,6 +12389,7 @@ async fn rest_scalar_aggregate_modifier_admission_and_plain_matrix() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
         let view_response =
             call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
@@ -12373,6 +12425,7 @@ async fn rest_scalar_aggregate_modifier_admission_and_plain_matrix() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
         let view_response =
             call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
@@ -12398,6 +12451,7 @@ async fn rest_scalar_aggregate_modifier_admission_and_plain_matrix() {
         response_formats: vec!["json".to_string()],
         query_policy_id: None,
         correction_horizon_ns: None,
+        materialization_mode: ViewMaterializationMode::default(),
     };
     let key_only_response = call_json(
         &router,
@@ -12456,6 +12510,7 @@ async fn rest_scalar_aggregate_modifier_admission_and_plain_matrix() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
         let response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
         let _ = expected_error;
@@ -12892,6 +12947,7 @@ async fn rest_having_count_distinct_function_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -12971,6 +13027,7 @@ async fn rest_filtered_count_distinct_mixed_filter_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -13048,6 +13105,7 @@ async fn rest_order_by_limit_top_k_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -13160,6 +13218,7 @@ async fn rest_order_by_limit_offset_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -13237,6 +13296,7 @@ async fn rest_order_by_function_top_k_view_materializes_relation_scoped_ingest()
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -15280,6 +15340,7 @@ async fn rest_standing_runtime_output_query_without_sql_reads_materialized_rows_
             response_formats: vec!["json".to_string()],
             query_policy_id: Some("no-sql-output-read".to_string()),
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED);
@@ -15370,6 +15431,7 @@ async fn rest_view_compaction_and_openapi_paths_are_available_after_materializat
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED);
@@ -15528,6 +15590,7 @@ async fn raw_sql_count_and_sum_use_complete_materialized_input_despite_page_caps
                     response_formats: vec!["json".to_string()],
                     query_policy_id: query_policy_id.map(str::to_string),
                     correction_horizon_ns: None,
+                    materialization_mode: ViewMaterializationMode::default(),
                 }),
             )
             .await;
@@ -15681,6 +15744,7 @@ async fn rest_exists_and_not_exists_views_survive_restart_and_match_transitions(
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
         let response = call_json(&router, Method::POST, "/v1/views", json!(request)).await;
         assert_eq!(response.0, StatusCode::CREATED, "{response:?}");
@@ -15852,6 +15916,7 @@ async fn rest_two_relation_join_view_materialized_output_survives_api_restart() 
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(
@@ -16924,6 +16989,7 @@ async fn rest_two_relation_join_count_only_view_materialized_output_survives_api
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -17056,6 +17122,7 @@ async fn rest_left_join_left_group_key_view_materializes_unmatched_left_rows() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -17156,6 +17223,7 @@ async fn rest_right_join_swaps_operands_and_materializes_unmatched_right_rows() 
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         }),
     )
     .await;
@@ -17252,6 +17320,7 @@ async fn rest_two_relation_join_min_max_avg_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -17352,6 +17421,7 @@ async fn rest_two_relation_join_right_min_max_avg_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -17451,6 +17521,7 @@ async fn rest_two_relation_join_order_by_limit_top_k_view_materializes_outputs()
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -17570,6 +17641,7 @@ async fn rest_two_relation_join_having_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -17674,6 +17746,7 @@ async fn rest_two_relation_join_mixed_aggregate_filter_view_materializes_outputs
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -17778,6 +17851,7 @@ async fn rest_two_relation_join_filtered_count_distinct_view_materializes_output
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -17886,6 +17960,7 @@ async fn rest_two_relation_join_nullable_left_value_count_view_materializes_outp
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -17995,6 +18070,7 @@ async fn rest_two_relation_join_count_distinct_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -18121,6 +18197,7 @@ async fn rest_two_relation_join_alias_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -18218,6 +18295,7 @@ async fn rest_two_relation_join_where_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -18319,6 +18397,7 @@ async fn rest_two_relation_join_cte_source_filter_view_materializes_outputs() {
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -18415,6 +18494,7 @@ async fn rest_two_relation_join_right_cte_source_filter_view_materializes_output
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -18522,6 +18602,7 @@ async fn rest_two_relation_join_two_cte_source_filter_view_materializes_outputs(
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");
@@ -18701,6 +18782,7 @@ async fn rest_two_relation_join_derived_table_source_filter_view_materializes_ou
             response_formats: vec!["json".to_string()],
             query_policy_id: None,
             correction_horizon_ns: None,
+            materialization_mode: ViewMaterializationMode::default(),
         };
     let view_response = call_json(&router, Method::POST, "/v1/views", json!(view_request)).await;
     assert_eq!(view_response.0, StatusCode::CREATED, "{view_response:?}");

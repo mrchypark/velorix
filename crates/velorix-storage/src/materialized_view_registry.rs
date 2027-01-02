@@ -146,6 +146,15 @@ pub struct ActiveMaterializedView {
     pub lifecycle: MaterializedViewLifecycleStatus,
 }
 
+impl ActiveMaterializedView {
+    pub fn is_virtual(&self) -> bool {
+        self.api
+            .as_ref()
+            .and_then(|api| api.materialization_mode.as_deref())
+            == Some("virtual")
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaterializedViewArtifactBinding {
@@ -208,6 +217,10 @@ pub struct MaterializedViewApiMetadata {
     pub response_formats: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_policy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialization_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fused_virtual_views: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -933,7 +946,19 @@ impl MaterializedViewRegistry {
                 });
             }
         };
-        self.validate_execution_mode(&record.view_id, &mode, &record.artifact, &record.runtime)?;
+        let is_virtual = record
+            .api
+            .as_ref()
+            .and_then(|api| api.materialization_mode.as_deref())
+            == Some("virtual");
+        if !is_virtual {
+            self.validate_execution_mode(
+                &record.view_id,
+                &mode,
+                &record.artifact,
+                &record.runtime,
+            )?;
+        }
         Ok(mode)
     }
 
