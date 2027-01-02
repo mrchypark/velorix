@@ -1221,6 +1221,78 @@ async fn query_physical_demand(
             )
                 .into_response());
         }
+        if !continuation && request.epoch.is_none() {
+            if let Some(buffered) = state.buffered_resident_views.get(&active.spec.view_id) {
+                if Some(buffered.logical_epoch) == outcome.checkpoint_epoch {
+                    if let Some(runtime) =
+                        state.standing_runtime(&buffered.identity, &active.spec.view_id)?
+                    {
+                        let deadline = query_policy.execution_deadline();
+                        if let Some(live_batches) =
+                            buffered_checkpoints::extract_live_output_batches(
+                                runtime,
+                                schema.clone(),
+                                state.max_standing_runtime_expansion_bytes,
+                            )
+                            .await?
+                        {
+                            let batches = if source_pageable {
+                                if live_batches.is_empty() {
+                                    vec![RecordBatch::new_empty(active_output_arrow_schema(
+                                        &active, schema,
+                                    )?)]
+                                } else {
+                                    live_batches
+                                }
+                            } else {
+                                query_record_batches_table_with_bindings_and_policy_and_permit(
+                                    &output,
+                                    live_batches,
+                                    &scoped_sql,
+                                    &binds,
+                                    remaining_query_execution_policy(
+                                        query_policy.policy,
+                                        deadline,
+                                    )?,
+                                    &permit,
+                                )
+                                .await
+                                .map_err(ApiError::bad_request)?
+                            };
+                            let result_schema =
+                                batches.first().map(RecordBatch::schema).ok_or_else(|| {
+                                    ApiError::internal("resident query returned no schema")
+                                })?;
+                            drop(foreground);
+                            drop(foreground_timer);
+                            return ViewQueryBatches {
+                                response: QueryBatchResponse {
+                                    schema: result_schema,
+                                    batches,
+                                    logical_epoch: buffered.logical_epoch,
+                                    next_page_token: None,
+                                },
+                                policy: query_policy.policy,
+                                json_view_schema: if request.sql.is_none()
+                                    && api.sql_template.is_none()
+                                {
+                                    Some(schema.clone())
+                                } else {
+                                    None
+                                },
+                                response_schema: if request.sql.is_none() {
+                                    api.response_schema
+                                } else {
+                                    None
+                                },
+                                permit,
+                            }
+                            .into_http(format);
+                        }
+                    }
+                }
+            }
+        }
         let record = pin_completed_demand_checkpoint(&state, &active, &outcome).await?;
         drop(foreground);
         drop(foreground_timer);

@@ -2940,7 +2940,7 @@ async fn apply_standing_runtime_changes_and_checkpoint_with_delta_inner(
     result
 }
 
-async fn apply_standing_runtime_changes_many_pure(
+pub(super) async fn apply_standing_runtime_changes_many_pure(
     runtime: SharedStandingRuntime,
     lower_bound_epoch: u64,
     idempotency_key: EpochIdempotencyKey,

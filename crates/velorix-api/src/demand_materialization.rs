@@ -837,7 +837,25 @@ async fn fresh_complete_demand_preflight(
         demand_source_artifacts_from_cuts(&config.namespace, &source_relations, cuts)?;
     let checkpoint_read_stage =
         DemandQueryStageTimer::new("checkpoint_foyer_lookup_decode_validate");
-    let previous =
+    let previous = if let Some(buffered) = state.buffered_resident_views.get(&active.spec.view_id) {
+        if buffered.identity == *identity
+            && buffered.spec_hash == active.spec_hash
+            && state
+                .standing_runtime(identity, &active.spec.view_id)?
+                .is_some()
+        {
+            Arc::new(buffered.effective_record_overlay())
+        } else {
+            checkpoint_publication::read_standing_runtime_checkpoint_header_from_pointer_shared(
+                state,
+                &identity.tenant_id,
+                &identity.program_id,
+                &active.spec.view_id,
+                &pointer,
+            )
+            .await?
+        }
+    } else {
         checkpoint_publication::read_standing_runtime_checkpoint_header_from_pointer_shared(
             state,
             &identity.tenant_id,
@@ -845,7 +863,8 @@ async fn fresh_complete_demand_preflight(
             &active.spec.view_id,
             &pointer,
         )
-        .await?;
+        .await?
+    };
     drop(checkpoint_read_stage);
     if previous.checkpoint.identity != *identity {
         return Ok(None);
@@ -1560,6 +1579,18 @@ pub(super) async fn materialize_source_demand(
             checkpoint_pointer,
         ))
         .await?;
+    if let Some(buffered) = state.buffered_resident_views.get(&active.spec.view_id) {
+        if buffered.identity == *identity
+            && buffered.spec_hash == active.spec_hash
+            && state
+                .standing_runtime(identity, &active.spec.view_id)?
+                .is_some()
+        {
+            previous = Some(buffered.effective_record_overlay());
+        } else {
+            state.buffered_resident_views.remove(&active.spec.view_id);
+        }
+    }
     migration::validate_source_prefixes(active, previous.as_ref(), &artifacts)?;
     let plan_hash = active
         .runtime
@@ -1890,13 +1921,18 @@ pub(super) async fn materialize_source_demand(
             operation_guard,
         ))
         .await?;
-        checkpoint_epoch = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
-            state,
-            identity,
-            &active.spec.view_id,
-        )
-        .await?
-        .map(|record| record.checkpoint.logical_epoch);
+        checkpoint_epoch =
+            if let Some(buffered) = state.buffered_resident_views.get(&active.spec.view_id) {
+                Some(buffered.logical_epoch)
+            } else {
+                checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+                    state,
+                    identity,
+                    &active.spec.view_id,
+                )
+                .await?
+                .map(|record| record.checkpoint.logical_epoch)
+            };
     } else {
         if units > 0 {
             operation_guard = Box::pin(commit_demand_unit_locked(
@@ -1915,12 +1951,17 @@ pub(super) async fn materialize_source_demand(
                 operation_guard,
             ))
             .await?;
-            previous = checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
-                state,
-                identity,
-                &active.spec.view_id,
-            )
-            .await?;
+            previous =
+                if let Some(buffered) = state.buffered_resident_views.get(&active.spec.view_id) {
+                    Some(buffered.effective_record_overlay())
+                } else {
+                    checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+                        state,
+                        identity,
+                        &active.spec.view_id,
+                    )
+                    .await?
+                };
         }
         if complete {
             progress.full_complete = keyed
@@ -2030,13 +2071,17 @@ pub(super) async fn materialize_source_demand(
             ))
             .await?;
             checkpoint_epoch =
-                checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
-                    state,
-                    identity,
-                    &active.spec.view_id,
-                )
-                .await?
-                .map(|record| record.checkpoint.logical_epoch);
+                if let Some(buffered) = state.buffered_resident_views.get(&active.spec.view_id) {
+                    Some(buffered.logical_epoch)
+                } else {
+                    checkpoint_publication::read_latest_standing_runtime_checkpoint_header(
+                        state,
+                        identity,
+                        &active.spec.view_id,
+                    )
+                    .await?
+                    .map(|record| record.checkpoint.logical_epoch)
+                };
         }
     }
     drop(operation_guard);
@@ -2293,11 +2338,38 @@ async fn commit_demand_unit_inner(
             "demand progress belongs to a different plan",
         ));
     }
-    let next_epoch = previous
+    let prior_buffered = state.buffered_resident_views.get(&active.spec.view_id);
+    let has_durable_base = prior_buffered.is_some()
+        || previous.as_ref().is_some_and(|record| {
+            record
+                .demand_materialization
+                .as_ref()
+                .is_some_and(|saved| saved.full_complete)
+        });
+    let effective_prev_epoch = prior_buffered
         .as_ref()
-        .map_or(0, |record| record.checkpoint.logical_epoch)
+        .map(|b| b.logical_epoch)
+        .or_else(|| {
+            previous
+                .as_ref()
+                .map(|record| record.checkpoint.logical_epoch)
+        })
+        .unwrap_or(0);
+    let next_epoch = effective_prev_epoch
         .checked_add(1)
         .ok_or_else(|| ApiError::bad_request("demand logical epoch overflow"))?;
+    let next_buffered_ticks = prior_buffered
+        .as_ref()
+        .map(|b| b.buffered_ticks)
+        .unwrap_or(0)
+        .saturating_add(u32::from(progress.full_complete));
+    let can_buffer_resident = state.checkpoint_persist_interval_epochs > 1
+        && has_durable_base
+        && publication
+            .bootstrap
+            .as_ref()
+            .is_none_or(|b| b.is_complete())
+        && next_buffered_ticks < state.checkpoint_persist_interval_epochs;
     let progress_bytes = serde_json::to_vec(&progress).map_err(ApiError::internal)?;
     let key = EpochIdempotencyKey::new(format!(
         "demand:{next_epoch}:{}",
@@ -2385,10 +2457,129 @@ async fn commit_demand_unit_inner(
     } else {
         inputs
     };
+    if can_buffer_resident {
+        let last_durable_record = prior_buffered
+            .as_ref()
+            .map(|b| Arc::clone(&b.last_durable_record))
+            .or_else(|| previous.clone().map(Arc::new))
+            .ok_or_else(|| ApiError::internal("buffered view missing durable base record"))?;
+        let mut accumulated_deltas = prior_buffered
+            .as_ref()
+            .map(|b| b.accumulated_output_deltas.clone())
+            .unwrap_or_default();
+        let mut epoch_output_deltas = prior_buffered
+            .as_ref()
+            .map(|b| b.epoch_output_deltas.clone())
+            .unwrap_or_default();
+        let mut covered_frontiers = prior_buffered
+            .as_ref()
+            .map(|b| b.covered_input_frontiers.clone())
+            .unwrap_or_else(|| last_durable_record.checkpoint.input_frontiers.clone());
+        let mut upstream_buffered_epochs = prior_buffered
+            .as_ref()
+            .map(|b| b.upstream_buffered_epochs.clone())
+            .unwrap_or_default();
+        for di in &publication.direct_inputs {
+            let prod_id = &di.published_relation.producer_view_id;
+            if let Some(up_buf) = state.buffered_resident_views.get(prod_id) {
+                upstream_buffered_epochs.insert(prod_id.clone(), up_buf.logical_epoch);
+            } else {
+                upstream_buffered_epochs.remove(prod_id);
+            }
+        }
+        let inputs_for_frontiers = inputs.clone();
+        let applied_deltas = ingest_epoch::apply_standing_runtime_changes_many_pure(
+            Arc::clone(&runtime),
+            next_epoch,
+            key.clone(),
+            inputs,
+            demand_mode,
+        )
+        .await?;
+        buffered_checkpoints::consolidate_view_output_deltas(
+            &mut accumulated_deltas,
+            &applied_deltas,
+        )?;
+        epoch_output_deltas.insert(next_epoch, applied_deltas);
+        buffered_checkpoints::merge_input_frontiers(&mut covered_frontiers, &inputs_for_frontiers);
+        let published_relation = published_relation_binding_for_active_view(active)?;
+        let producer_logical_plan = active.runtime.as_ref().and_then(|r| r.logical_plan.clone());
+        let mut output_event_time_watermarks = prior_buffered
+            .as_ref()
+            .map(|b| b.output_event_time_watermarks.clone())
+            .unwrap_or_else(|| last_durable_record.output_event_time_watermarks.clone());
+        if let Some(binding) = published_relation.as_ref() {
+            for inp in &inputs_for_frontiers {
+                if let Some(wm) = inp.event_time_watermark.as_ref() {
+                    if let Some(existing) = output_event_time_watermarks
+                        .iter_mut()
+                        .find(|w| w.stream_id == binding.output_stream_id && w.partition_id == 0)
+                    {
+                        existing.max_observed_event_time_ns = existing
+                            .max_observed_event_time_ns
+                            .max(wm.max_observed_event_time_ns);
+                        existing.watermark_ns = existing.watermark_ns.max(wm.watermark_ns);
+                    } else {
+                        output_event_time_watermarks.push(
+                            velorix_core::standing_program::InputEventTimeWatermark {
+                                stream_id: binding.output_stream_id.clone(),
+                                partition_id: 0,
+                                event_time_column_id: wm.event_time_column_id.clone(),
+                                max_observed_event_time_ns: wm.max_observed_event_time_ns,
+                                watermark_ns: wm.watermark_ns,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        state
+            .buffered_resident_views
+            .insert(buffered_checkpoints::BufferedResidentViewState {
+                identity: identity.clone(),
+                view_id: active.spec.view_id.clone(),
+                spec_hash: active.spec_hash.clone(),
+                logical_epoch: next_epoch,
+                buffered_ticks: next_buffered_ticks,
+                last_durable_record,
+                demand_progress: progress,
+                source_cuts: publication.source_cuts,
+                validated_source_publications: publication.validated_source_publications,
+                direct_inputs: publication.direct_inputs,
+                published_relation,
+                producer_logical_plan,
+                accumulated_output_deltas: accumulated_deltas,
+                epoch_output_deltas,
+                output_event_time_watermarks,
+                covered_input_frontiers: covered_frontiers,
+                upstream_buffered_epochs,
+                published_input_bootstrap: publication.bootstrap,
+            });
+        if let Some(cache) = state.materialized_read_cache.as_ref() {
+            cache.bump_watch_generation();
+        }
+        return Ok(());
+    }
+    // Flushing path: if buffered upstream producers exist, flush them first in
+    // topological order so persisted `direct_view_inputs` reference durable S3 state.
+    if !publication.direct_inputs.is_empty() {
+        for di in &publication.direct_inputs {
+            buffered_checkpoints::flush_view_checkpoint(
+                state,
+                &di.published_relation.producer_view_id,
+            )
+            .await?;
+        }
+    }
+    let durable_previous = prior_buffered
+        .as_ref()
+        .map(|b| (*b.last_durable_record).clone())
+        .or(previous);
     let allow_delta = publication
         .bootstrap
         .as_ref()
-        .is_none_or(|b| b.is_complete());
+        .is_none_or(|b| b.is_complete())
+        && prior_buffered.is_none();
     let applied = ingest_epoch::apply_standing_runtime_changes_and_checkpoint_with_delta(
         state,
         runtime,
@@ -2397,10 +2588,18 @@ async fn commit_demand_unit_inner(
         inputs,
         StandingRuntimeBudgetLimits::from_state(state),
         demand_mode,
-        previous.as_ref(),
+        durable_previous.as_ref(),
         allow_delta,
     )
     .await?;
+    let mut final_output_deltas = prior_buffered
+        .as_ref()
+        .map(|b| b.accumulated_output_deltas.clone())
+        .unwrap_or_default();
+    buffered_checkpoints::consolidate_view_output_deltas(
+        &mut final_output_deltas,
+        &applied.output_deltas,
+    )?;
     let publication = Box::pin(async {
         lease.ensure_owned()?;
         let progress_bytes = velorix_core::arrow_state::ArrowState::measure_serializable(
@@ -2422,17 +2621,18 @@ async fn commit_demand_unit_inner(
             ));
         }
         progress.validate_checkpoint(&applied.checkpoint)?;
-        let mut context =
-            StandingRuntimeCheckpointPersistContext::new(previous, Vec::new(), lease.owner.clone())
-                .with_demand_materialization(progress)
-                .with_owner_renewal(Arc::clone(&lease.failure))
-                .with_event_time_state(applied.staged_event_time_state)
-                .with_published_relation(published_relation_binding_for_active_view(active)?)
-                .with_producer_logical_plan(
-                    active.runtime.as_ref().and_then(|r| r.logical_plan.clone()),
-                )
-                .with_precomputed_native_dag_output(applied.precomputed_native_dag_output)
-                .with_delta_checkpoint(applied.delta_checkpoint, applied.delta_output_meta);
+        let mut context = StandingRuntimeCheckpointPersistContext::new(
+            durable_previous,
+            Vec::new(),
+            lease.owner.clone(),
+        )
+        .with_demand_materialization(progress)
+        .with_owner_renewal(Arc::clone(&lease.failure))
+        .with_event_time_state(applied.staged_event_time_state)
+        .with_published_relation(published_relation_binding_for_active_view(active)?)
+        .with_producer_logical_plan(active.runtime.as_ref().and_then(|r| r.logical_plan.clone()))
+        .with_precomputed_native_dag_output(applied.precomputed_native_dag_output)
+        .with_delta_checkpoint(applied.delta_checkpoint, applied.delta_output_meta);
         if let Some(cuts) = publication.source_cuts {
             context = context.with_expected_relation_source_cuts(cuts);
         }
@@ -2445,11 +2645,12 @@ async fn commit_demand_unit_inner(
             state,
             &active.spec.view_id,
             &applied.checkpoint,
-            &applied.output_deltas,
+            &final_output_deltas,
             context,
             None,
         )
         .await?;
+        state.buffered_resident_views.remove(&active.spec.view_id);
         Ok::<(), ApiError>(())
     })
     .await;
