@@ -163,7 +163,7 @@ jobs:
           timeout 120s sudo apt-get install -y --no-install-recommends libxml2-utils
 
       - name: Test Rhiza backend
-        run: cargo test -p velorix-meta --features 'rhiza-backend' --tests
+        run: cargo test -p velorix-meta --features 'rhiza-backend' --lib --tests
 
       - name: Test Rhiza API registration and reopen for issues 97 and 98
         shell: sh

@@ -199,22 +199,24 @@ async fn serve() -> anyhow::Result<()> {
     let config = parse_meta_serve_config_from_env()?;
     let mut shutdown = shutdown_receiver().await;
     #[cfg(feature = "rhiza-backend")]
-    let (store, local_rhiza) = match config.rhiza.as_ref() {
+    let (store, local_rhiza, rhiza_meta_shutdown) = match config.rhiza.as_ref() {
         Some(RhizaServeConfig::Managed(_)) => {
             let kv = RhizaKvStore::open_managed().await?;
-            let store: Arc<dyn MetaStore> = Arc::new(RhizaKvMetaStore::new(kv.clone()));
-            (store, Some(kv))
+            let meta = Arc::new(RhizaKvMetaStore::new(kv.clone()));
+            let store: Arc<dyn MetaStore> = Arc::clone(&meta) as Arc<dyn MetaStore>;
+            (store, Some(kv), Some(meta))
         }
         Some(RhizaServeConfig::Explicit(explicit)) if explicit.local => {
             let kv = rhiza_kv_store_from_config(explicit).await?;
-            let store: Arc<dyn MetaStore> = Arc::new(RhizaKvMetaStore::new(kv.clone()));
-            (store, Some(kv))
+            let meta = Arc::new(RhizaKvMetaStore::new(kv.clone()));
+            let store: Arc<dyn MetaStore> = Arc::clone(&meta) as Arc<dyn MetaStore>;
+            (store, Some(kv), Some(meta))
         }
         _ => {
             let Some(store) = meta_store_from_config(&config, &mut shutdown).await? else {
                 return Ok(());
             };
-            (store, None)
+            (store, None, None)
         }
     };
     #[cfg(not(feature = "rhiza-backend"))]
@@ -294,6 +296,8 @@ async fn serve() -> anyhow::Result<()> {
     } else {
         None
     };
+    #[cfg(feature = "rhiza-backend")]
+    let shutdown_rhiza_kv = local_rhiza.clone();
     let server_result = async move {
         // Startup is only successful after a backend operation has completed. The
         // Operator-managed Rhiza path already waited on native local readiness
@@ -379,13 +383,27 @@ async fn serve() -> anyhow::Result<()> {
             None
         };
         let (mut server, incoming) = bind_grpc(config.bind, tls, &probe_gate)?;
+        #[cfg(feature = "rhiza-backend")]
+        let shutdown_rhiza_meta = rhiza_meta_shutdown;
+        let grpc_shutdown = async move {
+            shutdown_requested(&mut shutdown).await;
+            #[cfg(feature = "rhiza-backend")]
+            {
+                if let Some(meta) = shutdown_rhiza_meta.as_ref() {
+                    meta.signal_shutdown();
+                }
+                if let Some(kv) = shutdown_rhiza_kv.as_ref() {
+                    kv.signal_shutdown();
+                }
+            }
+        };
         server
             .add_service(
                 VelorixMetaServer::new(service)
                     .max_decoding_message_size(MAX_META_GRPC_MESSAGE_BYTES)
                     .max_encoding_message_size(MAX_META_GRPC_MESSAGE_BYTES),
             )
-            .serve_with_incoming_shutdown(incoming, shutdown_requested(&mut shutdown))
+            .serve_with_incoming_shutdown(incoming, grpc_shutdown)
             .await?;
         Ok::<(), anyhow::Error>(())
     };

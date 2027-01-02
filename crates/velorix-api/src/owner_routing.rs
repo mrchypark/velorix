@@ -419,6 +419,8 @@ pub(super) struct DemandStepRpcOutcome {
     pub(super) read_bytes: usize,
     pub(super) remaining_rows: u64,
     pub(super) dependency_mode: String,
+    #[serde(default)]
+    pub(super) buffered_resident: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -445,6 +447,7 @@ impl From<demand_materialization::DemandOutcome> for DemandStepRpcOutcome {
             read_bytes: outcome.read_bytes,
             remaining_rows: outcome.remaining_rows,
             dependency_mode: outcome.dependency_mode,
+            buffered_resident: outcome.buffered_resident,
         }
     }
 }
@@ -460,6 +463,8 @@ impl From<DemandStepRpcOutcome> for demand_materialization::DemandOutcome {
             read_bytes: outcome.read_bytes,
             remaining_rows: outcome.remaining_rows,
             dependency_mode: outcome.dependency_mode,
+            buffered_resident: outcome.buffered_resident,
+            remote_owner_endpoint: None,
             checkpoint_record: None,
         }
     }
@@ -779,7 +784,9 @@ pub(super) async fn materialize_demand_step(
                         .await;
                 match response {
                     Ok(DemandStepRpcResult::Materialization(outcome)) => {
-                        return Ok(outcome.into());
+                        let mut converted: demand_materialization::DemandOutcome = outcome.into();
+                        converted.remote_owner_endpoint = Some(endpoint);
+                        return Ok(converted);
                     }
                     Ok(_) => {
                         return Err(ApiError::service_unavailable(
@@ -985,6 +992,71 @@ pub(super) async fn demand_step_rpc(
             "backfill batch_limit must be a positive integer",
         ));
     }
+    if matches!(request.operation, DemandStepRpcOperation::Materialize)
+        && state.buffered_resident_views.get(&view_id).is_some()
+    {
+        let remaining_ms = request.deadline_unix_ms.saturating_sub(unix_now_ms());
+        if remaining_ms > 0 {
+            let active = view_dependencies::read_active_from_meta(&state, &view_id).await?;
+            if view_spec_hash(&active.spec).map_err(ApiError::bad_request)?
+                != request.pinned_spec_hash
+            {
+                return Err(ApiError::conflict("demand RPC pinned view spec is stale"));
+            }
+            worker_role::validate_compute_view(&state, &active).await?;
+            let owner_matches = if let Some(meta) = state.meta_store.as_ref() {
+                let identity = active_standing_runtime_identity(&active).ok_or_else(|| {
+                    ApiError::bad_request("demand RPC requires a standing runtime")
+                })?;
+                let owner = meta
+                    .read_standing_runtime_owner(
+                        &identity.tenant_id,
+                        &identity.program_id,
+                        &view_id,
+                    )
+                    .await
+                    .map_err(meta_error_to_api)?;
+                owner.is_some_and(|owner| {
+                    owner.owner_epoch == request.expected_owner_epoch
+                        && (owner.owner_id == state.owner_id
+                            || owner.owner_endpoint.as_deref()
+                                == Some(state.owner_endpoint.as_str()))
+                })
+            } else {
+                true
+            };
+            if owner_matches {
+                let mut demand = demand_materialization::DemandRequest {
+                    scope: request.scope.clone(),
+                    budget: request.budget.clone(),
+                };
+                demand.budget.max_duration_ms = demand.budget.max_duration_ms.min(remaining_ms);
+                let state_clone = state.clone();
+                let preflight = tokio::spawn(async move {
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(remaining_ms),
+                        demand_materialization::fresh_complete_buffered_preflight(
+                            &state_clone,
+                            &active,
+                            &demand,
+                        ),
+                    )
+                    .await
+                })
+                .await
+                .map_err(ApiError::internal)?;
+                match preflight {
+                    Ok(Ok(Some(outcome))) => {
+                        return Ok(rpc_result_response(DemandStepRpcResult::Materialization(
+                            outcome.into(),
+                        )));
+                    }
+                    Ok(Err(err)) => return Err(err),
+                    Ok(Ok(None)) | Err(_) => {}
+                }
+            }
+        }
+    }
     let slot = match state.try_compute_slot() {
         Ok(slot) => slot,
         Err(error) if error.status == StatusCode::ACCEPTED => {
@@ -1107,7 +1179,7 @@ async fn demand_step_rpc_inner(
                 budget: request.budget,
             };
             demand.budget.max_duration_ms = demand.budget.max_duration_ms.min(remaining_ms);
-            let outcome = materialize_with_deadline(
+            let mut outcome = materialize_with_deadline(
                 std::time::Duration::from_millis(remaining_ms),
                 demand_materialization::materialize_demand_step(
                     &state,
@@ -1120,6 +1192,12 @@ async fn demand_step_rpc_inner(
                 ),
             )
             .await?;
+            if outcome.complete {
+                outcome.buffered_resident = state
+                    .buffered_resident_views
+                    .get(&view_id)
+                    .is_some_and(|b| Some(b.logical_epoch) == outcome.checkpoint_epoch);
+            }
             DemandStepRpcResult::Materialization(outcome.into())
         }
         DemandStepRpcOperation::PublishedBackfill { batch_limit } => {
@@ -1535,6 +1613,8 @@ fn pending_outcome() -> demand_materialization::DemandOutcome {
         read_bytes: 0,
         remaining_rows: 1,
         dependency_mode: "full_closure".into(),
+        buffered_resident: false,
+        remote_owner_endpoint: None,
         checkpoint_record: None,
     }
 }
@@ -1607,6 +1687,8 @@ mod tests {
             read_bytes: 2048,
             remaining_rows: 0,
             dependency_mode: "full_closure".into(),
+            buffered_resident: false,
+            remote_owner_endpoint: None,
             checkpoint_record: None,
         };
         let encoded = serde_json::to_vec(&DemandStepRpcOutcome::from(outcome)).unwrap();

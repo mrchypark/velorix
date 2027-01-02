@@ -298,6 +298,7 @@ pub struct ApiState {
     output_compaction_interval_epochs: u64,
     checkpoint_full_interval: u32,
     checkpoint_persist_interval_epochs: u32,
+    continuation_signing_key: Option<[u8; 32]>,
     inline_small_checkpoint_artifacts: bool,
     inline_checkpoint_artifacts: InlineArtifactCache,
     parsed_output_delta_cache: ParsedOutputDeltaCache,
@@ -1687,6 +1688,7 @@ impl ApiState {
             output_compaction_interval_epochs: 0,
             checkpoint_full_interval: DEFAULT_CHECKPOINT_FULL_INTERVAL,
             checkpoint_persist_interval_epochs: DEFAULT_CHECKPOINT_PERSIST_INTERVAL_EPOCHS,
+            continuation_signing_key: None,
             inline_small_checkpoint_artifacts: DEFAULT_INLINE_SMALL_CHECKPOINT_ARTIFACTS,
             inline_checkpoint_artifacts: InlineArtifactCache::default(),
             parsed_output_delta_cache: ParsedOutputDeltaCache::default(),
@@ -1997,6 +1999,16 @@ impl ApiState {
 
     pub fn with_checkpoint_persist_interval_epochs(mut self, interval: u32) -> Self {
         self.checkpoint_persist_interval_epochs = interval.max(1);
+        self
+    }
+
+    pub fn with_continuation_signing_key(mut self, key: [u8; 32]) -> Self {
+        self.continuation_signing_key = Some(key);
+        self
+    }
+
+    pub fn with_optional_continuation_signing_key(mut self, key: Option<[u8; 32]>) -> Self {
+        self.continuation_signing_key = key;
         self
     }
 
@@ -2712,6 +2724,10 @@ pub fn app(state: ApiState) -> Router {
             "/internal/v1/views/{view_id}/demand-step",
             post(owner_routing::demand_step_rpc),
         )
+        .route(
+            "/internal/v1/views/{view_id}/resident-query",
+            post(query_serving::owner_resident_query_rpc),
+        )
         .route("/v1/views/{view_id}", get(get_view))
         .route(
             "/v1/views/{view_id}/backfill",
@@ -2908,6 +2924,7 @@ pub async fn run_from_env() -> anyhow::Result<()> {
         .with_output_compaction_interval_epochs(config.output_compaction_interval_epochs)
         .with_checkpoint_full_interval(config.checkpoint_full_interval)
         .with_checkpoint_persist_interval_epochs(config.checkpoint_persist_interval_epochs)
+        .with_optional_continuation_signing_key(config.continuation_signing_key)
         .with_inline_small_checkpoint_artifacts(config.inline_small_checkpoint_artifacts)
         .with_checkpoint_gc_retain_epochs(config.checkpoint_gc_retain_epochs)
         .with_experimental_advanced_view_features(config.experimental_advanced_view_features)
@@ -10495,6 +10512,7 @@ struct ApiConfig {
     output_compaction_interval_epochs: u64,
     checkpoint_full_interval: u32,
     checkpoint_persist_interval_epochs: u32,
+    continuation_signing_key: Option<[u8; 32]>,
     inline_small_checkpoint_artifacts: bool,
     checkpoint_gc_retain_epochs: Option<u64>,
     standing_runtime_fencing: StandingRuntimeFencingMode,
@@ -10622,6 +10640,11 @@ impl ApiConfig {
             DEFAULT_CHECKPOINT_PERSIST_INTERVAL_EPOCHS as usize,
         )?)
         .map_err(|_| anyhow!("VELORIX_CHECKPOINT_PERSIST_INTERVAL_EPOCHS exceeds u32::MAX"))?;
+        let continuation_signing_key =
+            match optional_nonempty_env("VELORIX_CONTINUATION_SIGNING_KEY") {
+                None => None,
+                Some(raw) => Some(parse_continuation_signing_key(&raw)?),
+            };
         let inline_small_checkpoint_artifacts = parse_bool_env(
             "VELORIX_INLINE_SMALL_CHECKPOINT_ARTIFACTS",
             DEFAULT_INLINE_SMALL_CHECKPOINT_ARTIFACTS,
@@ -10768,6 +10791,7 @@ impl ApiConfig {
             output_compaction_interval_epochs,
             checkpoint_full_interval,
             checkpoint_persist_interval_epochs,
+            continuation_signing_key,
             inline_small_checkpoint_artifacts,
             checkpoint_gc_retain_epochs,
             standing_runtime_fencing,
@@ -11117,6 +11141,62 @@ fn parse_bool_env_value(name: &str, raw: Option<&str>, default: bool) -> anyhow:
         },
         None => Ok(default),
     }
+}
+
+fn parse_continuation_signing_key(raw: &str) -> anyhow::Result<[u8; 32]> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = [0u8; 32];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
+                .context("invalid VELORIX_CONTINUATION_SIGNING_KEY hex byte")?;
+        }
+        return Ok(out);
+    }
+    let decoded = decode_base64_key(trimmed).context(
+        "VELORIX_CONTINUATION_SIGNING_KEY must be 64 hex chars or base64-encoded 32 bytes",
+    )?;
+    decoded
+        .try_into()
+        .map_err(|_| anyhow!("VELORIX_CONTINUATION_SIGNING_KEY must decode to exactly 32 bytes"))
+}
+
+fn decode_base64_key(input: &str) -> anyhow::Result<Vec<u8>> {
+    let bytes = input.as_bytes();
+    let mut vals = Vec::with_capacity(bytes.len());
+    let mut saw_pad = false;
+    for &b in bytes {
+        if b == b'=' {
+            saw_pad = true;
+            continue;
+        }
+        if saw_pad {
+            anyhow::bail!("unexpected character after base64 padding");
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => anyhow::bail!("invalid base64 character"),
+        };
+        vals.push(v);
+    }
+    if vals.len() % 4 == 1 {
+        anyhow::bail!("invalid base64 length");
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    for chunk in vals.chunks(4) {
+        out.push((chunk[0] << 2) | (chunk[1] >> 4));
+        if chunk.len() > 2 {
+            out.push(((chunk[1] & 0x0f) << 4) | (chunk[2] >> 2));
+        }
+        if chunk.len() > 3 {
+            out.push(((chunk[2] & 0x03) << 6) | chunk[3]);
+        }
+    }
+    Ok(out)
 }
 
 fn parse_bool_env(name: &str, default: bool) -> anyhow::Result<bool> {

@@ -191,9 +191,143 @@ struct ViewQueryInvocation {
     apply_api_response_schema: bool,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OwnerResidentQueryRpcRequest {
+    #[serde(default)]
+    pub(super) output_id: Option<String>,
+    pub(super) query: QueryViewRequest,
+    #[serde(default)]
+    pub(super) scope_sql: Option<String>,
+    pub(super) hop_count: u8,
+}
+
+pub(super) async fn owner_resident_query_rpc(
+    State(state): State<ApiState>,
+    AxumPath(view_id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<OwnerResidentQueryRpcRequest>,
+) -> Result<Response, ApiError> {
+    if request.hop_count != 1 {
+        return Err(ApiError::bad_request(
+            "invalid owner resident query hop count",
+        ));
+    }
+    let format = QueryResponseFormat::negotiate(&headers)?;
+    let demand = demand_materialization::DemandRequest {
+        scope: request
+            .scope_sql
+            .map(|predicate| demand_materialization::DemandScope { predicate }),
+        budget: demand_materialization::DemandBudget::default(),
+    };
+    Box::pin(execute_view_query_with_proxy(
+        state,
+        ViewQueryInvocation {
+            view_id,
+            output_id: request.output_id,
+            request: request.query,
+            demand,
+            explicit_materialization: false,
+            format,
+            validate_param_sources: false,
+            allow_certified_page_token: true,
+            apply_api_response_schema: false,
+        },
+        false,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn proxy_resident_query_to_owner(
+    state: &ApiState,
+    endpoint: &str,
+    view_id: &str,
+    output_id: Option<&str>,
+    query: &QueryViewRequest,
+    scope_sql: Option<&str>,
+    format: QueryResponseFormat,
+    timeout_ms: u64,
+    is_continuation: bool,
+) -> Result<Response, ApiError> {
+    let origin = owner_routing::validate_owner_endpoint(endpoint)?;
+    let mut url = reqwest::Url::parse(&origin).map_err(ApiError::bad_request)?;
+    url.path_segments_mut()
+        .map_err(|_| ApiError::internal("owner endpoint cannot be a base URL"))?
+        .clear()
+        .push("internal")
+        .push("v1")
+        .push("views")
+        .push(view_id)
+        .push("resident-query");
+    let payload = OwnerResidentQueryRpcRequest {
+        output_id: output_id.map(str::to_owned),
+        query: query.clone(),
+        scope_sql: scope_sql.map(str::to_owned),
+        hop_count: 1,
+    };
+    let accept = match format {
+        QueryResponseFormat::Arrow => query_response::ARROW_STREAM,
+        QueryResponseFormat::Json => "application/json",
+    };
+    let mut call = state
+        .fast_connect_http_client
+        .post(url)
+        .header(header::ACCEPT, accept)
+        .timeout(std::time::Duration::from_millis(timeout_ms.max(1)))
+        .json(&payload);
+    if let Some(token) = &state.api_bearer_token {
+        call = call.bearer_auth(token.as_ref());
+    }
+    let response = match call.send().await {
+        Ok(resp) => resp,
+        Err(error) => {
+            if is_continuation {
+                return Err(ApiError::bad_request(
+                    "invalid or expired certified demand continuation",
+                ));
+            }
+            return Err(ApiError::service_unavailable(format!(
+                "owner resident query RPC failed: {error}"
+            )));
+        }
+    };
+    let status = response.status();
+    let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
+    let passthrough_headers: Vec<(header::HeaderName, header::HeaderValue)> = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| name.as_str().starts_with("x-velorix-"))
+        .map(|(name, val)| (name.clone(), val.clone()))
+        .collect();
+    let body = response.bytes().await.map_err(|error| {
+        ApiError::service_unavailable(format!(
+            "owner resident query response read failed: {error}"
+        ))
+    })?;
+    let mut builder = Response::builder().status(status);
+    if let Some(ct) = content_type {
+        builder = builder.header(header::CONTENT_TYPE, ct);
+    }
+    for (name, val) in passthrough_headers {
+        builder = builder.header(name, val);
+    }
+    builder
+        .body(axum::body::Body::from(body))
+        .map_err(ApiError::internal)
+}
+
 async fn execute_view_query(
     state: ApiState,
     invocation: ViewQueryInvocation,
+) -> Result<Response, ApiError> {
+    execute_view_query_with_proxy(state, invocation, true).await
+}
+
+async fn execute_view_query_with_proxy(
+    state: ApiState,
+    invocation: ViewQueryInvocation,
+    allow_remote_resident_proxy: bool,
 ) -> Result<Response, ApiError> {
     let ViewQueryInvocation {
         view_id,
@@ -347,6 +481,7 @@ async fn execute_view_query(
             pre_read_gen,
             query_policy,
             permit,
+            allow_remote_resident_proxy,
         ))
         .await;
     }
@@ -589,6 +724,7 @@ pub(super) async fn query_view_api_get(
             None,
             query_policy,
             permit,
+            true,
         )
         .await;
     }
@@ -1057,6 +1193,7 @@ async fn query_physical_demand(
     pre_read_gen: Option<u64>,
     mut query_policy: ViewQueryPolicy,
     permit: QueryExecutionPermit,
+    allow_remote_resident_proxy: bool,
 ) -> Result<Response, ApiError> {
     if active.lifecycle.admission_status != MaterializedViewAdmissionStatus::Admitted {
         return Err(ApiError::service_unavailable("view is not admitted"));
@@ -1104,7 +1241,7 @@ async fn query_physical_demand(
         // A continuation request carries only the signed token. Replay the
         // scope certified with that token so the next page stays inside the
         // same certified result instead of re-inferring a different scope.
-        let certified = demand_pagination::continuation_scope_sql(token)?;
+        let certified = demand_pagination::continuation_scope_sql(&state, token)?;
         if demand.scope.is_none() {
             demand.scope =
                 certified.map(|predicate| demand_materialization::DemandScope { predicate });
@@ -1196,38 +1333,68 @@ async fn query_physical_demand(
         .as_deref()
         .filter(|token| demand_pagination::is_resident_continuation(token))
     {
-        let (result_schema, batches, logical_epoch, next_page_token) =
-            demand_pagination::serve_resident_continuation(
-                &state,
-                &active,
-                &output,
-                schema,
-                &request,
-                demand.scope.as_ref().map(|scope| scope.predicate.as_str()),
-                token,
-                query_policy.policy,
-            )?;
-        return ViewQueryBatches {
-            response: QueryBatchResponse {
-                schema: result_schema,
+        match demand_pagination::serve_resident_continuation(
+            &state,
+            &active,
+            &output,
+            schema,
+            &request,
+            demand.scope.as_ref().map(|scope| scope.predicate.as_str()),
+            token,
+            query_policy.policy,
+        )? {
+            demand_pagination::ResidentContinuationLookup::Local((
+                result_schema,
                 batches,
                 logical_epoch,
                 next_page_token,
-            },
-            policy: query_policy.policy,
-            json_view_schema: if request.sql.is_none() && api.sql_template.is_none() {
-                Some(schema.clone())
-            } else {
-                None
-            },
-            response_schema: if request.sql.is_none() {
-                api.response_schema
-            } else {
-                None
-            },
-            permit,
+            )) => {
+                return ViewQueryBatches {
+                    response: QueryBatchResponse {
+                        schema: result_schema,
+                        batches,
+                        logical_epoch,
+                        next_page_token,
+                    },
+                    policy: query_policy.policy,
+                    json_view_schema: if request.sql.is_none() && api.sql_template.is_none() {
+                        Some(schema.clone())
+                    } else {
+                        None
+                    },
+                    response_schema: if request.sql.is_none() {
+                        api.response_schema
+                    } else {
+                        None
+                    },
+                    permit,
+                }
+                .into_http(format);
+            }
+            demand_pagination::ResidentContinuationLookup::RemoteOwner { endpoint } => {
+                if !allow_remote_resident_proxy {
+                    return Err(ApiError::bad_request(
+                        "invalid or expired certified demand continuation",
+                    ));
+                }
+                let timeout_ms = query_policy
+                    .policy
+                    .execution_timeout_ms
+                    .unwrap_or(demand.budget.max_duration_ms);
+                return proxy_resident_query_to_owner(
+                    &state,
+                    &endpoint,
+                    &active.spec.view_id,
+                    requested_output_id.as_deref(),
+                    &request,
+                    demand.scope.as_ref().map(|scope| scope.predicate.as_str()),
+                    format,
+                    timeout_ms,
+                    true,
+                )
+                .await;
+            }
         }
-        .into_http(format);
     }
     let first_record = if continuation {
         None
@@ -1262,6 +1429,28 @@ async fn query_physical_demand(
                 .into_response());
         }
         if !continuation && request.epoch.is_none() {
+            if allow_remote_resident_proxy && outcome.buffered_resident {
+                if let Some(endpoint) = outcome.remote_owner_endpoint.as_deref() {
+                    drop(foreground);
+                    drop(foreground_timer);
+                    let timeout_ms = query_policy
+                        .policy
+                        .execution_timeout_ms
+                        .unwrap_or(demand.budget.max_duration_ms);
+                    return proxy_resident_query_to_owner(
+                        &state,
+                        endpoint,
+                        &active.spec.view_id,
+                        requested_output_id.as_deref(),
+                        &request,
+                        demand.scope.as_ref().map(|scope| scope.predicate.as_str()),
+                        format,
+                        timeout_ms,
+                        false,
+                    )
+                    .await;
+                }
+            }
             if let Some(buffered) = state.buffered_resident_views.get(&active.spec.view_id) {
                 if Some(buffered.logical_epoch) == outcome.checkpoint_epoch {
                     if let Some(runtime) =
@@ -1492,9 +1681,9 @@ async fn query_physical_demand(
     };
     let finish_started = std::time::Instant::now();
     let response = if source_pageable && native_page {
-        demand_pagination::finish_native_page(prepared, response, has_more_native_pages)?
+        demand_pagination::finish_native_page(&state, prepared, response, has_more_native_pages)?
     } else {
-        demand_pagination::finish_page(prepared, response)?
+        demand_pagination::finish_page(&state, prepared, response)?
     };
     view_dependencies::demand_stage("finish_page", finish_started.elapsed(), 0, 0, 0);
     let response_encode_started = std::time::Instant::now();
@@ -3294,6 +3483,8 @@ mod multi_demand_cut_tests {
             read_bytes: 100,
             remaining_rows: 0,
             dependency_mode: "full_closure".into(),
+            buffered_resident: false,
+            remote_owner_endpoint: None,
             checkpoint_record: None,
         }
     }

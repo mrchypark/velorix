@@ -39,6 +39,8 @@ struct Envelope {
 #[serde(deny_unknown_fields)]
 struct ResidentCursor {
     snapshot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_endpoint: Option<String>,
     view_id: String,
     epoch: u64,
     spec_hash: String,
@@ -345,6 +347,19 @@ fn signing_key() -> Result<&'static [u8; 32], ApiError> {
     .map_err(|_| ApiError::internal("continuation signing entropy unavailable"))
 }
 
+fn signing_key_for_state(state: &ApiState) -> Result<[u8; 32], ApiError> {
+    if let Some(key) = state.continuation_signing_key {
+        Ok(key)
+    } else {
+        Ok(*signing_key()?)
+    }
+}
+
+fn mac_with_state(state: &ApiState, bytes: &[u8]) -> Result<Vec<u8>, ApiError> {
+    Ok(mac_with_key(&signing_key_for_state(state)?, bytes))
+}
+
+#[cfg(test)]
 fn mac(bytes: &[u8]) -> Result<Vec<u8>, ApiError> {
     Ok(mac_with_key(signing_key()?, bytes))
 }
@@ -385,11 +400,15 @@ pub(super) fn is_resident_continuation(token: &str) -> bool {
 /// the original `materialization.scope` predicate. The signed cursor is the
 /// authority for that predicate: the server replays it instead of
 /// re-inferring one, which would otherwise widen the certified result.
-pub(super) fn continuation_scope_sql(token: &str) -> Result<Option<String>, ApiError> {
+pub(super) fn continuation_scope_sql(
+    state: &ApiState,
+    token: &str,
+) -> Result<Option<String>, ApiError> {
+    let key = signing_key_for_state(state)?;
     if is_resident_continuation(token) {
-        Ok(decode_resident(token)?.scope_sql)
+        Ok(decode_resident_with_key(token, &key)?.scope_sql)
     } else {
-        Ok(decode(token)?.scope_sql)
+        Ok(decode_with_key(token, &key)?.scope_sql)
     }
 }
 
@@ -407,6 +426,7 @@ fn verify_envelope_mac(bytes: &[u8], provided: &[u8], key: &[u8; 32]) -> Result<
     Ok(())
 }
 
+#[cfg(test)]
 fn decode(token: &str) -> Result<Cursor, ApiError> {
     decode_with_key(token, signing_key()?)
 }
@@ -422,7 +442,7 @@ fn decode_with_key(token: &str, key: &[u8; 32]) -> Result<Cursor, ApiError> {
     Ok(envelope.cursor)
 }
 
-fn decode_resident(token: &str) -> Result<ResidentCursor, ApiError> {
+fn decode_resident_with_key(token: &str, key: &[u8; 32]) -> Result<ResidentCursor, ApiError> {
     if token.len() > MAX_TOKEN_BYTES {
         return Err(invalid());
     }
@@ -430,15 +450,18 @@ fn decode_resident(token: &str) -> Result<ResidentCursor, ApiError> {
         serde_json::from_str(token.strip_prefix(RESIDENT_PREFIX).ok_or_else(invalid)?)
             .map_err(|_| invalid())?;
     let bytes = serde_json::to_vec(&envelope.cursor).map_err(ApiError::internal)?;
-    verify_envelope_mac(&bytes, &envelope.mac, signing_key()?)?;
+    verify_envelope_mac(&bytes, &envelope.mac, key)?;
     Ok(envelope.cursor)
 }
 
-fn encode_resident_token(cursor: &ResidentCursor) -> Result<String, ApiError> {
+fn encode_resident_token_with_state(
+    state: &ApiState,
+    cursor: &ResidentCursor,
+) -> Result<String, ApiError> {
     let bytes = serde_json::to_vec(cursor).map_err(ApiError::internal)?;
     let envelope = ResidentEnvelope {
         cursor: cursor.clone(),
-        mac: mac(&bytes)?,
+        mac: mac_with_state(state, &bytes)?,
     };
     let token = format!(
         "{RESIDENT_PREFIX}{}",
@@ -452,10 +475,10 @@ fn encode_resident_token(cursor: &ResidentCursor) -> Result<String, ApiError> {
     Ok(token)
 }
 
-fn ensure_resident_token_fits(cursor: &ResidentCursor) -> Result<(), ApiError> {
+fn ensure_resident_token_fits(state: &ApiState, cursor: &ResidentCursor) -> Result<(), ApiError> {
     let mut largest_cursor = cursor.clone();
     largest_cursor.offset = usize::MAX;
-    encode_resident_token(&largest_cursor).map(|_| ())
+    encode_resident_token_with_state(state, &largest_cursor).map(|_| ())
 }
 
 pub(super) fn page_row_limit(
@@ -528,6 +551,11 @@ pub(super) type ResidentContinuationPage = (
     Option<String>,
 );
 
+pub(super) enum ResidentContinuationLookup {
+    Local(ResidentContinuationPage),
+    RemoteOwner { endpoint: String },
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paginate_resident_first_page(
     state: &ApiState,
@@ -565,8 +593,12 @@ pub(super) fn paginate_resident_first_page(
     };
     let (paged_batches, end, total) = slice_batches(result_schema, &snapshot.batches, 0, limit)?;
     let token = if end < total {
+        let owner_endpoint = (!state.owner_endpoint.is_empty())
+            .then(|| state.owner_endpoint.clone())
+            .filter(|ep| owner_routing::validate_owner_endpoint(ep).is_ok());
         let cursor = ResidentCursor {
             snapshot_id,
+            owner_endpoint,
             view_id: active.spec.view_id.clone(),
             epoch: logical_epoch,
             spec_hash: active.spec_hash.clone(),
@@ -577,8 +609,8 @@ pub(super) fn paginate_resident_first_page(
             query_hash,
             offset: end,
         };
-        ensure_resident_token_fits(&cursor)?;
-        Some(encode_resident_token(&cursor)?)
+        ensure_resident_token_fits(state, &cursor)?;
+        Some(encode_resident_token_with_state(state, &cursor)?)
     } else {
         None
     };
@@ -595,12 +627,13 @@ pub(super) fn serve_resident_continuation(
     scope_sql: Option<&str>,
     token: &str,
     policy: QueryPolicy,
-) -> Result<ResidentContinuationPage, ApiError> {
+) -> Result<ResidentContinuationLookup, ApiError> {
     let limit = page_row_limit(request, policy)?;
     let identity = active_standing_runtime_identity(active).ok_or_else(invalid)?;
     let scope_hash = demand_materialization::scope_hash(scope_sql)?;
     let query_hash = query_hash_for_request(state, identity, request)?;
-    let mut cursor = decode_resident(token)?;
+    let key = signing_key_for_state(state)?;
+    let mut cursor = decode_resident_with_key(token, &key)?;
     if scope_sql.is_some() && scope_sql != cursor.scope_sql.as_deref() {
         return Err(invalid());
     }
@@ -614,31 +647,40 @@ pub(super) fn serve_resident_continuation(
     {
         return Err(invalid());
     }
-    let snapshot = state
+    let Some(snapshot) = state
         .buffered_resident_views
         .get_page_snapshot(&cursor.snapshot_id)
-        .ok_or_else(invalid)?;
+    else {
+        if let Some(ep) = cursor.owner_endpoint.as_deref() {
+            if ep != state.owner_endpoint && owner_routing::validate_owner_endpoint(ep).is_ok() {
+                return Ok(ResidentContinuationLookup::RemoteOwner {
+                    endpoint: ep.to_string(),
+                });
+            }
+        }
+        return Err(invalid());
+    };
     let (paged_batches, end, total) =
         slice_batches(&snapshot.schema, &snapshot.batches, cursor.offset, limit)?;
     let next_token = if end < total {
         cursor.offset = end;
-        Some(encode_resident_token(&cursor)?)
+        Some(encode_resident_token_with_state(state, &cursor)?)
     } else {
         None
     };
-    Ok((
+    Ok(ResidentContinuationLookup::Local((
         snapshot.schema.clone(),
         paged_batches,
         cursor.epoch,
         next_token,
-    ))
+    )))
 }
 
-fn encode_token(cursor: &Cursor) -> Result<String, ApiError> {
+fn encode_token_with_key(cursor: &Cursor, key: &[u8; 32]) -> Result<String, ApiError> {
     let bytes = serde_json::to_vec(cursor).map_err(ApiError::internal)?;
     let envelope = Envelope {
         cursor: cursor.clone(),
-        mac: mac(&bytes)?,
+        mac: mac_with_key(key, &bytes),
     };
     let token = format!(
         "{PREFIX}{}",
@@ -652,12 +694,22 @@ fn encode_token(cursor: &Cursor) -> Result<String, ApiError> {
     Ok(token)
 }
 
-fn ensure_token_fits(cursor: &Cursor) -> Result<(), ApiError> {
+#[cfg(test)]
+fn encode_token(cursor: &Cursor) -> Result<String, ApiError> {
+    encode_token_with_key(cursor, signing_key()?)
+}
+
+fn ensure_token_fits_with_key(cursor: &Cursor, key: &[u8; 32]) -> Result<(), ApiError> {
     // Future offsets cannot exceed usize::MAX. Check that largest serialized
     // offset before the caller executes the query that may return a token.
     let mut largest_cursor = cursor.clone();
     largest_cursor.offset = usize::MAX;
-    encode_token(&largest_cursor).map(|_| ())
+    encode_token_with_key(&largest_cursor, key).map(|_| ())
+}
+
+#[cfg(test)]
+fn ensure_token_fits(cursor: &Cursor) -> Result<(), ApiError> {
+    ensure_token_fits_with_key(cursor, signing_key()?)
 }
 
 /// Resolve an authenticated historical checkpoint through its immutable
@@ -704,8 +756,9 @@ async fn prepare_page_inner(
     let scope_hash = demand_materialization::scope_hash(scope_sql)?;
     let query_hash = query_hash_for_request(state, identity, request)?;
     let limit = page_row_limit(request, policy)?;
+    let signing_key = signing_key_for_state(state)?;
     let (record, cursor) = if let Some(token) = request.page_token.as_deref() {
-        let cursor = decode(token)?;
+        let cursor = decode_with_key(token, &signing_key)?;
         // The signed cursor is the only authority for the certified scope on a
         // continuation. A caller-supplied scope that disagrees with the
         // certified one must not silently retarget the pinned result.
@@ -861,7 +914,7 @@ async fn prepare_page_inner(
     {
         return Err(invalid());
     }
-    ensure_token_fits(&cursor)?;
+    ensure_token_fits_with_key(&cursor, &signing_key)?;
     Ok(PreparedPage {
         record,
         cursor,
@@ -872,6 +925,7 @@ async fn prepare_page_inner(
 /// Slice only an already policy-validated, scope-filtered result. The caller
 /// keeps its existing query permit and response byte/memory limits unchanged.
 pub(super) fn finish_page(
+    state: &ApiState,
     mut prepared: PreparedPage,
     mut result: ViewQueryBatches,
 ) -> Result<ViewQueryBatches, ApiError> {
@@ -891,12 +945,14 @@ pub(super) fn finish_page(
     result.response.batches = batches;
     if end < total {
         prepared.cursor.offset = end;
-        result.response.next_page_token = Some(encode_token(&prepared.cursor)?);
+        let key = signing_key_for_state(state)?;
+        result.response.next_page_token = Some(encode_token_with_key(&prepared.cursor, &key)?);
     }
     Ok(result)
 }
 
 pub(super) fn finish_native_page(
+    state: &ApiState,
     mut prepared: PreparedPage,
     mut result: ViewQueryBatches,
     has_more: bool,
@@ -926,7 +982,8 @@ pub(super) fn finish_native_page(
             .offset
             .checked_add(rows)
             .ok_or_else(invalid)?;
-        result.response.next_page_token = Some(encode_token(&prepared.cursor)?);
+        let key = signing_key_for_state(state)?;
+        result.response.next_page_token = Some(encode_token_with_key(&prepared.cursor, &key)?);
     }
     Ok(result)
 }

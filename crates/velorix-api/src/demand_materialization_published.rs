@@ -119,6 +119,8 @@ pub(crate) async fn completed_published_preflight(
                         read_bytes: 0,
                         remaining_rows: 0,
                         dependency_mode: "full_closure".into(),
+                        buffered_resident: false,
+                        remote_owner_endpoint: None,
                         checkpoint_record: None,
                     }));
                 }
@@ -499,6 +501,8 @@ pub(crate) async fn completed_published_preflight(
         read_bytes: 0,
         remaining_rows: 0,
         dependency_mode: "full_closure".into(),
+        buffered_resident: false,
+        remote_owner_endpoint: None,
         checkpoint_record: Some(previous.clone()),
     }))
 }
@@ -906,6 +910,8 @@ pub(super) async fn materialize_published_demand(
                             read_bytes: migration_bytes,
                             remaining_rows: 0,
                             dependency_mode: "full_closure".into(),
+                            buffered_resident: false,
+                            remote_owner_endpoint: None,
                             checkpoint_record: None,
                         });
                     }
@@ -1039,6 +1045,8 @@ pub(super) async fn materialize_published_demand(
                         read_bytes,
                         remaining_rows: 1,
                         dependency_mode: "full_closure".into(),
+                        buffered_resident: false,
+                        remote_owner_endpoint: None,
                         checkpoint_record: None,
                     });
                 }
@@ -1111,6 +1119,8 @@ pub(super) async fn materialize_published_demand(
             read_bytes,
             remaining_rows: 0,
             dependency_mode: "full_closure".into(),
+            buffered_resident: false,
+            remote_owner_endpoint: None,
             checkpoint_record: previous.clone().map(Arc::new),
         });
     }
@@ -1684,6 +1694,8 @@ pub(super) async fn materialize_published_demand(
         read_bytes,
         remaining_rows,
         dependency_mode: "full_closure".into(),
+        buffered_resident: false,
+        remote_owner_endpoint: None,
         checkpoint_record: None,
     })
 }

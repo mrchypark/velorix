@@ -1369,4 +1369,407 @@ mod tests {
         .await;
         assert_eq!(st_evicted, StatusCode::BAD_REQUEST);
     }
+
+    async fn spawn_ha_api_server(
+        store: Arc<dyn ObjectStore>,
+        meta: Arc<dyn MetaStore>,
+        owner_id: &str,
+        signing_key: [u8; 32],
+    ) -> (ApiState, String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://{addr}");
+        let state = test_authoritative_api_state_with_store(store, owner_id, meta)
+            .await
+            .with_api_bearer_token("ha-test-bearer-token-0123456789abcdef")
+            .unwrap()
+            .with_owner_endpoint(endpoint.clone())
+            .unwrap()
+            .with_continuation_signing_key(signing_key)
+            .with_checkpoint_full_interval(30)
+            .with_checkpoint_persist_interval_epochs(30)
+            .with_inline_small_checkpoint_artifacts(true)
+            .with_standing_runtime_owner_ttl_ms(2_000);
+        let router = app(state.clone());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (state, endpoint, handle)
+    }
+
+    async fn http_post_json(
+        client: &reqwest::Client,
+        base: &str,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let resp = client
+            .post(format!("{base}{path}"))
+            .bearer_auth("ha-test-bearer-token-0123456789abcdef")
+            .header(header::ACCEPT, "application/json")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap();
+        let json: Value = resp.json().await.unwrap();
+        (status, json)
+    }
+
+    async fn http_query_until_ok(
+        client: &reqwest::Client,
+        base: &str,
+        view_id: &str,
+        body: Value,
+    ) -> Value {
+        for _ in 0..20 {
+            let (st, resp) = http_post_json(
+                client,
+                base,
+                &format!("/v1/views/{view_id}/query"),
+                body.clone(),
+            )
+            .await;
+            if st == StatusCode::OK {
+                return resp;
+            }
+            if st == StatusCode::ACCEPTED {
+                let (sb, bb) = http_post_json(
+                    client,
+                    base,
+                    &format!("/v1/views/{view_id}/backfill"),
+                    json!({"budget": {"batch_limit": 32, "max_rows": 100_000, "max_bytes": 67_108_864, "max_duration_ms": 60_000}}),
+                )
+                .await;
+                assert!(
+                    sb == StatusCode::OK || sb == StatusCode::CREATED || sb == StatusCode::ACCEPTED,
+                    "{bb}"
+                );
+                continue;
+            }
+            panic!("query {base}/v1/views/{view_id}/query: {st} {resp}");
+        }
+        panic!("query {base}/v1/views/{view_id}/query did not complete");
+    }
+
+    #[tokio::test]
+    async fn ha_two_api_unflushed_buffered_cross_instance_query_succeeds_with_zero_409_and_zero_view_puts(
+    ) {
+        let counts = ObjectStoreAccessCounts::default();
+        let store: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(
+            Arc::new(InMemory::new()),
+            counts.clone(),
+        ));
+        let meta: Arc<dyn MetaStore> =
+            Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+        let key = [0x5au8; 32];
+        let (state1, ep1, h1) =
+            spawn_ha_api_server(Arc::clone(&store), Arc::clone(&meta), "ha-api-1", key).await;
+        let (_state2, ep2, h2) =
+            spawn_ha_api_server(Arc::clone(&store), Arc::clone(&meta), "ha-api-2", key).await;
+        let client = reqwest::Client::new();
+
+        let (st_r, br) = http_post_json(
+            &client,
+            &ep1,
+            "/v1/relations",
+            json!({
+                "catalog": {
+                    "relation_schema": {
+                        "relation_id": "metrics",
+                        "relation_name": "metrics",
+                        "relation_version": "v1",
+                        "columns": [
+                            {"column_id": "device_id", "name": "device_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                            {"column_id": "ts", "name": "ts", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                            {"column_id": "power", "name": "power", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 2}
+                        ],
+                        "primary_key_column_ids": ["device_id", "ts"],
+                        "allowed_operations": ["insert"],
+                        "event_time_column_id": "ts"
+                    },
+                    "adapter_id": "incremental-adapter-generic-v1"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_r, StatusCode::CREATED, "{br}");
+
+        let (st_v, bv) = http_post_json(
+            &client,
+            &ep1,
+            "/v1/views",
+            json!({
+                "view_id": "ha_agg",
+                "input_relation_id": "metrics",
+                "input_relation_version": "v1",
+                "sql": "SELECT device_id, SUM(power) AS total_p FROM metrics GROUP BY device_id",
+                "response_formats": ["json"]
+            }),
+        )
+        .await;
+        assert!(
+            st_v == StatusCode::OK || st_v == StatusCode::CREATED,
+            "{bv}"
+        );
+
+        // Tick 1: durable base checkpoint (epoch 1) owned by API 1.
+        let (si1, bi1) = http_post_json(
+            &client,
+            &ep1,
+            "/v1/relations/metrics/ingest",
+            json!({
+                "relation_id": "metrics",
+                "relation_version": "v1",
+                "stream_id": "metrics-s0",
+                "partition_id": 0,
+                "start_offset_inclusive": 0,
+                "event_time_watermark": {"event_time_column_id": "ts", "max_observed_event_time_ns": 100, "watermark_ns": 100},
+                "rows": [{"device_id": "d1", "ts": 100, "power": 10}]
+            }),
+        )
+        .await;
+        assert!(si1 == StatusCode::OK || si1 == StatusCode::CREATED, "{bi1}");
+        assert_eq!(
+            http_query_until_ok(&client, &ep1, "ha_agg", json!({})).await["rows"][0]["total_p"],
+            10
+        );
+
+        // Tick 2: unflushed resident buffer on API 1 (epoch 2).
+        let puts_before = counts.put_paths().len();
+        let (si2, bi2) = http_post_json(
+            &client,
+            &ep1,
+            "/v1/relations/metrics/ingest",
+            json!({
+                "relation_id": "metrics",
+                "relation_version": "v1",
+                "stream_id": "metrics-s0",
+                "partition_id": 0,
+                "start_offset_inclusive": 1,
+                "event_time_watermark": {"event_time_column_id": "ts", "max_observed_event_time_ns": 200, "watermark_ns": 200},
+                "rows": [{"device_id": "d1", "ts": 200, "power": 25}]
+            }),
+        )
+        .await;
+        assert!(si2 == StatusCode::OK || si2 == StatusCode::CREATED, "{bi2}");
+        assert_eq!(
+            http_query_until_ok(&client, &ep1, "ha_agg", json!({})).await["rows"][0]["total_p"],
+            35
+        );
+        assert!(state1.buffered_resident_views.get("ha_agg").is_some());
+
+        // 20 concurrent queries to API 1 and 20 concurrent queries to API 2: 0 HTTP 409, 0 view S3 PUTs!
+        let mut futs = Vec::new();
+        for i in 0..40 {
+            let client = client.clone();
+            let ep = if i % 2 == 0 { ep1.clone() } else { ep2.clone() };
+            futs.push(tokio::spawn(async move {
+                http_post_json(&client, &ep, "/v1/views/ha_agg/query", json!({})).await
+            }));
+        }
+        for fut in futs {
+            let (st, body) = fut.await.unwrap();
+            assert_eq!(
+                st,
+                StatusCode::OK,
+                "cross-API buffered query failed: {body}"
+            );
+            assert_eq!(body["logical_epoch"], 2, "{body}");
+            assert_eq!(body["rows"][0]["total_p"], 35, "{body}");
+        }
+        assert_eq!(
+            view_puts_since(&counts, puts_before),
+            0,
+            "unflushed cross-API HA queries must perform 0 view S3 PUTs"
+        );
+        h1.abort();
+        h2.abort();
+    }
+
+    #[tokio::test]
+    async fn ha_two_api_pagination_works_across_instances_and_restarts() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let meta: Arc<dyn MetaStore> =
+            Arc::new(DurableCapabilityMetaStore::new(InMemoryMetaStore::default()));
+        let key = [0x7bu8; 32];
+        let (state1, ep1, h1) =
+            spawn_ha_api_server(Arc::clone(&store), Arc::clone(&meta), "ha-pg-1", key).await;
+        let (_state2, ep2, h2) =
+            spawn_ha_api_server(Arc::clone(&store), Arc::clone(&meta), "ha-pg-2", key).await;
+        let client = reqwest::Client::new();
+
+        let (st_r, br) = http_post_json(
+            &client,
+            &ep1,
+            "/v1/relations",
+            json!({
+                "catalog": {
+                    "relation_schema": {
+                        "relation_id": "metrics",
+                        "relation_name": "metrics",
+                        "relation_version": "v1",
+                        "columns": [
+                            {"column_id": "device_id", "name": "device_id", "logical_type": {"kind": "utf8"}, "physical_arrow_type": {"kind": "utf8"}, "nullable": false, "ordinal": 0},
+                            {"column_id": "ts", "name": "ts", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 1},
+                            {"column_id": "power", "name": "power", "logical_type": {"kind": "int64"}, "physical_arrow_type": {"kind": "int64"}, "nullable": false, "ordinal": 2}
+                        ],
+                        "primary_key_column_ids": ["device_id", "ts"],
+                        "allowed_operations": ["insert"],
+                        "event_time_column_id": "ts"
+                    },
+                    "adapter_id": "incremental-adapter-generic-v1"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_r, StatusCode::CREATED, "{br}");
+
+        let (st_v, bv) = http_post_json(
+            &client,
+            &ep1,
+            "/v1/views",
+            json!({
+                "view_id": "ha_paged",
+                "input_relation_id": "metrics",
+                "input_relation_version": "v1",
+                "sql": "SELECT device_id, ts, power FROM metrics WHERE power >= 0",
+                "response_formats": ["json"]
+            }),
+        )
+        .await;
+        assert!(
+            st_v == StatusCode::OK || st_v == StatusCode::CREATED,
+            "{bv}"
+        );
+
+        // Tick 1 (durable, 2 rows) + Tick 2 (buffered on API 1, 5 total rows).
+        http_post_json(
+            &client,
+            &ep1,
+            "/v1/relations/metrics/ingest",
+            json!({
+                "relation_id": "metrics",
+                "relation_version": "v1",
+                "stream_id": "metrics-s0",
+                "partition_id": 0,
+                "start_offset_inclusive": 0,
+                "event_time_watermark": {"event_time_column_id": "ts", "max_observed_event_time_ns": 101, "watermark_ns": 101},
+                "rows": [
+                    {"device_id": "d1", "ts": 100, "power": 1},
+                    {"device_id": "d2", "ts": 101, "power": 2}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(
+            http_query_until_ok(&client, &ep1, "ha_paged", json!({})).await["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        http_post_json(
+            &client,
+            &ep1,
+            "/v1/relations/metrics/ingest",
+            json!({
+                "relation_id": "metrics",
+                "relation_version": "v1",
+                "stream_id": "metrics-s0",
+                "partition_id": 0,
+                "start_offset_inclusive": 2,
+                "event_time_watermark": {"event_time_column_id": "ts", "max_observed_event_time_ns": 202, "watermark_ns": 202},
+                "rows": [
+                    {"device_id": "d3", "ts": 200, "power": 3},
+                    {"device_id": "d4", "ts": 201, "power": 4},
+                    {"device_id": "d5", "ts": 202, "power": 5}
+                ]
+            }),
+        )
+        .await;
+
+        // Part A: resident-page-v1 minted on API 1, continued on API 2, finished on API 1.
+        let p1 = http_query_until_ok(&client, &ep1, "ha_paged", json!({"max_rows": 2})).await;
+        assert_eq!(p1["logical_epoch"], 2);
+        let tok1 = p1["next_page_token"].as_str().unwrap();
+        assert!(tok1.starts_with("resident-page-v1:"));
+
+        let (st2, p2) = http_post_json(
+            &client,
+            &ep2,
+            "/v1/views/ha_paged/query",
+            json!({"page_token": tok1, "max_rows": 2}),
+        )
+        .await;
+        assert_eq!(
+            st2,
+            StatusCode::OK,
+            "API 2 failed resident continuation: {p2}"
+        );
+        assert_eq!(p2["logical_epoch"], 2);
+        assert_eq!(p2["rows"].as_array().unwrap().len(), 2);
+        let tok2 = p2["next_page_token"].as_str().unwrap();
+
+        let (st3, p3) = http_post_json(
+            &client,
+            &ep1,
+            "/v1/views/ha_paged/query",
+            json!({"page_token": tok2, "max_rows": 2}),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK, "{p3}");
+        assert_eq!(p3["logical_epoch"], 2);
+        assert_eq!(p3["rows"].as_array().unwrap().len(), 1);
+        assert!(p3.get("next_page_token").is_none() || p3["next_page_token"].is_null());
+
+        // Part B: durable demand-page-v1 survives cross-instance routing AND API 1 restart.
+        let flushed = flush_view_checkpoint(&state1, "ha_paged").await.unwrap();
+        assert_eq!(flushed, Some(2));
+        let dp1 = http_query_until_ok(&client, &ep1, "ha_paged", json!({"max_rows": 2})).await;
+        assert_eq!(dp1["logical_epoch"], 2);
+        let dtok1 = dp1["next_page_token"].as_str().unwrap();
+        assert!(dtok1.starts_with("demand-page-v1:"));
+
+        let (dst2, dp2) = http_post_json(
+            &client,
+            &ep2,
+            "/v1/views/ha_paged/query",
+            json!({"page_token": dtok1, "max_rows": 2}),
+        )
+        .await;
+        assert_eq!(
+            dst2,
+            StatusCode::OK,
+            "API 2 failed durable continuation: {dp2}"
+        );
+        assert_eq!(dp2["logical_epoch"], 2);
+        assert_eq!(dp2["rows"].as_array().unwrap().len(), 2);
+        let dtok2 = dp2["next_page_token"].as_str().unwrap();
+
+        // Restart API 1 with the SAME shared continuation signing key.
+        h1.abort();
+        drop(state1);
+        let (_state1_restarted, ep1_restarted, h1r) =
+            spawn_ha_api_server(Arc::clone(&store), Arc::clone(&meta), "ha-pg-1", key).await;
+        let (dst3, dp3) = http_post_json(
+            &client,
+            &ep1_restarted,
+            "/v1/views/ha_paged/query",
+            json!({"page_token": dtok2, "max_rows": 2}),
+        )
+        .await;
+        assert_eq!(
+            dst3,
+            StatusCode::OK,
+            "restarted API 1 failed durable continuation: {dp3}"
+        );
+        assert_eq!(dp3["logical_epoch"], 2);
+        assert_eq!(dp3["rows"].as_array().unwrap().len(), 1);
+        assert!(dp3.get("next_page_token").is_none() || dp3["next_page_token"].is_null());
+
+        h1r.abort();
+        h2.abort();
+    }
 }

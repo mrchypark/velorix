@@ -136,6 +136,9 @@ pub struct RhizaKvMetaStore {
     /// this node so `subscribe_root_changes` remains live even when managed
     /// `rhizadb 0.55.2` omits `nextSub` initialization (`handle_exhausted`).
     local_root_tx: tokio::sync::broadcast::Sender<crate::MetaRootChangeEvent>,
+    /// Broadcast shutdown signal so all `subscribe_root_changes` forwarder
+    /// tasks and native subscriptions exit cleanly before `RhizaKvStore::close`.
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     /// Forces one simulated CAS conflict for the retry regression test.
     #[cfg(test)]
     conflict_once: Arc<AtomicBool>,
@@ -175,6 +178,7 @@ impl RhizaKvMetaStore {
         let stripes = (0..STRIPE_COUNT).map(|_| Mutex::new(())).collect();
         let graph_sync_locks = (0..STRIPE_COUNT).map(|_| Mutex::new(())).collect();
         let (local_root_tx, _) = tokio::sync::broadcast::channel(256);
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         Self {
             sql,
             stripes: Arc::new(stripes),
@@ -182,9 +186,15 @@ impl RhizaKvMetaStore {
             graph_sync_locks: Arc::new(graph_sync_locks),
             root_notifications: true,
             local_root_tx,
+            shutdown_tx,
             #[cfg(test)]
             conflict_once: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn signal_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.sql.kv().signal_shutdown();
     }
 
     fn graph_sync_stripe(&self, scope: &crate::ActiveViewRegistryScopeV1, view_id: &str) -> usize {
@@ -1936,6 +1946,11 @@ impl MetaStore for RhizaKvMetaStore {
     async fn subscribe_root_changes(
         &self,
     ) -> Result<mpsc::Receiver<crate::MetaRootChangeEvent>, MetaStoreError> {
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let (tx, rx) = mpsc::channel(64);
+        if *shutdown_rx.borrow() {
+            return Ok(rx);
+        }
         let mut ephemeral = self.subscribe_ephemeral_root_hints(64).await.ok();
         let mut tables = self
             .watch_tables(
@@ -1949,7 +1964,6 @@ impl MetaStore for RhizaKvMetaStore {
             .ok();
         let mut local_rx = self.local_root_tx.subscribe();
         let sql = self.sql.clone();
-        let (tx, rx) = mpsc::channel(64);
         let initial_tick = if tables.is_none() {
             sql.clock_local_tick().await.ok().flatten().unwrap_or(0)
         } else {
@@ -1960,13 +1974,19 @@ impl MetaStore for RhizaKvMetaStore {
             let mut poll = tokio::time::interval(std::time::Duration::from_millis(50));
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                if tx.is_closed() {
+                if tx.is_closed() || *shutdown_rx.borrow() {
                     break;
                 }
                 let use_poll = tables.is_none();
                 let use_eph = ephemeral.is_some();
                 let use_tbl = tables.is_some();
                 tokio::select! {
+                    _ = tx.closed() => break,
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
                     msg = async {
                         match ephemeral.as_mut() {
                             Some(s) => s.recv().await,
@@ -2826,6 +2846,30 @@ mod tests {
             .expect("root change channel closed");
         assert_eq!(event.operation, "rhiza_table_commit");
         assert_eq!(event.logical_tick, committed_tick);
+    }
+
+    #[tokio::test]
+    async fn ha_watch_subscriptions_release_all_db_refs_on_shutdown_and_disconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = RhizaKvStore::open_config(
+            rhizadb::Config::new(dir.path())
+                .node_id("meta-ha-shutdown-node")
+                .local(),
+        )
+        .await
+        .unwrap();
+        let store = RhizaKvMetaStore::new(kv.clone());
+        // Simulate two cached API instances watching root changes concurrently.
+        let sub1 = MetaStore::subscribe_root_changes(&store).await.unwrap();
+        let sub2 = MetaStore::subscribe_root_changes(&store).await.unwrap();
+        drop(sub1);
+        // Server shutdown signals both forwarder tasks and native blocking loops.
+        store.signal_shutdown();
+        drop(sub2);
+        drop(store);
+        kv.close()
+            .await
+            .expect("all Rhiza DB refs must drain cleanly on graceful shutdown");
     }
 
     #[tokio::test]

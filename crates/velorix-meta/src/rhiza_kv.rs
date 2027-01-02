@@ -1,9 +1,7 @@
 //! Embedded Rhiza SQL / Graph / PubSub transport backed by `rhizadb::App`.
 pub use rhizadb::WriteDurability;
 use serde_json::Value;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -108,6 +106,9 @@ pub struct RhizaKvStore {
     /// [`RhizaKvStore::open_operator_managed`] started one. `None` means this
     /// store serves no operator endpoints.
     recovery_address: Option<String>,
+    shutdown: Arc<AtomicBool>,
+    active_subscriptions: Arc<AtomicUsize>,
+    sub_done: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     get_calls: Arc<AtomicUsize>,
 }
@@ -160,6 +161,9 @@ impl RhizaKvStore {
             Ok(Self {
                 db: Arc::new(rhizadb::App::Direct(db)),
                 recovery_address: Some(address),
+                shutdown: Arc::new(AtomicBool::new(false)),
+                active_subscriptions: Arc::new(AtomicUsize::new(0)),
+                sub_done: Arc::new(tokio::sync::Notify::new()),
                 #[cfg(test)]
                 get_calls: Arc::new(AtomicUsize::new(0)),
             })
@@ -188,6 +192,9 @@ impl RhizaKvStore {
         Ok(Self {
             db: Arc::new(db),
             recovery_address: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            active_subscriptions: Arc::new(AtomicUsize::new(0)),
+            sub_done: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             get_calls: Arc::new(AtomicUsize::new(0)),
         })
@@ -203,9 +210,16 @@ impl RhizaKvStore {
         Self {
             db: Arc::new(rhizadb::App::Direct(db)),
             recovery_address: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            active_subscriptions: Arc::new(AtomicUsize::new(0)),
+            sub_done: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             get_calls: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub fn signal_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -449,16 +463,38 @@ impl RhizaKvStore {
                 Arc<rhizadb::App>,
                 mpsc::Sender<T>,
                 Arc<AtomicBool>,
+                Arc<AtomicBool>,
                 tokio::sync::oneshot::Sender<Result<(), RhizaKvError>>,
             ) + Send
             + 'static,
     {
         let db = Arc::clone(&self.db);
+        let store_shutdown = Arc::clone(&self.shutdown);
+        let active_subscriptions = Arc::clone(&self.active_subscriptions);
+        let sub_done = Arc::clone(&self.sub_done);
+        active_subscriptions.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel(channel_capacity.max(1));
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let (init_tx, init_rx) = tokio::sync::oneshot::channel();
-        let task = tokio::task::spawn_blocking(move || run_loop(db, tx, stop_flag, init_tx));
+        let task = tokio::task::spawn_blocking(move || {
+            struct SubGuard {
+                active: Arc<AtomicUsize>,
+                done: Arc<tokio::sync::Notify>,
+            }
+            impl Drop for SubGuard {
+                fn drop(&mut self) {
+                    self.active.fetch_sub(1, Ordering::SeqCst);
+                    self.done.notify_waiters();
+                }
+            }
+            let _guard = SubGuard {
+                active: active_subscriptions,
+                done: sub_done,
+            };
+            run_loop(db, tx, stop_flag, store_shutdown, init_tx);
+            // `db` is moved into `run_loop` and dropped before `_guard` drops.
+        });
         init_rx.await.map_err(|e| RhizaKvError::Operation {
             code: "join_error".into(),
             message: e.to_string(),
@@ -489,23 +525,27 @@ impl RhizaKvStore {
         channel_capacity: usize,
     ) -> Result<RhizaTipStream, RhizaKvError> {
         let (rx, stop, task) = self
-            .spawn_subscription(channel_capacity, move |app, tx, stop_flag, init_tx| {
-                let sub_res = match &tables {
-                    Some(t) => {
-                        let refs: Vec<&str> = t.iter().map(String::as_str).collect();
-                        app.watch_tables(&refs)
-                    }
-                    None => app.watch_tip(),
-                };
-                drive_subscription(
-                    sub_res,
-                    tx,
-                    stop_flag,
-                    init_tx,
-                    |sub| sub.recv_timeout(100),
-                    |sub| sub.unsubscribe(),
-                );
-            })
+            .spawn_subscription(
+                channel_capacity,
+                move |app, tx, stop_flag, store_shutdown, init_tx| {
+                    let sub_res = match &tables {
+                        Some(t) => {
+                            let refs: Vec<&str> = t.iter().map(String::as_str).collect();
+                            app.watch_tables(&refs)
+                        }
+                        None => app.watch_tip(),
+                    };
+                    drive_subscription(
+                        sub_res,
+                        tx,
+                        stop_flag,
+                        store_shutdown,
+                        init_tx,
+                        |sub| sub.recv_timeout(100),
+                        |sub| sub.unsubscribe(),
+                    );
+                },
+            )
             .await?;
         Ok(RhizaTipStream {
             rx,
@@ -536,16 +576,20 @@ impl RhizaKvStore {
     ) -> Result<RhizaNotificationStream, RhizaKvError> {
         let topic = topic.into();
         let (rx, stop, task) = self
-            .spawn_subscription(channel_capacity, move |app, tx, stop_flag, init_tx| {
-                drive_subscription(
-                    app.ephemeral_subscribe(&topic),
-                    tx,
-                    stop_flag,
-                    init_tx,
-                    |sub| sub.recv_timeout(100),
-                    |sub| sub.unsubscribe(),
-                );
-            })
+            .spawn_subscription(
+                channel_capacity,
+                move |app, tx, stop_flag, store_shutdown, init_tx| {
+                    drive_subscription(
+                        app.ephemeral_subscribe(&topic),
+                        tx,
+                        stop_flag,
+                        store_shutdown,
+                        init_tx,
+                        |sub| sub.recv_timeout(100),
+                        |sub| sub.unsubscribe(),
+                    );
+                },
+            )
             .await?;
         Ok(RhizaNotificationStream {
             rx,
@@ -561,6 +605,19 @@ impl RhizaKvStore {
     }
 
     pub async fn close(self) -> Result<(), RhizaKvError> {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while Arc::strong_count(&self.db) > 1
+            || self.active_subscriptions.load(Ordering::SeqCst) > 0
+        {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::select! {
+                _ = self.sub_done.notified() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+            }
+        }
         let db = Arc::try_unwrap(self.db)
             .map_err(|a| RhizaKvError::OutstandingReferences(Arc::strong_count(&a)))?;
         tokio::task::spawn_blocking(move || {
@@ -582,6 +639,7 @@ fn drive_subscription<S, T>(
     open: Result<S, rhizadb::Error>,
     tx: mpsc::Sender<T>,
     stop_flag: Arc<AtomicBool>,
+    store_shutdown: Arc<AtomicBool>,
     init_tx: tokio::sync::oneshot::Sender<Result<(), RhizaKvError>>,
     mut recv: impl FnMut(&mut S) -> Result<T, rhizadb::Error>,
     mut unsubscribe: impl FnMut(&mut S) -> Result<(), rhizadb::Error>,
@@ -596,7 +654,7 @@ fn drive_subscription<S, T>(
             return;
         }
     };
-    while !stop_flag.load(Ordering::SeqCst) {
+    while !stop_flag.load(Ordering::SeqCst) && !store_shutdown.load(Ordering::SeqCst) {
         match recv(&mut sub) {
             Ok(item) => {
                 if tx.blocking_send(item).is_err() {

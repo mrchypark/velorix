@@ -5477,13 +5477,21 @@ where
                 })?;
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
-                let msg = proto::RootChangeEvent {
-                    operation: event.operation,
-                    logical_tick: event.logical_tick,
-                };
-                if tx.send(Ok(msg)).await.is_err() {
-                    break;
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    maybe_event = events.recv() => match maybe_event {
+                        Some(event) => {
+                            let msg = proto::RootChangeEvent {
+                                operation: event.operation,
+                                logical_tick: event.logical_tick,
+                            };
+                            if tx.send(Ok(msg)).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
                 }
             }
         });
