@@ -360,12 +360,24 @@ async fn persist_standing_runtime_checkpoint_inner(
             let mut persisted_writes = 0usize;
             for publication in &output_delta_publications {
                 let record = publication.delta_record.clone();
+                let pre_parsed_delta = Arc::clone(&publication.consolidated_delta);
                 let max_state_bytes = state.max_standing_runtime_state_payload_bytes;
-                let bytes = tokio::task::spawn_blocking(move || {
-                    output_delta_record::encode(&record, max_state_bytes)
+                let (bytes, record, pre_parsed_delta) = tokio::task::spawn_blocking(move || {
+                    let bytes = output_delta_record::encode_with_delta(
+                        &record,
+                        Some(&pre_parsed_delta),
+                        max_state_bytes,
+                    )?;
+                    Ok::<_, ApiError>((bytes, record, pre_parsed_delta))
                 })
                 .await
                 .map_err(ApiError::internal)??;
+                state.parsed_output_delta_cache.insert(
+                    publication.delta_key.as_str().to_owned(),
+                    &bytes,
+                    Arc::new(record),
+                    pre_parsed_delta,
+                );
                 if bytes.len() <= MAX_INLINE_CHECKPOINT_ARTIFACT_BYTES {
                     deferred.push((publication.delta_key.clone(), bytes));
                 } else {
@@ -381,12 +393,27 @@ async fn persist_standing_runtime_checkpoint_inner(
             Ok::<_, ApiError>((deferred, persisted_writes))
         } else {
             for publication in &output_delta_publications {
-                persist_standing_runtime_output_delta(
-                    state,
-                    &publication.delta_key,
-                    &publication.delta_record,
-                )
-                .await?;
+                let record = publication.delta_record.clone();
+                let pre_parsed_delta = Arc::clone(&publication.consolidated_delta);
+                let max_state_bytes = state.max_standing_runtime_state_payload_bytes;
+                let (bytes, record, pre_parsed_delta) = tokio::task::spawn_blocking(move || {
+                    let bytes = output_delta_record::encode_with_delta(
+                        &record,
+                        Some(&pre_parsed_delta),
+                        max_state_bytes,
+                    )?;
+                    Ok::<_, ApiError>((bytes, record, pre_parsed_delta))
+                })
+                .await
+                .map_err(ApiError::internal)??;
+                state.parsed_output_delta_cache.insert(
+                    publication.delta_key.as_str().to_owned(),
+                    &bytes,
+                    Arc::new(record),
+                    pre_parsed_delta,
+                );
+                persist_standing_runtime_output_delta_bytes(state, &publication.delta_key, bytes)
+                    .await?;
             }
             Ok::<_, ApiError>((Vec::new(), output_delta_publications.len()))
         }
@@ -2743,10 +2770,13 @@ pub(super) fn standing_runtime_output_delta_records_for_checkpoint_with_binding_
             producer_commit,
             output_event_time_watermarks,
         };
-        validate_standing_runtime_output_delta_record(&delta_key, &delta_record)?;
+        if let Some(commit) = &delta_record.producer_commit {
+            validate_standing_runtime_producer_commit_v1(&delta_record, commit)?;
+        }
         publications.push(StandingRuntimeDeltaPublication {
             delta_key,
             delta_record,
+            consolidated_delta: Arc::new(consolidated_delta),
         });
     }
     Ok(publications)
@@ -3177,20 +3207,6 @@ pub(super) fn producer_cursor_digest_from_header(
     Ok(stable_bytes_hash(
         &serde_json::to_vec(&digest).map_err(ApiError::internal)?,
     ))
-}
-
-pub(super) async fn persist_standing_runtime_output_delta(
-    state: &ApiState,
-    output_delta_key: &ObjectKey,
-    record: &StandingRuntimeOutputDeltaRecord,
-) -> Result<(), ApiError> {
-    let record = record.clone();
-    let max_state_bytes = state.max_standing_runtime_state_payload_bytes;
-    let bytes =
-        tokio::task::spawn_blocking(move || output_delta_record::encode(&record, max_state_bytes))
-            .await
-            .map_err(ApiError::internal)??;
-    persist_standing_runtime_output_delta_bytes(state, output_delta_key, bytes).await
 }
 
 pub(super) async fn persist_standing_runtime_output_delta_bytes(
@@ -6092,6 +6108,15 @@ pub(super) async fn read_standing_runtime_output_delta_record(
     )
     .await?;
     let output_delta_key = output_delta_key.to_string();
+    if let Some((cached_record, _cached_delta)) = state
+        .parsed_output_delta_cache
+        .get(&output_delta_key, &bytes)
+    {
+        let (key, _) = ObjectKey::parse_standing_runtime_output_delta(output_delta_key)
+            .map_err(ApiError::bad_request)?;
+        return Ok((key, (*cached_record).clone()));
+    }
+    let cache = state.parsed_output_delta_cache.clone();
     let max_state_bytes = state.max_standing_runtime_state_payload_bytes;
     tokio::task::spawn_blocking(move || {
         let (_, parts) = ObjectKey::parse_standing_runtime_output_delta(output_delta_key.clone())
@@ -6103,9 +6128,18 @@ pub(super) async fn read_standing_runtime_output_delta_record(
         );
         let record = output_delta_record::decode(&bytes, max_state_bytes)?;
         drop(decode_timer);
-        let (key, _) = ObjectKey::parse_standing_runtime_output_delta(output_delta_key.to_string())
+        let (key, _) = ObjectKey::parse_standing_runtime_output_delta(output_delta_key.clone())
             .map_err(ApiError::bad_request)?;
         validate_standing_runtime_output_delta_record(&key, &record)?;
+        if let Ok(parsed_delta) = serde_json::from_value::<DeltaBatch>(record.output_delta.clone())
+        {
+            cache.insert(
+                output_delta_key,
+                &bytes,
+                Arc::new(record.clone()),
+                Arc::new(parsed_delta),
+            );
+        }
         Ok((key, record))
     })
     .await

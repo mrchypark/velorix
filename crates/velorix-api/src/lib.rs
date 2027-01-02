@@ -296,6 +296,7 @@ pub struct ApiState {
     checkpoint_full_interval: u32,
     inline_small_checkpoint_artifacts: bool,
     inline_checkpoint_artifacts: InlineArtifactCache,
+    parsed_output_delta_cache: ParsedOutputDeltaCache,
     checkpoint_gc_retain_epochs: Option<u64>,
     experimental_advanced_view_features: bool,
     public_view_feature_policy: PublicViewFeaturePolicyV1,
@@ -634,6 +635,119 @@ impl InlineArtifactCache {
     }
 }
 
+const MAX_PARSED_OUTPUT_DELTA_CACHE_ENTRIES: usize = 1_024;
+const MAX_PARSED_OUTPUT_DELTA_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct CachedParsedOutputDelta {
+    pub(crate) raw_sha256: [u8; 32],
+    pub(crate) record: Arc<StandingRuntimeOutputDeltaRecord>,
+    pub(crate) delta: Arc<DeltaBatch>,
+    weight_bytes: usize,
+}
+
+#[derive(Default)]
+struct ParsedOutputDeltaCacheState {
+    entries: HashMap<String, CachedParsedOutputDelta>,
+    order: std::collections::VecDeque<String>,
+    total_bytes: usize,
+    hits: u64,
+    misses: u64,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ParsedOutputDeltaCache {
+    inner: Arc<Mutex<ParsedOutputDeltaCacheState>>,
+}
+
+impl ParsedOutputDeltaCache {
+    pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        hasher.finalize().into()
+    }
+
+    pub(crate) fn insert(
+        &self,
+        object_key: String,
+        raw_bytes: &[u8],
+        record: Arc<StandingRuntimeOutputDeltaRecord>,
+        delta: Arc<DeltaBatch>,
+    ) {
+        let raw_sha256 = Self::sha256_bytes(raw_bytes);
+        let weight_bytes = raw_bytes.len().saturating_mul(2).saturating_add(256).max(1);
+        if weight_bytes > MAX_PARSED_OUTPUT_DELTA_CACHE_BYTES {
+            return;
+        }
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        if let Some(prev) = state.entries.remove(&object_key) {
+            state.total_bytes = state.total_bytes.saturating_sub(prev.weight_bytes);
+            state.order.retain(|k| k != &object_key);
+        }
+        while state.entries.len() >= MAX_PARSED_OUTPUT_DELTA_CACHE_ENTRIES
+            || state.total_bytes.saturating_add(weight_bytes) > MAX_PARSED_OUTPUT_DELTA_CACHE_BYTES
+        {
+            let Some(oldest) = state.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = state.entries.remove(&oldest) {
+                state.total_bytes = state.total_bytes.saturating_sub(removed.weight_bytes);
+            }
+        }
+        if state.total_bytes.saturating_add(weight_bytes) <= MAX_PARSED_OUTPUT_DELTA_CACHE_BYTES {
+            state.total_bytes = state.total_bytes.saturating_add(weight_bytes);
+            state.order.push_back(object_key.clone());
+            state.entries.insert(
+                object_key,
+                CachedParsedOutputDelta {
+                    raw_sha256,
+                    record,
+                    delta,
+                    weight_bytes,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn get(
+        &self,
+        object_key: &str,
+        raw_bytes: &[u8],
+    ) -> Option<(Arc<StandingRuntimeOutputDeltaRecord>, Arc<DeltaBatch>)> {
+        let digest = Self::sha256_bytes(raw_bytes);
+        let mut state = self.inner.lock().ok()?;
+        let hit = state.entries.get(object_key).and_then(|entry| {
+            (entry.raw_sha256 == digest)
+                .then(|| (Arc::clone(&entry.record), Arc::clone(&entry.delta)))
+        });
+        if let Some(pair) = hit {
+            state.hits = state.hits.saturating_add(1);
+            return Some(pair);
+        }
+        state.misses = state.misses.saturating_add(1);
+        None
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.entries.clear();
+            state.order.clear();
+            state.total_bytes = 0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (u64, u64, usize) {
+        self.inner
+            .lock()
+            .map(|s| (s.hits, s.misses, s.entries.len()))
+            .unwrap_or((0, 0, 0))
+    }
+}
+
 pub(crate) mod raw_bytes {
     use serde::{de, Deserializer, Serializer};
     use std::fmt;
@@ -926,6 +1040,7 @@ struct StandingRuntimeOutputPublication {
 struct StandingRuntimeDeltaPublication {
     delta_key: ObjectKey,
     delta_record: StandingRuntimeOutputDeltaRecord,
+    consolidated_delta: Arc<DeltaBatch>,
 }
 
 #[derive(Clone, Debug)]
@@ -1568,6 +1683,7 @@ impl ApiState {
             checkpoint_full_interval: DEFAULT_CHECKPOINT_FULL_INTERVAL,
             inline_small_checkpoint_artifacts: DEFAULT_INLINE_SMALL_CHECKPOINT_ARTIFACTS,
             inline_checkpoint_artifacts: InlineArtifactCache::default(),
+            parsed_output_delta_cache: ParsedOutputDeltaCache::default(),
             checkpoint_gc_retain_epochs: None,
             experimental_advanced_view_features: false,
             public_view_feature_policy: PublicViewFeaturePolicyV1::default(),
@@ -2277,6 +2393,7 @@ impl ApiState {
             .lock()
             .map_err(|_| ApiError::internal("standing runtime local state lock poisoned"))?
             .clear();
+        self.parsed_output_delta_cache.clear();
         Ok(())
     }
 
